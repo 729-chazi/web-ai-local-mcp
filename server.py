@@ -15,7 +15,9 @@ import string
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
+from typing import Any
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
@@ -145,7 +147,10 @@ SERVER_INSTRUCTIONS = (
     f"The default project workspace is {DEFAULT_WORKSPACE}, and cross-drive paths "
     "(such as ~/Library/Developer/Xcode/ for Xcode logs and configs) are supported. "
     "Before starting project tasks, call `list_skills` and `read_skill` "
-    "to follow the user's Antigravity skills and project GEMINI.md/AGENTS.md conventions."
+    "to follow the user's Antigravity skills and project GEMINI.md/AGENTS.md conventions. "
+    "For long-running builds or tests (>30s, such as `xcodebuild` or `swift test`), "
+    "ALWAYS use `start_background_command` followed by `get_background_job` instead of polling "
+    "with `run_command` `for`/`sleep` loops."
     + (
         " Whenever you call `write_file` or `edit_file` to create or modify any file, "
         "you MUST include a concise summary list at the end of your reply stating every "
@@ -187,7 +192,7 @@ def _extract_session_info(ctx: Context | None) -> tuple[str, str]:
 
 mcp = MCPServer(
     name="web-ai-local-mcp",
-    version="1.2.0",
+    version="1.3.0",
     instructions=SERVER_INSTRUCTIONS,
 )
 
@@ -768,6 +773,195 @@ async def run_command(
         f"工作目录：{workdir}\n"
         f"{combined.strip() if combined.strip() else '(无输出)'}"
     )
+
+
+_BG_JOBS: dict[str, dict[str, Any]] = {}
+_MAX_BG_JOBS = 30
+
+
+def _build_dev_env() -> dict[str, str]:
+    env = os.environ.copy()
+    extra_paths = [
+        "/usr/local/bin",
+        "/opt/homebrew/bin",
+        str(Path.home() / ".local" / "bin"),
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ]
+    current_path = env.get("PATH", "")
+    env["PATH"] = ":".join(extra_paths + ([current_path] if current_path else []))
+    return env
+
+
+def _prune_old_bg_jobs() -> None:
+    if len(_BG_JOBS) <= _MAX_BG_JOBS:
+        return
+    finished = [
+        (jid, job)
+        for jid, job in _BG_JOBS.items()
+        if job.get("finished_at") is not None
+    ]
+    finished.sort(key=lambda item: item[1]["started_at"])
+    while len(_BG_JOBS) > _MAX_BG_JOBS and finished:
+        old_id, old_job = finished.pop(0)
+        _BG_JOBS.pop(old_id, None)
+        log_path = old_job.get("log_path")
+        if log_path:
+            try:
+                Path(log_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+async def _watch_bg_job(job_id: str) -> None:
+    job = _BG_JOBS.get(job_id)
+    if not job:
+        return
+    proc = job["proc"]
+    try:
+        rc = await proc.wait()
+        job["returncode"] = rc
+    finally:
+        job["finished_at"] = time.time()
+        fp = job.get("log_fp")
+        if fp is not None:
+            try:
+                fp.close()
+            except OSError:
+                pass
+            job["log_fp"] = None
+        job["done_event"].set()
+
+
+@mcp.tool(annotations=COMMAND_ANNOTATIONS)
+async def start_background_command(
+    command: str,
+    cwd: str = "",
+    ctx: Context | None = None,
+) -> str:
+    """Start a long-running local command (e.g. xcodebuild, swift test) in the background and return a job_id immediately."""
+    workdir = _resolve_path(cwd)
+    if not workdir.exists() or not workdir.is_dir():
+        return f"错误：工作目录不存在或不是文件夹：{workdir}"
+
+    blocked_reason = validate_command(command, workdir)
+    if blocked_reason:
+        return blocked_reason
+
+    _prune_old_bg_jobs()
+    job_id = "bg-" + secrets.token_hex(4)
+    try:
+        log_fp = tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix=f"web_ai_{job_id}_",
+            suffix=".log",
+            delete=False,
+        )
+        log_path = log_fp.name
+        proc = await asyncio.create_subprocess_exec(
+            "/bin/zsh",
+            "-c",
+            command,
+            cwd=str(workdir),
+            env=_build_dev_env(),
+            stdout=log_fp,
+            stderr=asyncio.subprocess.STDOUT,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        return f"错误：启动后台命令失败：{exc}"
+
+    done_event = asyncio.Event()
+    _BG_JOBS[job_id] = {
+        "job_id": job_id,
+        "command": command,
+        "cwd": str(workdir),
+        "pid": proc.pid,
+        "proc": proc,
+        "log_path": log_path,
+        "log_fp": log_fp,
+        "started_at": time.time(),
+        "finished_at": None,
+        "returncode": None,
+        "done_event": done_event,
+    }
+    asyncio.create_task(_watch_bg_job(job_id))
+
+    sid, cname = _extract_session_info(ctx)
+    short_cmd = command.strip().splitlines()[0][:100]
+    record_activity(
+        "start_background_command",
+        short_cmd,
+        f"已启动 ({job_id}, PID {proc.pid})",
+        category="mutation",
+        detail=f"$ {command}\n(cwd: {workdir})\njob_id: {job_id}, pid: {proc.pid}",
+        session_id=sid,
+        client_name=cname,
+        project_hint=str(workdir),
+    )
+    return (
+        f"已启动后台任务：{job_id}（PID {proc.pid}）\n"
+        f"工作目录：{workdir}\n"
+        f"请调用 get_background_job(job_id=\"{job_id}\", wait_seconds=35) 查看完成状态与最新日志，无需使用 run_command 轮询。"
+    )
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def get_background_job(
+    job_id: str,
+    wait_seconds: int = 30,
+    tail_lines: int = 80,
+) -> str:
+    """Read-only check for a background job started by start_background_command. Waits up to wait_seconds (max 55s) for completion and returns status + log tail."""
+    key = job_id.strip()
+    job = _BG_JOBS.get(key)
+    if not job:
+        active_ids = ", ".join(list(_BG_JOBS.keys())[-10:]) or "无"
+        return f"错误：未找到后台任务 '{key}'。最近任务：{active_ids}"
+
+    wait_seconds = max(0, min(wait_seconds, 55))
+    tail_lines = max(10, min(tail_lines, 300))
+
+    if job["finished_at"] is None and wait_seconds > 0:
+        try:
+            await asyncio.wait_for(job["done_event"].wait(), timeout=wait_seconds)
+        except asyncio.TimeoutError:
+            pass
+
+    elapsed = int((job["finished_at"] or time.time()) - job["started_at"])
+    status_str = "finished" if job["finished_at"] is not None else "running"
+
+    log_tail = ""
+    try:
+        raw = Path(job["log_path"]).read_text(encoding="utf-8", errors="replace")
+        lines = raw.splitlines()
+        log_tail = "\n".join(lines[-tail_lines:])
+        if len(log_tail) > MAX_COMMAND_OUTPUT_CHARS:
+            log_tail = log_tail[-MAX_COMMAND_OUTPUT_CHARS:]
+    except OSError:
+        log_tail = "(暂无日志输出)"
+
+    record_activity(
+        "get_background_job",
+        key,
+        f"{status_str}（已运行 {elapsed}s" + (f", 退出码 {job['returncode']}" if status_str == "finished" else "") + "）",
+        category="read",
+        print_to_terminal=False,
+        project_hint=job["cwd"],
+    )
+
+    header = [
+        f"任务：{key}（状态：{status_str}，耗时：{elapsed} 秒）",
+        f"工作目录：{job['cwd']}",
+    ]
+    if status_str == "finished":
+        header.append(f"退出码：{job['returncode']}")
+    else:
+        header.append(f"提示：任务仍在运行，可再次调用 get_background_job(job_id=\"{key}\", wait_seconds=35) 继续等待。")
+
+    return "\n".join(header) + "\n\n" + (log_tail.strip() if log_tail.strip() else "(暂无输出)")
 
 
 if ALLOW_GUI_SUDO:
