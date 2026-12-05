@@ -136,6 +136,9 @@ EXTRA_ARGS=()
 if [ "${MCP_REQUIRE_CHANGE_SUMMARY:-0}" = "1" ] || [ "${MCP_REQUIRE_CHANGE_SUMMARY:-0}" = "true" ]; then
   EXTRA_ARGS+=("--require-change-summary")
 fi
+if [ "${MCP_ALLOW_GUI_SUDO:-0}" = "1" ] || [ "${MCP_ALLOW_GUI_SUDO:-0}" = "true" ]; then
+  EXTRA_ARGS+=("--allow-gui-sudo")
+fi
 LOCAL_MCP_WORKSPACE="$WORKSPACE_DIR" "$PYTHON_BIN" "$SERVER_SCRIPT" --host 127.0.0.1 --port "$PORT" "${EXTRA_ARGS[@]}" > "$MCP_LOG" 2>&1 &
 MCP_PID=$!
 
