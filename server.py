@@ -17,6 +17,7 @@ from pathlib import Path
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import ToolAnnotations
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse
 
@@ -177,8 +178,27 @@ def _extract_session_info(ctx: Context | None) -> tuple[str, str]:
 
 mcp = MCPServer(
     name="web-ai-local-mcp",
-    version="1.1.0",
+    version="1.2.0",
     instructions=SERVER_INSTRUCTIONS,
+)
+
+READ_ONLY_ANNOTATIONS = ToolAnnotations(
+    read_only_hint=True,
+    destructive_hint=False,
+    idempotent_hint=True,
+    open_world_hint=False,
+)
+EDIT_ANNOTATIONS = ToolAnnotations(
+    read_only_hint=False,
+    destructive_hint=False,
+    idempotent_hint=False,
+    open_world_hint=False,
+)
+COMMAND_ANNOTATIONS = ToolAnnotations(
+    read_only_hint=False,
+    destructive_hint=False,
+    idempotent_hint=False,
+    open_world_hint=True,
 )
 
 
@@ -220,7 +240,7 @@ async def activity_rename(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "session": updated})
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
 def list_files(
     path: str = "",
     recursive: bool = False,
@@ -326,7 +346,7 @@ def list_files(
     return "\n".join(lines)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
 def read_file(
     path: str,
     start_line: int = 1,
@@ -399,7 +419,7 @@ def read_file(
     return "\n".join(out_lines)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
 def search_files(
     query: str,
     path: str = "",
@@ -486,7 +506,7 @@ def search_files(
     return f"搜索：{query}（目录：{target}，共 {len(matches)} 条匹配）\n" + "\n".join(matches)
 
 
-@mcp.tool()
+@mcp.tool(annotations=EDIT_ANNOTATIONS)
 def write_file(path: str, content: str, overwrite: bool = True, ctx: Context | None = None) -> str:
     """Create or overwrite a text file. Automatically creates parent directories."""
     target = _resolve_path(path)
@@ -548,7 +568,7 @@ def write_file(path: str, content: str, overwrite: bool = True, ctx: Context | N
     return f"已写入文件：{target}（{line_count} 行，{_human_size(byte_count)}）"
 
 
-@mcp.tool()
+@mcp.tool(annotations=EDIT_ANNOTATIONS)
 def edit_file(
     path: str,
     old_text: str,
@@ -617,7 +637,7 @@ def edit_file(
     return f"已修改文件：{target}（替换 {replaced_count} 处）\n```diff\n{diff_text}\n```"
 
 
-@mcp.tool()
+@mcp.tool(annotations=COMMAND_ANNOTATIONS)
 async def run_command(
     command: str,
     cwd: str = "",
@@ -741,7 +761,7 @@ async def run_command(
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
 def list_skills(
     query: str = "",
     project_path: str = "",
@@ -788,7 +808,7 @@ def list_skills(
     return "\n".join(lines)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
 def read_skill(
     skill_name_or_path: str,
     include_supporting_files: bool = True,
