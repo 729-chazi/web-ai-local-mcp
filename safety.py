@@ -1,4 +1,4 @@
-"""Command safety validation and workspace configuration for gemini-local-mcp."""
+"""Command safety validation and workspace configuration for web-ai-local-mcp."""
 
 from __future__ import annotations
 
@@ -11,7 +11,10 @@ HOME_DIR = Path.home().resolve()
 
 
 def _resolve_default_workspace() -> Path:
-    env_ws = os.environ.get("GEMINI_MCP_WORKSPACE", "").strip()
+    env_ws = (
+        os.environ.get("LOCAL_MCP_WORKSPACE", "").strip()
+        or os.environ.get("GEMINI_MCP_WORKSPACE", "").strip()
+    )
     if env_ws:
         return Path(os.path.expanduser(env_ws))
     return Path.cwd()

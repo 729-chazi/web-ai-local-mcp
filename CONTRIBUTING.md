@@ -1,4 +1,4 @@
-# Contributing to gemini-local-mcp
+# Contributing to web-ai-local-mcp
 
 Contributions, bug reports, and feature ideas are welcome!
 

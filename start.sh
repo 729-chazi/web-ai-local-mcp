@@ -12,7 +12,7 @@ if [ -f "$ENV_FILE" ]; then
   set +a
 fi
 
-WORKSPACE_DIR="${GEMINI_MCP_WORKSPACE:-$HOME}"
+WORKSPACE_DIR="${LOCAL_MCP_WORKSPACE:-${GEMINI_MCP_WORKSPACE:-$HOME}}"
 PORT="${MCP_PORT:-8765}"
 PYTHON_BIN="$SCRIPT_DIR/.venv/bin/python"
 SERVER_SCRIPT="$SCRIPT_DIR/server.py"
@@ -57,7 +57,7 @@ trap on_signal INT TERM HUP
 
 clear 2>/dev/null || true
 echo "=================================================="
-echo "   gemini-local-mcp — Gemini Web 本地开发桥梁"
+echo "   web-ai-local-mcp — 网页 AI 本地开发桥梁"
 echo "=================================================="
 echo ""
 
@@ -66,7 +66,7 @@ if [ ! -d "$WORKSPACE_DIR" ]; then
   echo "❌ 未检测到项目目录（如使用外接硬盘，请先插上硬盘后重试）："
   echo "   $WORKSPACE_DIR"
   echo ""
-  echo "💡 可在 .env 中设置 GEMINI_MCP_WORKSPACE=/你的项目路径"
+  echo "💡 可在 .env 中设置 LOCAL_MCP_WORKSPACE=/你的项目路径"
   read -r -p "按回车键关闭此窗口..."
   exit 1
 fi
@@ -122,7 +122,7 @@ if [ -n "$EXISTING_PIDS" ]; then
 fi
 
 # 5. 获取或生成 32 位随机密钥
-SECRET="$(GEMINI_MCP_WORKSPACE="$WORKSPACE_DIR" "$PYTHON_BIN" "$SERVER_SCRIPT" --print-secret)"
+SECRET="$(LOCAL_MCP_WORKSPACE="$WORKSPACE_DIR" "$PYTHON_BIN" "$SERVER_SCRIPT" --print-secret)"
 if [ -z "$SECRET" ]; then
   echo "❌ 生成或读取 32 位随机密钥失败。"
   read -r -p "按回车键关闭此窗口..."
@@ -136,7 +136,7 @@ EXTRA_ARGS=()
 if [ "${MCP_REQUIRE_CHANGE_SUMMARY:-0}" = "1" ] || [ "${MCP_REQUIRE_CHANGE_SUMMARY:-0}" = "true" ]; then
   EXTRA_ARGS+=("--require-change-summary")
 fi
-GEMINI_MCP_WORKSPACE="$WORKSPACE_DIR" "$PYTHON_BIN" "$SERVER_SCRIPT" --host 127.0.0.1 --port "$PORT" "${EXTRA_ARGS[@]}" > "$MCP_LOG" 2>&1 &
+LOCAL_MCP_WORKSPACE="$WORKSPACE_DIR" "$PYTHON_BIN" "$SERVER_SCRIPT" --host 127.0.0.1 --port "$PORT" "${EXTRA_ARGS[@]}" > "$MCP_LOG" 2>&1 &
 MCP_PID=$!
 
 SERVER_READY=0
@@ -159,35 +159,22 @@ if [ "$SERVER_READY" -ne 1 ]; then
 fi
 echo "✅ 本地 MCP 服务已就绪"
 
-# 7. 启动 Cloudflare 临时安全隧道
-echo "🌐 正在连接 Cloudflare 临时安全隧道，请稍等几秒..."
+# 7. 启动 Cloudflare 临时安全隧道（默认强制 HTTP/2，避免代理环境下 QUIC 断流报 530）
+echo "🌐 正在连接 Cloudflare 临时安全隧道（HTTP/2 模式），请稍等几秒..."
+: > "$CF_LOG"
+"$CLOUDFLARED_BIN" tunnel --no-autoupdate --protocol http2 --url "http://127.0.0.1:$PORT" > "$CF_LOG" 2>&1 &
+CF_PID=$!
+
 TUNNEL_BASE=""
-for ATTEMPT in 1 2; do
-  : > "$CF_LOG"
-  if [ "$ATTEMPT" -eq 1 ]; then
-    "$CLOUDFLARED_BIN" tunnel --no-autoupdate --url "http://127.0.0.1:$PORT" > "$CF_LOG" 2>&1 &
-  else
-    echo "⏳ 首次连接较慢，正在切换 HTTP/2 协议重试..."
-    "$CLOUDFLARED_BIN" tunnel --no-autoupdate --protocol http2 --url "http://127.0.0.1:$PORT" > "$CF_LOG" 2>&1 &
+for _ in $(seq 1 60); do
+  if ! kill -0 "$CF_PID" 2>/dev/null; then
+    break
   fi
-  CF_PID=$!
-
-  for _ in $(seq 1 50); do
-    if ! kill -0 "$CF_PID" 2>/dev/null; then
-      break
-    fi
-    TUNNEL_BASE="$(grep -oE 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' "$CF_LOG" | head -n 1 || true)"
-    if [ -n "$TUNNEL_BASE" ]; then
-      break 2
-    fi
-    sleep 0.5
-  done
-
-  if kill -0 "$CF_PID" 2>/dev/null; then
-    kill "$CF_PID" 2>/dev/null || true
-    wait "$CF_PID" 2>/dev/null || true
+  TUNNEL_BASE="$(grep -oE 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' "$CF_LOG" | head -n 1 || true)"
+  if [ -n "$TUNNEL_BASE" ]; then
+    break
   fi
-  CF_PID=""
+  sleep 0.5
 done
 
 if [ -z "$TUNNEL_BASE" ]; then
@@ -202,19 +189,22 @@ printf '%s' "$FULL_MCP_URL" | pbcopy 2>/dev/null || true
 
 echo ""
 echo "======================================================================"
-echo "🎉 连接已成功启动！请把下面这整行网址粘贴到 Gemini 网页版的 Custom MCP："
+echo "🎉 连接已成功启动！请把下面这整行网址粘贴到网页 AI 的自定义 MCP："
 echo ""
 echo "  $FULL_MCP_URL"
 echo ""
-echo "📋 （macOS 已自动复制到剪贴板，去浏览器直接 Command + V 粘贴即可）"
+echo "📋 （macOS 已自动复制到剪贴板，建议等待 5～10 秒 DNS 生效后再粘贴连接）"
 echo ""
-echo "👀 本机实时改动监控页（仅限本机浏览器打开，带红绿代码对比）："
+echo "👀 本机实时改动监控页（仅限本机浏览器打开，支持多会话筛选与红绿 Diff）："
 echo "  http://127.0.0.1:${PORT}/activity"
 echo ""
-echo "💡 提示：用完按 Control + C 或直接关闭此窗口即可安全断开。"
+echo "💡 提示："
+echo "  1. Gemini 网页版不支持直接修改已有 MCP 网址，重开隧道后需先删除旧连接再重新添加。"
+echo "  2. 连上后建议将关联应用权限设为「始终允许」，避免每次操作反复弹窗。"
+echo "  3. 用完按 Control + C 或直接关闭此窗口即可安全断开。"
 echo "======================================================================"
 echo ""
-echo "📡 实时操作播报（Gemini 修改文件或执行命令时会立刻显示在下方）："
+echo "📡 实时操作播报（网页 AI 修改文件或执行命令时会立刻显示在下方）："
 echo ""
 
 touch "$ACTIVITY_LOG"
