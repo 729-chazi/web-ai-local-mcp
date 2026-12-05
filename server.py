@@ -24,6 +24,7 @@ from activity_monitor import (
     get_recent_events,
     is_local_only_request,
     record_activity,
+    rename_session,
     render_activity_html,
 )
 from safety import DEFAULT_WORKSPACE, is_protected_write_path, validate_command
@@ -201,6 +202,22 @@ async def activity_events(request: Request) -> JSONResponse:
     session_id = request.query_params.get("session_id", "all")
     events, sessions = get_recent_events(only_mutations=only_mut, session_id=session_id)
     return JSONResponse({"events": events, "sessions": sessions})
+
+
+@mcp.custom_route("/activity/rename", methods=["POST"])
+async def activity_rename(request: Request) -> JSONResponse:
+    if not is_local_only_request(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    sid = str(payload.get("session_id") or "").strip()
+    new_name = str(payload.get("name") or "")
+    if not sid:
+        return JSONResponse({"error": "missing_session_id"}, status_code=400)
+    updated = rename_session(sid, new_name)
+    return JSONResponse({"ok": True, "session": updated})
 
 
 @mcp.tool()
@@ -656,6 +673,7 @@ async def run_command(
             status="error",
             session_id=sid,
             client_name=cname,
+            project_hint=str(workdir),
         )
         return (
             f"命令超时（超过 {timeout_seconds} 秒被终止）。\n"
@@ -692,6 +710,7 @@ async def run_command(
         status="ok" if proc.returncode == 0 else "error",
         session_id=sid,
         client_name=cname,
+        project_hint=str(workdir),
     )
     return (
         f"退出码：{proc.returncode}\n"
