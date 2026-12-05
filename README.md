@@ -103,6 +103,8 @@ chmod +x start.sh
 | `write_file` | 新建或覆盖文本文件（自动记录 Diff 与所属会话） |
 | `edit_file` | 精确片段替换（自动记录 Diff、增删行数与所属会话） |
 | `run_command` | 异步执行本地终端命令（`xcodebuild`、`xcrun simctl`、`git`、`swift` 等，带安全黑名单与超时清理） |
+| `start_background_command` | 启动耗时较长的后台任务（如 `xcodebuild` / `swift test`），立即返回 `job_id`，避免隧道超时 |
+| `get_background_job` | 纯只读等待并查询后台任务状态与最新日志（替代 `for/sleep` 轮询，避免触发重复命令风控弹窗） |
 | `list_skills` | 扫描并列出全局/项目 Skills 与 `GEMINI.md` / `AGENTS.md` |
 | `read_skill` | 按名称或路径读取指定 `SKILL.md` 及附属文件 |
 
