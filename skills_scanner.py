@@ -57,6 +57,9 @@ def _parse_frontmatter(text: str) -> tuple[str, str]:
     i = 0
     while i < len(fm_lines):
         line = fm_lines[i]
+        if not line or line[0].isspace():
+            i += 1
+            continue
         stripped = line.strip()
         if stripped.startswith("name:") and not name:
             name = stripped[len("name:") :].strip().strip("\"'")

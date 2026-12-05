@@ -2,6 +2,21 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.3.1] - 2026-12-05
+
+### Security & Bug Fixes (from independent code review)
+- **修复 `start.sh` 在 macOS 默认 Bash 3.2 下的崩溃问题**：修复 `set -u` 开启时默认空数组 `EXTRA_ARGS=()` 触发 `unbound variable` 报错的问题；新增安全 `.env` 逐行解析、`curl --noproxy '*'` 本机健康检查、`umask 077` 私有日志权限，以及同时监控本地 MCP 与 Cloudflare 隧道双进程退出。
+- **加固 `/activity` 本机访问与防 XSS/CSRF**：
+  - `is_local_only_request()` 改为严格精确匹配主机名（`127.0.0.1` / `localhost` / `[::1]`），拦截 `localhost.example.com` 类前缀绕过；
+  - `/activity/rename` 强制校验 `application/json` 与同源头（`Origin` / `Sec-Fetch-Site`），防止跨站 CSRF；
+  - 移除前端内联 `onclick` 字符串拼接，改用 DOM `textContent` + `addEventListener` 并补全 `"`/`'` 转义，彻底消除存储型 XSS；同时新增渲染签名比对，避免轮询每 2 秒打断选中复制。
+- **修复 macOS 大小写不敏感路径绕过与 `safety.py` 边界**：`is_protected_write_path()` 在 macOS 下改为大小写不敏感匹配；`DEFAULT_WORKSPACE` 统一 `.resolve()`；补全 `/private/etc`、`/private/var` 保护，修复 `env KEY=VAL rm -rf` 与 `dd of=/dev/null` 误杀。
+- **加固密钥与日志安全**：`.mcp_secret` 改为 `os.open(..., 0o600)` 原子创建；启动日志中的 32 位密钥自动脱敏，不再明文落盘到 `mcp-server.log`。
+- **优化后台任务与管理员弹窗可靠性**：
+  - 超过 800 字符的管理员命令直接拒绝（不再截断预览，确保所见即所执）；确认弹窗自动置顶并支持 `giving up after 115` 自动收起；超时后正确 `wait()` 回收子进程；
+  - 后台任务 `asyncio.Task` 持有强引用，启动后父进程立即关闭 `log_fp`，进程退出时 `atexit` 自动清理未结束子进程与临时日志；`get_background_job` 与启动日志加载改为文件末尾 `seek` 读取，避免大日志 OOM。
+- **修复 `list_skills` 统计顺序、UTF-16 `.strings` 误判与 Frontmatter 缩进解析**。
+
 ## [v1.3.0] - 2026-12-05
 
 ### Added

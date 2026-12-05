@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import atexit
 import difflib
 import fnmatch
 import os
@@ -12,7 +13,6 @@ import secrets
 import shlex
 import signal
 import string
-import subprocess
 import sys
 import tempfile
 import time
@@ -86,8 +86,9 @@ def get_or_create_secret(rotate: bool = False) -> str:
             return existing
 
     new_secret = "".join(secrets.choice(SECRET_ALPHABET) for _ in range(SECRET_LENGTH))
-    SECRET_FILE.write_text(new_secret + "\n", encoding="utf-8")
-    os.chmod(SECRET_FILE, 0o600)
+    fd = os.open(SECRET_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as sf:
+        sf.write(new_secret + "\n")
     return new_secret
 
 
@@ -104,6 +105,8 @@ def _resolve_path(raw_path: str) -> Path:
 
 
 def _is_binary_bytes(sample: bytes) -> bool:
+    if sample.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return False
     return b"\x00" in sample
 
 
@@ -192,7 +195,7 @@ def _extract_session_info(ctx: Context | None) -> tuple[str, str]:
 
 mcp = MCPServer(
     name="web-ai-local-mcp",
-    version="1.3.0",
+    version="1.3.1",
     instructions=SERVER_INSTRUCTIONS,
 )
 
@@ -240,7 +243,7 @@ async def activity_events(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/activity/rename", methods=["POST"])
 async def activity_rename(request: Request) -> JSONResponse:
-    if not is_local_only_request(request):
+    if not is_local_only_request(request, require_same_origin_post=True):
         return JSONResponse({"error": "forbidden"}, status_code=403)
     try:
         payload = await request.json()
@@ -262,7 +265,7 @@ def list_files(
     include_hidden: bool = False,
     max_entries: int = 300,
 ) -> str:
-    """List files and folders. Defaults to the configured workspace (GEMINI_MCP_WORKSPACE); supports cross-drive paths."""
+    """List files and folders. Defaults to the configured workspace (LOCAL_MCP_WORKSPACE); supports cross-drive paths."""
     target = _resolve_path(path)
     record_activity(
         "list_files",
@@ -442,7 +445,7 @@ def search_files(
     file_glob: str = "",
     max_results: int = 100,
 ) -> str:
-    """Search text or regex across files. Defaults to the configured workspace (GEMINI_MCP_WORKSPACE); supports cross-drive paths."""
+    """Search text or regex across files. Defaults to the configured workspace (LOCAL_MCP_WORKSPACE); supports cross-drive paths."""
     if not query:
         return "错误：query 不能为空。"
 
@@ -776,7 +779,30 @@ async def run_command(
 
 
 _BG_JOBS: dict[str, dict[str, Any]] = {}
+_BG_TASKS: set[asyncio.Task[Any]] = set()
 _MAX_BG_JOBS = 30
+
+
+def _cleanup_bg_jobs_on_exit() -> None:
+    for job in list(_BG_JOBS.values()):
+        proc = job.get("proc")
+        if proc is not None and proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+        log_path = job.get("log_path")
+        if log_path:
+            try:
+                Path(log_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+atexit.register(_cleanup_bg_jobs_on_exit)
 
 
 def _build_dev_env() -> dict[str, str]:
@@ -852,6 +878,8 @@ async def start_background_command(
 
     _prune_old_bg_jobs()
     job_id = "bg-" + secrets.token_hex(4)
+    log_fp = None
+    log_path = ""
     try:
         log_fp = tempfile.NamedTemporaryFile(
             mode="wb",
@@ -871,7 +899,23 @@ async def start_background_command(
             start_new_session=True,
         )
     except OSError as exc:
+        if log_fp is not None:
+            try:
+                log_fp.close()
+            except OSError:
+                pass
+        if log_path:
+            try:
+                Path(log_path).unlink(missing_ok=True)
+            except OSError:
+                pass
         return f"错误：启动后台命令失败：{exc}"
+    finally:
+        if log_fp is not None:
+            try:
+                log_fp.close()
+            except OSError:
+                pass
 
     done_event = asyncio.Event()
     _BG_JOBS[job_id] = {
@@ -881,13 +925,15 @@ async def start_background_command(
         "pid": proc.pid,
         "proc": proc,
         "log_path": log_path,
-        "log_fp": log_fp,
+        "log_fp": None,
         "started_at": time.time(),
         "finished_at": None,
         "returncode": None,
         "done_event": done_event,
     }
-    asyncio.create_task(_watch_bg_job(job_id))
+    task = asyncio.create_task(_watch_bg_job(job_id))
+    _BG_TASKS.add(task)
+    task.add_done_callback(_BG_TASKS.discard)
 
     sid, cname = _extract_session_info(ctx)
     short_cmd = command.strip().splitlines()[0][:100]
@@ -935,7 +981,16 @@ async def get_background_job(
 
     log_tail = ""
     try:
-        raw = Path(job["log_path"]).read_text(encoding="utf-8", errors="replace")
+        max_seek_bytes = 256 * 1024
+        with Path(job["log_path"]).open("rb") as lf:
+            lf.seek(0, 2)
+            size = lf.tell()
+            if size > max_seek_bytes:
+                lf.seek(size - max_seek_bytes)
+                lf.readline()
+            else:
+                lf.seek(0)
+            raw = lf.read().decode("utf-8", errors="replace")
         lines = raw.splitlines()
         log_tail = "\n".join(lines[-tail_lines:])
         if len(log_tail) > MAX_COMMAND_OUTPUT_CHARS:
@@ -992,13 +1047,14 @@ if ALLOW_GUI_SUDO:
         sid, cname = _extract_session_info(ctx)
         short_cmd = cleaned_cmd.splitlines()[0][:100]
 
-        # Step 1: Show native macOS confirmation dialog displaying the exact command (defaults to Cancel)
-        preview_cmd = cleaned_cmd if len(cleaned_cmd) <= 500 else cleaned_cmd[:500] + "\n... (已截断)"
+        # Step 1: Show native macOS confirmation dialog displaying the FULL command (never truncate)
+        if len(cleaned_cmd) > 800:
+            return "安全拦截：管理员命令过长（超过 800 字符），为确保弹窗能完整审核，请拆分为简短单条命令后重试。"
         dialog_lines = []
         if reason.strip():
             dialog_lines.append(f"用途：{reason.strip()[:160]}")
         dialog_lines.append(f"目录：{workdir}")
-        dialog_lines.append(f"命令：\n{preview_cmd}")
+        dialog_lines.append(f"命令：\n{cleaned_cmd}")
         dialog_text = "\n\n".join(dialog_lines)
 
         confirm_proc = await asyncio.create_subprocess_exec(
@@ -1006,7 +1062,11 @@ if ALLOW_GUI_SUDO:
             "-e",
             "on run argv",
             "-e",
-            'display dialog (item 1 of argv) with title "Web AI 请求管理员权限" buttons {"取消", "输入密码授权"} default button "取消" with icon caution',
+            'tell application "System Events" to activate',
+            "-e",
+            'set dlg to display dialog (item 1 of argv) with title "Web AI 请求管理员权限" buttons {"取消", "输入密码授权"} default button "取消" with icon caution giving up after 115',
+            "-e",
+            'if gave up of dlg then error number -128',
             "-e",
             "end run",
             "--",
@@ -1019,6 +1079,7 @@ if ALLOW_GUI_SUDO:
         except asyncio.TimeoutError:
             try:
                 confirm_proc.kill()
+                await confirm_proc.wait()
             except OSError:
                 pass
             record_activity(
@@ -1097,6 +1158,10 @@ if ALLOW_GUI_SUDO:
                         admin_proc.kill()
                     except OSError:
                         pass
+                try:
+                    await asyncio.wait_for(admin_proc.wait(), timeout=5)
+                except Exception:
+                    pass
                 record_activity(
                     "run_admin_command",
                     short_cmd,
@@ -1158,13 +1223,6 @@ def list_skills(
     """List all discovered Antigravity global/project skills and GEMINI.md/AGENTS.md guides."""
     proj = _resolve_path(project_path) if project_path.strip() else DEFAULT_WORKSPACE
     skills, guides = discover_all(project_path=proj, include_builtin=include_builtin)
-    record_activity(
-        "list_skills",
-        str(proj),
-        f"匹配 {len(skills)} 个 Skills / {len(guides)} 个规范" + (f"（筛选：{query}）" if query.strip() else ""),
-        category="read",
-        print_to_terminal=False,
-    )
 
     q = query.strip().lower()
     if q:
@@ -1178,6 +1236,14 @@ def list_skills(
             for g in guides
             if q in g.name.lower() or q in str(g.file_path).lower()
         ]
+
+    record_activity(
+        "list_skills",
+        str(proj),
+        f"匹配 {len(skills)} 个 Skills / {len(guides)} 个规范" + (f"（筛选：{query}）" if query.strip() else ""),
+        category="read",
+        print_to_terminal=False,
+    )
 
     lines: list[str] = [f"共发现 {len(skills)} 个 Skills，{len(guides)} 个规范文件 (GEMINI.md / AGENTS.md)："]
 
@@ -1330,8 +1396,9 @@ def main() -> None:
         return
 
     mcp_path = f"/mcp/{secret}"
-    print(f"[gemini-local-mcp] Listening on http://{args.host}:{args.port}{mcp_path}", flush=True)
-    print(f"[gemini-local-mcp] Default workspace: {DEFAULT_WORKSPACE}", flush=True)
+    masked_secret = f"{secret[:4]}****{secret[-4:]}" if len(secret) >= 8 else "****"
+    print(f"[web-ai-local-mcp] Listening on http://{args.host}:{args.port}/mcp/{masked_secret}", flush=True)
+    print(f"[web-ai-local-mcp] Default workspace: {DEFAULT_WORKSPACE}", flush=True)
 
     mcp.run(
         transport="streamable-http",
