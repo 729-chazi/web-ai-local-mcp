@@ -255,17 +255,17 @@ def record_activity(
     gkey = _infer_project_key(target, project_hint)
 
     icons = {
-        "edit_file": "✏️  修改文件",
-        "write_file": "📝 写入文件",
-        "run_command": "💻 执行命令",
-        "start_background_command": "🚀 后台任务",
-        "get_background_job": "⏳ 查询进度",
-        "run_admin_command": "🔐 管理员命令",
-        "read_file": "📖 读取文件",
-        "list_files": "📂 查看目录",
-        "search_files": "🔍 搜索代码",
-        "list_skills": "📚 查看 Skills",
-        "read_skill": "📘 读取 Skill",
+        "edit_file": "✏️  修改檔案",
+        "write_file": "📝 寫入檔案",
+        "run_command": "💻 執行命令",
+        "start_background_command": "🚀 背景任務",
+        "get_background_job": "⏳ 查詢進度",
+        "run_admin_command": "🔐 管理員命令",
+        "read_file": "📖 讀取檔案",
+        "list_files": "📂 檢視目錄",
+        "search_files": "🔍 搜尋程式碼",
+        "list_skills": "📚 檢視 Skills",
+        "read_skill": "📘 讀取 Skill",
     }
     label = icons.get(action, f"🔧 {action}")
     if status != "ok":
@@ -415,7 +415,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Web AI 本地改动实时监控</title>
+  <title>Web AI 本地改動即時監控</title>
   <style>
     :root {
       --bg: #0f1117;
@@ -584,18 +584,18 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     <div class="header-top">
       <div class="title">
         <span id="statusDot" class="dot"></span>
-        <span>Web AI 本地改动实时监控</span>
+        <span>Web AI 本地改動即時監控</span>
       </div>
       <div class="controls">
-        <button id="btnAll" class="active" onclick="setMode(false)">全部操作（含读取）</button>
-        <button id="btnMutations" onclick="setMode(true)">只看文件改动 & 命令</button>
-        <button id="btnPause" onclick="togglePause()">暂停刷新</button>
+        <button id="btnAll" class="active" onclick="setMode(false)">全部操作（含讀取）</button>
+        <button id="btnMutations" onclick="setMode(true)">只看檔案改動 & 命令</button>
+        <button id="btnPause" onclick="togglePause()">暫停重新整理</button>
       </div>
     </div>
     <div id="sessionBar" class="session-bar"></div>
   </header>
   <main>
-    <div class="hint">仅限本机访问（127.0.0.1），每 2 秒自动刷新。操作会自动按所属项目/仓库归类，也可点击顶部标签旁的 ✎ 自定义显示名称。</div>
+    <div class="hint">僅限本機存取（127.0.0.1），每 2 秒自動重新整理。操作會自動按所屬專案/儲存庫歸類，也可點選頂部標籤旁的 ✎ 自訂顯示名稱。</div>
     <div id="list"></div>
   </main>
   <script>
@@ -621,7 +621,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     }
 
     async function renameSessionPrompt(sid, currentCustom) {
-      const next = window.prompt('给这个项目标签起个自定义名字（留空恢复默认项目名）：', currentCustom || '');
+      const next = window.prompt('給這個專案標籤起個自訂名字（留空恢復預設專案名）：', currentCustom || '');
       if (next === null) return;
       try {
         await fetch('/activity/rename', {
@@ -638,7 +638,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
 
     function togglePause() {
       paused = !paused;
-      document.getElementById('btnPause').textContent = paused ? '恢复刷新' : '暂停刷新';
+      document.getElementById('btnPause').textContent = paused ? '恢復重新整理' : '暫停重新整理';
       document.getElementById('statusDot').classList.toggle('paused', paused);
     }
 
@@ -683,7 +683,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
 
       const labelEl = document.createElement('span');
       labelEl.className = 'session-bar-label';
-      labelEl.textContent = '按项目筛选：';
+      labelEl.textContent = '按專案篩選：';
       bar.appendChild(labelEl);
 
       const total = sessions.reduce((acc, s) => acc + s.count, 0);
@@ -709,7 +709,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
 
         const ren = document.createElement('button');
         ren.className = 'rename-btn';
-        ren.title = '自定义标签名';
+        ren.title = '自訂標籤名';
         ren.textContent = '✎';
         ren.addEventListener('click', () => renameSessionPrompt(s.session_id, s.custom_name || ''));
 
@@ -750,7 +750,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         renderSessions(sessions);
         const list = document.getElementById('list');
         if (events.length === 0) {
-          list.innerHTML = '<div class="empty">还没有记录到操作。网页 AI 修改文件或执行命令后，这里会立刻显示。</div>';
+          list.innerHTML = '<div class="empty">還沒有記錄到操作。網頁 AI 修改檔案或執行命令後，這裡會立刻顯示。</div>';
           return;
         }
         list.innerHTML = events.map(ev => {

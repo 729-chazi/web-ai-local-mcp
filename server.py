@@ -1,4 +1,4 @@
-"""Local Streamable HTTP MCP bridge for Gemini Web -> Mac iOS development."""
+"""Local Streamable HTTP MCP bridge for Web AI -> local (Windows / macOS) development."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ import secrets
 import shlex
 import signal
 import string
+import subprocess
 import sys
 import tempfile
 import time
@@ -45,6 +46,75 @@ MAX_SEARCH_FILE_BYTES = 2 * 1024 * 1024
 MAX_COMMAND_OUTPUT_CHARS = 20000
 MAX_SKILL_SUPPORTING_CHARS = 24000
 
+IS_WINDOWS = sys.platform == "win32"
+
+# Wrap every command so PowerShell reports the native exit code back to Python and
+# forces UTF-8 console output (avoids mojibake in captured stdout/stderr).
+_SHELL_WRAP_PREFIX = "$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+_SHELL_WRAP_SUFFIX = "\n$__mcp_ec = $LASTEXITCODE; if ($null -ne $__mcp_ec) { exit $__mcp_ec }"
+
+
+def _shell_argv(command: str) -> list[str]:
+    """Return the argv used to run a shell command on the current platform."""
+    if IS_WINDOWS:
+        return [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            _SHELL_WRAP_PREFIX + command + _SHELL_WRAP_SUFFIX,
+        ]
+    return ["/bin/zsh", "-c", command]
+
+
+def _subprocess_spawn_kwargs() -> dict[str, Any]:
+    """Platform-specific kwargs that put the child in its own process group/session."""
+    if IS_WINDOWS:
+        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+    return {"start_new_session": True}
+
+
+def _kill_process_tree(proc: Any) -> None:
+    """Force-kill a process and all of its children."""
+    if IS_WINDOWS:
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                check=False,
+            )
+        except OSError:
+            pass
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _terminate_process_tree(proc: Any) -> None:
+    """Gracefully terminate a process tree (Windows has no SIGTERM equivalent)."""
+    if IS_WINDOWS:
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                check=False,
+            )
+        except OSError:
+            pass
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
 TEXT_EXTENSIONS = {
     ".md",
     ".txt",
@@ -52,6 +122,10 @@ TEXT_EXTENSIONS = {
     ".sh",
     ".zsh",
     ".bash",
+    ".ps1",
+    ".psm1",
+    ".cmd",
+    ".bat",
     ".swift",
     ".m",
     ".mm",
@@ -146,12 +220,22 @@ REQUIRE_CHANGE_SUMMARY = _is_change_summary_enabled()
 ALLOW_GUI_SUDO = _is_gui_sudo_enabled()
 
 SERVER_INSTRUCTIONS = (
-    "You are connected to the user's local Mac MCP bridge for iOS/Swift and local development. "
-    f"The default project workspace is {DEFAULT_WORKSPACE}, and cross-drive paths "
-    "(such as ~/Library/Developer/Xcode/ for Xcode logs and configs) are supported. "
-    "Before starting project tasks, call `list_skills` and `read_skill` "
+    "You are connected to the user's local "
+    + ("Windows" if IS_WINDOWS else "Mac")
+    + " MCP bridge for local software development. "
+    f"The default project workspace is {DEFAULT_WORKSPACE}, and cross-drive paths are supported. "
+    + (
+        "Commands are executed through Windows PowerShell (use PowerShell syntax: Remove-Item, "
+        "New-Item, Get-ChildItem, etc.; drive paths like C:\\Projects\\MyApp are valid). "
+        if IS_WINDOWS
+        else (
+            "Commands are executed through /bin/zsh; macOS tools such as `xcodebuild`, "
+            "`xcrun simctl` and Xcode logs in ~/Library/Developer/Xcode are available. "
+        )
+    )
+    + "Before starting project tasks, call `list_skills` and `read_skill` "
     "to follow the user's Antigravity skills and project GEMINI.md/AGENTS.md conventions. "
-    "For long-running builds or tests (>30s, such as `xcodebuild` or `swift test`), "
+    "For long-running builds or tests (>30s), "
     "ALWAYS use `start_background_command` followed by `get_background_job` instead of polling "
     "with `run_command` `for`/`sleep` loops."
     + (
@@ -227,7 +311,7 @@ async def health_check(_request: Request) -> JSONResponse:
 @mcp.custom_route("/activity", methods=["GET"])
 async def activity_page(request: Request) -> HTMLResponse:
     if not is_local_only_request(request):
-        return HTMLResponse("403 Forbidden: 监控页仅限本机访问 (127.0.0.1)", status_code=403)
+        return HTMLResponse("403 Forbidden: 監控頁僅限本機存取 (127.0.0.1)", status_code=403)
     return HTMLResponse(render_activity_html())
 
 
@@ -270,19 +354,19 @@ def list_files(
     record_activity(
         "list_files",
         str(target),
-        "递归列出" if recursive else "查看目录",
+        "遞迴列出" if recursive else "檢視目錄",
         category="read",
         print_to_terminal=False,
     )
     if not target.exists():
-        return f"错误：路径不存在：{target}"
+        return f"錯誤：路徑不存在：{target}"
     if target.is_file():
         stat = target.stat()
         return f"[FILE] {target} ({_human_size(stat.st_size)})"
 
     max_depth = max(1, min(max_depth, 10))
     max_entries = max(1, min(max_entries, 1000))
-    lines: list[str] = [f"目录：{target}"]
+    lines: list[str] = [f"目錄：{target}"]
     count = 0
     truncated = False
 
@@ -290,7 +374,7 @@ def list_files(
         try:
             entries = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
         except OSError as exc:
-            return f"错误：无法读取目录 {target}：{exc}"
+            return f"錯誤：無法讀取目錄 {target}：{exc}"
 
         for entry in entries:
             name = entry.name
@@ -357,9 +441,9 @@ def list_files(
                 dirnames[:] = []
 
     if truncated:
-        lines.append(f"\n[已截断：仅显示前 {max_entries} 项，请指定更具体的子目录。]")
+        lines.append(f"\n[已截斷：僅顯示前 {max_entries} 項，請指定更具體的子目錄。]")
     elif count == 0:
-        lines.append("(空目录)")
+        lines.append("(空目錄)")
     return "\n".join(lines)
 
 
@@ -372,7 +456,7 @@ def read_file(
 ) -> str:
     """Read a text file with line numbers. Supports cross-drive paths (e.g. Xcode logs in ~/Library)."""
     target = _resolve_path(path)
-    line_hint = f"第 {start_line}–{end_line} 行" if end_line else (f"从第 {start_line} 行起" if start_line > 1 else "全文")
+    line_hint = f"第 {start_line}–{end_line} 行" if end_line else (f"從第 {start_line} 行起" if start_line > 1 else "全文")
     record_activity(
         "read_file",
         str(target),
@@ -381,9 +465,9 @@ def read_file(
         print_to_terminal=False,
     )
     if not target.exists():
-        return f"错误：文件不存在：{target}"
+        return f"錯誤：檔案不存在：{target}"
     if not target.is_file():
-        return f"错误：路径不是文件：{target}"
+        return f"錯誤：路徑不是檔案：{target}"
 
     start_line = max(1, start_line)
     max_bytes = max(1024, min(max_bytes, 262144))
@@ -393,25 +477,25 @@ def read_file(
             sample = f.read(4096)
             if _is_binary_bytes(sample):
                 size = target.stat().st_size
-                return f"错误：检测到二进制文件，无法作为文本读取：{target} ({_human_size(size)})"
+                return f"錯誤：偵測到二進位制檔案，無法作為文字讀取：{target} ({_human_size(size)})"
     except OSError as exc:
-        return f"错误：读取文件失败 {target}：{exc}"
+        return f"錯誤：讀取檔案失敗 {target}：{exc}"
 
     try:
         content = target.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
-        return f"错误：读取文件失败 {target}：{exc}"
+        return f"錯誤：讀取檔案失敗 {target}：{exc}"
 
     all_lines = content.splitlines()
     total_lines = len(all_lines)
     if total_lines == 0:
-        return f"文件：{target} (空文件，0 行)"
+        return f"檔案：{target} (空檔案，0 行)"
 
     if start_line > total_lines:
-        return f"文件：{target} 共 {total_lines} 行，请求的起始行 {start_line} 超出范围。"
+        return f"檔案：{target} 共 {total_lines} 行，請求的起始行 {start_line} 超出範圍。"
 
     stop_line = total_lines if end_line is None else min(total_lines, max(start_line, end_line))
-    out_lines: list[str] = [f"文件：{target} (共 {total_lines} 行)"]
+    out_lines: list[str] = [f"檔案：{target} (共 {total_lines} 行)"]
     used_bytes = 0
     last_shown = start_line - 1
     truncated = False
@@ -430,8 +514,8 @@ def read_file(
         truncated = True
     if truncated and last_shown < total_lines:
         out_lines.append(
-            f"\n[已截断：显示第 {start_line}-{last_shown} 行，共 {total_lines} 行。"
-            f"继续读取请传 start_line={last_shown + 1}]"
+            f"\n[已截斷：顯示第 {start_line}-{last_shown} 行，共 {total_lines} 行。"
+            f"繼續讀取請傳 start_line={last_shown + 1}]"
         )
     return "\n".join(out_lines)
 
@@ -447,24 +531,24 @@ def search_files(
 ) -> str:
     """Search text or regex across files. Defaults to the configured workspace (LOCAL_MCP_WORKSPACE); supports cross-drive paths."""
     if not query:
-        return "错误：query 不能为空。"
+        return "錯誤：query 不能為空。"
 
     target = _resolve_path(path)
     record_activity(
         "search_files",
         str(target),
-        f"关键词：{query[:60]}",
+        f"關鍵詞：{query[:60]}",
         category="read",
         print_to_terminal=False,
     )
     if not target.exists():
-        return f"错误：路径不存在：{target}"
+        return f"錯誤：路徑不存在：{target}"
 
     flags = 0 if case_sensitive else re.IGNORECASE
     try:
         pattern = re.compile(query if is_regex else re.escape(query), flags)
     except re.error as exc:
-        return f"错误：正则表达式无效：{exc}"
+        return f"錯誤：正規表示式無效：{exc}"
 
     max_results = max(1, min(max_results, 500))
     matches: list[str] = []
@@ -515,12 +599,12 @@ def search_files(
                     snippet = snippet[:300] + "..."
                 matches.append(f"{display_path}:{idx}: {snippet}")
                 if len(matches) >= max_results:
-                    matches.append(f"\n[已达到最大返回条数 {max_results}，请缩小搜索范围或提供 file_glob。]")
-                    return f"搜索：{query}（目录：{target}）\n" + "\n".join(matches)
+                    matches.append(f"\n[已達到最大回傳筆數 {max_results}，請縮小搜尋範圍或提供 file_glob。]")
+                    return f"搜尋：{query}（目錄：{target}）\n" + "\n".join(matches)
 
     if not matches:
-        return f"未找到匹配内容：{query}（目录：{target}）"
-    return f"搜索：{query}（目录：{target}，共 {len(matches)} 条匹配）\n" + "\n".join(matches)
+        return f"未找到匹配內容：{query}（目錄：{target}）"
+    return f"搜尋：{query}（目錄：{target}，共 {len(matches)} 筆符合）\n" + "\n".join(matches)
 
 
 @mcp.tool(annotations=EDIT_ANNOTATIONS)
@@ -528,11 +612,11 @@ def write_file(path: str, content: str, overwrite: bool = True, ctx: Context | N
     """Create or overwrite a text file. Automatically creates parent directories."""
     target = _resolve_path(path)
     if is_protected_write_path(target):
-        return f"安全拦截：禁止写入系统目录：{target}"
+        return f"安全攔截：禁止寫入系統目錄：{target}"
     if target.exists() and target.is_dir():
-        return f"错误：目标是一个目录，无法写入文件：{target}"
+        return f"錯誤：目標是一個目錄，無法寫入檔案：{target}"
     if target.exists() and not overwrite:
-        return f"错误：文件已存在且 overwrite=False：{target}"
+        return f"錯誤：檔案已存在且 overwrite=False：{target}"
 
     existed = target.is_file()
     old_content = ""
@@ -546,7 +630,7 @@ def write_file(path: str, content: str, overwrite: bool = True, ctx: Context | N
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
     except OSError as exc:
-        return f"错误：写入文件失败 {target}：{exc}"
+        return f"錯誤：寫入檔案失敗 {target}：{exc}"
 
     line_count = len(content.splitlines())
     byte_count = len(content.encode("utf-8"))
@@ -563,14 +647,14 @@ def write_file(path: str, content: str, overwrite: bool = True, ctx: Context | N
         )
         detail = "\n".join(diff_lines[:200])
         if len(diff_lines) > 200:
-            detail += "\n... (diff 已截断)"
-        summary = f"覆盖写入，共 {line_count} 行"
+            detail += "\n... (diff 已截斷)"
+        summary = f"覆蓋寫入，共 {line_count} 行"
     else:
         preview_lines = content.splitlines()[:120]
         detail = "\n".join(f"+{ln}" for ln in preview_lines)
         if line_count > 120:
-            detail += "\n... (新文件内容预览已截断)"
-        summary = f"新建文件，共 {line_count} 行"
+            detail += "\n... (新檔案內容預覽已截斷)"
+        summary = f"新建檔案，共 {line_count} 行"
 
     sid, cname = _extract_session_info(ctx)
     record_activity(
@@ -582,7 +666,7 @@ def write_file(path: str, content: str, overwrite: bool = True, ctx: Context | N
         session_id=sid,
         client_name=cname,
     )
-    return f"已写入文件：{target}（{line_count} 行，{_human_size(byte_count)}）"
+    return f"已寫入檔案：{target}（{line_count} 行，{_human_size(byte_count)}）"
 
 
 @mcp.tool(annotations=EDIT_ANNOTATIONS)
@@ -596,31 +680,31 @@ def edit_file(
     """Modify an existing file by replacing exact old_text with new_text."""
     target = _resolve_path(path)
     if is_protected_write_path(target):
-        return f"安全拦截：禁止修改系统目录：{target}"
+        return f"安全攔截：禁止修改系統目錄：{target}"
     if not target.is_file():
-        return f"错误：文件不存在：{target}"
+        return f"錯誤：檔案不存在：{target}"
     if not old_text:
-        return "错误：old_text 不能为空。"
+        return "錯誤：old_text 不能為空。"
 
     try:
         original = target.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
-        return f"错误：读取文件失败 {target}：{exc}"
+        return f"錯誤：讀取檔案失敗 {target}：{exc}"
 
     occurrences = original.count(old_text)
     if occurrences == 0:
-        return f"错误：在 {target} 中未找到完全匹配的 old_text。请先用 read_file 确认精确内容和缩进。"
+        return f"錯誤：在 {target} 中未找到完全匹配的 old_text。請先用 read_file 確認精確內容和縮排。"
     if occurrences > 1 and not replace_all:
         return (
-            f"错误：在 {target} 中找到 {occurrences} 处匹配。"
-            "请提供更多上下文使 old_text 唯一，或设置 replace_all=True。"
+            f"錯誤：在 {target} 中找到 {occurrences} 處匹配。"
+            "請提供更多上下文使 old_text 唯一，或設定 replace_all=True。"
         )
 
     updated = original.replace(old_text, new_text) if replace_all else original.replace(old_text, new_text, 1)
     try:
         target.write_text(updated, encoding="utf-8")
     except OSError as exc:
-        return f"错误：保存修改失败 {target}：{exc}"
+        return f"錯誤：儲存修改失敗 {target}：{exc}"
 
     diff_lines = list(
         difflib.unified_diff(
@@ -634,24 +718,24 @@ def edit_file(
     )
     diff_text = "\n".join(diff_lines[:80])
     if len(diff_lines) > 80:
-        diff_text += "\n... (diff 已截断)"
+        diff_text += "\n... (diff 已截斷)"
     replaced_count = occurrences if replace_all else 1
     added_cnt = sum(1 for ln in diff_lines if ln.startswith("+") and not ln.startswith("+++"))
     removed_cnt = sum(1 for ln in diff_lines if ln.startswith("-") and not ln.startswith("---"))
     full_diff = "\n".join(diff_lines[:200])
     if len(diff_lines) > 200:
-        full_diff += "\n... (diff 已截断)"
+        full_diff += "\n... (diff 已截斷)"
     sid, cname = _extract_session_info(ctx)
     record_activity(
         "edit_file",
         str(target),
-        f"替换 {replaced_count} 处，+{added_cnt} / -{removed_cnt} 行",
+        f"替換 {replaced_count} 處，+{added_cnt} / -{removed_cnt} 行",
         category="mutation",
         detail=full_diff,
         session_id=sid,
         client_name=cname,
     )
-    return f"已修改文件：{target}（替换 {replaced_count} 处）\n```diff\n{diff_text}\n```"
+    return f"已修改檔案：{target}（替換 {replaced_count} 處）\n```diff\n{diff_text}\n```"
 
 
 @mcp.tool(annotations=COMMAND_ANNOTATIONS)
@@ -661,42 +745,29 @@ async def run_command(
     timeout_seconds: int = 120,
     ctx: Context | None = None,
 ) -> str:
-    """Run a local terminal command (xcodebuild, xcrun simctl, git, swift, etc.) with safety checks."""
+    """Run a local terminal command (PowerShell on Windows, zsh on macOS) with safety checks."""
     workdir = _resolve_path(cwd)
     if not workdir.exists() or not workdir.is_dir():
-        return f"错误：工作目录不存在或不是文件夹：{workdir}"
+        return f"錯誤：工作目錄不存在或不是資料夾：{workdir}"
 
     blocked_reason = validate_command(command, workdir)
     if blocked_reason:
         return blocked_reason
 
     timeout_seconds = max(1, min(timeout_seconds, 600))
-    env = os.environ.copy()
-    extra_paths = [
-        "/usr/local/bin",
-        "/opt/homebrew/bin",
-        str(Path.home() / ".local" / "bin"),
-        "/usr/bin",
-        "/bin",
-        "/usr/sbin",
-        "/sbin",
-    ]
-    current_path = env.get("PATH", "")
-    env["PATH"] = ":".join(extra_paths + ([current_path] if current_path else []))
+    env = _build_dev_env()
 
     try:
         proc = await asyncio.create_subprocess_exec(
-            "/bin/zsh",
-            "-c",
-            command,
+            *_shell_argv(command),
             cwd=str(workdir),
             env=env,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
+            **_subprocess_spawn_kwargs(),
         )
     except OSError as exc:
-        return f"错误：执行命令失败：{exc}"
+        return f"錯誤：執行命令失敗：{exc}"
 
     try:
         stdout_bytes, stderr_bytes = await asyncio.wait_for(
@@ -704,13 +775,7 @@ async def run_command(
             timeout=timeout_seconds,
         )
     except asyncio.TimeoutError:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            try:
-                proc.kill()
-            except OSError:
-                pass
+        _kill_process_tree(proc)
         try:
             stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=5)
         except Exception:
@@ -726,7 +791,7 @@ async def run_command(
         record_activity(
             "run_command",
             short_cmd,
-            f"超时（>{timeout_seconds}s）",
+            f"逾時（>{timeout_seconds}s）",
             category="mutation",
             detail=f"$ {command}\n(cwd: {workdir})\n\n{partial_out}",
             status="error",
@@ -735,9 +800,9 @@ async def run_command(
             project_hint=str(workdir),
         )
         return (
-            f"命令超时（超过 {timeout_seconds} 秒被终止）。\n"
-            f"工作目录：{workdir}\n"
-            f"最后输出：\n{partial_out}"
+            f"命令逾時（超過 {timeout_seconds} 秒被終止）。\n"
+            f"工作目錄：{workdir}\n"
+            f"最後輸出：\n{partial_out}"
         )
 
     stdout_text = stdout_bytes.decode("utf-8", errors="replace")
@@ -754,7 +819,7 @@ async def run_command(
     total_len = len(combined)
     if total_len > MAX_COMMAND_OUTPUT_CHARS:
         combined = (
-            f"[输出过长，共 {total_len} 字符，以下保留最后 {MAX_COMMAND_OUTPUT_CHARS} 字符]\n"
+            f"[輸出過長，共 {total_len} 字元，以下保留最後 {MAX_COMMAND_OUTPUT_CHARS} 字元]\n"
             + combined[-MAX_COMMAND_OUTPUT_CHARS:]
         )
 
@@ -763,7 +828,7 @@ async def run_command(
     record_activity(
         "run_command",
         short_cmd,
-        f"退出码 {proc.returncode}",
+        f"結束代碼 {proc.returncode}",
         category="mutation",
         detail=f"$ {command}\n(cwd: {workdir})\n\n{combined[:6000]}",
         status="ok" if proc.returncode == 0 else "error",
@@ -772,9 +837,9 @@ async def run_command(
         project_hint=str(workdir),
     )
     return (
-        f"退出码：{proc.returncode}\n"
-        f"工作目录：{workdir}\n"
-        f"{combined.strip() if combined.strip() else '(无输出)'}"
+        f"結束代碼：{proc.returncode}\n"
+        f"工作目錄：{workdir}\n"
+        f"{combined.strip() if combined.strip() else '(無輸出)'}"
     )
 
 
@@ -787,13 +852,7 @@ def _cleanup_bg_jobs_on_exit() -> None:
     for job in list(_BG_JOBS.values()):
         proc = job.get("proc")
         if proc is not None and proc.returncode is None:
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except OSError:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
+            _terminate_process_tree(proc)
         log_path = job.get("log_path")
         if log_path:
             try:
@@ -807,6 +866,8 @@ atexit.register(_cleanup_bg_jobs_on_exit)
 
 def _build_dev_env() -> dict[str, str]:
     env = os.environ.copy()
+    if IS_WINDOWS:
+        return env
     extra_paths = [
         "/usr/local/bin",
         "/opt/homebrew/bin",
@@ -867,10 +928,10 @@ async def start_background_command(
     cwd: str = "",
     ctx: Context | None = None,
 ) -> str:
-    """Start a long-running local command (e.g. xcodebuild, swift test) in the background and return a job_id immediately."""
+    """Start a long-running local command (builds, tests, etc.) in the background and return a job_id immediately."""
     workdir = _resolve_path(cwd)
     if not workdir.exists() or not workdir.is_dir():
-        return f"错误：工作目录不存在或不是文件夹：{workdir}"
+        return f"錯誤：工作目錄不存在或不是資料夾：{workdir}"
 
     blocked_reason = validate_command(command, workdir)
     if blocked_reason:
@@ -878,30 +939,27 @@ async def start_background_command(
 
     _prune_old_bg_jobs()
     job_id = "bg-" + secrets.token_hex(4)
-    log_fp = None
     log_path = ""
+    log_handle = None
     try:
-        log_fp = tempfile.NamedTemporaryFile(
-            mode="wb",
+        fd, log_path = tempfile.mkstemp(
             prefix=f"web_ai_{job_id}_",
             suffix=".log",
-            delete=False,
         )
-        log_path = log_fp.name
+        os.close(fd)
+        log_handle = open(log_path, "wb")
         proc = await asyncio.create_subprocess_exec(
-            "/bin/zsh",
-            "-c",
-            command,
+            *_shell_argv(command),
             cwd=str(workdir),
             env=_build_dev_env(),
-            stdout=log_fp,
+            stdout=log_handle,
             stderr=asyncio.subprocess.STDOUT,
-            start_new_session=True,
+            **_subprocess_spawn_kwargs(),
         )
     except OSError as exc:
-        if log_fp is not None:
+        if log_handle is not None:
             try:
-                log_fp.close()
+                log_handle.close()
             except OSError:
                 pass
         if log_path:
@@ -909,11 +967,11 @@ async def start_background_command(
                 Path(log_path).unlink(missing_ok=True)
             except OSError:
                 pass
-        return f"错误：启动后台命令失败：{exc}"
+        return f"錯誤：啟動背景命令失敗：{exc}"
     finally:
-        if log_fp is not None:
+        if log_handle is not None:
             try:
-                log_fp.close()
+                log_handle.close()
             except OSError:
                 pass
 
@@ -940,7 +998,7 @@ async def start_background_command(
     record_activity(
         "start_background_command",
         short_cmd,
-        f"已启动 ({job_id}, PID {proc.pid})",
+        f"已啟動 ({job_id}, PID {proc.pid})",
         category="mutation",
         detail=f"$ {command}\n(cwd: {workdir})\njob_id: {job_id}, pid: {proc.pid}",
         session_id=sid,
@@ -948,9 +1006,9 @@ async def start_background_command(
         project_hint=str(workdir),
     )
     return (
-        f"已启动后台任务：{job_id}（PID {proc.pid}）\n"
-        f"工作目录：{workdir}\n"
-        f"请调用 get_background_job(job_id=\"{job_id}\", wait_seconds=35) 查看完成状态与最新日志，无需使用 run_command 轮询。"
+        f"已啟動背景任務：{job_id}（PID {proc.pid}）\n"
+        f"工作目錄：{workdir}\n"
+        f"請呼叫 get_background_job(job_id=\"{job_id}\", wait_seconds=35) 檢視完成狀態與最新日誌，無需使用 run_command 輪詢。"
     )
 
 
@@ -964,8 +1022,8 @@ async def get_background_job(
     key = job_id.strip()
     job = _BG_JOBS.get(key)
     if not job:
-        active_ids = ", ".join(list(_BG_JOBS.keys())[-10:]) or "无"
-        return f"错误：未找到后台任务 '{key}'。最近任务：{active_ids}"
+        active_ids = ", ".join(list(_BG_JOBS.keys())[-10:]) or "無"
+        return f"錯誤：未找到背景任務 '{key}'。最近任務：{active_ids}"
 
     wait_seconds = max(0, min(wait_seconds, 55))
     tail_lines = max(10, min(tail_lines, 300))
@@ -996,27 +1054,281 @@ async def get_background_job(
         if len(log_tail) > MAX_COMMAND_OUTPUT_CHARS:
             log_tail = log_tail[-MAX_COMMAND_OUTPUT_CHARS:]
     except OSError:
-        log_tail = "(暂无日志输出)"
+        log_tail = "(暫無日誌輸出)"
 
     record_activity(
         "get_background_job",
         key,
-        f"{status_str}（已运行 {elapsed}s" + (f", 退出码 {job['returncode']}" if status_str == "finished" else "") + "）",
+        f"{status_str}（已執行 {elapsed}s" + (f", 結束代碼 {job['returncode']}" if status_str == "finished" else "") + "）",
         category="read",
         print_to_terminal=False,
         project_hint=job["cwd"],
     )
 
     header = [
-        f"任务：{key}（状态：{status_str}，耗时：{elapsed} 秒）",
-        f"工作目录：{job['cwd']}",
+        f"任務：{key}（狀態：{status_str}，耗時：{elapsed} 秒）",
+        f"工作目錄：{job['cwd']}",
     ]
     if status_str == "finished":
-        header.append(f"退出码：{job['returncode']}")
+        header.append(f"結束代碼：{job['returncode']}")
     else:
-        header.append(f"提示：任务仍在运行，可再次调用 get_background_job(job_id=\"{key}\", wait_seconds=35) 继续等待。")
+        header.append(f"提示：任務仍在執行，可再次呼叫 get_background_job(job_id=\"{key}\", wait_seconds=35) 繼續等待。")
 
-    return "\n".join(header) + "\n\n" + (log_tail.strip() if log_tail.strip() else "(暂无输出)")
+    return "\n".join(header) + "\n\n" + (log_tail.strip() if log_tail.strip() else "(暫無輸出)")
+
+
+def _ps_quote(text: str) -> str:
+    """Quote a value as a PowerShell single-quoted literal."""
+    return "'" + text.replace("'", "''") + "'"
+
+
+async def _run_admin_command_windows(
+    command: str,
+    reason: str,
+    workdir: Path,
+    timeout_seconds: int,
+    ctx: Context | None,
+) -> str:
+    """Run a Windows administrator command via a UAC elevation prompt (opt-in)."""
+    cleaned_cmd = re.sub(r"^\s*sudo\s+", "", command.strip(), flags=re.IGNORECASE)
+    blocked_reason = validate_command(cleaned_cmd, workdir, allow_sudo=True)
+    if blocked_reason:
+        return blocked_reason
+    if len(cleaned_cmd) > 800:
+        return "安全攔截：管理員命令過長（超過 800 字元），為確保彈出視窗能完整稽核，請拆分為簡短單條命令後重試。"
+
+    timeout_seconds = max(10, min(timeout_seconds, 300))
+    sid, cname = _extract_session_info(ctx)
+    short_cmd = cleaned_cmd.splitlines()[0][:100]
+
+    dialog_lines = []
+    if reason.strip():
+        dialog_lines.append(f"用途：{reason.strip()[:160]}")
+    dialog_lines.append(f"目錄：{workdir}")
+    dialog_lines.append(f"命令：\n{cleaned_cmd}")
+    dialog_text = "\n\n".join(dialog_lines)
+
+    confirm_ps = (
+        "Add-Type -AssemblyName System.Windows.Forms;"
+        f"$msg={_ps_quote(dialog_text)};"
+        "$r=[System.Windows.Forms.MessageBox]::Show($msg,'Web AI 請求管理員權限',"
+        "[System.Windows.Forms.MessageBoxButtons]::OKCancel,[System.Windows.Forms.MessageBoxIcon]::Warning);"
+        "if($r -ne [System.Windows.Forms.DialogResult]::OK){exit 1}"
+    )
+    confirm_proc = None
+    try:
+        confirm_proc = await asyncio.create_subprocess_exec(
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            confirm_ps,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await asyncio.wait_for(confirm_proc.wait(), timeout=120)
+    except asyncio.TimeoutError:
+        if confirm_proc is not None:
+            try:
+                confirm_proc.kill()
+            except OSError:
+                pass
+        record_activity(
+            "run_admin_command",
+            short_cmd,
+            "使用者確認逾時",
+            category="mutation",
+            detail=f"$ {cleaned_cmd}\n(cwd: {workdir})\n\n使用者未在 120 秒內確認。",
+            status="error",
+            session_id=sid,
+            client_name=cname,
+            project_hint=str(workdir),
+        )
+        return "已取消：等待你在 Windows 螢幕上確認逾時（120 秒）。"
+    except OSError as exc:
+        return f"錯誤：呼叫系統確認彈出視窗失敗：{exc}"
+
+    if confirm_proc.returncode != 0:
+        record_activity(
+            "run_admin_command",
+            short_cmd,
+            "使用者已取消授權",
+            category="mutation",
+            detail=f"$ {cleaned_cmd}\n(cwd: {workdir})\n\n使用者在確認彈出視窗中取消。",
+            status="error",
+            session_id=sid,
+            client_name=cname,
+            project_hint=str(workdir),
+        )
+        return "已取消：你在 Windows 彈出視窗中拒絕了本次管理員權限請求。"
+
+    temp_dir = tempfile.mkdtemp(prefix="web_ai_admin_")
+    script_path = os.path.join(temp_dir, "run_admin.ps1")
+    launch_path = os.path.join(temp_dir, "launch.ps1")
+    out_path = os.path.join(temp_dir, "output.log")
+    pid_path = os.path.join(temp_dir, "child.pid")
+
+    run_script = (
+        "$ErrorActionPreference = 'Continue'\n"
+        "$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n"
+        f"Set-Location -LiteralPath {_ps_quote(str(workdir))}\n"
+        f"& {{ {cleaned_cmd} }} *>&1 | Out-File -LiteralPath $env:MCP_ADMIN_OUT -Encoding utf8\n"
+        "$code = $LASTEXITCODE\n"
+        "if ($null -eq $code) { if ($?) { $code = 0 } else { $code = 1 } }\n"
+        "\"__EXIT_CODE__=$code\" | Out-File -LiteralPath $env:MCP_ADMIN_OUT -Append -Encoding utf8\n"
+    )
+    launch_script = (
+        "$ErrorActionPreference = 'Stop'\n"
+        "try {\n"
+        "  $argline = '-NoProfile -ExecutionPolicy Bypass -File \"' + $env:MCP_ADMIN_SCRIPT + '\"'\n"
+        "  $p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -PassThru -ArgumentList $argline\n"
+        "  Set-Content -LiteralPath $env:MCP_ADMIN_PID -Value $p.Id -ErrorAction SilentlyContinue\n"
+        "  $p.WaitForExit()\n"
+        "  exit $p.ExitCode\n"
+        "} catch {\n"
+        "  Write-Error $_\n"
+        "  exit 1\n"
+        "}\n"
+    )
+    try:
+        Path(script_path).write_text(run_script, encoding="utf-8-sig")
+        Path(launch_path).write_text(launch_script, encoding="utf-8-sig")
+    except OSError as exc:
+        return f"錯誤：無法寫入管理員命令臨時指令碼：{exc}"
+
+    env_admin = os.environ.copy()
+    env_admin.update(
+        {
+            "MCP_ADMIN_CWD": str(workdir),
+            "MCP_ADMIN_OUT": out_path,
+            "MCP_ADMIN_PID": pid_path,
+            "MCP_ADMIN_SCRIPT": script_path,
+        }
+    )
+
+    launch_proc = None
+    timed_out = False
+    stdout_bytes = b""
+    stderr_bytes = b""
+    try:
+        launch_proc = await asyncio.create_subprocess_exec(
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            launch_path,
+            env=env_admin,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout_bytes, stderr_bytes = await asyncio.wait_for(
+            launch_proc.communicate(), timeout=timeout_seconds
+        )
+    except asyncio.TimeoutError:
+        timed_out = True
+        try:
+            pid_txt = Path(pid_path).read_text(encoding="utf-8", errors="replace").strip()
+            if pid_txt.isdigit():
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", pid_txt],
+                    capture_output=True,
+                    check=False,
+                )
+        except OSError:
+            pass
+        if launch_proc is not None:
+            try:
+                launch_proc.kill()
+            except OSError:
+                pass
+    except OSError as exc:
+        return f"錯誤：呼叫系統管理員授權失敗：{exc}"
+    finally:
+        pass
+
+    exit_code: int | None = None
+    output_text = ""
+    try:
+        if Path(out_path).is_file():
+            raw = Path(out_path).read_text(encoding="utf-8-sig", errors="replace")
+            kept: list[str] = []
+            for line in raw.splitlines():
+                if line.startswith("__EXIT_CODE__="):
+                    val = line.split("=", 1)[1].strip()
+                    if val.lstrip("-").isdigit():
+                        exit_code = int(val)
+                else:
+                    kept.append(line)
+            output_text = "\n".join(kept).strip()
+    except OSError:
+        pass
+
+    for tmp in (script_path, launch_path, pid_path, out_path):
+        try:
+            Path(tmp).unlink(missing_ok=True)
+        except OSError:
+            pass
+    try:
+        Path(temp_dir).rmdir()
+    except OSError:
+        pass
+
+    if timed_out:
+        record_activity(
+            "run_admin_command",
+            short_cmd,
+            f"逾時（>{timeout_seconds}s）",
+            category="mutation",
+            detail=f"$ {cleaned_cmd}\n(cwd: {workdir})\n\n{output_text[-4000:]}",
+            status="error",
+            session_id=sid,
+            client_name=cname,
+            project_hint=str(workdir),
+        )
+        return f"管理員命令逾時（超過 {timeout_seconds} 秒被終止）。\n最後輸出：\n{output_text[-4000:]}"
+
+    if exit_code is None:
+        err_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+        if not err_text:
+            err_text = stdout_bytes.decode("utf-8", errors="replace").strip()
+        if not err_text:
+            err_text = output_text
+        record_activity(
+            "run_admin_command",
+            short_cmd,
+            "授權被取消或啟動失敗",
+            category="mutation",
+            detail=f"$ {cleaned_cmd}\n(cwd: {workdir})\n\n{err_text}",
+            status="error",
+            session_id=sid,
+            client_name=cname,
+            project_hint=str(workdir),
+        )
+        return "已取消：UAC 授權被拒絕，或管理員命令啟動失敗。\n" + err_text
+
+    if len(output_text) > MAX_COMMAND_OUTPUT_CHARS:
+        output_text = (
+            f"[輸出過長，以下保留最後 {MAX_COMMAND_OUTPUT_CHARS} 字元]\n"
+            + output_text[-MAX_COMMAND_OUTPUT_CHARS:]
+        )
+    record_activity(
+        "run_admin_command",
+        short_cmd,
+        f"結束代碼 {exit_code}",
+        category="mutation",
+        detail=f"$ (admin) {cleaned_cmd}\n(cwd: {workdir})\n\n{output_text[:6000]}",
+        status="ok" if exit_code == 0 else "error",
+        session_id=sid,
+        client_name=cname,
+        project_hint=str(workdir),
+    )
+    return (
+        f"管理員命令結束代碼：{exit_code}\n"
+        f"工作目錄：{workdir}\n"
+        f"{output_text if output_text else '(無輸出)'}"
+    )
 
 
 if ALLOW_GUI_SUDO:
@@ -1029,13 +1341,18 @@ if ALLOW_GUI_SUDO:
         timeout_seconds: int = 120,
         ctx: Context | None = None,
     ) -> str:
-        """Run a macOS administrator command via native macOS password/Touch ID prompt (opt-in via MCP_ALLOW_GUI_SUDO=1)."""
-        if sys.platform != "darwin":
-            return "错误：run_admin_command 仅支持 macOS 原生弹窗授权。"
-
+        """Run an administrator command via native password/Touch ID (macOS) or UAC (Windows) prompt (opt-in via MCP_ALLOW_GUI_SUDO=1)."""
         workdir = _resolve_path(cwd)
         if not workdir.exists() or not workdir.is_dir():
-            return f"错误：工作目录不存在或不是文件夹：{workdir}"
+            return f"錯誤：工作目錄不存在或不是資料夾：{workdir}"
+
+        if IS_WINDOWS:
+            return await _run_admin_command_windows(
+                command, reason, workdir, timeout_seconds, ctx
+            )
+
+        if sys.platform != "darwin":
+            return "錯誤：run_admin_command 僅支援 macOS 與 Windows 的管理員授權。"
 
         # Strip leading `sudo ` if the AI included it; macOS runs the script as root after user approval.
         cleaned_cmd = re.sub(r"^\s*sudo(?:\s+-[a-zA-Z]+)*\s+", "", command.strip())
@@ -1049,11 +1366,11 @@ if ALLOW_GUI_SUDO:
 
         # Step 1: Show native macOS confirmation dialog displaying the FULL command (never truncate)
         if len(cleaned_cmd) > 800:
-            return "安全拦截：管理员命令过长（超过 800 字符），为确保弹窗能完整审核，请拆分为简短单条命令后重试。"
+            return "安全攔截：管理員命令過長（超過 800 字元），為確保彈出視窗能完整稽核，請拆分為簡短單條命令後重試。"
         dialog_lines = []
         if reason.strip():
             dialog_lines.append(f"用途：{reason.strip()[:160]}")
-        dialog_lines.append(f"目录：{workdir}")
+        dialog_lines.append(f"目錄：{workdir}")
         dialog_lines.append(f"命令：\n{cleaned_cmd}")
         dialog_text = "\n\n".join(dialog_lines)
 
@@ -1064,7 +1381,7 @@ if ALLOW_GUI_SUDO:
             "-e",
             'tell application "System Events" to activate',
             "-e",
-            'set dlg to display dialog (item 1 of argv) with title "Web AI 请求管理员权限" buttons {"取消", "输入密码授权"} default button "取消" with icon caution giving up after 115',
+            'set dlg to display dialog (item 1 of argv) with title "Web AI 請求管理員權限" buttons {"取消", "輸入密碼授權"} default button "取消" with icon caution giving up after 115',
             "-e",
             'if gave up of dlg then error number -128',
             "-e",
@@ -1085,22 +1402,22 @@ if ALLOW_GUI_SUDO:
             record_activity(
                 "run_admin_command",
                 short_cmd,
-                "用户确认超时",
+                "使用者確認逾時",
                 category="mutation",
-                detail=f"$ {cleaned_cmd}\n(cwd: {workdir})\n\n用户未在 120 秒内确认。",
+                detail=f"$ {cleaned_cmd}\n(cwd: {workdir})\n\n使用者未在 120 秒內確認。",
                 status="error",
                 session_id=sid,
                 client_name=cname,
                 project_hint=str(workdir),
             )
-            return "已取消：等待你在 Mac 屏幕上确认超时（120 秒）。"
+            return "已取消：等待你在 Mac 螢幕上確認逾時（120 秒）。"
 
         if confirm_proc.returncode != 0:
             err_msg = confirm_err.decode("utf-8", errors="replace").strip()
             record_activity(
                 "run_admin_command",
                 short_cmd,
-                "用户已取消授权",
+                "使用者已取消授權",
                 category="mutation",
                 detail=f"$ {cleaned_cmd}\n(cwd: {workdir})\n\n{err_msg}",
                 status="error",
@@ -1108,7 +1425,7 @@ if ALLOW_GUI_SUDO:
                 client_name=cname,
                 project_hint=str(workdir),
             )
-            return "已取消：你在 Mac 弹窗中拒绝了本次管理员权限请求。"
+            return "已取消：你在 Mac 彈出視窗中拒絕了本次管理員權限請求。"
 
         # Step 2: Write validated command to a 0700 temp script and invoke via native macOS administrator privileges
         extra_path = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -1165,7 +1482,7 @@ if ALLOW_GUI_SUDO:
                 record_activity(
                     "run_admin_command",
                     short_cmd,
-                    f"超时（>{timeout_seconds}s）",
+                    f"逾時（>{timeout_seconds}s）",
                     category="mutation",
                     detail=f"$ {cleaned_cmd}\n(cwd: {workdir})",
                     status="error",
@@ -1173,9 +1490,9 @@ if ALLOW_GUI_SUDO:
                     client_name=cname,
                     project_hint=str(workdir),
                 )
-                return f"管理员命令超时（超过 {timeout_seconds} 秒被终止）。"
+                return f"管理員命令逾時（超過 {timeout_seconds} 秒被終止）。"
         except OSError as exc:
-            return f"错误：调用系统授权弹窗失败：{exc}"
+            return f"錯誤：呼叫系統授權彈出視窗失敗：{exc}"
         finally:
             if temp_path:
                 try:
@@ -1192,14 +1509,14 @@ if ALLOW_GUI_SUDO:
             combined += f"[stderr]\n{stderr_text}"
         if len(combined) > MAX_COMMAND_OUTPUT_CHARS:
             combined = (
-                f"[输出过长，以下保留最后 {MAX_COMMAND_OUTPUT_CHARS} 字符]\n"
+                f"[輸出過長，以下保留最後 {MAX_COMMAND_OUTPUT_CHARS} 字元]\n"
                 + combined[-MAX_COMMAND_OUTPUT_CHARS:]
             )
 
         record_activity(
             "run_admin_command",
             short_cmd,
-            f"退出码 {admin_proc.returncode}",
+            f"結束代碼 {admin_proc.returncode}",
             category="mutation",
             detail=f"$ (admin) {cleaned_cmd}\n(cwd: {workdir})\n\n{combined[:6000]}",
             status="ok" if admin_proc.returncode == 0 else "error",
@@ -1208,9 +1525,9 @@ if ALLOW_GUI_SUDO:
             project_hint=str(workdir),
         )
         return (
-            f"管理员命令退出码：{admin_proc.returncode}\n"
-            f"工作目录：{workdir}\n"
-            f"{combined.strip() if combined.strip() else '(无输出)'}"
+            f"管理員命令結束代碼：{admin_proc.returncode}\n"
+            f"工作目錄：{workdir}\n"
+            f"{combined.strip() if combined.strip() else '(無輸出)'}"
         )
 
 
@@ -1240,24 +1557,24 @@ def list_skills(
     record_activity(
         "list_skills",
         str(proj),
-        f"匹配 {len(skills)} 个 Skills / {len(guides)} 个规范" + (f"（筛选：{query}）" if query.strip() else ""),
+        f"匹配 {len(skills)} 個 Skills / {len(guides)} 個規範" + (f"（篩選：{query}）" if query.strip() else ""),
         category="read",
         print_to_terminal=False,
     )
 
-    lines: list[str] = [f"共发现 {len(skills)} 个 Skills，{len(guides)} 个规范文件 (GEMINI.md / AGENTS.md)："]
+    lines: list[str] = [f"共發現 {len(skills)} 個 Skills，{len(guides)} 個規範檔案 (GEMINI.md / AGENTS.md)："]
 
     if guides:
-        lines.append("\n## 规范文件 (GEMINI.md / AGENTS.md)")
+        lines.append("\n## 規範檔案 (GEMINI.md / AGENTS.md)")
         for g in guides:
             lines.append(f"- [{g.source}] {g.name} -> {g.file_path}")
 
     if skills:
         lines.append("\n## 可用 Skills")
         for s in skills:
-            lines.append(f"- **{s.name}** [{s.source}]: {s.description} | 路径: {s.skill_md_path}")
+            lines.append(f"- **{s.name}** [{s.source}]: {s.description} | 路徑: {s.skill_md_path}")
     elif not guides:
-        lines.append("\n(未找到匹配的 Skill 或规范文件)")
+        lines.append("\n(未找到匹配的 Skill 或規範檔案)")
 
     return "\n".join(lines)
 
@@ -1270,11 +1587,11 @@ def read_skill(
     """Read a skill's SKILL.md and supporting files (or a GEMINI.md/AGENTS.md guide) by name or path."""
     target_key = skill_name_or_path.strip()
     if not target_key:
-        return "错误：请提供 skill 名称或路径。"
+        return "錯誤：請提供 skill 名稱或路徑。"
     record_activity(
         "read_skill",
         target_key,
-        "读取技能/规范",
+        "讀取技能/規範",
         category="read",
         print_to_terminal=False,
     )
@@ -1304,25 +1621,25 @@ def read_skill(
         return _format_guide_or_skill_file(partial_skills[0].skill_md_path, include_supporting_files)
     if len(partial_skills) > 1:
         names = ", ".join(s.name for s in partial_skills[:15])
-        return f"找到多个匹配的 Skill，请指定更精确的名称或路径：{names}"
+        return f"找到多個匹配的 Skill，請指定更精確的名稱或路徑：{names}"
 
     matched_guides = [g for g in guides if lowered in g.name.lower() or lowered == g.file_path.name.lower()]
     if len(matched_guides) == 1:
         return _format_guide_or_skill_file(matched_guides[0].file_path, False)
     if len(matched_guides) > 1:
         paths = "\n".join(f"- {g.file_path}" for g in matched_guides)
-        return f"找到多个匹配的规范文件，请直接传入完整路径：\n{paths}"
+        return f"找到多個匹配的規範檔案，請直接傳入完整路徑：\n{paths}"
 
-    return f"未找到名为 '{target_key}' 的 Skill 或规范文件。请先调用 list_skills 查看可用列表。"
+    return f"未找到名為 '{target_key}' 的 Skill 或規範檔案。請先呼叫 list_skills 檢視可用列表。"
 
 
 def _format_guide_or_skill_file(main_file: Path, include_supporting_files: bool) -> str:
     try:
         main_content = main_file.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
-        return f"错误：无法读取 {main_file}：{exc}"
+        return f"錯誤：無法讀取 {main_file}：{exc}"
 
-    parts: list[str] = [f"# {main_file.parent.name if main_file.name == 'SKILL.md' else main_file.name}", f"路径：{main_file}\n", main_content]
+    parts: list[str] = [f"# {main_file.parent.name if main_file.name == 'SKILL.md' else main_file.name}", f"路徑：{main_file}\n", main_content]
 
     if not include_supporting_files or main_file.name != "SKILL.md":
         return "\n".join(parts)
@@ -1343,7 +1660,7 @@ def _format_guide_or_skill_file(main_file: Path, include_supporting_files: bool)
     if not supporting_files:
         return "\n".join(parts)
 
-    parts.append("\n## 附属文件列表")
+    parts.append("\n## 附屬檔案列表")
     for sf in supporting_files:
         rel = sf.relative_to(skill_dir)
         parts.append(f"- {rel} ({sf})")
@@ -1359,10 +1676,10 @@ def _format_guide_or_skill_file(main_file: Path, include_supporting_files: bool)
         except OSError:
             continue
         if used_chars + len(txt) > MAX_SKILL_SUPPORTING_CHARS:
-            parts.append("\n[其余附属文件可通过 read_file 按上方完整路径按需读取]")
+            parts.append("\n[其餘附屬檔案可透過 read_file 按上方完整路徑按需讀取]")
             break
         rel = sf.relative_to(skill_dir)
-        parts.append(f"\n### 附属文件：{rel}\n```\n{txt}\n```")
+        parts.append(f"\n### 附屬檔案：{rel}\n```\n{txt}\n```")
         used_chars += len(txt)
 
     return "\n".join(parts)
@@ -1382,7 +1699,7 @@ def main() -> None:
     parser.add_argument(
         "--allow-gui-sudo",
         action="store_true",
-        help="Optional (macOS only): expose run_admin_command via native macOS password/Touch ID prompt (default: off)",
+        help="Optional: expose run_admin_command via native admin prompt (macOS password/Touch ID or Windows UAC) (default: off)",
     )
     args = parser.parse_args()
 

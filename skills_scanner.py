@@ -97,7 +97,7 @@ def _fallback_description(text: str) -> str:
         if not s or s.startswith("#"):
             continue
         return s[:180]
-    return "(无简介)"
+    return "(無簡介)"
 
 
 def _read_skill_entry(skill_md: Path, source: str) -> SkillEntry | None:
