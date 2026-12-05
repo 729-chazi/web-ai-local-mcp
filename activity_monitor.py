@@ -252,6 +252,8 @@ def record_activity(
         "read_file": "📖 读取文件",
         "list_files": "📂 查看目录",
         "search_files": "🔍 搜索代码",
+        "list_skills": "📚 查看 Skills",
+        "read_skill": "📘 读取 Skill",
     }
     label = icons.get(action, f"🔧 {action}")
     if status != "ok":
@@ -559,8 +561,8 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         <span>Web AI 本地改动实时监控</span>
       </div>
       <div class="controls">
-        <button id="btnMutations" class="active" onclick="setMode(true)">只看文件改动 & 命令</button>
-        <button id="btnAll" onclick="setMode(false)">全部操作（含读取）</button>
+        <button id="btnAll" class="active" onclick="setMode(false)">全部操作（含读取）</button>
+        <button id="btnMutations" onclick="setMode(true)">只看文件改动 & 命令</button>
         <button id="btnPause" onclick="togglePause()">暂停刷新</button>
       </div>
     </div>
@@ -571,7 +573,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     <div id="list"></div>
   </main>
   <script>
-    let onlyMutations = true;
+    let onlyMutations = false;
     let selectedSession = 'all';
     let paused = false;
     const expandedIds = new Set();
