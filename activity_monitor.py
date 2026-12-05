@@ -16,6 +16,7 @@ from safety import DEFAULT_WORKSPACE
 BASE_DIR = Path(__file__).resolve().parent
 ACTIVITY_LOG_FILE = BASE_DIR / "activity.log"
 ACTIVITY_JSONL_FILE = BASE_DIR / "activity.jsonl"
+SESSION_NAMES_FILE = BASE_DIR / "session_names.json"
 MAX_MEMORY_EVENTS = 300
 
 SESSION_COLORS = [
@@ -34,6 +35,7 @@ _EVENTS: deque[dict[str, Any]] = deque(maxlen=MAX_MEMORY_EVENTS)
 _EVENT_SEQ = 0
 _SESSION_REGISTRY: dict[str, dict[str, Any]] = {}
 _SESSION_SEQ = 0
+_CUSTOM_NAMES: dict[str, str] = {}
 
 
 def _shorten_path(raw_path: str) -> str:
@@ -52,7 +54,66 @@ def _shorten_path(raw_path: str) -> str:
     return raw_path
 
 
-def _register_session_locked(session_id: str, client_name: str = "") -> dict[str, Any]:
+def _infer_project_name(*paths: str) -> str:
+    """Infer the top-level project folder name under DEFAULT_WORKSPACE."""
+    for raw in paths:
+        if not raw:
+            continue
+        try:
+            p = Path(raw)
+            if p.is_relative_to(DEFAULT_WORKSPACE):
+                rel = p.relative_to(DEFAULT_WORKSPACE)
+                if rel.parts:
+                    top = rel.parts[0]
+                    if top and not top.startswith("."):
+                        return top
+        except Exception:
+            continue
+    return ""
+
+
+def _format_session_label(info: dict[str, Any]) -> str:
+    """Compute display label: custom name > inferred project name > generic session number."""
+    num = info.get("session_num", 0)
+    custom = (info.get("custom_name") or "").strip()
+    if custom:
+        return f"{custom} (#{num})" if num else custom
+    proj = (info.get("project_name") or "").strip()
+    if proj:
+        return f"{proj} · #{num}" if num else proj
+    short_hash = info.get("short_hash") or ""
+    base = f"会话 #{num}" if num else "会话"
+    return f"{base} ({short_hash})" if short_hash else base
+
+
+def _load_custom_names() -> None:
+    if not SESSION_NAMES_FILE.is_file():
+        return
+    try:
+        data = json.loads(SESSION_NAMES_FILE.read_text(encoding="utf-8", errors="replace"))
+        if isinstance(data, dict):
+            for k, v in data.items():
+                if isinstance(k, str) and isinstance(v, str) and v.strip():
+                    _CUSTOM_NAMES[k] = v.strip()[:40]
+    except Exception:
+        pass
+
+
+def _save_custom_names_locked() -> None:
+    try:
+        SESSION_NAMES_FILE.write_text(
+            json.dumps(_CUSTOM_NAMES, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def _register_session_locked(
+    session_id: str,
+    client_name: str = "",
+    project_name: str = "",
+) -> dict[str, Any]:
     """Assign a stable human-friendly label and color to a session ID."""
     global _SESSION_SEQ
     key = (session_id or "default").strip() or "default"
@@ -60,29 +121,35 @@ def _register_session_locked(session_id: str, client_name: str = "") -> dict[str
     if existing is not None:
         if client_name and not existing.get("client_name"):
             existing["client_name"] = client_name
+        if project_name:
+            existing["project_name"] = project_name
+        if key in _CUSTOM_NAMES:
+            existing["custom_name"] = _CUSTOM_NAMES[key]
+        existing["session_label"] = _format_session_label(existing)
         return existing
 
     _SESSION_SEQ += 1
     color = SESSION_COLORS[(_SESSION_SEQ - 1) % len(SESSION_COLORS)]
     short_hash = key[-4:] if len(key) >= 4 and key != "default" else ""
-    label = f"会话 #{_SESSION_SEQ}"
-    if short_hash:
-        label = f"{label} ({short_hash})"
 
     info = {
         "session_id": key,
         "session_num": _SESSION_SEQ,
-        "session_label": label,
+        "short_hash": short_hash,
+        "project_name": project_name,
+        "custom_name": _CUSTOM_NAMES.get(key, ""),
         "session_color": color,
         "client_name": client_name,
     }
+    info["session_label"] = _format_session_label(info)
     _SESSION_REGISTRY[key] = info
     return info
 
 
 def _load_recent_from_disk() -> None:
-    """Preload recent events from activity.jsonl on server startup."""
+    """Preload custom names and recent events from disk on server startup."""
     global _EVENT_SEQ
+    _load_custom_names()
     if not ACTIVITY_JSONL_FILE.is_file():
         return
     try:
@@ -95,10 +162,15 @@ def _load_recent_from_disk() -> None:
                 item = json.loads(line)
                 if isinstance(item, dict):
                     sid = str(item.get("session_id") or "default")
-                    sinfo = _register_session_locked(sid, str(item.get("client_name") or ""))
-                    item.setdefault("session_id", sinfo["session_id"])
-                    item.setdefault("session_label", sinfo["session_label"])
-                    item.setdefault("session_color", sinfo["session_color"])
+                    proj = _infer_project_name(str(item.get("full_target") or ""))
+                    sinfo = _register_session_locked(
+                        sid,
+                        str(item.get("client_name") or ""),
+                        project_name=proj,
+                    )
+                    item["session_id"] = sinfo["session_id"]
+                    item["session_label"] = sinfo["session_label"]
+                    item["session_color"] = sinfo["session_color"]
                     _EVENTS.append(item)
                     _EVENT_SEQ = max(_EVENT_SEQ, int(item.get("id", 0)))
             except Exception:
@@ -108,6 +180,23 @@ def _load_recent_from_disk() -> None:
 
 
 _load_recent_from_disk()
+
+
+def rename_session(session_id: str, new_name: str) -> dict[str, Any]:
+    """Set or clear a custom display name for a session."""
+    key = (session_id or "default").strip() or "default"
+    cleaned = (new_name or "").strip()[:40]
+    with _LOCK:
+        if cleaned:
+            _CUSTOM_NAMES[key] = cleaned
+        else:
+            _CUSTOM_NAMES.pop(key, None)
+        _save_custom_names_locked()
+
+        info = _register_session_locked(key)
+        info["custom_name"] = cleaned
+        info["session_label"] = _format_session_label(info)
+        return dict(info)
 
 
 def record_activity(
@@ -121,6 +210,7 @@ def record_activity(
     print_to_terminal: bool = True,
     session_id: str = "",
     client_name: str = "",
+    project_hint: str = "",
 ) -> dict[str, Any]:
     """Record a tool event to memory, activity.jsonl, and activity.log."""
     global _EVENT_SEQ
@@ -128,6 +218,7 @@ def record_activity(
     ts_display = now.strftime("%H:%M:%S")
     ts_iso = now.isoformat(timespec="seconds")
     short_target = _shorten_path(target)
+    inferred_proj = _infer_project_name(target, project_hint)
 
     icons = {
         "edit_file": "✏️  修改文件",
@@ -143,7 +234,7 @@ def record_activity(
 
     with _LOCK:
         _EVENT_SEQ += 1
-        sinfo = _register_session_locked(session_id, client_name)
+        sinfo = _register_session_locked(session_id, client_name, project_name=inferred_proj)
         event = {
             "id": _EVENT_SEQ,
             "time": ts_display,
@@ -186,10 +277,17 @@ def get_recent_events(
     only_mutations: bool = False,
     session_id: str = "",
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Return (events newest-first, active sessions summary)."""
+    """Return (events newest-first with live session labels, active sessions summary)."""
     with _LOCK:
-        all_items = list(_EVENTS)
+        all_items = [dict(e) for e in _EVENTS]
         registry_copy = {k: dict(v) for k, v in _SESSION_REGISTRY.items()}
+
+    for ev in all_items:
+        sid = str(ev.get("session_id") or "default")
+        info = registry_copy.get(sid)
+        if info:
+            ev["session_label"] = info["session_label"]
+            ev["session_color"] = info["session_color"]
 
     if only_mutations:
         base_items = [e for e in all_items if e.get("category") == "mutation"]
@@ -209,6 +307,8 @@ def get_recent_events(
             "session_id": sid,
             "session_num": 0,
             "session_label": sid,
+            "custom_name": "",
+            "project_name": "",
             "session_color": SESSION_COLORS[0],
             "client_name": "",
         }
@@ -322,14 +422,40 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     }
     button:hover { border-color: var(--blue); }
     button.active { background: rgba(88, 166, 255, 0.16); border-color: var(--blue); color: var(--blue); }
+    .session-group {
+      display: inline-flex;
+      align-items: center;
+      border-radius: 999px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      background: var(--card);
+    }
+    .session-group.active {
+      border-color: var(--blue);
+      background: rgba(88, 166, 255, 0.14);
+    }
     .session-pill {
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      border-radius: 999px;
-      padding: 3px 10px;
+      border: none;
+      border-radius: 0;
+      background: transparent;
+      padding: 4px 8px 4px 10px;
       font-size: 12px;
+      color: var(--text);
     }
+    .session-group.active .session-pill { color: var(--blue); }
+    .rename-btn {
+      border: none;
+      border-left: 1px solid var(--border);
+      border-radius: 0;
+      background: transparent;
+      padding: 4px 8px;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .rename-btn:hover { color: var(--text); background: rgba(255,255,255,0.06); }
     .session-dot {
       width: 8px; height: 8px; border-radius: 50%; display: inline-block;
     }
@@ -410,7 +536,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     <div id="sessionBar" class="session-bar"></div>
   </header>
   <main>
-    <div class="hint">仅限本机浏览器访问（127.0.0.1），每 2 秒自动刷新。多开网页 AI 会话时，每个会话会自动分配独立彩色标签，可在顶部一键筛选。</div>
+    <div class="hint">仅限本机访问（127.0.0.1），每 2 秒自动刷新。会话会自动按正在操作的项目名命名，也可点击顶部标签旁的 ✎ 随时自定义名字。</div>
     <div id="list"></div>
   </main>
   <script>
@@ -431,6 +557,21 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       fetchEvents();
     }
 
+    async function renameSessionPrompt(sid, currentCustom) {
+      const next = window.prompt('给这个会话起个好记的名字（留空则恢复自动按项目命名）：', currentCustom || '');
+      if (next === null) return;
+      try {
+        await fetch('/activity/rename', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ session_id: sid, name: next })
+        });
+        fetchEvents();
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
     function togglePause() {
       paused = !paused;
       document.getElementById('btnPause').textContent = paused ? '恢复刷新' : '暂停刷新';
@@ -439,6 +580,10 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
 
     function escapeHtml(s) {
       return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    function jsArg(s) {
+      return JSON.stringify(String(s || '')).replace(/</g, '\\u003c');
     }
 
     function renderDiff(text) {
@@ -473,11 +618,15 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       }
       const total = sessions.reduce((acc, s) => acc + s.count, 0);
       let html = '<span class="session-bar-label">按会话筛选：</span>';
-      html += `<button class="session-pill ${selectedSession === 'all' ? 'active' : ''}" onclick="setSession('all')">全部会话 (${total})</button>`;
+      html += `<button style="border-radius:999px" class="${selectedSession === 'all' ? 'active' : ''}" onclick="setSession('all')">全部会话 (${total})</button>`;
       for (const s of sessions) {
         const active = selectedSession === s.session_id ? 'active' : '';
-        const sidEsc = escapeHtml(s.session_id).replace(/'/g, "\\\\'");
-        html += `<button class="session-pill ${active}" onclick="setSession('${sidEsc}')"><span class="session-dot" style="background:${escapeHtml(s.session_color)}"></span>${escapeHtml(s.session_label)} (${s.count})</button>`;
+        html += `<span class="session-group ${active}">`
+          + `<button class="session-pill" onclick='setSession(${jsArg(s.session_id)})'>`
+          + `<span class="session-dot" style="background:${escapeHtml(s.session_color)}"></span>`
+          + `${escapeHtml(s.session_label)} (${s.count})</button>`
+          + `<button class="rename-btn" title="重命名此会话" onclick='renameSessionPrompt(${jsArg(s.session_id)}, ${jsArg(s.custom_name || "")})'>✎</button>`
+          + `</span>`;
       }
       bar.innerHTML = html;
     }
