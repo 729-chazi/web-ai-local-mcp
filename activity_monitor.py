@@ -249,6 +249,8 @@ def record_activity(
         "edit_file": "✏️  修改文件",
         "write_file": "📝 写入文件",
         "run_command": "💻 执行命令",
+        "start_background_command": "🚀 后台任务",
+        "get_background_job": "⏳ 查询进度",
         "run_admin_command": "🔐 管理员命令",
         "read_file": "📖 读取文件",
         "list_files": "📂 查看目录",
