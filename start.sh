@@ -1,15 +1,30 @@
 #!/bin/bash
 
 set -u
+umask 077
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ENV_FILE="$SCRIPT_DIR/.env"
 
+# Safe KEY=VALUE loader for .env (avoids arbitrary shell execution via `source`)
 if [ -f "$ENV_FILE" ]; then
-  set -a
-  # shellcheck disable=SC1090
-  source "$ENV_FILE"
-  set +a
+  while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+    line="${raw_line%$'\r'}"
+    case "$line" in
+      ''|\#*) continue ;;
+    esac
+    if [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+      key="${BASH_REMATCH[1]}"
+      val="${BASH_REMATCH[2]}"
+      # Strip matching surrounding single or double quotes
+      if [[ "$val" =~ ^\"(.*)\"$ ]]; then
+        val="${BASH_REMATCH[1]}"
+      elif [[ "$val" =~ ^\'(.*)\'$ ]]; then
+        val="${BASH_REMATCH[1]}"
+      fi
+      export "$key=$val"
+    fi
+  done < "$ENV_FILE"
 fi
 
 WORKSPACE_DIR="${LOCAL_MCP_WORKSPACE:-${GEMINI_MCP_WORKSPACE:-$HOME}}"
@@ -24,27 +39,37 @@ MCP_PID=""
 CF_PID=""
 TAIL_PID=""
 
+kill_with_fallback() {
+  local pid="$1"
+  if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+    return
+  fi
+  kill "$pid" 2>/dev/null || true
+  for _ in $(seq 1 20); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      wait "$pid" 2>/dev/null || true
+      return
+    fi
+    sleep 0.2
+  done
+  kill -9 "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+}
+
 CLEANED_UP=0
 cleanup() {
   if [ "$CLEANED_UP" -eq 1 ]; then
     return
   fi
   CLEANED_UP=1
-  echo ""
-  echo "正在安全关闭本地连接..."
-  if [ -n "$TAIL_PID" ] && kill -0 "$TAIL_PID" 2>/dev/null; then
-    kill "$TAIL_PID" 2>/dev/null || true
-    wait "$TAIL_PID" 2>/dev/null || true
+  if [ -n "$TAIL_PID" ] || [ -n "$CF_PID" ] || [ -n "$MCP_PID" ]; then
+    echo ""
+    echo "正在安全关闭本地连接..."
+    kill_with_fallback "$TAIL_PID"
+    kill_with_fallback "$CF_PID"
+    kill_with_fallback "$MCP_PID"
+    echo "已断开连接，可以安全关闭窗口。"
   fi
-  if [ -n "$CF_PID" ] && kill -0 "$CF_PID" 2>/dev/null; then
-    kill "$CF_PID" 2>/dev/null || true
-    wait "$CF_PID" 2>/dev/null || true
-  fi
-  if [ -n "$MCP_PID" ] && kill -0 "$MCP_PID" 2>/dev/null; then
-    kill "$MCP_PID" 2>/dev/null || true
-    wait "$MCP_PID" 2>/dev/null || true
-  fi
-  echo "已断开连接，可以安全关闭窗口。"
 }
 
 on_signal() {
@@ -60,6 +85,13 @@ echo "=================================================="
 echo "   web-ai-local-mcp — 网页 AI 本地开发桥梁"
 echo "=================================================="
 echo ""
+
+# Validate PORT
+if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+  echo "❌ 无效端口号：$PORT（请在 .env 中设置 1-65535 之间的整数）"
+  read -r -p "按回车键关闭此窗口..."
+  exit 1
+fi
 
 # 1. 检查工作目录是否存在（支持外接硬盘挂载检测）
 if [ ! -d "$WORKSPACE_DIR" ]; then
@@ -104,15 +136,14 @@ if [ -z "$CLOUDFLARED_BIN" ]; then
   exit 1
 fi
 
-# 4. 清理同端口旧实例
+# 4. 清理同端口旧实例（等待端口彻底释放）
 EXISTING_PIDS="$(lsof -tiTCP:"$PORT" -sTCP:LISTEN 2>/dev/null || true)"
 if [ -n "$EXISTING_PIDS" ]; then
   for pid in $EXISTING_PIDS; do
     CMD_LINE="$(ps -p "$pid" -o command= 2>/dev/null || true)"
     if echo "$CMD_LINE" | grep -q "server.py"; then
       echo "ℹ️  检测到旧的本地 MCP 服务 (PID $pid)，正在重启..."
-      kill "$pid" 2>/dev/null || true
-      sleep 1
+      kill_with_fallback "$pid"
     else
       echo "❌ 本地端口 $PORT 已被其他程序占用（PID: $pid - $CMD_LINE）。"
       read -r -p "按回车键关闭此窗口..."
@@ -129,7 +160,7 @@ if [ -z "$SECRET" ]; then
   exit 1
 fi
 
-# 6. 启动本地 MCP 服务
+# 6. 启动本地 MCP 服务（兼容 macOS 默认 Bash 3.2 空数组展开）
 echo "🚀 正在启动本地 MCP 服务 (127.0.0.1:$PORT)..."
 : > "$MCP_LOG"
 EXTRA_ARGS=()
@@ -139,7 +170,7 @@ fi
 if [ "${MCP_ALLOW_GUI_SUDO:-0}" = "1" ] || [ "${MCP_ALLOW_GUI_SUDO:-0}" = "true" ]; then
   EXTRA_ARGS+=("--allow-gui-sudo")
 fi
-LOCAL_MCP_WORKSPACE="$WORKSPACE_DIR" "$PYTHON_BIN" "$SERVER_SCRIPT" --host 127.0.0.1 --port "$PORT" "${EXTRA_ARGS[@]}" > "$MCP_LOG" 2>&1 &
+LOCAL_MCP_WORKSPACE="$WORKSPACE_DIR" "$PYTHON_BIN" "$SERVER_SCRIPT" --host 127.0.0.1 --port "$PORT" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} > "$MCP_LOG" 2>&1 &
 MCP_PID=$!
 
 SERVER_READY=0
@@ -147,7 +178,7 @@ for _ in $(seq 1 40); do
   if ! kill -0 "$MCP_PID" 2>/dev/null; then
     break
   fi
-  if curl -fsS "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
+  if curl --noproxy '*' -fsS "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && kill -0 "$MCP_PID" 2>/dev/null; then
     SERVER_READY=1
     break
   fi
@@ -198,7 +229,7 @@ echo "  $FULL_MCP_URL"
 echo ""
 echo "📋 （macOS 已自动复制到剪贴板，建议等待 5～10 秒 DNS 生效后再粘贴连接）"
 echo ""
-echo "👀 本机实时改动监控页（仅限本机浏览器打开，支持多会话筛选与红绿 Diff）："
+echo "👀 本机实时改动监控页（仅限本机浏览器打开，支持按项目筛选与红绿 Diff）："
 echo "  http://127.0.0.1:${PORT}/activity"
 echo ""
 echo "💡 提示："
@@ -214,8 +245,19 @@ touch "$ACTIVITY_LOG"
 tail -n 0 -f "$ACTIVITY_LOG" &
 TAIL_PID=$!
 
-CF_EXIT=0
-wait "$CF_PID" || CF_EXIT=$?
-echo ""
-echo "⚠️  Cloudflare 隧道已退出（退出码：${CF_EXIT}）。"
+# 同时监控本地 MCP 服务与 Cloudflare 隧道，任一异常退出即提示并清理
+while true; do
+  if ! kill -0 "$MCP_PID" 2>/dev/null; then
+    echo ""
+    echo "⚠️  本地 MCP 服务已意外退出，日志最后 15 行："
+    tail -n 15 "$MCP_LOG" 2>/dev/null || true
+    break
+  fi
+  if ! kill -0 "$CF_PID" 2>/dev/null; then
+    echo ""
+    echo "⚠️  Cloudflare 隧道已退出。"
+    break
+  fi
+  sleep 2
+done
 read -r -p "按回车键关闭此窗口..."

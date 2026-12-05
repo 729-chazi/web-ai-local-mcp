@@ -171,14 +171,23 @@ def _register_group_locked(group_key: str) -> dict[str, Any]:
 
 
 def _load_recent_from_disk() -> None:
-    """Preload custom names and recent events from disk on server startup."""
+    """Preload custom names and recent events from disk on server startup (tail-seek for large logs)."""
     global _EVENT_SEQ
     _load_custom_names()
     if not ACTIVITY_JSONL_FILE.is_file():
         return
     try:
-        lines = ACTIVITY_JSONL_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
-        for line in lines[-MAX_MEMORY_EVENTS:]:
+        max_tail_bytes = 512 * 1024
+        with ACTIVITY_JSONL_FILE.open("rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            if size > max_tail_bytes:
+                f.seek(size - max_tail_bytes)
+                f.readline()  # discard partial first line
+            else:
+                f.seek(0)
+            raw = f.read().decode("utf-8", errors="replace")
+        for line in raw.splitlines()[-MAX_MEMORY_EVENTS:]:
             line = line.strip()
             if not line:
                 continue
@@ -358,8 +367,8 @@ def get_recent_events(
     return filtered, groups
 
 
-def is_local_only_request(request: Request) -> bool:
-    """Strictly allow only direct localhost requests; block anything proxied via Cloudflare Tunnel."""
+def is_local_only_request(request: Request, *, require_same_origin_post: bool = False) -> bool:
+    """Strictly allow only direct localhost requests; block proxy/Cloudflare and DNS rebinding."""
     forbidden_headers = (
         "cf-connecting-ip",
         "cf-ray",
@@ -373,16 +382,30 @@ def is_local_only_request(request: Request) -> bool:
             return False
 
     host = (request.headers.get("host") or "").strip().lower()
-    if not (
-        host.startswith("127.0.0.1")
-        or host.startswith("localhost")
-        or host.startswith("[::1]")
-    ):
+    if host.startswith("["):
+        hostname = host.split("]", 1)[0] + "]" if "]" in host else host
+    else:
+        hostname = host.split(":", 1)[0]
+    if hostname not in ("127.0.0.1", "localhost", "[::1]"):
         return False
 
     client_host = request.client.host if request.client else ""
     if client_host not in ("127.0.0.1", "::1", "localhost"):
         return False
+
+    if require_same_origin_post:
+        ctype = (request.headers.get("content-type") or "").lower()
+        if "application/json" not in ctype:
+            return False
+        sec_fetch = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        if sec_fetch and sec_fetch not in ("same-origin", "none"):
+            return False
+        origin = (request.headers.get("origin") or "").strip().lower()
+        if origin and origin not in (
+            f"http://{host}",
+            f"https://{host}",
+        ):
+            return False
 
     return True
 
@@ -579,10 +602,13 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     let onlyMutations = false;
     let selectedSession = 'all';
     let paused = false;
+    let reqSeq = 0;
+    let lastRenderSig = '';
     const expandedIds = new Set();
 
     function setMode(mutOnly) {
       onlyMutations = mutOnly;
+      lastRenderSig = '';
       document.getElementById('btnMutations').classList.toggle('active', mutOnly);
       document.getElementById('btnAll').classList.toggle('active', !mutOnly);
       fetchEvents();
@@ -590,6 +616,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
 
     function setSession(sid) {
       selectedSession = sid;
+      lastRenderSig = '';
       fetchEvents();
     }
 
@@ -602,6 +629,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ session_id: sid, name: next })
         });
+        lastRenderSig = '';
         fetchEvents();
       } catch (e) {
         console.error(e);
@@ -615,11 +643,12 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     }
 
     function escapeHtml(s) {
-      return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    }
-
-    function jsArg(s) {
-      return JSON.stringify(String(s || '')).replace(/</g, '\\u003c');
+      return String(s)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     }
 
     function renderDiff(text) {
@@ -636,59 +665,102 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       if (ev.status !== 'ok') return 'badge err';
       if (ev.action === 'edit_file') return 'badge edit';
       if (ev.action === 'write_file') return 'badge write';
-      if (ev.action === 'run_command') return 'badge cmd';
+      if (ev.action === 'run_command' || ev.action === 'start_background_command' || ev.action === 'run_admin_command') return 'badge cmd';
       return 'badge';
     }
 
     function toggleExpand(id) {
       if (expandedIds.has(id)) expandedIds.delete(id);
       else expandedIds.add(id);
+      lastRenderSig = '';
       fetchEvents();
     }
 
     function renderSessions(sessions) {
       const bar = document.getElementById('sessionBar');
-      if (!sessions || sessions.length === 0) {
-        bar.innerHTML = '';
-        return;
-      }
+      bar.innerHTML = '';
+      if (!sessions || sessions.length === 0) return;
+
+      const labelEl = document.createElement('span');
+      labelEl.className = 'session-bar-label';
+      labelEl.textContent = '按项目筛选：';
+      bar.appendChild(labelEl);
+
       const total = sessions.reduce((acc, s) => acc + s.count, 0);
-      let html = '<span class="session-bar-label">按项目筛选：</span>';
-      html += `<button style="border-radius:999px" class="${selectedSession === 'all' ? 'active' : ''}" onclick="setSession('all')">全部 (${total})</button>`;
+      const allBtn = document.createElement('button');
+      allBtn.style.borderRadius = '999px';
+      if (selectedSession === 'all') allBtn.className = 'active';
+      allBtn.textContent = `全部 (${total})`;
+      allBtn.addEventListener('click', () => setSession('all'));
+      bar.appendChild(allBtn);
+
       for (const s of sessions) {
-        const active = selectedSession === s.session_id ? 'active' : '';
-        html += `<span class="session-group ${active}">`
-          + `<button class="session-pill" onclick='setSession(${jsArg(s.session_id)})'>`
-          + `<span class="session-dot" style="background:${escapeHtml(s.session_color)}"></span>`
-          + `${escapeHtml(s.session_label)} (${s.count})</button>`
-          + `<button class="rename-btn" title="自定义标签名" onclick='renameSessionPrompt(${jsArg(s.session_id)}, ${jsArg(s.custom_name || "")})'>✎</button>`
-          + `</span>`;
+        const grp = document.createElement('span');
+        grp.className = 'session-group' + (selectedSession === s.session_id ? ' active' : '');
+
+        const pill = document.createElement('button');
+        pill.className = 'session-pill';
+        const dot = document.createElement('span');
+        dot.className = 'session-dot';
+        dot.style.background = s.session_color || '#58a6ff';
+        pill.appendChild(dot);
+        pill.appendChild(document.createTextNode(`${s.session_label} (${s.count})`));
+        pill.addEventListener('click', () => setSession(s.session_id));
+
+        const ren = document.createElement('button');
+        ren.className = 'rename-btn';
+        ren.title = '自定义标签名';
+        ren.textContent = '✎';
+        ren.addEventListener('click', () => renameSessionPrompt(s.session_id, s.custom_name || ''));
+
+        grp.appendChild(pill);
+        grp.appendChild(ren);
+        bar.appendChild(grp);
       }
-      bar.innerHTML = html;
     }
 
     async function fetchEvents() {
+      const mySeq = ++reqSeq;
       try {
         const qs = new URLSearchParams({
           only_mutations: onlyMutations ? '1' : '0',
           session_id: selectedSession
         });
         const res = await fetch('/activity/events?' + qs.toString());
+        if (mySeq !== reqSeq) return;
         const data = await res.json();
-        renderSessions(data.sessions || []);
+        const sessions = data.sessions || [];
+        if (selectedSession !== 'all' && !sessions.some(s => s.session_id === selectedSession)) {
+          selectedSession = 'all';
+          lastRenderSig = '';
+          fetchEvents();
+          return;
+        }
+        const events = data.events || [];
+        const sig = JSON.stringify({
+          m: onlyMutations,
+          s: selectedSession,
+          e: Array.from(expandedIds).sort(),
+          sc: sessions.map(x => [x.session_id, x.session_label, x.count]),
+          ev: events.map(x => [x.id, x.session_label, x.status])
+        });
+        if (sig === lastRenderSig) return;
+        lastRenderSig = sig;
+
+        renderSessions(sessions);
         const list = document.getElementById('list');
-        if (!data.events || data.events.length === 0) {
+        if (events.length === 0) {
           list.innerHTML = '<div class="empty">还没有记录到操作。网页 AI 修改文件或执行命令后，这里会立刻显示。</div>';
           return;
         }
-        list.innerHTML = data.events.map(ev => {
+        list.innerHTML = events.map(ev => {
           const isOpen = expandedIds.has(ev.id);
           const hasDetail = Boolean(ev.detail && ev.detail.trim());
           const sColor = escapeHtml(ev.session_color || '#58a6ff');
           const sLabel = escapeHtml(ev.session_label || '其他操作');
           return `
             <div class="card">
-              <div class="card-head" onclick="toggleExpand(${ev.id})">
+              <div class="card-head" data-ev-id="${Number(ev.id)}">
                 <div class="card-left">
                   <span class="time">${escapeHtml(ev.time)}</span>
                   <span class="session-tag" style="color:${sColor}">${sLabel}</span>
@@ -701,6 +773,9 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
             </div>
           `;
         }).join('');
+        list.querySelectorAll('.card-head').forEach(el => {
+          el.addEventListener('click', () => toggleExpand(Number(el.dataset.evId)));
+        });
       } catch (e) {
         console.error(e);
       }
