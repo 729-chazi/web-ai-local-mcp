@@ -9,10 +9,12 @@ import fnmatch
 import os
 import re
 import secrets
+import shlex
 import signal
 import string
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from mcp.server.mcpserver import Context, MCPServer
@@ -129,7 +131,14 @@ def _is_change_summary_enabled() -> bool:
     return os.environ.get("MCP_REQUIRE_CHANGE_SUMMARY", "0").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _is_gui_sudo_enabled() -> bool:
+    if "--allow-gui-sudo" in sys.argv:
+        return True
+    return os.environ.get("MCP_ALLOW_GUI_SUDO", "0").strip().lower() in {"1", "true", "yes", "on"}
+
+
 REQUIRE_CHANGE_SUMMARY = _is_change_summary_enabled()
+ALLOW_GUI_SUDO = _is_gui_sudo_enabled()
 
 SERVER_INSTRUCTIONS = (
     "You are connected to the user's local Mac MCP bridge for iOS/Swift and local development. "
@@ -761,6 +770,191 @@ async def run_command(
     )
 
 
+if ALLOW_GUI_SUDO:
+
+    @mcp.tool(annotations=COMMAND_ANNOTATIONS)
+    async def run_admin_command(
+        command: str,
+        reason: str = "",
+        cwd: str = "",
+        timeout_seconds: int = 120,
+        ctx: Context | None = None,
+    ) -> str:
+        """Run a macOS administrator command via native macOS password/Touch ID prompt (opt-in via MCP_ALLOW_GUI_SUDO=1)."""
+        if sys.platform != "darwin":
+            return "错误：run_admin_command 仅支持 macOS 原生弹窗授权。"
+
+        workdir = _resolve_path(cwd)
+        if not workdir.exists() or not workdir.is_dir():
+            return f"错误：工作目录不存在或不是文件夹：{workdir}"
+
+        # Strip leading `sudo ` if the AI included it; macOS runs the script as root after user approval.
+        cleaned_cmd = re.sub(r"^\s*sudo(?:\s+-[a-zA-Z]+)*\s+", "", command.strip())
+        blocked_reason = validate_command(cleaned_cmd, workdir, allow_sudo=True)
+        if blocked_reason:
+            return blocked_reason
+
+        timeout_seconds = max(10, min(timeout_seconds, 300))
+        sid, cname = _extract_session_info(ctx)
+        short_cmd = cleaned_cmd.splitlines()[0][:100]
+
+        # Step 1: Show native macOS confirmation dialog displaying the exact command (defaults to Cancel)
+        preview_cmd = cleaned_cmd if len(cleaned_cmd) <= 500 else cleaned_cmd[:500] + "\n... (已截断)"
+        dialog_lines = []
+        if reason.strip():
+            dialog_lines.append(f"用途：{reason.strip()[:160]}")
+        dialog_lines.append(f"目录：{workdir}")
+        dialog_lines.append(f"命令：\n{preview_cmd}")
+        dialog_text = "\n\n".join(dialog_lines)
+
+        confirm_proc = await asyncio.create_subprocess_exec(
+            "osascript",
+            "-e",
+            "on run argv",
+            "-e",
+            'display dialog (item 1 of argv) with title "Web AI 请求管理员权限" buttons {"取消", "输入密码授权"} default button "取消" with icon caution',
+            "-e",
+            "end run",
+            "--",
+            dialog_text,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            _, confirm_err = await asyncio.wait_for(confirm_proc.communicate(), timeout=120)
+        except asyncio.TimeoutError:
+            try:
+                confirm_proc.kill()
+            except OSError:
+                pass
+            record_activity(
+                "run_admin_command",
+                short_cmd,
+                "用户确认超时",
+                category="mutation",
+                detail=f"$ {cleaned_cmd}\n(cwd: {workdir})\n\n用户未在 120 秒内确认。",
+                status="error",
+                session_id=sid,
+                client_name=cname,
+                project_hint=str(workdir),
+            )
+            return "已取消：等待你在 Mac 屏幕上确认超时（120 秒）。"
+
+        if confirm_proc.returncode != 0:
+            err_msg = confirm_err.decode("utf-8", errors="replace").strip()
+            record_activity(
+                "run_admin_command",
+                short_cmd,
+                "用户已取消授权",
+                category="mutation",
+                detail=f"$ {cleaned_cmd}\n(cwd: {workdir})\n\n{err_msg}",
+                status="error",
+                session_id=sid,
+                client_name=cname,
+                project_hint=str(workdir),
+            )
+            return "已取消：你在 Mac 弹窗中拒绝了本次管理员权限请求。"
+
+        # Step 2: Write validated command to a 0700 temp script and invoke via native macOS administrator privileges
+        extra_path = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        script_body = (
+            "#!/bin/zsh\n"
+            f"export PATH={shlex.quote(extra_path)}:$PATH\n"
+            f"cd {shlex.quote(str(workdir))} || exit 1\n"
+            f"{cleaned_cmd}\n"
+        )
+        temp_path = ""
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                prefix="web_ai_admin_",
+                suffix=".sh",
+                delete=False,
+            ) as tf:
+                tf.write(script_body)
+                temp_path = tf.name
+            os.chmod(temp_path, 0o700)
+
+            admin_proc = await asyncio.create_subprocess_exec(
+                "osascript",
+                "-e",
+                "on run argv",
+                "-e",
+                'do shell script "/bin/zsh " & quoted form of (item 1 of argv) with administrator privileges',
+                "-e",
+                "end run",
+                "--",
+                temp_path,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+            )
+            try:
+                stdout_bytes, stderr_bytes = await asyncio.wait_for(
+                    admin_proc.communicate(),
+                    timeout=timeout_seconds,
+                )
+            except asyncio.TimeoutError:
+                try:
+                    os.killpg(admin_proc.pid, signal.SIGKILL)
+                except OSError:
+                    try:
+                        admin_proc.kill()
+                    except OSError:
+                        pass
+                record_activity(
+                    "run_admin_command",
+                    short_cmd,
+                    f"超时（>{timeout_seconds}s）",
+                    category="mutation",
+                    detail=f"$ {cleaned_cmd}\n(cwd: {workdir})",
+                    status="error",
+                    session_id=sid,
+                    client_name=cname,
+                    project_hint=str(workdir),
+                )
+                return f"管理员命令超时（超过 {timeout_seconds} 秒被终止）。"
+        except OSError as exc:
+            return f"错误：调用系统授权弹窗失败：{exc}"
+        finally:
+            if temp_path:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+
+        stdout_text = stdout_bytes.decode("utf-8", errors="replace")
+        stderr_text = stderr_bytes.decode("utf-8", errors="replace")
+        combined = stdout_text
+        if stderr_text:
+            if combined and not combined.endswith("\n"):
+                combined += "\n"
+            combined += f"[stderr]\n{stderr_text}"
+        if len(combined) > MAX_COMMAND_OUTPUT_CHARS:
+            combined = (
+                f"[输出过长，以下保留最后 {MAX_COMMAND_OUTPUT_CHARS} 字符]\n"
+                + combined[-MAX_COMMAND_OUTPUT_CHARS:]
+            )
+
+        record_activity(
+            "run_admin_command",
+            short_cmd,
+            f"退出码 {admin_proc.returncode}",
+            category="mutation",
+            detail=f"$ (admin) {cleaned_cmd}\n(cwd: {workdir})\n\n{combined[:6000]}",
+            status="ok" if admin_proc.returncode == 0 else "error",
+            session_id=sid,
+            client_name=cname,
+            project_hint=str(workdir),
+        )
+        return (
+            f"管理员命令退出码：{admin_proc.returncode}\n"
+            f"工作目录：{workdir}\n"
+            f"{combined.strip() if combined.strip() else '(无输出)'}"
+        )
+
+
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
 def list_skills(
     query: str = "",
@@ -924,6 +1118,11 @@ def main() -> None:
         "--require-change-summary",
         action="store_true",
         help="Optional: instruct Gemini to append a modified-file summary at the end of every reply (default: off)",
+    )
+    parser.add_argument(
+        "--allow-gui-sudo",
+        action="store_true",
+        help="Optional (macOS only): expose run_admin_command via native macOS password/Touch ID prompt (default: off)",
     )
     args = parser.parse_args()
 
