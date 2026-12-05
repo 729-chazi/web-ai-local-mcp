@@ -2,7 +2,7 @@
 
 ## Security Model
 
-`gemini-local-mcp` bridges Gemini Web (Custom MCP over Streamable HTTP) to your local macOS workstation via an on-demand Cloudflare Quick Tunnel (`trycloudflare.com`).
+`web-ai-local-mcp` bridges remote Streamable HTTP MCP clients (such as Gemini Web and ChatGPT Web Developer Mode) to your local macOS workstation via an on-demand Cloudflare Quick Tunnel (`trycloudflare.com` over HTTP/2).
 
 Built-in safeguards:
 

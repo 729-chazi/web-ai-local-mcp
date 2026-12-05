@@ -1,4 +1,4 @@
-"""Activity logger and localhost-only live diff monitor for gemini-local-mcp."""
+"""Activity logger and localhost-only multi-session live diff monitor for web-ai-local-mcp."""
 
 from __future__ import annotations
 
@@ -16,11 +16,24 @@ from safety import DEFAULT_WORKSPACE
 BASE_DIR = Path(__file__).resolve().parent
 ACTIVITY_LOG_FILE = BASE_DIR / "activity.log"
 ACTIVITY_JSONL_FILE = BASE_DIR / "activity.jsonl"
-MAX_MEMORY_EVENTS = 200
+MAX_MEMORY_EVENTS = 300
+
+SESSION_COLORS = [
+    "#58a6ff",  # blue
+    "#d2a8ff",  # purple
+    "#3fb950",  # green
+    "#f0883e",  # orange
+    "#ff7b72",  # red-pink
+    "#39c5cf",  # cyan
+    "#e3b341",  # amber
+    "#f778ba",  # magenta
+]
 
 _LOCK = threading.Lock()
 _EVENTS: deque[dict[str, Any]] = deque(maxlen=MAX_MEMORY_EVENTS)
 _EVENT_SEQ = 0
+_SESSION_REGISTRY: dict[str, dict[str, Any]] = {}
+_SESSION_SEQ = 0
 
 
 def _shorten_path(raw_path: str) -> str:
@@ -39,6 +52,34 @@ def _shorten_path(raw_path: str) -> str:
     return raw_path
 
 
+def _register_session_locked(session_id: str, client_name: str = "") -> dict[str, Any]:
+    """Assign a stable human-friendly label and color to a session ID."""
+    global _SESSION_SEQ
+    key = (session_id or "default").strip() or "default"
+    existing = _SESSION_REGISTRY.get(key)
+    if existing is not None:
+        if client_name and not existing.get("client_name"):
+            existing["client_name"] = client_name
+        return existing
+
+    _SESSION_SEQ += 1
+    color = SESSION_COLORS[(_SESSION_SEQ - 1) % len(SESSION_COLORS)]
+    short_hash = key[-4:] if len(key) >= 4 and key != "default" else ""
+    label = f"会话 #{_SESSION_SEQ}"
+    if short_hash:
+        label = f"{label} ({short_hash})"
+
+    info = {
+        "session_id": key,
+        "session_num": _SESSION_SEQ,
+        "session_label": label,
+        "session_color": color,
+        "client_name": client_name,
+    }
+    _SESSION_REGISTRY[key] = info
+    return info
+
+
 def _load_recent_from_disk() -> None:
     """Preload recent events from activity.jsonl on server startup."""
     global _EVENT_SEQ
@@ -53,6 +94,11 @@ def _load_recent_from_disk() -> None:
             try:
                 item = json.loads(line)
                 if isinstance(item, dict):
+                    sid = str(item.get("session_id") or "default")
+                    sinfo = _register_session_locked(sid, str(item.get("client_name") or ""))
+                    item.setdefault("session_id", sinfo["session_id"])
+                    item.setdefault("session_label", sinfo["session_label"])
+                    item.setdefault("session_color", sinfo["session_color"])
                     _EVENTS.append(item)
                     _EVENT_SEQ = max(_EVENT_SEQ, int(item.get("id", 0)))
             except Exception:
@@ -73,6 +119,8 @@ def record_activity(
     detail: str = "",
     status: str = "ok",
     print_to_terminal: bool = True,
+    session_id: str = "",
+    client_name: str = "",
 ) -> dict[str, Any]:
     """Record a tool event to memory, activity.jsonl, and activity.log."""
     global _EVENT_SEQ
@@ -95,6 +143,7 @@ def record_activity(
 
     with _LOCK:
         _EVENT_SEQ += 1
+        sinfo = _register_session_locked(session_id, client_name)
         event = {
             "id": _EVENT_SEQ,
             "time": ts_display,
@@ -107,6 +156,10 @@ def record_activity(
             "summary": summary,
             "detail": detail[:12000] if detail else "",
             "status": status,
+            "session_id": sinfo["session_id"],
+            "session_label": sinfo["session_label"],
+            "session_color": sinfo["session_color"],
+            "client_name": sinfo["client_name"],
         }
         _EVENTS.append(event)
 
@@ -117,7 +170,7 @@ def record_activity(
             pass
 
         if print_to_terminal:
-            log_line = f"[{ts_display}] {label}：{short_target}"
+            log_line = f"[{ts_display}] [{sinfo['session_label']}] {label}：{short_target}"
             if summary:
                 log_line += f"（{summary}）"
             try:
@@ -129,14 +182,44 @@ def record_activity(
     return event
 
 
-def get_recent_events(only_mutations: bool = False) -> list[dict[str, Any]]:
-    """Return recent events newest-first."""
+def get_recent_events(
+    only_mutations: bool = False,
+    session_id: str = "",
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return (events newest-first, active sessions summary)."""
     with _LOCK:
-        items = list(_EVENTS)
+        all_items = list(_EVENTS)
+        registry_copy = {k: dict(v) for k, v in _SESSION_REGISTRY.items()}
+
     if only_mutations:
-        items = [e for e in items if e.get("category") == "mutation"]
-    items.reverse()
-    return items
+        base_items = [e for e in all_items if e.get("category") == "mutation"]
+    else:
+        base_items = all_items
+
+    counts: dict[str, int] = {}
+    last_seen: dict[str, int] = {}
+    for ev in base_items:
+        sid = str(ev.get("session_id") or "default")
+        counts[sid] = counts.get(sid, 0) + 1
+        last_seen[sid] = max(last_seen.get(sid, 0), int(ev.get("id", 0)))
+
+    sessions: list[dict[str, Any]] = []
+    for sid, cnt in counts.items():
+        info = registry_copy.get(sid) or {
+            "session_id": sid,
+            "session_num": 0,
+            "session_label": sid,
+            "session_color": SESSION_COLORS[0],
+            "client_name": "",
+        }
+        sessions.append({**info, "count": cnt, "last_id": last_seen.get(sid, 0)})
+    sessions.sort(key=lambda s: s["last_id"], reverse=True)
+
+    filtered = base_items
+    if session_id and session_id != "all":
+        filtered = [e for e in base_items if str(e.get("session_id") or "default") == session_id]
+    filtered = list(reversed(filtered))
+    return filtered, sessions
 
 
 def is_local_only_request(request: Request) -> bool:
@@ -173,7 +256,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Gemini 本地改动实时监控</title>
+  <title>Web AI 本地改动实时监控</title>
   <style>
     :root {
       --bg: #0f1117;
@@ -200,10 +283,12 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       position: sticky;
       top: 0;
       z-index: 10;
-      background: rgba(15, 17, 23, 0.92);
+      background: rgba(15, 17, 23, 0.94);
       backdrop-filter: blur(10px);
       border-bottom: 1px solid var(--border);
-      padding: 14px 20px;
+      padding: 14px 20px 10px;
+    }
+    .header-top {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
@@ -218,18 +303,37 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     }
     .dot.paused { background: var(--amber); box-shadow: none; }
     .controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .session-bar {
+      margin-top: 10px;
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    .session-bar-label { font-size: 12px; color: var(--muted); }
     button {
       background: var(--card);
       color: var(--text);
       border: 1px solid var(--border);
       border-radius: 8px;
-      padding: 6px 12px;
-      font-size: 13px;
+      padding: 5px 11px;
+      font-size: 12.5px;
       cursor: pointer;
     }
     button:hover { border-color: var(--blue); }
     button.active { background: rgba(88, 166, 255, 0.16); border-color: var(--blue); color: var(--blue); }
-    main { max-width: 980px; margin: 18px auto 48px; padding: 0 16px; }
+    .session-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      border-radius: 999px;
+      padding: 3px 10px;
+      font-size: 12px;
+    }
+    .session-dot {
+      width: 8px; height: 8px; border-radius: 50%; display: inline-block;
+    }
+    main { max-width: 1020px; margin: 18px auto 48px; padding: 0 16px; }
     .hint { color: var(--muted); font-size: 12px; margin-bottom: 14px; }
     .empty {
       text-align: center; color: var(--muted); padding: 48px 16px;
@@ -250,8 +354,16 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       gap: 10px;
       cursor: pointer;
     }
-    .card-left { display: flex; align-items: center; gap: 10px; min-width: 0; flex-wrap: wrap; }
+    .card-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
     .time { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--muted); }
+    .session-tag {
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid currentColor;
+      white-space: nowrap;
+    }
     .badge {
       font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
       background: rgba(88, 166, 255, 0.14); color: var(--blue); white-space: nowrap;
@@ -284,22 +396,26 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
 </head>
 <body>
   <header>
-    <div class="title">
-      <span id="statusDot" class="dot"></span>
-      <span>Gemini 本地改动实时监控</span>
+    <div class="header-top">
+      <div class="title">
+        <span id="statusDot" class="dot"></span>
+        <span>Web AI 本地改动实时监控</span>
+      </div>
+      <div class="controls">
+        <button id="btnMutations" class="active" onclick="setMode(true)">只看文件改动 & 命令</button>
+        <button id="btnAll" onclick="setMode(false)">全部操作（含读取）</button>
+        <button id="btnPause" onclick="togglePause()">暂停刷新</button>
+      </div>
     </div>
-    <div class="controls">
-      <button id="btnMutations" class="active" onclick="setMode(true)">只看文件改动 & 命令</button>
-      <button id="btnAll" onclick="setMode(false)">全部操作（含读取）</button>
-      <button id="btnPause" onclick="togglePause()">暂停刷新</button>
-    </div>
+    <div id="sessionBar" class="session-bar"></div>
   </header>
   <main>
-    <div class="hint">仅限本机浏览器访问（127.0.0.1），每 2 秒自动刷新。点击任意一条记录可展开 / 收起红绿代码对比（Diff）或命令输出。</div>
+    <div class="hint">仅限本机浏览器访问（127.0.0.1），每 2 秒自动刷新。多开网页 AI 会话时，每个会话会自动分配独立彩色标签，可在顶部一键筛选。</div>
     <div id="list"></div>
   </main>
   <script>
     let onlyMutations = true;
+    let selectedSession = 'all';
     let paused = false;
     const expandedIds = new Set();
 
@@ -307,6 +423,11 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       onlyMutations = mutOnly;
       document.getElementById('btnMutations').classList.toggle('active', mutOnly);
       document.getElementById('btnAll').classList.toggle('active', !mutOnly);
+      fetchEvents();
+    }
+
+    function setSession(sid) {
+      selectedSession = sid;
       fetchEvents();
     }
 
@@ -344,23 +465,48 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       fetchEvents();
     }
 
+    function renderSessions(sessions) {
+      const bar = document.getElementById('sessionBar');
+      if (!sessions || sessions.length === 0) {
+        bar.innerHTML = '';
+        return;
+      }
+      const total = sessions.reduce((acc, s) => acc + s.count, 0);
+      let html = '<span class="session-bar-label">按会话筛选：</span>';
+      html += `<button class="session-pill ${selectedSession === 'all' ? 'active' : ''}" onclick="setSession('all')">全部会话 (${total})</button>`;
+      for (const s of sessions) {
+        const active = selectedSession === s.session_id ? 'active' : '';
+        const sidEsc = escapeHtml(s.session_id).replace(/'/g, "\\\\'");
+        html += `<button class="session-pill ${active}" onclick="setSession('${sidEsc}')"><span class="session-dot" style="background:${escapeHtml(s.session_color)}"></span>${escapeHtml(s.session_label)} (${s.count})</button>`;
+      }
+      bar.innerHTML = html;
+    }
+
     async function fetchEvents() {
       try {
-        const res = await fetch('/activity/events?only_mutations=' + (onlyMutations ? '1' : '0'));
+        const qs = new URLSearchParams({
+          only_mutations: onlyMutations ? '1' : '0',
+          session_id: selectedSession
+        });
+        const res = await fetch('/activity/events?' + qs.toString());
         const data = await res.json();
+        renderSessions(data.sessions || []);
         const list = document.getElementById('list');
         if (!data.events || data.events.length === 0) {
-          list.innerHTML = '<div class="empty">还没有记录到操作。Gemini 在网页版修改文件或执行命令后，这里会立刻显示。</div>';
+          list.innerHTML = '<div class="empty">还没有记录到操作。网页 AI 修改文件或执行命令后，这里会立刻显示。</div>';
           return;
         }
         list.innerHTML = data.events.map(ev => {
           const isOpen = expandedIds.has(ev.id);
           const hasDetail = Boolean(ev.detail && ev.detail.trim());
+          const sColor = escapeHtml(ev.session_color || '#58a6ff');
+          const sLabel = escapeHtml(ev.session_label || '会话');
           return `
             <div class="card">
               <div class="card-head" onclick="toggleExpand(${ev.id})">
                 <div class="card-left">
                   <span class="time">${escapeHtml(ev.time)}</span>
+                  <span class="session-tag" style="color:${sColor}">${sLabel}</span>
                   <span class="${badgeClass(ev)}">${escapeHtml(ev.label)}</span>
                   <span class="target">${escapeHtml(ev.target)}</span>
                 </div>

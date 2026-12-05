@@ -15,7 +15,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse
@@ -144,9 +144,39 @@ SERVER_INSTRUCTIONS = (
     )
 )
 
+def _extract_session_info(ctx: Context | None) -> tuple[str, str]:
+    """Extract a stable session identifier and optional client name from MCP Context."""
+    if ctx is None:
+        return "default", ""
+    sid = ""
+    client_name = ""
+    try:
+        headers = ctx.headers
+        if headers:
+            for k, v in headers.items():
+                if str(k).lower() == "mcp-session-id" and v:
+                    sid = str(v).strip()
+                    break
+    except Exception:
+        pass
+    try:
+        sess = ctx.session
+        if sess is not None:
+            if not sid:
+                sid = f"sess-{id(sess) & 0xFFFF:04x}"
+            cparams = getattr(sess, "client_params", None)
+            cinfo = getattr(cparams, "clientInfo", None) if cparams else None
+            cname = getattr(cinfo, "name", "") if cinfo else ""
+            if cname:
+                client_name = str(cname)
+    except Exception:
+        pass
+    return sid or "default", client_name
+
+
 mcp = MCPServer(
-    name="gemini-local-mcp",
-    version="1.0.0",
+    name="web-ai-local-mcp",
+    version="1.1.0",
     instructions=SERVER_INSTRUCTIONS,
 )
 
@@ -168,7 +198,9 @@ async def activity_events(request: Request) -> JSONResponse:
     if not is_local_only_request(request):
         return JSONResponse({"error": "forbidden"}, status_code=403)
     only_mut = request.query_params.get("only_mutations", "1") == "1"
-    return JSONResponse({"events": get_recent_events(only_mutations=only_mut)})
+    session_id = request.query_params.get("session_id", "all")
+    events, sessions = get_recent_events(only_mutations=only_mut, session_id=session_id)
+    return JSONResponse({"events": events, "sessions": sessions})
 
 
 @mcp.tool()
@@ -416,7 +448,7 @@ def search_files(
 
 
 @mcp.tool()
-def write_file(path: str, content: str, overwrite: bool = True) -> str:
+def write_file(path: str, content: str, overwrite: bool = True, ctx: Context | None = None) -> str:
     """Create or overwrite a text file. Automatically creates parent directories."""
     target = _resolve_path(path)
     if is_protected_write_path(target):
@@ -464,7 +496,16 @@ def write_file(path: str, content: str, overwrite: bool = True) -> str:
             detail += "\n... (新文件内容预览已截断)"
         summary = f"新建文件，共 {line_count} 行"
 
-    record_activity("write_file", str(target), summary, category="mutation", detail=detail)
+    sid, cname = _extract_session_info(ctx)
+    record_activity(
+        "write_file",
+        str(target),
+        summary,
+        category="mutation",
+        detail=detail,
+        session_id=sid,
+        client_name=cname,
+    )
     return f"已写入文件：{target}（{line_count} 行，{_human_size(byte_count)}）"
 
 
@@ -474,6 +515,7 @@ def edit_file(
     old_text: str,
     new_text: str,
     replace_all: bool = False,
+    ctx: Context | None = None,
 ) -> str:
     """Modify an existing file by replacing exact old_text with new_text."""
     target = _resolve_path(path)
@@ -523,12 +565,15 @@ def edit_file(
     full_diff = "\n".join(diff_lines[:200])
     if len(diff_lines) > 200:
         full_diff += "\n... (diff 已截断)"
+    sid, cname = _extract_session_info(ctx)
     record_activity(
         "edit_file",
         str(target),
         f"替换 {replaced_count} 处，+{added_cnt} / -{removed_cnt} 行",
         category="mutation",
         detail=full_diff,
+        session_id=sid,
+        client_name=cname,
     )
     return f"已修改文件：{target}（替换 {replaced_count} 处）\n```diff\n{diff_text}\n```"
 
@@ -538,6 +583,7 @@ async def run_command(
     command: str,
     cwd: str = "",
     timeout_seconds: int = 120,
+    ctx: Context | None = None,
 ) -> str:
     """Run a local terminal command (xcodebuild, xcrun simctl, git, swift, etc.) with safety checks."""
     workdir = _resolve_path(cwd)
@@ -600,6 +646,7 @@ async def run_command(
         if len(partial_out) > 4000:
             partial_out = partial_out[-4000:]
         short_cmd = command.strip().splitlines()[0][:100]
+        sid, cname = _extract_session_info(ctx)
         record_activity(
             "run_command",
             short_cmd,
@@ -607,6 +654,8 @@ async def run_command(
             category="mutation",
             detail=f"$ {command}\n(cwd: {workdir})\n\n{partial_out}",
             status="error",
+            session_id=sid,
+            client_name=cname,
         )
         return (
             f"命令超时（超过 {timeout_seconds} 秒被终止）。\n"
@@ -633,6 +682,7 @@ async def run_command(
         )
 
     short_cmd = command.strip().splitlines()[0][:100]
+    sid, cname = _extract_session_info(ctx)
     record_activity(
         "run_command",
         short_cmd,
@@ -640,6 +690,8 @@ async def run_command(
         category="mutation",
         detail=f"$ {command}\n(cwd: {workdir})\n\n{combined[:6000]}",
         status="ok" if proc.returncode == 0 else "error",
+        session_id=sid,
+        client_name=cname,
     )
     return (
         f"退出码：{proc.returncode}\n"
