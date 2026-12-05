@@ -13,6 +13,7 @@ __pycache__/
 *.log
 *.jsonl
 session_names.json
+group_names.json
 
 # macOS junk
 .DS_Store

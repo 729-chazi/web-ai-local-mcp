@@ -1,4 +1,4 @@
-"""Activity logger and localhost-only multi-session live diff monitor for web-ai-local-mcp."""
+"""Activity logger and localhost-only project-grouped live diff monitor for web-ai-local-mcp."""
 
 from __future__ import annotations
 
@@ -16,10 +16,10 @@ from safety import DEFAULT_WORKSPACE
 BASE_DIR = Path(__file__).resolve().parent
 ACTIVITY_LOG_FILE = BASE_DIR / "activity.log"
 ACTIVITY_JSONL_FILE = BASE_DIR / "activity.jsonl"
-SESSION_NAMES_FILE = BASE_DIR / "session_names.json"
+GROUP_NAMES_FILE = BASE_DIR / "group_names.json"
 MAX_MEMORY_EVENTS = 300
 
-SESSION_COLORS = [
+GROUP_COLORS = [
     "#58a6ff",  # blue
     "#d2a8ff",  # purple
     "#3fb950",  # green
@@ -33,8 +33,8 @@ SESSION_COLORS = [
 _LOCK = threading.Lock()
 _EVENTS: deque[dict[str, Any]] = deque(maxlen=MAX_MEMORY_EVENTS)
 _EVENT_SEQ = 0
-_SESSION_REGISTRY: dict[str, dict[str, Any]] = {}
-_SESSION_SEQ = 0
+_GROUP_REGISTRY: dict[str, dict[str, Any]] = {}
+_GROUP_SEQ = 0
 _CUSTOM_NAMES: dict[str, str] = {}
 
 
@@ -54,43 +54,82 @@ def _shorten_path(raw_path: str) -> str:
     return raw_path
 
 
-def _infer_project_name(*paths: str) -> str:
-    """Infer the top-level project folder name under DEFAULT_WORKSPACE."""
+def _extract_cwd_from_detail(detail: str) -> str:
+    """Extract '(cwd: ...)' from run_command detail text when reloading history."""
+    if not detail:
+        return ""
+    for line in detail.splitlines()[:10]:
+        s = line.strip()
+        if s.startswith("(cwd: ") and s.endswith(")"):
+            return s[6:-1].strip()
+    return ""
+
+
+def _infer_project_key(*paths: str) -> str:
+    """Infer a stable project/repo group key from file paths or working directory.
+
+    Gemini Web uses stateless per-call MCP connections, so grouping by inferred
+    project/repository keeps parallel chats cleanly separated without creating a
+    new tab on every tool call.
+    """
     for raw in paths:
         if not raw:
             continue
         try:
             p = Path(raw)
-            if p.is_relative_to(DEFAULT_WORKSPACE):
-                rel = p.relative_to(DEFAULT_WORKSPACE)
-                if rel.parts:
-                    top = rel.parts[0]
-                    if top and not top.startswith("."):
-                        return top
+            if not p.is_absolute():
+                continue
+            if not p.is_relative_to(DEFAULT_WORKSPACE):
+                continue
+
+            rel = p.relative_to(DEFAULT_WORKSPACE)
+            if not rel.parts:
+                continue
+
+            # Trim internal build/worktree subpaths (e.g. Project/.build/wt/branch -> Project)
+            clean_parts: list[str] = []
+            for part in rel.parts:
+                if part in {".build", ".worktrees", "DerivedData", "node_modules", ".git"}:
+                    break
+                clean_parts.append(part)
+            if not clean_parts:
+                clean_parts = [rel.parts[0]]
+
+            # Walk upward inside DEFAULT_WORKSPACE looking for a project root marker
+            cur = DEFAULT_WORKSPACE.joinpath(*clean_parts)
+            if cur.is_file() or (not cur.exists() and "." in cur.name):
+                cur = cur.parent
+
+            markers = (".git", "AGENTS.md", "GEMINI.md", "package.json", "pyproject.toml")
+            while cur != DEFAULT_WORKSPACE and cur.is_relative_to(DEFAULT_WORKSPACE):
+                if cur.is_dir():
+                    if any((cur / m).exists() for m in markers) or any(
+                        cur.glob("*.xcodeproj")
+                    ):
+                        return cur.name
+                cur = cur.parent
+
+            top = clean_parts[0]
+            if top and not top.startswith("."):
+                return top
         except Exception:
             continue
-    return ""
+
+    return "其他操作"
 
 
-def _format_session_label(info: dict[str, Any]) -> str:
-    """Compute display label: custom name > inferred project name > generic session number."""
-    num = info.get("session_num", 0)
+def _format_group_label(info: dict[str, Any]) -> str:
     custom = (info.get("custom_name") or "").strip()
     if custom:
-        return f"{custom} (#{num})" if num else custom
-    proj = (info.get("project_name") or "").strip()
-    if proj:
-        return f"{proj} · #{num}" if num else proj
-    short_hash = info.get("short_hash") or ""
-    base = f"会话 #{num}" if num else "会话"
-    return f"{base} ({short_hash})" if short_hash else base
+        return custom
+    return str(info.get("group_key") or "其他操作")
 
 
 def _load_custom_names() -> None:
-    if not SESSION_NAMES_FILE.is_file():
+    if not GROUP_NAMES_FILE.is_file():
         return
     try:
-        data = json.loads(SESSION_NAMES_FILE.read_text(encoding="utf-8", errors="replace"))
+        data = json.loads(GROUP_NAMES_FILE.read_text(encoding="utf-8", errors="replace"))
         if isinstance(data, dict):
             for k, v in data.items():
                 if isinstance(k, str) and isinstance(v, str) and v.strip():
@@ -101,7 +140,7 @@ def _load_custom_names() -> None:
 
 def _save_custom_names_locked() -> None:
     try:
-        SESSION_NAMES_FILE.write_text(
+        GROUP_NAMES_FILE.write_text(
             json.dumps(_CUSTOM_NAMES, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
@@ -109,40 +148,25 @@ def _save_custom_names_locked() -> None:
         pass
 
 
-def _register_session_locked(
-    session_id: str,
-    client_name: str = "",
-    project_name: str = "",
-) -> dict[str, Any]:
-    """Assign a stable human-friendly label and color to a session ID."""
-    global _SESSION_SEQ
-    key = (session_id or "default").strip() or "default"
-    existing = _SESSION_REGISTRY.get(key)
+def _register_group_locked(group_key: str) -> dict[str, Any]:
+    global _GROUP_SEQ
+    key = (group_key or "其他操作").strip() or "其他操作"
+    existing = _GROUP_REGISTRY.get(key)
     if existing is not None:
-        if client_name and not existing.get("client_name"):
-            existing["client_name"] = client_name
-        if project_name:
-            existing["project_name"] = project_name
         if key in _CUSTOM_NAMES:
             existing["custom_name"] = _CUSTOM_NAMES[key]
-        existing["session_label"] = _format_session_label(existing)
+        existing["group_label"] = _format_group_label(existing)
         return existing
 
-    _SESSION_SEQ += 1
-    color = SESSION_COLORS[(_SESSION_SEQ - 1) % len(SESSION_COLORS)]
-    short_hash = key[-4:] if len(key) >= 4 and key != "default" else ""
-
+    _GROUP_SEQ += 1
+    color = GROUP_COLORS[(_GROUP_SEQ - 1) % len(GROUP_COLORS)]
     info = {
-        "session_id": key,
-        "session_num": _SESSION_SEQ,
-        "short_hash": short_hash,
-        "project_name": project_name,
+        "group_key": key,
         "custom_name": _CUSTOM_NAMES.get(key, ""),
-        "session_color": color,
-        "client_name": client_name,
+        "group_color": color,
     }
-    info["session_label"] = _format_session_label(info)
-    _SESSION_REGISTRY[key] = info
+    info["group_label"] = _format_group_label(info)
+    _GROUP_REGISTRY[key] = info
     return info
 
 
@@ -161,16 +185,12 @@ def _load_recent_from_disk() -> None:
             try:
                 item = json.loads(line)
                 if isinstance(item, dict):
-                    sid = str(item.get("session_id") or "default")
-                    proj = _infer_project_name(str(item.get("full_target") or ""))
-                    sinfo = _register_session_locked(
-                        sid,
-                        str(item.get("client_name") or ""),
-                        project_name=proj,
-                    )
-                    item["session_id"] = sinfo["session_id"]
-                    item["session_label"] = sinfo["session_label"]
-                    item["session_color"] = sinfo["session_color"]
+                    cwd_hint = _extract_cwd_from_detail(str(item.get("detail") or ""))
+                    gkey = _infer_project_key(str(item.get("full_target") or ""), cwd_hint)
+                    ginfo = _register_group_locked(gkey)
+                    item["session_id"] = ginfo["group_key"]
+                    item["session_label"] = ginfo["group_label"]
+                    item["session_color"] = ginfo["group_color"]
                     _EVENTS.append(item)
                     _EVENT_SEQ = max(_EVENT_SEQ, int(item.get("id", 0)))
             except Exception:
@@ -183,8 +203,8 @@ _load_recent_from_disk()
 
 
 def rename_session(session_id: str, new_name: str) -> dict[str, Any]:
-    """Set or clear a custom display name for a session."""
-    key = (session_id or "default").strip() or "default"
+    """Set or clear a custom display name for a project group."""
+    key = (session_id or "其他操作").strip() or "其他操作"
     cleaned = (new_name or "").strip()[:40]
     with _LOCK:
         if cleaned:
@@ -193,10 +213,15 @@ def rename_session(session_id: str, new_name: str) -> dict[str, Any]:
             _CUSTOM_NAMES.pop(key, None)
         _save_custom_names_locked()
 
-        info = _register_session_locked(key)
+        info = _register_group_locked(key)
         info["custom_name"] = cleaned
-        info["session_label"] = _format_session_label(info)
-        return dict(info)
+        info["group_label"] = _format_group_label(info)
+        return {
+            "session_id": info["group_key"],
+            "session_label": info["group_label"],
+            "custom_name": info["custom_name"],
+            "session_color": info["group_color"],
+        }
 
 
 def record_activity(
@@ -212,13 +237,13 @@ def record_activity(
     client_name: str = "",
     project_hint: str = "",
 ) -> dict[str, Any]:
-    """Record a tool event to memory, activity.jsonl, and activity.log."""
+    """Record a tool event grouped cleanly by project/repo."""
     global _EVENT_SEQ
     now = datetime.now()
     ts_display = now.strftime("%H:%M:%S")
     ts_iso = now.isoformat(timespec="seconds")
     short_target = _shorten_path(target)
-    inferred_proj = _infer_project_name(target, project_hint)
+    gkey = _infer_project_key(target, project_hint)
 
     icons = {
         "edit_file": "✏️  修改文件",
@@ -234,7 +259,7 @@ def record_activity(
 
     with _LOCK:
         _EVENT_SEQ += 1
-        sinfo = _register_session_locked(session_id, client_name, project_name=inferred_proj)
+        ginfo = _register_group_locked(gkey)
         event = {
             "id": _EVENT_SEQ,
             "time": ts_display,
@@ -247,10 +272,10 @@ def record_activity(
             "summary": summary,
             "detail": detail[:12000] if detail else "",
             "status": status,
-            "session_id": sinfo["session_id"],
-            "session_label": sinfo["session_label"],
-            "session_color": sinfo["session_color"],
-            "client_name": sinfo["client_name"],
+            "session_id": ginfo["group_key"],
+            "session_label": ginfo["group_label"],
+            "session_color": ginfo["group_color"],
+            "client_name": client_name,
         }
         _EVENTS.append(event)
 
@@ -261,7 +286,7 @@ def record_activity(
             pass
 
         if print_to_terminal:
-            log_line = f"[{ts_display}] [{sinfo['session_label']}] {label}：{short_target}"
+            log_line = f"[{ts_display}] [{ginfo['group_label']}] {label}：{short_target}"
             if summary:
                 log_line += f"（{summary}）"
             try:
@@ -277,17 +302,17 @@ def get_recent_events(
     only_mutations: bool = False,
     session_id: str = "",
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Return (events newest-first with live session labels, active sessions summary)."""
+    """Return (events newest-first with live project group labels, active groups summary)."""
     with _LOCK:
         all_items = [dict(e) for e in _EVENTS]
-        registry_copy = {k: dict(v) for k, v in _SESSION_REGISTRY.items()}
+        registry_copy = {k: dict(v) for k, v in _GROUP_REGISTRY.items()}
 
     for ev in all_items:
-        sid = str(ev.get("session_id") or "default")
-        info = registry_copy.get(sid)
+        gkey = str(ev.get("session_id") or "其他操作")
+        info = registry_copy.get(gkey)
         if info:
-            ev["session_label"] = info["session_label"]
-            ev["session_color"] = info["session_color"]
+            ev["session_label"] = info["group_label"]
+            ev["session_color"] = info["group_color"]
 
     if only_mutations:
         base_items = [e for e in all_items if e.get("category") == "mutation"]
@@ -297,29 +322,35 @@ def get_recent_events(
     counts: dict[str, int] = {}
     last_seen: dict[str, int] = {}
     for ev in base_items:
-        sid = str(ev.get("session_id") or "default")
-        counts[sid] = counts.get(sid, 0) + 1
-        last_seen[sid] = max(last_seen.get(sid, 0), int(ev.get("id", 0)))
+        gkey = str(ev.get("session_id") or "其他操作")
+        counts[gkey] = counts.get(gkey, 0) + 1
+        last_seen[gkey] = max(last_seen.get(gkey, 0), int(ev.get("id", 0)))
 
-    sessions: list[dict[str, Any]] = []
-    for sid, cnt in counts.items():
-        info = registry_copy.get(sid) or {
-            "session_id": sid,
-            "session_num": 0,
-            "session_label": sid,
+    groups: list[dict[str, Any]] = []
+    for gkey, cnt in counts.items():
+        info = registry_copy.get(gkey) or {
+            "group_key": gkey,
+            "group_label": gkey,
             "custom_name": "",
-            "project_name": "",
-            "session_color": SESSION_COLORS[0],
-            "client_name": "",
+            "group_color": GROUP_COLORS[0],
         }
-        sessions.append({**info, "count": cnt, "last_id": last_seen.get(sid, 0)})
-    sessions.sort(key=lambda s: s["last_id"], reverse=True)
+        groups.append(
+            {
+                "session_id": info["group_key"],
+                "session_label": info["group_label"],
+                "custom_name": info.get("custom_name", ""),
+                "session_color": info["group_color"],
+                "count": cnt,
+                "last_id": last_seen.get(gkey, 0),
+            }
+        )
+    groups.sort(key=lambda s: s["last_id"], reverse=True)
 
     filtered = base_items
     if session_id and session_id != "all":
-        filtered = [e for e in base_items if str(e.get("session_id") or "default") == session_id]
+        filtered = [e for e in base_items if str(e.get("session_id") or "其他操作") == session_id]
     filtered = list(reversed(filtered))
-    return filtered, sessions
+    return filtered, groups
 
 
 def is_local_only_request(request: Request) -> bool:
@@ -536,7 +567,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     <div id="sessionBar" class="session-bar"></div>
   </header>
   <main>
-    <div class="hint">仅限本机访问（127.0.0.1），每 2 秒自动刷新。会话会自动按正在操作的项目名命名，也可点击顶部标签旁的 ✎ 随时自定义名字。</div>
+    <div class="hint">仅限本机访问（127.0.0.1），每 2 秒自动刷新。操作会自动按所属项目/仓库归类，也可点击顶部标签旁的 ✎ 自定义显示名称。</div>
     <div id="list"></div>
   </main>
   <script>
@@ -558,7 +589,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     }
 
     async function renameSessionPrompt(sid, currentCustom) {
-      const next = window.prompt('给这个会话起个好记的名字（留空则恢复自动按项目命名）：', currentCustom || '');
+      const next = window.prompt('给这个项目标签起个自定义名字（留空恢复默认项目名）：', currentCustom || '');
       if (next === null) return;
       try {
         await fetch('/activity/rename', {
@@ -617,15 +648,15 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         return;
       }
       const total = sessions.reduce((acc, s) => acc + s.count, 0);
-      let html = '<span class="session-bar-label">按会话筛选：</span>';
-      html += `<button style="border-radius:999px" class="${selectedSession === 'all' ? 'active' : ''}" onclick="setSession('all')">全部会话 (${total})</button>`;
+      let html = '<span class="session-bar-label">按项目筛选：</span>';
+      html += `<button style="border-radius:999px" class="${selectedSession === 'all' ? 'active' : ''}" onclick="setSession('all')">全部 (${total})</button>`;
       for (const s of sessions) {
         const active = selectedSession === s.session_id ? 'active' : '';
         html += `<span class="session-group ${active}">`
           + `<button class="session-pill" onclick='setSession(${jsArg(s.session_id)})'>`
           + `<span class="session-dot" style="background:${escapeHtml(s.session_color)}"></span>`
           + `${escapeHtml(s.session_label)} (${s.count})</button>`
-          + `<button class="rename-btn" title="重命名此会话" onclick='renameSessionPrompt(${jsArg(s.session_id)}, ${jsArg(s.custom_name || "")})'>✎</button>`
+          + `<button class="rename-btn" title="自定义标签名" onclick='renameSessionPrompt(${jsArg(s.session_id)}, ${jsArg(s.custom_name || "")})'>✎</button>`
           + `</span>`;
       }
       bar.innerHTML = html;
@@ -649,7 +680,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
           const isOpen = expandedIds.has(ev.id);
           const hasDetail = Boolean(ev.detail && ev.detail.trim());
           const sColor = escapeHtml(ev.session_color || '#58a6ff');
-          const sLabel = escapeHtml(ev.session_label || '会话');
+          const sLabel = escapeHtml(ev.session_label || '其他操作');
           return `
             <div class="card">
               <div class="card-head" onclick="toggleExpand(${ev.id})">
