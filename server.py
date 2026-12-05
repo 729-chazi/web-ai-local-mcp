@@ -230,6 +230,13 @@ def list_files(
 ) -> str:
     """List files and folders. Defaults to the configured workspace (GEMINI_MCP_WORKSPACE); supports cross-drive paths."""
     target = _resolve_path(path)
+    record_activity(
+        "list_files",
+        str(target),
+        "递归列出" if recursive else "查看目录",
+        category="read",
+        print_to_terminal=False,
+    )
     if not target.exists():
         return f"错误：路径不存在：{target}"
     if target.is_file():
@@ -328,6 +335,14 @@ def read_file(
 ) -> str:
     """Read a text file with line numbers. Supports cross-drive paths (e.g. Xcode logs in ~/Library)."""
     target = _resolve_path(path)
+    line_hint = f"第 {start_line}–{end_line} 行" if end_line else (f"从第 {start_line} 行起" if start_line > 1 else "全文")
+    record_activity(
+        "read_file",
+        str(target),
+        line_hint,
+        category="read",
+        print_to_terminal=False,
+    )
     if not target.exists():
         return f"错误：文件不存在：{target}"
     if not target.is_file():
@@ -398,6 +413,13 @@ def search_files(
         return "错误：query 不能为空。"
 
     target = _resolve_path(path)
+    record_activity(
+        "search_files",
+        str(target),
+        f"关键词：{query[:60]}",
+        category="read",
+        print_to_terminal=False,
+    )
     if not target.exists():
         return f"错误：路径不存在：{target}"
 
@@ -728,6 +750,13 @@ def list_skills(
     """List all discovered Antigravity global/project skills and GEMINI.md/AGENTS.md guides."""
     proj = _resolve_path(project_path) if project_path.strip() else DEFAULT_WORKSPACE
     skills, guides = discover_all(project_path=proj, include_builtin=include_builtin)
+    record_activity(
+        "list_skills",
+        str(proj),
+        f"匹配 {len(skills)} 个 Skills / {len(guides)} 个规范" + (f"（筛选：{query}）" if query.strip() else ""),
+        category="read",
+        print_to_terminal=False,
+    )
 
     q = query.strip().lower()
     if q:
@@ -768,6 +797,13 @@ def read_skill(
     target_key = skill_name_or_path.strip()
     if not target_key:
         return "错误：请提供 skill 名称或路径。"
+    record_activity(
+        "read_skill",
+        target_key,
+        "读取技能/规范",
+        category="read",
+        print_to_terminal=False,
+    )
 
     # 1. Direct path check
     candidate = Path(os.path.expanduser(target_key))
