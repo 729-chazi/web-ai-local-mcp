@@ -196,13 +196,17 @@ def _check_rm_segments(command: str, cwd: Path) -> str | None:
     return None
 
 
-def validate_command(command: str, cwd: Path) -> str | None:
+def validate_command(command: str, cwd: Path, *, allow_sudo: bool = False) -> str | None:
     """Return an error reason if the command is blocked, or None if allowed."""
     stripped = command.strip()
     if not stripped:
         return "命令不能为空。"
+    if "\x00" in stripped:
+        return "安全拦截：命令包含非法空字符。"
 
     for pattern, reason in BLOCKED_REGEXES:
+        if allow_sudo and "sudo / doas" in reason:
+            continue
         if pattern.search(stripped):
             return f"安全拦截：{reason}"
 

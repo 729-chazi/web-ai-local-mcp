@@ -106,11 +106,10 @@ chmod +x start.sh
 | `list_skills` | 扫描并列出全局/项目 Skills 与 `GEMINI.md` / `AGENTS.md` |
 | `read_skill` | 按名称或路径读取指定 `SKILL.md` 及附属文件 |
 
-## 可选功能：强制回复列出改动清单（默认关闭）
+## 可选功能（默认均关闭）
 
-如果你希望网页 AI 每次改完文件后，自动在聊天回复末尾附上改动文件清单：
-- 在 `.env` 中设置 `MCP_REQUIRE_CHANGE_SUMMARY=1`
-- 或手动启动时传入 `--require-change-summary`
+1. **强制回复列出改动清单**：如果你希望网页 AI 每次改完文件后自动在回复末尾附上改动清单，可在 `.env` 中设置 `MCP_REQUIRE_CHANGE_SUMMARY=1`（或启动加 `--require-change-summary`）。
+2. **macOS 原生弹窗授权管理员命令（`sudo`）**：默认关闭。若开发过程中偶尔需要执行管理员命令（如修复 Xcode / iOS 模拟器运行时权限），可在 `.env` 中设置 `MCP_ALLOW_GUI_SUDO=1`（或启动加 `--allow-gui-sudo`）。启用后会暴露 `run_admin_command` 工具：执行前会先在 Mac 桌面弹出完整命令确认框，再由 macOS 系统原生密码/指纹框授权——**密码全程不经过 AI 也不落盘**，且抹盘/删根目录等红线命令依然死锁拦截。
 
 ## 安全提醒
 
