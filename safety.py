@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import sys
 from pathlib import Path
 
 HOME_DIR = Path.home().resolve()
@@ -16,8 +17,8 @@ def _resolve_default_workspace() -> Path:
         or os.environ.get("GEMINI_MCP_WORKSPACE", "").strip()
     )
     if env_ws:
-        return Path(os.path.expanduser(env_ws))
-    return Path.cwd()
+        return Path(os.path.expanduser(env_ws)).resolve()
+    return Path.cwd().resolve()
 
 
 DEFAULT_WORKSPACE = _resolve_default_workspace()
@@ -48,7 +49,9 @@ def _build_protected_roots() -> tuple[set[str], set[Path]]:
         "/bin",
         "/sbin",
         "/etc",
+        "/private/etc",
         "/var",
+        "/private/var",
         "/private",
     }
     sensitive_cwd: set[Path] = {
@@ -58,7 +61,6 @@ def _build_protected_roots() -> tuple[set[str], set[Path]]:
         Path("/Volumes"),
         DEFAULT_WORKSPACE,
     }
-    # If the workspace lives on an external macOS volume (/Volumes/<Disk>/...), protect the volume root too.
     parts = DEFAULT_WORKSPACE.parts
     if len(parts) >= 3 and parts[0] == "/" and parts[1] == "Volumes":
         vol_root = Path("/Volumes") / parts[2]
@@ -69,14 +71,15 @@ def _build_protected_roots() -> tuple[set[str], set[Path]]:
 
 
 PROTECTED_ROOTS, SENSITIVE_RM_CWD = _build_protected_roots()
+_PROTECTED_ROOTS_LOWER = {r.lower() for r in PROTECTED_ROOTS}
 
 BLOCKED_REGEXES: list[tuple[re.Pattern[str], str]] = [
     (
-        re.compile(r"(?:^|[;&|(\n`]\s*)(?:sudo|doas)\b"),
+        re.compile(r"(?:^|[;&|(\n`]\s*)(?:(?:command|env|nohup)\s+)*(?:/[\w./-]*/)?\\?(?:sudo|doas)\b"),
         "不允许使用 sudo / doas 提权命令。",
     ),
     (
-        re.compile(r"(?:^|[;&|(\n`]\s*)su(?:\s|$)"),
+        re.compile(r"(?:^|[;&|(\n`]\s*)(?:(?:command|env|nohup)\s+)*(?:/[\w./-]*/)?\\?su(?:\s|$)"),
         "不允许使用 su 切换用户。",
     ),
     (
@@ -91,7 +94,7 @@ BLOCKED_REGEXES: list[tuple[re.Pattern[str], str]] = [
         "不允许执行文件系统格式化或分区表命令。",
     ),
     (
-        re.compile(r"\bdd\b[^\n]*\bof=/dev/(?:r?disk\w*|null\b)?", re.IGNORECASE),
+        re.compile(r"\bdd\b[^\n]*\bof=/dev/(?:r?disk\w*|sd\w*|nvme\w*)", re.IGNORECASE),
         "不允许向设备节点执行 dd 写入。",
     ),
     (
@@ -119,28 +122,35 @@ BLOCKED_REGEXES: list[tuple[re.Pattern[str], str]] = [
     ),
     (
         re.compile(
-            r"\b(?:chmod|chown)\b[^\n]*\s-(?:[a-zA-Z]*R[a-zA-Z]*)\s+[^\n]*\s(?:/|/\*|~|\$HOME|/Users|/System|/Applications|/Library)\s*(?:$|[;&|])"
+            r"\b(?:chmod|chown)\b[^\n]*\s-(?:[a-zA-Z]*R[a-zA-Z]*)\s+[^\n]*\s(?:/|/\*|~|\$HOME|/Users|/System|/Applications|/Library)\s*(?:$|[;&|])",
+            re.IGNORECASE,
         ),
         "不允许对系统或用户根目录递归修改权限或所有权。",
     ),
 ]
 
 
+def _is_protected_root(candidate: str) -> bool:
+    if sys.platform == "darwin":
+        return candidate.lower() in _PROTECTED_ROOTS_LOWER
+    return candidate in PROTECTED_ROOTS
+
+
 def _normalize_target_token(token: str, cwd: Path) -> str:
     cleaned = token.strip().strip("'\"")
-    if cleaned in PROTECTED_ROOTS:
+    if _is_protected_root(cleaned):
         return cleaned
     expanded = cleaned.replace("$HOME", str(HOME_DIR)).replace("${HOME}", str(HOME_DIR))
     if expanded.startswith("~"):
         expanded = str(HOME_DIR) + expanded[1:]
-    if expanded in PROTECTED_ROOTS:
+    if _is_protected_root(expanded):
         return expanded
     try:
         resolved = Path(expanded)
         if not resolved.is_absolute():
             resolved = cwd / resolved
         resolved_str = str(resolved.resolve())
-        if resolved_str in PROTECTED_ROOTS:
+        if _is_protected_root(resolved_str):
             return resolved_str
     except Exception:
         pass
@@ -161,12 +171,18 @@ def _check_rm_segments(command: str, cwd: Path) -> str | None:
             continue
 
         idx = 0
-        while idx < len(tokens) and tokens[idx] in {"command", "env", "nohup"}:
-            idx += 1
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok in {"command", "env", "nohup"} or (
+                "=" in tok and not tok.startswith("-") and not tok.startswith("/")
+            ):
+                idx += 1
+                continue
+            break
         if idx >= len(tokens):
             continue
 
-        cmd_name = Path(tokens[idx]).name
+        cmd_name = Path(tokens[idx].lstrip("\\")).name
         if cmd_name not in {"rm", "srm", "unlink"}:
             continue
 
@@ -218,7 +234,7 @@ def validate_command(command: str, cwd: Path, *, allow_sudo: bool = False) -> st
 
 
 def is_protected_write_path(target: Path) -> bool:
-    """Prevent accidental writes into macOS system directories (~/Library is still allowed)."""
+    """Prevent accidental writes into macOS system directories (case-insensitive on macOS)."""
     resolved = str(target.resolve())
     forbidden_prefixes = (
         "/System",
@@ -230,4 +246,10 @@ def is_protected_write_path(target: Path) -> bool:
         "/private/var/db",
         "/Library",
     )
+    if sys.platform == "darwin":
+        resolved_cmp = resolved.lower()
+        return any(
+            resolved_cmp == p.lower() or resolved_cmp.startswith(p.lower() + "/")
+            for p in forbidden_prefixes
+        )
     return any(resolved == p or resolved.startswith(p + "/") for p in forbidden_prefixes)
