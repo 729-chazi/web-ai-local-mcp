@@ -29,6 +29,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse
 
 from activity_monitor import (
+    get_activity_snapshot,
     get_recent_events,
     is_local_only_request,
     record_activity,
@@ -377,11 +378,15 @@ async def activity_events(request: Request) -> JSONResponse:
     only_mut = request.query_params.get("only_mutations", "1") == "1"
     only_err = request.query_params.get("only_errors", "0") == "1"
     session_id = request.query_params.get("session_id", "all")
-    events, sessions = await asyncio.to_thread(get_recent_events, only_mut, session_id, only_err)
+
+    events, sessions, stats = await asyncio.to_thread(
+        get_activity_snapshot, only_mut, session_id, only_err
+    )
     return JSONResponse(
         {
             "events": events,
             "sessions": sessions,
+            "stats": stats,
             "running_jobs": _get_running_bg_jobs_summary(),
         }
     )

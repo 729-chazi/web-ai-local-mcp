@@ -507,6 +507,160 @@ def get_recent_events(
     return filtered, groups
 
 
+_FILE_MUTATION_ACTIONS = {"edit_file", "write_file", "save_project_memory"}
+_COMMAND_ACTIONS = {"run_command", "start_background_command", "run_admin_command"}
+
+
+def _compute_stats_from_items(
+    all_items: list[dict[str, Any]],
+    session_id: str = "all",
+    max_hot_files: int = 15,
+) -> dict[str, Any]:
+    if session_id and session_id != "all":
+        scoped = [e for e in all_items if str(e.get("session_id") or "其他操作") == session_id]
+    else:
+        scoped = all_items
+
+    total_events = len(scoped)
+    total_file_edits = 0
+    total_commands = 0
+    total_errors = 0
+    file_map: dict[str, dict[str, Any]] = {}
+
+    for ev in scoped:
+        action = str(ev.get("action") or "")
+        status = ev.get("status")
+        is_ok = status in ("ok", None, "")
+        if not is_ok:
+            total_errors += 1
+        if action in _COMMAND_ACTIONS:
+            total_commands += 1
+        if action in _FILE_MUTATION_ACTIONS and is_ok:
+            total_file_edits += 1
+            full_t = str(ev.get("full_target") or ev.get("target") or "").strip()
+            short_t = str(ev.get("target") or full_t).strip()
+            if not full_t:
+                continue
+            norm_key = os.path.normcase(os.path.normpath(full_t))
+            rec = file_map.get(norm_key)
+            if rec is None:
+                rec = {
+                    "target": short_t,
+                    "full_target": full_t,
+                    "name": Path(full_t).name or short_t,
+                    "count": 0,
+                    "edits": 0,
+                    "writes": 0,
+                    "last_id": 0,
+                    "last_time": "",
+                }
+                file_map[norm_key] = rec
+            rec["count"] += 1
+            if action == "edit_file":
+                rec["edits"] += 1
+            else:
+                rec["writes"] += 1
+            try:
+                ev_id = int(ev.get("id") or 0)
+            except (TypeError, ValueError):
+                ev_id = 0
+            if ev_id >= rec["last_id"]:
+                rec["last_id"] = ev_id
+                rec["last_time"] = str(ev.get("time") or "")
+                rec["target"] = short_t
+                rec["full_target"] = full_t
+
+    try:
+        cap = max(1, int(max_hot_files))
+    except (TypeError, ValueError):
+        cap = 15
+
+    hot_files = sorted(
+        file_map.values(),
+        key=lambda r: (r["count"], r["last_id"]),
+        reverse=True,
+    )[:cap]
+
+    return {
+        "total_events": total_events,
+        "total_file_edits": total_file_edits,
+        "total_commands": total_commands,
+        "total_errors": total_errors,
+        "unique_files": len(file_map),
+        "hot_files": hot_files,
+    }
+
+
+def get_activity_stats(session_id: str = "all", max_hot_files: int = 15) -> dict[str, Any]:
+    """Compute per-project change statistics and hotspot modified files."""
+    with _LOCK:
+        all_items = [dict(e) for e in _EVENTS]
+    return _compute_stats_from_items(all_items, session_id=session_id, max_hot_files=max_hot_files)
+
+
+def get_activity_snapshot(
+    only_mutations: bool = False,
+    session_id: str = "",
+    only_errors: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """Return consistent single-lock snapshot of (events, groups, stats)."""
+    with _LOCK:
+        all_items = [dict(e) for e in _EVENTS]
+        registry_copy = {k: dict(v) for k, v in _GROUP_REGISTRY.items()}
+
+    for ev in all_items:
+        gkey = str(ev.get("session_id") or "其他操作")
+        info = registry_copy.get(gkey)
+        if info:
+            ev["session_label"] = info["group_label"]
+            ev["session_color"] = info["group_color"]
+
+    if only_errors:
+        base_items = [e for e in all_items if e.get("status") not in ("ok", None, "")]
+    elif only_mutations:
+        base_items = [e for e in all_items if e.get("category") == "mutation"]
+    else:
+        base_items = all_items
+
+    counts: dict[str, int] = {}
+    last_seen: dict[str, int] = {}
+    for ev in base_items:
+        gkey = str(ev.get("session_id") or "其他操作")
+        counts[gkey] = counts.get(gkey, 0) + 1
+        try:
+            eid = int(ev.get("id", 0))
+        except (TypeError, ValueError):
+            eid = 0
+        last_seen[gkey] = max(last_seen.get(gkey, 0), eid)
+
+    groups: list[dict[str, Any]] = []
+    for gkey, cnt in counts.items():
+        info = registry_copy.get(gkey) or {
+            "group_key": gkey,
+            "group_label": gkey,
+            "custom_name": "",
+            "group_color": GROUP_COLORS[0],
+        }
+        groups.append(
+            {
+                "session_id": info["group_key"],
+                "session_label": info["group_label"],
+                "custom_name": info.get("custom_name", ""),
+                "session_color": info["group_color"],
+                "count": cnt,
+                "last_id": last_seen.get(gkey, 0),
+            }
+        )
+    groups.sort(key=lambda s: s["last_id"], reverse=True)
+
+    filtered = base_items
+    if session_id and session_id != "all":
+        filtered = [e for e in base_items if str(e.get("session_id") or "其他操作") == session_id]
+    filtered = list(reversed(filtered))
+    stats = _compute_stats_from_items(all_items, session_id=session_id or "all")
+    return filtered, groups, stats
+
+
 def is_local_only_request(request: Request, *, require_same_origin_post: bool = False) -> bool:
     """Strictly allow only direct localhost requests; block proxy/Cloudflare and DNS rebinding."""
     forbidden_headers = (
@@ -758,6 +912,53 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     .diff-del { background: var(--red-bg); color: var(--red); display: block; }
     .diff-hunk { color: var(--blue); display: block; }
     .diff-norm { color: #c9d1d9; display: block; }
+    .stats-panel {
+      display: none;
+      margin-bottom: 14px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      background: var(--card);
+      border: 1px solid var(--border);
+    }
+    .stats-panel.visible { display: block; }
+    .stats-kpis {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      font-size: 12.5px;
+      color: var(--muted);
+      margin-bottom: 10px;
+    }
+    .stats-kpi strong { color: var(--text); font-size: 14px; margin-right: 3px; }
+    .stats-kpi.err strong { color: var(--red); }
+    .hot-files {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+    .hot-file-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      background: #0b0d12;
+      border: 1px solid var(--border);
+      color: var(--text);
+      cursor: pointer;
+    }
+    .hot-file-chip:hover { border-color: var(--blue); }
+    .hot-file-chip.active { background: rgba(88, 166, 255, 0.16); border-color: var(--blue); color: var(--blue); }
+    .hot-file-cnt {
+      font-size: 11px;
+      padding: 1px 5px;
+      border-radius: 999px;
+      background: rgba(210, 153, 34, 0.18);
+      color: var(--amber);
+    }
   </style>
 </head>
 <body>
@@ -772,6 +973,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         <button id="btnAll" class="active" onclick="setMode('all')">全部操作</button>
         <button id="btnMutations" onclick="setMode('mutations')">只看改动 & 命令</button>
         <button id="btnErrors" onclick="setMode('errors')">只看报错</button>
+        <button id="btnStats" onclick="toggleStats()">变更统计</button>
         <button id="btnCollapse" onclick="collapseAll()">全部收起</button>
         <button id="btnPause" onclick="togglePause()">暂停刷新</button>
       </div>
@@ -781,6 +983,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
   </header>
   <main>
     <div class="hint">仅限本机访问（127.0.0.1），每 2 秒自动刷新。操作会自动按所属项目/仓库归类，也可点击顶部标签旁的 ✎ 自定义显示名称。</div>
+    <div id="statsPanel" class="stats-panel"></div>
     <div id="list"></div>
   </main>
   <script>
@@ -790,10 +993,130 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     let paused = false;
     let reqSeq = 0;
     let lastRenderSig = '';
+    let lastHotSig = '';
+    let showStats = false;
+    let searchFromHotFile = false;
     let lastRawEvents = [];
     let lastSessions = [];
+    let lastStats = null;
     const expandedIds = new Set();
     const stoppingIds = new Set();
+
+    function toggleStats() {
+      showStats = !showStats;
+      document.getElementById('btnStats').classList.toggle('active', showStats);
+      lastHotSig = '';
+      renderStats(lastStats);
+    }
+
+    function filterByHotFile(targetPath) {
+      const cleaned = String(targetPath || '').trim();
+      if (!cleaned) return;
+      const input = document.getElementById('searchInput');
+      const isSame = searchQuery === cleaned.toLowerCase();
+      const next = isSame ? '' : cleaned;
+      if (input) input.value = next;
+      searchQuery = next.toLowerCase();
+      searchFromHotFile = !isSame;
+      lastHotSig = '';
+      lastRenderSig = '';
+      if (!isSame && filterMode === 'errors') {
+        setMode('mutations');
+        return;
+      }
+      renderStats(lastStats);
+      renderView();
+    }
+
+    function renderStats(stats) {
+      const panel = document.getElementById('statsPanel');
+      if (!panel) return;
+      if (!showStats || !stats) {
+        panel.classList.remove('visible');
+        return;
+      }
+      panel.classList.add('visible');
+
+      let kpis = panel.querySelector('.stats-kpis');
+      if (!kpis) {
+        kpis = document.createElement('div');
+        kpis.className = 'stats-kpis';
+        const defs = [
+          ['te', '总操作（近300条）'],
+          ['tf', '文件改动'],
+          ['uf', '涉及文件'],
+          ['tc', '执行命令'],
+          ['tr', '报错']
+        ];
+        for (const [key, label] of defs) {
+          const span = document.createElement('span');
+          span.className = 'stats-kpi';
+          span.dataset.kpi = key;
+          const strong = document.createElement('strong');
+          strong.textContent = '0';
+          span.appendChild(strong);
+          span.appendChild(document.createTextNode(label));
+          kpis.appendChild(span);
+        }
+        panel.appendChild(kpis);
+      }
+      const kpiVals = {
+        te: stats.total_events || 0,
+        tf: stats.total_file_edits || 0,
+        uf: stats.unique_files || 0,
+        tc: stats.total_commands || 0,
+        tr: stats.total_errors || 0
+      };
+      for (const [k, v] of Object.entries(kpiVals)) {
+        const node = kpis.querySelector(`.stats-kpi[data-kpi="${k}"]`);
+        if (node) {
+          node.querySelector('strong').textContent = String(v);
+          if (k === 'tr') node.classList.toggle('err', v > 0);
+        }
+      }
+
+      const hot = stats.hot_files || [];
+      const hotSig = JSON.stringify({
+        q: searchQuery,
+        hf: hot.map(f => [f.full_target, f.count, f.edits, f.writes, f.last_id])
+      });
+      if (hotSig === lastHotSig) return;
+      lastHotSig = hotSig;
+
+      let row = panel.querySelector('.hot-files');
+      if (hot.length === 0) {
+        if (row) row.remove();
+        return;
+      }
+      if (!row) {
+        row = document.createElement('div');
+        row.className = 'hot-files';
+        panel.appendChild(row);
+      }
+      row.innerHTML = '';
+      const lbl = document.createElement('span');
+      lbl.className = 'session-bar-label';
+      lbl.textContent = '近 300 条内高频修改文件（点击筛选）：';
+      row.appendChild(lbl);
+
+      for (const f of hot) {
+        const key = String(f.target || f.name || '').trim();
+        if (!key) continue;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'hot-file-chip' + (searchQuery === key.toLowerCase() ? ' active' : '');
+        btn.title = `${f.full_target}（修改 ${f.edits} 次 / 写入 ${f.writes} 次，最近 ${f.last_time}）`;
+        const nameSpan = document.createElement('span');
+        nameSpan.textContent = f.name || key;
+        const cntSpan = document.createElement('span');
+        cntSpan.className = 'hot-file-cnt';
+        cntSpan.textContent = `${f.count}次`;
+        btn.appendChild(nameSpan);
+        btn.appendChild(cntSpan);
+        btn.addEventListener('click', () => filterByHotFile(key));
+        row.appendChild(btn);
+      }
+    }
 
     function updateCollapseBtn() {
       const btn = document.getElementById('btnCollapse');
@@ -811,7 +1134,10 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
 
     function onSearchInput(val) {
       searchQuery = (val || '').trim().toLowerCase();
+      searchFromHotFile = false;
+      lastHotSig = '';
       lastRenderSig = '';
+      renderStats(lastStats);
       renderView();
     }
 
@@ -904,6 +1230,13 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
 
     function setSession(sid) {
       selectedSession = sid;
+      if (searchFromHotFile) {
+        searchFromHotFile = false;
+        searchQuery = '';
+        const input = document.getElementById('searchInput');
+        if (input) input.value = '';
+      }
+      lastHotSig = '';
       lastRenderSig = '';
       fetchEvents();
     }
@@ -1085,7 +1418,9 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         }
         lastSessions = sessions;
         lastRawEvents = data.events || [];
+        lastStats = data.stats || null;
         renderBgJobs(runningJobs);
+        renderStats(lastStats);
         renderView();
       } catch (e) {
         console.error(e);

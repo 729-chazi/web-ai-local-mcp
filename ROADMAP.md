@@ -24,7 +24,7 @@
     - `save_project_memory(project_path, title, category, content, tags, memory_id="")`：新增或更新一条项目记忆。
   - 首次进入项目时，复用现有首次规则提醒机制，顺带提示「该项目已有 N 条本地记忆，需要时调用 `list_project_memory` 按需检索」。
 
-### Batch 2：监控页 `/activity` 变更统计面板
+### ✅ Batch 2：监控页 `/activity` 变更统计面板（已完成）
 - **目标**：让监控页从纯流水日志升级为可统计看板。
 - **核心设计**：
   - 后端按当前选中项目聚合总修改次数、总报错次数、以及按修改次数倒序排列的热点文件统计（同一文件总共被改了多少次）。
