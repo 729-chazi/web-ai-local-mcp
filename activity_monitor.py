@@ -343,12 +343,16 @@ def record_activity(
         "run_command": "💻 执行命令",
         "start_background_command": "🚀 后台任务",
         "get_background_job": "⏳ 查询进度",
+        "list_background_jobs": "📋 后台列表",
+        "stop_background_job": "🛑 停止任务",
         "run_admin_command": "🔐 管理员命令",
         "read_file": "📖 读取文件",
+        "read_image": "🖼️  查看图片",
         "list_files": "📂 查看目录",
         "search_files": "🔍 搜索代码",
         "list_skills": "📚 查看 Skills",
         "read_skill": "📘 读取 Skill",
+        "get_recent_handoff": "🤝 读取交接",
     }
     label = icons.get(action, f"🔧 {action}")
     if status != "ok":
@@ -750,7 +754,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       if (ev.status !== 'ok') return 'badge err';
       if (ev.action === 'edit_file') return 'badge edit';
       if (ev.action === 'write_file') return 'badge write';
-      if (ev.action === 'run_command' || ev.action === 'start_background_command' || ev.action === 'run_admin_command') return 'badge cmd';
+      if (ev.action === 'run_command' || ev.action === 'start_background_command' || ev.action === 'stop_background_job' || ev.action === 'run_admin_command') return 'badge cmd';
       return 'badge';
     }
 

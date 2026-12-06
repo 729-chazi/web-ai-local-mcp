@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import atexit
+import base64
 import difflib
 import fnmatch
 import os
@@ -13,6 +14,7 @@ import secrets
 import shlex
 import signal
 import string
+import subprocess
 import sys
 import tempfile
 import time
@@ -21,7 +23,7 @@ from typing import Any
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import ToolAnnotations
+from mcp.types import ImageContent, TextContent, ToolAnnotations
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse
 
@@ -146,12 +148,12 @@ REQUIRE_CHANGE_SUMMARY = _is_change_summary_enabled()
 ALLOW_GUI_SUDO = _is_gui_sudo_enabled()
 
 SERVER_INSTRUCTIONS = (
-    "You are connected to the user's local Mac MCP bridge for iOS/Swift and local development. "
-    f"The default project workspace is {DEFAULT_WORKSPACE}, and cross-drive paths "
-    "(such as ~/Library/Developer/Xcode/ for Xcode logs and configs) are supported. "
-    "Before starting project tasks, call `list_skills` and `read_skill` "
-    "to follow the user's Antigravity skills and project GEMINI.md/AGENTS.md conventions. "
-    "For long-running builds or tests (>30s, such as `xcodebuild` or `swift test`), "
+    "You are connected to the user's local Mac MCP bridge for general local work "
+    "(coding, documents/PPT generation, local CLI tools, visual inspection, etc.). "
+    f"The default workspace is {DEFAULT_WORKSPACE}, and cross-drive paths are supported. "
+    "Before starting a task, check project guides (AGENTS.md / CLAUDE.md / GEMINI.md) and call "
+    "`list_skills(query=\"<keyword>\")` on demand to find only relevant skills—avoid dumping all skills into context. "
+    "For long-running commands (>30s, such as `xcodebuild`, `swift test`, or large builds), "
     "ALWAYS use `start_background_command` followed by `get_background_job` instead of polling "
     "with `run_command` `for`/`sleep` loops."
     + (
@@ -195,7 +197,7 @@ def _extract_session_info(ctx: Context | None) -> tuple[str, str]:
 
 mcp = MCPServer(
     name="web-ai-local-mcp",
-    version="1.3.1",
+    version="1.4.0",
     instructions=SERVER_INSTRUCTIONS,
 )
 
@@ -453,6 +455,112 @@ async def read_file(
 ) -> str:
     """Read a text file with line numbers. Supports cross-drive paths (e.g. Xcode logs in ~/Library)."""
     return await asyncio.to_thread(_read_file_sync, path, start_line, end_line, max_bytes)
+
+
+_IMAGE_MIME_BY_SUFFIX = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+_MAX_IMAGE_BYTES = 2 * 1024 * 1024
+
+
+def _read_image_sync(path: str, max_dimension: int = 1280) -> list[TextContent | ImageContent]:
+    target = _resolve_path(path)
+    if not target.exists():
+        return [TextContent(type="text", text=f"错误：图片文件不存在：{target}")]
+    if not target.is_file():
+        return [TextContent(type="text", text=f"错误：路径不是文件：{target}")]
+
+    suffix = target.suffix.lower()
+    mime = _IMAGE_MIME_BY_SUFFIX.get(suffix)
+    if not mime:
+        return [
+            TextContent(
+                type="text",
+                text=f"错误：不支持的图片格式 '{suffix}'（支持 .png/.jpg/.jpeg/.webp/.gif）。",
+            )
+        ]
+
+    max_dimension = max(256, min(max_dimension, 2048))
+    orig_size = target.stat().st_size
+    data: bytes = b""
+    out_mime = mime
+    note = f"{_human_size(orig_size)}"
+
+    # Resize large images on macOS via built-in `sips` (zero extra Python dependencies)
+    need_resize = sys.platform == "darwin" and (orig_size > 1024 * 1024 or max_dimension < 2048) and suffix in {".png", ".jpg", ".jpeg"}
+    if need_resize:
+        tmp_out = ""
+        try:
+            with tempfile.NamedTemporaryFile(prefix="web_ai_img_", suffix=".jpg", delete=False) as tf:
+                tmp_out = tf.name
+            proc = subprocess.run(
+                [
+                    "sips",
+                    "-Z",
+                    str(max_dimension),
+                    "-s",
+                    "format",
+                    "jpeg",
+                    "-s",
+                    "formatOptions",
+                    "82",
+                    str(target),
+                    "--out",
+                    tmp_out,
+                ],
+                capture_output=True,
+                timeout=15,
+            )
+            if proc.returncode == 0 and Path(tmp_out).is_file():
+                resized = Path(tmp_out).read_bytes()
+                if 0 < len(resized) <= _MAX_IMAGE_BYTES and len(resized) < orig_size:
+                    data = resized
+                    out_mime = "image/jpeg"
+                    note = f"原图 {_human_size(orig_size)} -> 压缩 {_human_size(len(data))}"
+        except Exception:
+            pass
+        finally:
+            if tmp_out:
+                try:
+                    Path(tmp_out).unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    if not data:
+        if orig_size > _MAX_IMAGE_BYTES:
+            return [
+                TextContent(
+                    type="text",
+                    text=f"错误：图片体积过大（{_human_size(orig_size)}，上限 2 MB），请缩小尺寸后重试。",
+                )
+            ]
+        try:
+            data = target.read_bytes()
+        except OSError as exc:
+            return [TextContent(type="text", text=f"错误：读取图片失败：{exc}")]
+
+    record_activity(
+        "read_image",
+        str(target),
+        note,
+        category="read",
+        print_to_terminal=False,
+    )
+    encoded = base64.b64encode(data).decode("ascii")
+    return [
+        TextContent(type="text", text=f"已读取图片：{target}（{note}）"),
+        ImageContent(type="image", data=encoded, mimeType=out_mime),
+    ]
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def read_image(path: str, max_dimension: int = 1280) -> list[TextContent | ImageContent]:
+    """Read a local image (PNG/JPG/WebP/GIF, such as simulator screenshots or UI mockups) and return it visually."""
+    return await asyncio.to_thread(_read_image_sync, path, max_dimension)
 
 
 def _search_files_sync(
@@ -1064,6 +1172,77 @@ async def get_background_job(
     return "\n".join(header) + "\n\n" + (log_tail.strip() if log_tail.strip() else "(暂无输出)")
 
 
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def list_background_jobs() -> str:
+    """List all tracked background jobs (running and recently finished)."""
+    if not _BG_JOBS:
+        return "当前没有后台任务记录。"
+    lines: list[str] = [f"共 {len(_BG_JOBS)} 个后台任务："]
+    now = time.time()
+    for jid, job in reversed(list(_BG_JOBS.items())):
+        status_str = "finished" if job["finished_at"] is not None else "running"
+        elapsed = int((job["finished_at"] or now) - job["started_at"])
+        rc_part = f", 退出码 {job['returncode']}" if status_str == "finished" else ""
+        short_cmd = job["command"].strip().splitlines()[0][:80]
+        lines.append(f"- {jid} [{status_str}, {elapsed}s{rc_part}] ({job['cwd']}): {short_cmd}")
+    record_activity(
+        "list_background_jobs",
+        "background-jobs",
+        f"共 {len(_BG_JOBS)} 个任务",
+        category="read",
+        print_to_terminal=False,
+    )
+    return "\n".join(lines)
+
+
+@mcp.tool(annotations=COMMAND_ANNOTATIONS)
+async def stop_background_job(job_id: str, ctx: Context | None = None) -> str:
+    """Stop a running background job started by start_background_command."""
+    key = job_id.strip()
+    job = _BG_JOBS.get(key)
+    if not job:
+        return f"错误：未找到后台任务 '{key}'。"
+    if job["finished_at"] is not None:
+        return f"任务 {key} 已结束（退出码：{job['returncode']}），无需停止。"
+
+    proc = job["proc"]
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+    try:
+        await asyncio.wait_for(job["done_event"].wait(), timeout=3)
+    except asyncio.TimeoutError:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            await asyncio.wait_for(job["done_event"].wait(), timeout=3)
+        except asyncio.TimeoutError:
+            pass
+
+    sid, cname = _extract_session_info(ctx)
+    record_activity(
+        "stop_background_job",
+        key,
+        "已手动终止",
+        category="mutation",
+        detail=f"停止后台任务 {key} (PID {proc.pid})\n命令：{job['command']}",
+        session_id=sid,
+        client_name=cname,
+        project_hint=job["cwd"],
+    )
+    return f"已终止后台任务 {key}（PID {proc.pid}）。"
+
+
 if ALLOW_GUI_SUDO:
 
     @mcp.tool(annotations=COMMAND_ANNOTATIONS)
@@ -1262,12 +1441,16 @@ if ALLOW_GUI_SUDO:
 def _list_skills_sync(
     query: str = "",
     project_path: str = "",
-    include_builtin: bool = True,
+    include_builtin: bool = False,
+    limit: int = 25,
 ) -> str:
     proj = _resolve_path(project_path) if project_path.strip() else DEFAULT_WORKSPACE
-    skills, guides = discover_all(project_path=proj, include_builtin=include_builtin)
-
     q = query.strip().lower()
+    # Include builtin skills automatically when searching by keyword
+    effective_builtin = include_builtin or bool(q)
+    skills, guides = discover_all(project_path=proj, include_builtin=effective_builtin)
+    total_skills = len(skills)
+
     if q:
         skills = [
             s
@@ -1280,25 +1463,42 @@ def _list_skills_sync(
             if q in g.name.lower() or q in str(g.file_path).lower()
         ]
 
+    limit = max(1, min(limit, 100))
     record_activity(
         "list_skills",
         str(proj),
-        f"匹配 {len(skills)} 个 Skills / {len(guides)} 个规范" + (f"（筛选：{query}）" if query.strip() else ""),
+        f"匹配 {len(skills)} 个 Skills / {len(guides)} 个规范" + (f"（筛选：{query}）" if q else ""),
         category="read",
         print_to_terminal=False,
     )
 
-    lines: list[str] = [f"共发现 {len(skills)} 个 Skills，{len(guides)} 个规范文件 (GEMINI.md / AGENTS.md)："]
+    lines: list[str] = []
+    if q:
+        lines.append(f"关键词 '{query}' 共匹配 {len(skills)} 个 Skills，{len(guides)} 个规范文件：")
+    else:
+        lines.append(
+            f"共发现 {total_skills} 个 Skills，{len(guides)} 个规范文件 (AGENTS.md / CLAUDE.md / GEMINI.md)。"
+        )
+        lines.append("💡 为节省上下文 Token，未传 query 时仅展示精简索引；请用 `list_skills(query=\"关键词\")` 按需检索后再调用 `read_skill`。")
 
     if guides:
-        lines.append("\n## 规范文件 (GEMINI.md / AGENTS.md)")
-        for g in guides:
+        lines.append("\n## 规范文件")
+        for g in guides[:limit]:
             lines.append(f"- [{g.source}] {g.name} -> {g.file_path}")
+        if len(guides) > limit:
+            lines.append(f"... 其余 {len(guides) - limit} 个规范文件已省略")
 
     if skills:
         lines.append("\n## 可用 Skills")
-        for s in skills:
-            lines.append(f"- **{s.name}** [{s.source}]: {s.description} | 路径: {s.skill_md_path}")
+        shown = skills[:limit]
+        if q:
+            for s in shown:
+                lines.append(f"- **{s.name}** [{s.source}]: {s.description} | 路径: {s.skill_md_path}")
+        else:
+            # Compact name-only index when no query is provided
+            lines.append(", ".join(f"`{s.name}`" for s in shown))
+        if len(skills) > limit:
+            lines.append(f"\n... 另有 {len(skills) - limit} 个 Skills 未展开，请传入 `query` 关键词精准搜索。")
     elif not guides:
         lines.append("\n(未找到匹配的 Skill 或规范文件)")
 
@@ -1309,10 +1509,11 @@ def _list_skills_sync(
 async def list_skills(
     query: str = "",
     project_path: str = "",
-    include_builtin: bool = True,
+    include_builtin: bool = False,
+    limit: int = 25,
 ) -> str:
-    """List all discovered Antigravity global/project skills and GEMINI.md/AGENTS.md guides."""
-    return await asyncio.to_thread(_list_skills_sync, query, project_path, include_builtin)
+    """Discover local/project skills and AGENTS.md/CLAUDE.md/GEMINI.md guides. Pass `query` to search on demand without bloating context."""
+    return await asyncio.to_thread(_list_skills_sync, query, project_path, include_builtin, limit)
 
 
 def _read_skill_sync(
@@ -1372,8 +1573,92 @@ async def read_skill(
     skill_name_or_path: str,
     include_supporting_files: bool = True,
 ) -> str:
-    """Read a skill's SKILL.md and supporting files (or a GEMINI.md/AGENTS.md guide) by name or path."""
+    """Read a skill's SKILL.md and supporting files (or a GEMINI.md/AGENTS.md/CLAUDE.md guide) by name or path."""
     return await asyncio.to_thread(_read_skill_sync, skill_name_or_path, include_supporting_files)
+
+
+def _get_recent_handoff_sync(project_path: str = "", include_antigravity: bool = True) -> str:
+    target = _resolve_path(project_path)
+    parts: list[str] = [f"# 交接上下文摘要（目录：{target}）"]
+
+    # 1. Project HANDOFF.md if present
+    handoff_file = target / "HANDOFF.md"
+    if handoff_file.is_file():
+        try:
+            content = handoff_file.read_text(encoding="utf-8", errors="replace")[:4000]
+            parts.append(f"\n## HANDOFF.md\n{content}")
+        except OSError:
+            pass
+
+    # 2. Git status & recent commits if inside a git repository
+    if target.is_dir():
+        try:
+            st = subprocess.run(
+                ["git", "status", "-sb"],
+                cwd=str(target),
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if st.returncode == 0 and st.stdout.strip():
+                parts.append(f"\n## Git 状态\n```\n{st.stdout.strip()[:2000]}\n```")
+                lg = subprocess.run(
+                    ["git", "log", "-n", "5", "--oneline"],
+                    cwd=str(target),
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                )
+                if lg.returncode == 0 and lg.stdout.strip():
+                    parts.append(f"\n## 最近 5 次提交\n```\n{lg.stdout.strip()}\n```")
+        except Exception:
+            pass
+
+    # 3. Optional: detect local Antigravity brain plans (~/.gemini/antigravity/brain/) if present
+    brain_root = Path.home() / ".gemini" / "antigravity" / "brain"
+    if include_antigravity and brain_root.is_dir():
+        md_candidates: list[tuple[float, Path]] = []
+        try:
+            for conv_dir in brain_root.iterdir():
+                if not conv_dir.is_dir() or conv_dir.name.startswith("."):
+                    continue
+                for md in conv_dir.glob("*.md"):
+                    if md.name.startswith("."):
+                        continue
+                    try:
+                        md_candidates.append((md.stat().st_mtime, md))
+                    except OSError:
+                        continue
+            md_candidates.sort(key=lambda item: item[0], reverse=True)
+            if md_candidates:
+                parts.append("\n## 本地 Antigravity 最近更新的计划/进度文档（Top 3）")
+                for mtime, md_path in md_candidates[:3]:
+                    ts_str = time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime))
+                    try:
+                        excerpt = md_path.read_text(encoding="utf-8", errors="replace").strip()[:1200]
+                    except OSError:
+                        excerpt = "(无法读取)"
+                    parts.append(f"\n### {md_path.parent.name}/{md_path.name} ({ts_str})\n路径：{md_path}\n{excerpt}")
+        except OSError:
+            pass
+
+    record_activity(
+        "get_recent_handoff",
+        str(target),
+        "读取交接上下文",
+        category="read",
+        print_to_terminal=False,
+        project_hint=str(target),
+    )
+    if len(parts) == 1:
+        parts.append("\n未在当前目录发现 HANDOFF.md、Git 仓库或本地 Antigravity 计划文档。")
+    return "\n".join(parts)
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def get_recent_handoff(project_path: str = "", include_antigravity: bool = True) -> str:
+    """Read universal handoff context (project HANDOFF.md, git status/log, and recent local Antigravity brain docs if installed)."""
+    return await asyncio.to_thread(_get_recent_handoff_sync, project_path, include_antigravity)
 
 
 def _format_guide_or_skill_file(main_file: Path, include_supporting_files: bool) -> str:

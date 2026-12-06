@@ -115,15 +115,26 @@ chmod +x start.sh
 | :--- | :--- |
 | `list_files` | 列出目录与文件（只读，支持跨盘） |
 | `read_file` | 带行号读取文本文件（只读） |
+| `read_image` | 读取本地图片（PNG/JPG/WebP/GIF，如模拟器截图、UI 设计稿、PPT 预览图），macOS 下自动用原生 `sips` 压缩防超限（只读） |
 | `search_files` | 跨文件关键词 / 正则搜索（只读） |
 | `write_file` | 新建或覆盖文本文件（自动记录 Diff） |
 | `edit_file` | 精确片段替换（自动记录 Diff 与增删行数） |
-| `run_command` | 异步执行本地终端命令（`xcodebuild`、`xcrun simctl`、`git`、`swift` 等，带安全黑名单与超时清理） |
+| `run_command` | 异步执行本地终端命令（编译测试、本地 PPT/文档脚本、或本机已登录的 `lark-cli`/飞书、`gh` 等任意 CLI） |
 | `start_background_command` | 启动耗时较长的后台任务（如 `xcodebuild` / `swift test`），立即返回 `job_id`，避免隧道超时 |
 | `get_background_job` | 纯只读等待并查询后台任务状态与最新日志（替代 `for/sleep` 轮询） |
-| `list_skills` | 扫描并列出全局/项目 Skills 与 `GEMINI.md` / `AGENTS.md`（只读） |
+| `list_background_jobs` | 列出所有运行中与最近结束的后台任务（只读） |
+| `stop_background_job` | 一键终止卡住或跑偏的后台任务进程组 |
+| `list_skills` | 按需检索本地与项目 Skills（支持 `LOCAL_MCP_SKILL_DIRS` 自定义目录及 `~/.agents`、`~/.claude`、`~/.codex`、`~/.cursor`、`~/.gemini` 自动探测）及 `AGENTS.md`/`CLAUDE.md`/`GEMINI.md`（只读，默认精简索引省 Token） |
 | `read_skill` | 按名称或路径读取指定 `SKILL.md` 及附属文件（只读） |
+| `get_recent_handoff` | 通用交接上下文读取（项目 `HANDOFF.md`、`git status`/`log`，如本机装有 Antigravity 则自动附带其最新计划文档）（只读） |
 | `run_admin_command` *(可选)* | 仅在开启 `MCP_ALLOW_GUI_SUDO=1` 时暴露，通过 macOS 原生确认框与密码/指纹框授权执行 |
+
+## 通用玩法（不止写代码！）
+
+作为通用的本地工作站桥梁，只要你电脑上装了对应工具或技能，网页版 AI 都能直接帮你在本地落地：
+* **软件开发与视觉排查**：跨盘/外接硬盘读写代码、后台跑编译测试，并用 `read_image` 直接看模拟器或网页截图调 UI。
+* **本地生成 PPT / Word / PDF**：直接在你指定的本地文件夹里运行 Python/Node 脚本生成 `.pptx`、`.docx`、`.pdf`，还能渲染成图片让网页 AI 自己检查排版。
+* **调用本机已登录的任意 CLI**：例如直接调用你电脑上已经登录好的 `lark-cli`（飞书文档/表格/日程）、`gh`（GitHub）、`obsidian` 等命令行工具，无需把各种 Token 暴露给网页聊天窗口。
 
 ## 可选功能（默认均关闭）
 

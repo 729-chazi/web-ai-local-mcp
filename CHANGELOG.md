@@ -2,6 +2,18 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.4.0] - 2026-12-06
+
+### Added
+- **看本地图片 (`read_image`)**：支持读取本地 PNG/JPG/WebP/GIF（如模拟器截图、设计稿、PPT 预览），macOS 下自动通过原生 `sips` 缩放压缩后以 MCP `ImageContent` 返回，零额外 Python 依赖。
+- **后台长任务闭环 (`list_background_jobs` & `stop_background_job`)**：支持查看所有后台任务及一键终止跑偏/卡住的后台进程组。
+- **通用交接上下文 (`get_recent_handoff`)**：优先读取项目内 `HANDOFF.md` 与 `git status`/`log`，若本机存在 `~/.gemini/antigravity/brain/` 则自动附带最近更新的 3 份计划文档。
+- **按需技能路由与通用多 Agent 技能发现**：
+  - 支持 `.env` 配置 `LOCAL_MCP_SKILL_DIRS` 自定义技能目录，自动探测 `~/.agents/skills`、`~/.claude/skills`、`~/.codex/skills`、`~/.cursor/skills`、`~/.gemini/...` 与 `AGENTS.md`/`CLAUDE.md`/`GEMINI.md`；
+  - `list_skills` 未传 `query` 时默认返回精简索引（上限 25 条），大幅节省上下文 Token，按需传 `query` 精准检索。
+- **全工具异步化 & 30 天前日志按天自动 gzip 压缩归档**：全部 14+ 工具均通过 `asyncio.to_thread` 异步非阻塞执行，超过 30 天的 `activity.jsonl` 自动按天压入 `logs/archive/YYYY-MM-DD.jsonl.gz`。
+- **中英双语文档与一键 AI Agent 安装提示词**：默认英文 `README.md` + 中文 `README.zh-CN.md`，明确临时隧道安全定位及通用场景（写代码、本地做 PPT/文档、调用本机飞书/GitHub 等 CLI）。
+
 ## [v1.3.1] - 2026-12-05
 
 ### Security & Bug Fixes (from independent code review)
