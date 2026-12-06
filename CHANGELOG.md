@@ -2,6 +2,12 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.4.2] - 2026-12-06
+
+### Added & Fixed
+- **修复多端/子目录项目在监控页被拆成两个分组的问题**：`_infer_project_key` 改为在工作区内**自顶向下**优先匹配最外层 `.git` / `AGENTS.md` / `GEMINI.md` / `CLAUDE.md`，解决 `Project/iOS/*.xcodeproj` 被错分成 `iOS` 与 `Project` 两个分组的问题，同时继续兼容 `Category/Project/.git` 嵌套结构。
+- **监控页 `/activity` 四项交互升级**：新增顶部实时关键词搜索框、「只看报错」快捷筛选按钮、「全部收起」按钮，以及运行中后台长任务实时状态条与一键停止按钮（严格仅限本机同源 POST）。
+
 ## [v1.4.1] - 2026-12-06
 
 ### Added

@@ -203,7 +203,7 @@ def _extract_session_info(ctx: Context | None) -> tuple[str, str]:
 
 mcp = MCPServer(
     name="web-ai-local-mcp",
-    version="1.4.1",
+    version="1.4.2",
     instructions=SERVER_INSTRUCTIONS,
 )
 
@@ -329,14 +329,39 @@ async def activity_page(request: Request) -> HTMLResponse:
     return HTMLResponse(render_activity_html())
 
 
+def _get_running_bg_jobs_summary() -> list[dict[str, Any]]:
+    now = time.time()
+    out: list[dict[str, Any]] = []
+    for jid, job in reversed(list(_BG_JOBS.items())):
+        if job.get("finished_at") is None:
+            raw_cmd = str(job.get("command") or "").strip()
+            first_line = (raw_cmd.splitlines()[0] if raw_cmd else "")[:60]
+            started = float(job.get("started_at") or now)
+            out.append(
+                {
+                    "job_id": jid,
+                    "elapsed": max(0, int(now - started)),
+                    "command": first_line,
+                }
+            )
+    return out
+
+
 @mcp.custom_route("/activity/events", methods=["GET"])
 async def activity_events(request: Request) -> JSONResponse:
     if not is_local_only_request(request):
         return JSONResponse({"error": "forbidden"}, status_code=403)
     only_mut = request.query_params.get("only_mutations", "1") == "1"
+    only_err = request.query_params.get("only_errors", "0") == "1"
     session_id = request.query_params.get("session_id", "all")
-    events, sessions = await asyncio.to_thread(get_recent_events, only_mut, session_id)
-    return JSONResponse({"events": events, "sessions": sessions})
+    events, sessions = await asyncio.to_thread(get_recent_events, only_mut, session_id, only_err)
+    return JSONResponse(
+        {
+            "events": events,
+            "sessions": sessions,
+            "running_jobs": _get_running_bg_jobs_summary(),
+        }
+    )
 
 
 @mcp.custom_route("/activity/rename", methods=["POST"])
@@ -347,12 +372,35 @@ async def activity_rename(request: Request) -> JSONResponse:
         payload = await request.json()
     except Exception:
         return JSONResponse({"error": "invalid_json"}, status_code=400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
     sid = str(payload.get("session_id") or "").strip()
     new_name = str(payload.get("name") or "")
     if not sid:
         return JSONResponse({"error": "missing_session_id"}, status_code=400)
     updated = await asyncio.to_thread(rename_session, sid, new_name)
     return JSONResponse({"ok": True, "session": updated})
+
+
+@mcp.custom_route("/activity/bg-jobs/stop", methods=["POST"])
+async def activity_stop_bg_job(request: Request) -> JSONResponse:
+    if not is_local_only_request(request, require_same_origin_post=True):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    jid = str(payload.get("job_id") or "").strip()
+    if not jid:
+        return JSONResponse({"error": "missing_job_id"}, status_code=400)
+    try:
+        msg = await stop_background_job(jid)
+    except Exception as e:
+        return JSONResponse({"ok": False, "message": f"停止任务异常：{e}"}, status_code=500)
+    ok = not msg.startswith("错误") and not msg.startswith("警告")
+    return JSONResponse({"ok": ok, "message": msg}, status_code=200 if ok else 400)
 
 
 def _list_files_sync(
