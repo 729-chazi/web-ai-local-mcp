@@ -1,0 +1,266 @@
+"""Isolated local secrets injection and automatic output redaction.
+
+Inspired by Claude Code's Network Secrets model:
+- Users can place API keys / CLI tokens in `.env.secrets` (ignored by Git, 0600 recommended)
+  or specify a custom path via `LOCAL_MCP_SECRETS_FILE`.
+- Secrets are injected ONLY into local command subprocess environments (`run_command`,
+  `start_background_command`) while blocking dangerous system/loader variables.
+- Direct reads, searches, or writes of `.env.secrets` / `.mcp_secret` (including case
+  variants and hard links) are blocked across all file and skill tools.
+- Configured secret values (plus `.mcp_secret`) appearing in tool outputs or activity logs
+  are replaced in a single pass with `[REDACTED:<KEY>]`.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import stat
+import sys
+import threading
+import urllib.parse
+from pathlib import Path
+
+_BASE_DIR = Path(__file__).resolve().parent
+_DEFAULT_SECRETS_FILE = _BASE_DIR / ".env.secrets"
+_MCP_SECRET_FILE = _BASE_DIR / ".mcp_secret"
+_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_MIN_REDACT_LEN = 6
+
+_BLOCKED_SECRET_ENV_KEYS = {
+    "PATH",
+    "HOME",
+    "SHELL",
+    "USER",
+    "IFS",
+    "ZDOTDIR",
+    "ENV",
+    "BASH_ENV",
+    "PROMPT_COMMAND",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "NODE_OPTIONS",
+    "RUBYOPT",
+    "PERL5OPT",
+    "GIT_SSH_COMMAND",
+    "GIT_EXEC_PATH",
+    "MCP_SECRET",
+    "LOCAL_MCP_SECRETS_FILE",
+}
+_BLOCKED_SECRET_ENV_PREFIXES = ("DYLD_", "LD_")
+
+_LOCK = threading.Lock()
+_CACHED_PATH: Path | None = None
+_CACHED_SIG: tuple[int, int, int] | None = None
+_CACHED_MCP_SIG: tuple[int, int, int, str] | None = None
+_CACHED_SECRETS: dict[str, str] = {}
+_CACHED_REGEX: re.Pattern[str] | None = None
+_CACHED_LOOKUP: dict[str, str] = {}
+
+
+def get_secrets_file_path() -> Path:
+    raw = os.environ.get("LOCAL_MCP_SECRETS_FILE", "").strip()
+    if raw:
+        return Path(os.path.expanduser(raw))
+    return _DEFAULT_SECRETS_FILE
+
+
+def _norm_compare_path(p: Path) -> str:
+    s = os.path.normcase(os.path.normpath(str(p)))
+    if sys.platform == "darwin":
+        return s.lower()
+    return s
+
+
+def is_protected_secret_file(target: Path) -> bool:
+    """Block direct reads/searches/writes of `.env.secrets` and `.mcp_secret` (incl. case variants & hard links)."""
+    if target.name.lower() in {".env.secrets", ".mcp_secret"}:
+        return True
+    try:
+        resolved = target.resolve()
+    except OSError:
+        resolved = target
+    if resolved.name.lower() in {".env.secrets", ".mcp_secret"}:
+        return True
+
+    protected_paths = [_MCP_SECRET_FILE, _DEFAULT_SECRETS_FILE, get_secrets_file_path()]
+    target_norm = _norm_compare_path(resolved)
+    for p in protected_paths:
+        try:
+            if resolved.exists() and p.exists() and os.path.samefile(resolved, p):
+                return True
+        except OSError:
+            pass
+        try:
+            p_res = p.resolve()
+        except OSError:
+            p_res = p
+        if target_norm == _norm_compare_path(p_res):
+            return True
+    return False
+
+
+def _read_regular_file_nofollow(path: Path, max_bytes: int = 256 * 1024) -> tuple[str | None, tuple[int, int, int] | None]:
+    """Read a regular non-symlink file in one open() call; returns (text, (mtime_ns, size, ino))."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except FileNotFoundError:
+        return None, None
+    except OSError:
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            fd = -1
+            return None, None
+        sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+        f = os.fdopen(fd, "rb")
+        fd = -1
+        with f:
+            raw = f.read(max_bytes)
+        return raw.decode("utf-8", errors="replace"), sig
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+
+
+def _parse_env_secrets_text(text: str) -> dict[str, str]:
+    secrets_map: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        if not _KEY_RE.match(key):
+            continue
+        upper_key = key.upper()
+        if upper_key in _BLOCKED_SECRET_ENV_KEYS or any(
+            upper_key.startswith(pref) for pref in _BLOCKED_SECRET_ENV_PREFIXES
+        ):
+            continue
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
+            val = val[1:-1]
+        else:
+            val = re.split(r"\s+#", val, maxsplit=1)[0].strip()
+        if val:
+            secrets_map[key] = val
+    return secrets_map
+
+
+def _build_redactor(secrets_map: dict[str, str], mcp_secret: str) -> tuple[re.Pattern[str] | None, dict[str, str]]:
+    lookup: dict[str, str] = {}
+    all_items: list[tuple[str, str]] = list(secrets_map.items())
+    if mcp_secret and len(mcp_secret) >= _MIN_REDACT_LEN:
+        all_items.append(("MCP_SECRET", mcp_secret))
+
+    for key, val in sorted(all_items, key=lambda kv: len(kv[1]), reverse=True):
+        if len(val) < _MIN_REDACT_LEN:
+            continue
+        tag = f"[REDACTED:{key}]"
+        variants = [val]
+        quoted = urllib.parse.quote(val, safe="")
+        if quoted != val:
+            variants.append(quoted)
+        quoted_plus = urllib.parse.quote_plus(val)
+        if quoted_plus not in variants:
+            variants.append(quoted_plus)
+        b64 = base64.b64encode(val.encode("utf-8")).decode("ascii")
+        if b64 not in variants:
+            variants.append(b64)
+        js_esc = json.dumps(val, ensure_ascii=False)[1:-1]
+        if js_esc not in variants:
+            variants.append(js_esc)
+
+        for v in variants:
+            if len(v) >= _MIN_REDACT_LEN and v not in lookup:
+                lookup[v] = tag
+
+    if not lookup:
+        return None, {}
+    ordered = sorted(lookup.keys(), key=len, reverse=True)
+    pattern = re.compile("|".join(re.escape(k) for k in ordered))
+    return pattern, lookup
+
+
+def _stat_sig_nofollow(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return None
+
+
+def _refresh_cache_locked() -> None:
+    global _CACHED_PATH, _CACHED_SIG, _CACHED_MCP_SIG, _CACHED_SECRETS, _CACHED_REGEX, _CACHED_LOOKUP
+    path = get_secrets_file_path()
+    sig = _stat_sig_nofollow(path)
+    env_mcp = os.environ.get("MCP_SECRET", "").strip()
+    mcp_file_sig = _stat_sig_nofollow(_MCP_SECRET_FILE)
+    mcp_sig = (*(mcp_file_sig or (-1, -1, -1)), env_mcp)
+
+    if _CACHED_PATH == path and _CACHED_SIG == sig and _CACHED_MCP_SIG == mcp_sig:
+        return
+
+    new_secrets: dict[str, str] = {}
+    if sig is not None:
+        try:
+            text, real_sig = _read_regular_file_nofollow(path)
+            if text is not None:
+                new_secrets = _parse_env_secrets_text(text)
+                sig = real_sig
+        except OSError:
+            # Preserve existing cache on transient read error
+            return
+
+    mcp_secret_val = env_mcp
+    if not mcp_secret_val and mcp_file_sig is not None:
+        try:
+            mtxt, _ = _read_regular_file_nofollow(_MCP_SECRET_FILE, max_bytes=4096)
+            if mtxt:
+                mcp_secret_val = mtxt.strip()
+        except OSError:
+            pass
+
+    regex, lookup = _build_redactor(new_secrets, mcp_secret_val)
+    _CACHED_PATH = path
+    _CACHED_SIG = sig
+    _CACHED_MCP_SIG = mcp_sig
+    _CACHED_SECRETS = new_secrets
+    _CACHED_REGEX = regex
+    _CACHED_LOOKUP = lookup
+
+
+def get_secret_env() -> dict[str, str]:
+    """Return a copy of isolated secrets to inject into command subprocesses."""
+    with _LOCK:
+        _refresh_cache_locked()
+        return dict(_CACHED_SECRETS)
+
+
+def redact_secrets(text: str) -> str:
+    """Replace any configured secret values (plus MCP_SECRET) in a single regex pass."""
+    if not text:
+        return text
+    with _LOCK:
+        _refresh_cache_locked()
+        pattern = _CACHED_REGEX
+        lookup = _CACHED_LOOKUP
+    if pattern is None:
+        return text
+    return pattern.sub(lambda m: lookup[m.group(0)], text)

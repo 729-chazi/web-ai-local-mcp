@@ -14,6 +14,7 @@ from typing import Any
 from starlette.requests import Request
 
 from safety import DEFAULT_WORKSPACE
+from secrets_guard import redact_secrets
 
 BASE_DIR = Path(__file__).resolve().parent
 ACTIVITY_LOG_FILE = BASE_DIR / "activity.log"
@@ -379,7 +380,9 @@ def record_activity(
     now = datetime.now()
     ts_display = now.strftime("%H:%M:%S")
     ts_iso = now.isoformat(timespec="seconds")
-    short_target = _shorten_path(target)
+    short_target = redact_secrets(_shorten_path(target))
+    safe_summary = redact_secrets(summary)
+    safe_detail = redact_secrets(detail[:131072])[:12000] if detail else ""
     gkey = _infer_project_key(target, project_hint)
 
     icons = {
@@ -419,9 +422,9 @@ def record_activity(
             "label": label,
             "category": category,
             "target": short_target,
-            "full_target": target,
-            "summary": summary,
-            "detail": detail[:12000] if detail else "",
+            "full_target": redact_secrets(target),
+            "summary": safe_summary,
+            "detail": safe_detail,
             "status": status,
             "session_id": ginfo["group_key"],
             "session_label": ginfo["group_label"],
@@ -438,8 +441,8 @@ def record_activity(
 
         if print_to_terminal:
             log_line = f"[{ts_display}] [{ginfo['group_label']}] {label}：{short_target}"
-            if summary:
-                log_line += f"（{summary}）"
+            if safe_summary:
+                log_line += f"（{safe_summary}）"
             try:
                 with ACTIVITY_LOG_FILE.open("a", encoding="utf-8") as lf:
                     lf.write(log_line + "\n")
