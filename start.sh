@@ -3,7 +3,17 @@
 set -u
 umask 077
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# Resolve real script directory even when invoked via symlink (compatible with macOS Bash 3.2)
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  case "$SOURCE" in
+    /*) ;;
+    *) SOURCE="$DIR/$SOURCE" ;;
+  esac
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
 ENV_FILE="$SCRIPT_DIR/.env"
 
 # Safe KEY=VALUE loader for .env (avoids arbitrary shell execution via `source`)
@@ -104,16 +114,24 @@ if [ ! -d "$WORKSPACE_DIR" ]; then
 fi
 echo "✅ 已检测到工作目录：$WORKSPACE_DIR"
 
-# 2. 自动创建虚拟环境并安装依赖（首次运行）
-if [ ! -x "$PYTHON_BIN" ]; then
-  echo "📦 首次运行，正在创建 Python 虚拟环境并安装依赖..."
-  python3 -m venv "$SCRIPT_DIR/.venv" || {
-    echo "❌ 创建虚拟环境失败，请确认已安装 Python 3.10+"
+# 2. 自动创建虚拟环境并安装依赖（首次运行或依赖残缺时自动修复，校验 Python >= 3.10）
+if [ ! -x "$PYTHON_BIN" ] || ! "$PYTHON_BIN" -c "import mcp" >/dev/null 2>&1; then
+  if ! python3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >/dev/null 2>&1; then
+    echo "❌ 需要 Python 3.10 或更高版本，请先安装（例如：brew install python@3.12）"
     read -r -p "按回车键关闭此窗口..."
     exit 1
-  }
+  fi
+  echo "📦 正在准备 Python 虚拟环境并安装依赖..."
+  if [ ! -x "$PYTHON_BIN" ]; then
+    python3 -m venv "$SCRIPT_DIR/.venv" || {
+      rm -rf "$SCRIPT_DIR/.venv"
+      echo "❌ 创建虚拟环境失败，请确认 Python 3.10+ 环境正常"
+      read -r -p "按回车键关闭此窗口..."
+      exit 1
+    }
+  fi
   "$SCRIPT_DIR/.venv/bin/pip" install -r "$SCRIPT_DIR/requirements.txt" || {
-    echo "❌ 安装依赖失败，请检查网络连接"
+    echo "❌ 安装依赖失败，请检查网络连接后重试"
     read -r -p "按回车键关闭此窗口..."
     exit 1
   }
@@ -141,7 +159,7 @@ EXISTING_PIDS="$(lsof -tiTCP:"$PORT" -sTCP:LISTEN 2>/dev/null || true)"
 if [ -n "$EXISTING_PIDS" ]; then
   for pid in $EXISTING_PIDS; do
     CMD_LINE="$(ps -p "$pid" -o command= 2>/dev/null || true)"
-    if echo "$CMD_LINE" | grep -q "server.py"; then
+    if echo "$CMD_LINE" | grep -Fq "$SERVER_SCRIPT"; then
       echo "ℹ️  检测到旧的本地 MCP 服务 (PID $pid)，正在重启..."
       kill_with_fallback "$pid"
     else
@@ -193,9 +211,11 @@ if [ "$SERVER_READY" -ne 1 ]; then
 fi
 echo "✅ 本地 MCP 服务已就绪"
 
-# 7. 启动 Cloudflare 临时安全隧道（默认强制 HTTP/2，避免代理环境下 QUIC 断流报 530）
+# 7. 启动 Cloudflare 临时安全隧道（默认强制 HTTP/2 并豁免回环代理，避免 502/530）
 echo "🌐 正在连接 Cloudflare 临时安全隧道（HTTP/2 模式），请稍等几秒..."
 : > "$CF_LOG"
+NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,$NO_PROXY}" \
+no_proxy="127.0.0.1,localhost${no_proxy:+,$no_proxy}" \
 "$CLOUDFLARED_BIN" tunnel --no-autoupdate --protocol http2 --url "http://127.0.0.1:$PORT" > "$CF_LOG" 2>&1 &
 CF_PID=$!
 
@@ -242,7 +262,7 @@ echo "📡 实时操作播报（网页 AI 修改文件或执行命令时会立�
 echo ""
 
 touch "$ACTIVITY_LOG"
-tail -n 0 -f "$ACTIVITY_LOG" &
+tail -n 0 -F "$ACTIVITY_LOG" &
 TAIL_PID=$!
 
 # 同时监控本地 MCP 服务与 Cloudflare 隧道，任一异常退出即提示并清理

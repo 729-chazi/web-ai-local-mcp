@@ -42,7 +42,7 @@
   - 自动从文件路径或命令工作目录识别所属项目/仓库名（支持 Git 根目录与 worktree），分配独立彩色标签；
   - 严格仅限本机 `127.0.0.1` 访问（经过公网隧道直接 `403` 拦截），支持**按项目一键筛选**、**点击 `✎` 自定义标签名**以及展开查看**红绿代码对比（Diff）**。
 - **自动发现本地 Skills 与项目规范**：内置 `list_skills` / `read_skill`，自动扫描 `~/.gemini/antigravity/skills`、`~/.agents/skills` 以及项目内的 `GEMINI.md` / `AGENTS.md`。
-- **标准 MCP `ToolAnnotations`**：5 个只读工具显式声明 `readOnlyHint: true, destructiveHint: false`，减少多余权限弹窗。
+- **标准 MCP `ToolAnnotations`**：全部只读工具显式声明 `readOnlyHint: true, destructiveHint: false`，减少多余权限弹窗。
 - **多层安全护栏 (`safety.py`)**：拦截 `sudo`、磁盘抹除/格式化、`rm -rf` 根目录/家目录/外接硬盘根目录/工作区根目录、以及写入 macOS 受保护系统目录（兼容 APFS 大小写不敏感）。
 
 ## 手动快速开始（macOS）
@@ -79,7 +79,7 @@ chmod +x start.sh
 ./start.sh
 ```
 
-> **小白技巧**：可以把 `start.sh` 复制或软链到桌面并改名为 `启动本地MCP连接.command`，以后双击即可运行。
+> **小白技巧**：在终端执行 `ln -s /你的仓库路径/web-ai-local-mcp/start.sh ~/Desktop/启动本地MCP连接.command` 创建桌面软链接，以后双击即可运行（`start.sh` 会自动解析软链真实目录；请勿单独复制 `start.sh` 到桌面）。
 
 启动成功后，脚本会自动把 `https://xxxx.trycloudflare.com/mcp/<32位密钥>` 复制到剪贴板，同时打印本机监控页地址 `http://127.0.0.1:8765/activity`。
 

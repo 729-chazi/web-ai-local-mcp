@@ -51,13 +51,14 @@ def archive_old_logs_locked(today: date | None = None) -> int:
     today_str = ref_day.isoformat()
     if _LAST_ARCHIVE_DAY == today_str:
         return 0
-    _LAST_ARCHIVE_DAY = today_str
 
     archived_count = 0
+    succeeded = True
     if ACTIVITY_JSONL_FILE.is_file():
         cutoff = ref_day - timedelta(days=ARCHIVE_AFTER_DAYS)
         to_archive: dict[str, list[str]] = {}
         keep_lines: list[str] = []
+        tmp_path = ACTIVITY_JSONL_FILE.with_suffix(".jsonl.tmp")
         try:
             with ACTIVITY_JSONL_FILE.open("r", encoding="utf-8", errors="replace") as f:
                 for raw_line in f:
@@ -71,7 +72,7 @@ def archive_old_logs_locked(today: date | None = None) -> int:
                         if len(iso_val) >= 10:
                             parsed = date.fromisoformat(iso_val[:10])
                             if parsed < cutoff:
-                                day_key = iso_val[:10]
+                                day_key = parsed.isoformat()
                     except Exception:
                         pass
                     if day_key:
@@ -85,37 +86,46 @@ def archive_old_logs_locked(today: date | None = None) -> int:
                     os.chmod(ARCHIVE_DIR, 0o700)
                 except OSError:
                     pass
-                for day_key, lines in sorted(to_archive.items()):
-                    gz_path = ARCHIVE_DIR / f"{day_key}.jsonl.gz"
-                    with gzip.open(gz_path, "at", encoding="utf-8") as gz:
-                        for ln in lines:
-                            gz.write(ln + "\n")
-                    try:
-                        os.chmod(gz_path, 0o600)
-                    except OSError:
-                        pass
-                    archived_count += len(lines)
-
-                tmp_path = ACTIVITY_JSONL_FILE.with_suffix(".jsonl.tmp")
+                # Write new trimmed activity.jsonl first to temp file before committing archives
                 fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                 with os.fdopen(fd, "w", encoding="utf-8") as tf:
                     for ln in keep_lines:
                         tf.write(ln + "\n")
+                for day_key, lines in sorted(to_archive.items()):
+                    gz_path = ARCHIVE_DIR / f"{day_key}.jsonl.gz"
+                    gz_fd = os.open(gz_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                    with os.fdopen(gz_fd, "ab") as raw_gz:
+                        with gzip.GzipFile(fileobj=raw_gz, mode="wb") as gz:
+                            gz.write(("\n".join(lines) + "\n").encode("utf-8"))
+                    archived_count += len(lines)
                 os.replace(tmp_path, ACTIVITY_JSONL_FILE)
         except OSError:
-            pass
+            succeeded = False
+        finally:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     # Keep plain-text activity.log bounded if it grows beyond MAX_TEXT_LOG_BYTES
+    tmp_log = ACTIVITY_LOG_FILE.with_suffix(".log.tmp")
     try:
         if ACTIVITY_LOG_FILE.is_file() and ACTIVITY_LOG_FILE.stat().st_size > MAX_TEXT_LOG_BYTES:
             tail_lines = ACTIVITY_LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()[-2000:]
-            tmp_log = ACTIVITY_LOG_FILE.with_suffix(".log.tmp")
             fd = os.open(tmp_log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as tf:
                 tf.write("\n".join(tail_lines) + "\n")
             os.replace(tmp_log, ACTIVITY_LOG_FILE)
     except OSError:
-        pass
+        succeeded = False
+    finally:
+        try:
+            tmp_log.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    if succeeded:
+        _LAST_ARCHIVE_DAY = today_str
 
     return archived_count
 

@@ -157,6 +157,19 @@ def _global_skill_roots() -> list[tuple[Path, str]]:
 def _scan_skill_root(root: Path, source: str, seen_dirs: set[Path], results: list[SkillEntry]) -> None:
     if not root.is_dir():
         return
+    # Support LOCAL_MCP_SKILL_DIRS pointing directly to a single skill directory
+    direct_skill_md = root / "SKILL.md"
+    if direct_skill_md.is_file():
+        try:
+            resolved = root.resolve()
+        except OSError:
+            resolved = root
+        if resolved not in seen_dirs:
+            parsed = _read_skill_entry(direct_skill_md, source)
+            if parsed:
+                seen_dirs.add(resolved)
+                results.append(parsed)
+        return
     try:
         entries = sorted(root.iterdir(), key=lambda p: p.name.lower())
     except OSError:
@@ -229,32 +242,85 @@ def _scan_project_tree(
             dirnames[:] = []
 
 
+def discover_global_rule_files() -> list[GuideEntry]:
+    """Discover global rule files via LOCAL_MCP_RULE_FILES plus universal wildcard patterns in ~."""
+    seen: set[Path] = set()
+    guides: list[GuideEntry] = []
+
+    def _add(p: Path, src: str) -> None:
+        if not p.is_file():
+            return
+        try:
+            resolved = p.resolve()
+        except OSError:
+            resolved = p
+        if resolved in seen:
+            return
+        seen.add(resolved)
+        guides.append(GuideEntry(name=str(p), source=src, file_path=p))
+
+    # 1. Explicit user-configured rule files (colon-separated)
+    custom_rules = os.environ.get("LOCAL_MCP_RULE_FILES", "").strip()
+    if custom_rules:
+        for raw in custom_rules.split(os.pathsep):
+            cleaned = raw.strip()
+            if cleaned:
+                _add(Path(os.path.expanduser(cleaned)), "custom-rule")
+
+    # 2. Universal wildcard discovery in HOME (~) for AGENTS.md, AGENTS*.md, CLAUDE*.md, GEMINI*.md
+    for pattern in ("AGENTS.md", "AGENTS*.md", "CLAUDE*.md", "GEMINI*.md"):
+        try:
+            for match in sorted(HOME_DIR.glob(pattern)):
+                _add(match, "global-guide")
+        except OSError:
+            pass
+
+    # 3. Standard agent config subdirectories
+    sub_candidates = [
+        HOME_DIR / ".gemini" / "GEMINI.md",
+        HOME_DIR / ".gemini" / "config" / "GEMINI.md",
+        HOME_DIR / ".gemini" / "antigravity" / "GEMINI.md",
+        HOME_DIR / ".agents" / "AGENTS.md",
+        HOME_DIR / ".claude" / "CLAUDE.md",
+    ]
+    for gpath in sub_candidates:
+        _add(gpath, "global-guide")
+
+    return guides
+
+
+def find_project_rule_files(project_dir: Path) -> list[Path]:
+    """Find rule files directly inside a project root directory."""
+    if not project_dir.is_dir():
+        return []
+    found: list[Path] = []
+    try:
+        for entry in sorted(project_dir.iterdir(), key=lambda p: p.name.lower()):
+            if entry.is_file() and entry.name.upper() in {"AGENTS.MD", "CLAUDE.MD", "GEMINI.MD"}:
+                found.append(entry)
+    except OSError:
+        pass
+    return found
+
+
 def discover_all(
     project_path: Path | None = None,
     include_builtin: bool = True,
 ) -> tuple[list[SkillEntry], list[GuideEntry]]:
-    """Discover all global and project skills plus GEMINI.md / AGENTS.md files."""
+    """Discover all global and project skills plus AGENTS.md / CLAUDE.md / GEMINI.md / AGENTS.md files."""
     seen_skill_dirs: set[Path] = set()
     skills: list[SkillEntry] = []
     seen_guides: set[Path] = set()
     guides: list[GuideEntry] = []
 
-    global_guide_candidates = [
-        (HOME_DIR / "GEMINI.md", "global-guide"),
-        (HOME_DIR / "AGENTS.md", "global-guide"),
-        (HOME_DIR / "CLAUDE.md", "global-guide"),
-        (HOME_DIR / ".gemini" / "GEMINI.md", "global-guide"),
-        (HOME_DIR / ".gemini" / "config" / "GEMINI.md", "global-guide"),
-        (HOME_DIR / ".gemini" / "antigravity" / "GEMINI.md", "global-guide"),
-        (HOME_DIR / ".agents" / "AGENTS.md", "global-guide"),
-        (HOME_DIR / ".claude" / "CLAUDE.md", "global-guide"),
-    ]
-    for gpath, gsource in global_guide_candidates:
-        if gpath.is_file():
-            resolved = gpath.resolve()
-            if resolved not in seen_guides:
-                seen_guides.add(resolved)
-                guides.append(GuideEntry(name=str(gpath), source=gsource, file_path=gpath))
+    for g in discover_global_rule_files():
+        try:
+            resolved = g.file_path.resolve()
+        except OSError:
+            resolved = g.file_path
+        if resolved not in seen_guides:
+            seen_guides.add(resolved)
+            guides.append(g)
 
     scan_root = project_path if project_path is not None else DEFAULT_WORKSPACE
     if scan_root.exists():
