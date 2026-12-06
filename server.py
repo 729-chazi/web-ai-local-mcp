@@ -257,15 +257,13 @@ async def activity_rename(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "session": updated})
 
 
-@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
-def list_files(
+def _list_files_sync(
     path: str = "",
     recursive: bool = False,
     max_depth: int = 3,
     include_hidden: bool = False,
     max_entries: int = 300,
 ) -> str:
-    """List files and folders. Defaults to the configured workspace (LOCAL_MCP_WORKSPACE); supports cross-drive paths."""
     target = _resolve_path(path)
     record_activity(
         "list_files",
@@ -364,13 +362,23 @@ def list_files(
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
-def read_file(
+async def list_files(
+    path: str = "",
+    recursive: bool = False,
+    max_depth: int = 3,
+    include_hidden: bool = False,
+    max_entries: int = 300,
+) -> str:
+    """List files and folders. Defaults to the configured workspace (LOCAL_MCP_WORKSPACE); supports cross-drive paths."""
+    return await asyncio.to_thread(_list_files_sync, path, recursive, max_depth, include_hidden, max_entries)
+
+
+def _read_file_sync(
     path: str,
     start_line: int = 1,
     end_line: int | None = None,
     max_bytes: int = MAX_READ_BYTES,
 ) -> str:
-    """Read a text file with line numbers. Supports cross-drive paths (e.g. Xcode logs in ~/Library)."""
     target = _resolve_path(path)
     line_hint = f"第 {start_line}–{end_line} 行" if end_line else (f"从第 {start_line} 行起" if start_line > 1 else "全文")
     record_activity(
@@ -437,7 +445,17 @@ def read_file(
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
-def search_files(
+async def read_file(
+    path: str,
+    start_line: int = 1,
+    end_line: int | None = None,
+    max_bytes: int = MAX_READ_BYTES,
+) -> str:
+    """Read a text file with line numbers. Supports cross-drive paths (e.g. Xcode logs in ~/Library)."""
+    return await asyncio.to_thread(_read_file_sync, path, start_line, end_line, max_bytes)
+
+
+def _search_files_sync(
     query: str,
     path: str = "",
     is_regex: bool = False,
@@ -445,7 +463,6 @@ def search_files(
     file_glob: str = "",
     max_results: int = 100,
 ) -> str:
-    """Search text or regex across files. Defaults to the configured workspace (LOCAL_MCP_WORKSPACE); supports cross-drive paths."""
     if not query:
         return "错误：query 不能为空。"
 
@@ -523,9 +540,20 @@ def search_files(
     return f"搜索：{query}（目录：{target}，共 {len(matches)} 条匹配）\n" + "\n".join(matches)
 
 
-@mcp.tool(annotations=EDIT_ANNOTATIONS)
-def write_file(path: str, content: str, overwrite: bool = True, ctx: Context | None = None) -> str:
-    """Create or overwrite a text file. Automatically creates parent directories."""
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def search_files(
+    query: str,
+    path: str = "",
+    is_regex: bool = False,
+    case_sensitive: bool = False,
+    file_glob: str = "",
+    max_results: int = 100,
+) -> str:
+    """Search text or regex across files. Defaults to the configured workspace (LOCAL_MCP_WORKSPACE); supports cross-drive paths."""
+    return await asyncio.to_thread(_search_files_sync, query, path, is_regex, case_sensitive, file_glob, max_results)
+
+
+def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: str) -> str:
     target = _resolve_path(path)
     if is_protected_write_path(target):
         return f"安全拦截：禁止写入系统目录：{target}"
@@ -572,7 +600,6 @@ def write_file(path: str, content: str, overwrite: bool = True, ctx: Context | N
             detail += "\n... (新文件内容预览已截断)"
         summary = f"新建文件，共 {line_count} 行"
 
-    sid, cname = _extract_session_info(ctx)
     record_activity(
         "write_file",
         str(target),
@@ -586,14 +613,20 @@ def write_file(path: str, content: str, overwrite: bool = True, ctx: Context | N
 
 
 @mcp.tool(annotations=EDIT_ANNOTATIONS)
-def edit_file(
+async def write_file(path: str, content: str, overwrite: bool = True, ctx: Context | None = None) -> str:
+    """Create or overwrite a text file. Automatically creates parent directories."""
+    sid, cname = _extract_session_info(ctx)
+    return await asyncio.to_thread(_write_file_sync, path, content, overwrite, sid, cname)
+
+
+def _edit_file_sync(
     path: str,
     old_text: str,
     new_text: str,
-    replace_all: bool = False,
-    ctx: Context | None = None,
+    replace_all: bool,
+    sid: str,
+    cname: str,
 ) -> str:
-    """Modify an existing file by replacing exact old_text with new_text."""
     target = _resolve_path(path)
     if is_protected_write_path(target):
         return f"安全拦截：禁止修改系统目录：{target}"
@@ -641,7 +674,6 @@ def edit_file(
     full_diff = "\n".join(diff_lines[:200])
     if len(diff_lines) > 200:
         full_diff += "\n... (diff 已截断)"
-    sid, cname = _extract_session_info(ctx)
     record_activity(
         "edit_file",
         str(target),
@@ -652,6 +684,19 @@ def edit_file(
         client_name=cname,
     )
     return f"已修改文件：{target}（替换 {replaced_count} 处）\n```diff\n{diff_text}\n```"
+
+
+@mcp.tool(annotations=EDIT_ANNOTATIONS)
+async def edit_file(
+    path: str,
+    old_text: str,
+    new_text: str,
+    replace_all: bool = False,
+    ctx: Context | None = None,
+) -> str:
+    """Modify an existing file by replacing exact old_text with new_text."""
+    sid, cname = _extract_session_info(ctx)
+    return await asyncio.to_thread(_edit_file_sync, path, old_text, new_text, replace_all, sid, cname)
 
 
 @mcp.tool(annotations=COMMAND_ANNOTATIONS)
@@ -1214,13 +1259,11 @@ if ALLOW_GUI_SUDO:
         )
 
 
-@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
-def list_skills(
+def _list_skills_sync(
     query: str = "",
     project_path: str = "",
     include_builtin: bool = True,
 ) -> str:
-    """List all discovered Antigravity global/project skills and GEMINI.md/AGENTS.md guides."""
     proj = _resolve_path(project_path) if project_path.strip() else DEFAULT_WORKSPACE
     skills, guides = discover_all(project_path=proj, include_builtin=include_builtin)
 
@@ -1263,11 +1306,19 @@ def list_skills(
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
-def read_skill(
+async def list_skills(
+    query: str = "",
+    project_path: str = "",
+    include_builtin: bool = True,
+) -> str:
+    """List all discovered Antigravity global/project skills and GEMINI.md/AGENTS.md guides."""
+    return await asyncio.to_thread(_list_skills_sync, query, project_path, include_builtin)
+
+
+def _read_skill_sync(
     skill_name_or_path: str,
     include_supporting_files: bool = True,
 ) -> str:
-    """Read a skill's SKILL.md and supporting files (or a GEMINI.md/AGENTS.md guide) by name or path."""
     target_key = skill_name_or_path.strip()
     if not target_key:
         return "错误：请提供 skill 名称或路径。"
@@ -1314,6 +1365,15 @@ def read_skill(
         return f"找到多个匹配的规范文件，请直接传入完整路径：\n{paths}"
 
     return f"未找到名为 '{target_key}' 的 Skill 或规范文件。请先调用 list_skills 查看可用列表。"
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def read_skill(
+    skill_name_or_path: str,
+    include_supporting_files: bool = True,
+) -> str:
+    """Read a skill's SKILL.md and supporting files (or a GEMINI.md/AGENTS.md guide) by name or path."""
+    return await asyncio.to_thread(_read_skill_sync, skill_name_or_path, include_supporting_files)
 
 
 def _format_guide_or_skill_file(main_file: Path, include_supporting_files: bool) -> str:
