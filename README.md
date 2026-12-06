@@ -99,6 +99,8 @@ Once running, the script copies `https://xxxx.trycloudflare.com/mcp/<32-char-sec
    Wait 5–10 seconds and retry. You can also test `https://<your-tunnel>.trycloudflare.com/health` in a browser — if it returns `{"status":"ok",...}`, the tunnel is healthy.
 3. **Running multiple chats or multiple Google accounts simultaneously**
    Multiple chats and even multiple Google accounts (in different browser profiles) can share the same running tunnel URL. Work on separate projects in parallel chats and avoid editing the same file or running two `xcodebuild` jobs at the exact same time.
+4. **MCP tools temporarily missing in automated wakeup turns after context compaction (Gemini Web)**
+   In very long Gemini Web sessions that trigger automatic context compaction, internal automated wakeup turns (such as after a background subagent completes) may temporarily lose custom MCP tool declarations and fail with tool-not-found errors. Sending any regular user message immediately re-syncs the MCP connector (no need to manually `@` mention it). For smooth multi-step autonomous runs, open a fresh chat once a session gets very long and use `list_project_memory` or `get_recent_handoff` to carry context over cleanly.
 
 ## Exposed MCP Tools
 
