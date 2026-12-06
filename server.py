@@ -769,7 +769,7 @@ def _read_image_sync(path: str, max_dimension: int = 1280) -> list[TextContent |
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def read_image(path: str, max_dimension: int = 1280) -> list[TextContent | ImageContent]:
-    """Read a local image (PNG/JPG/WebP/GIF, such as simulator screenshots or UI mockups) and return it visually."""
+    """Read a local image (PNG/JPG/WebP/GIF) and return standard MCP ImageContent. Note: Gemini Web Custom MCP currently strips ImageContent blocks and only delivers text to the model (upload/paste the image in chat for Gemini Web visual inspection; works visually on clients that support MCP ImageContent such as Claude Desktop/Code)."""
     return await asyncio.to_thread(_read_image_sync, path, max_dimension)
 
 
