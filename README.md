@@ -148,6 +148,20 @@ See [SECURITY.md](./SECURITY.md) for the full security model. You can rotate you
 .venv/bin/python server.py --rotate-secret
 ```
 
+## Known Limitations
+
+To keep expectations realistic, here is what `web-ai-local-mcp` **cannot do** and the practical pitfalls you may hit:
+
+1. **No interactive TTY / TUI / stdin prompts**: Commands run in non-interactive subprocesses without a PTY. You cannot run `vim`, `htop`, interactive `ssh`, or CLIs that pause for `y/N` or password prompts—pass non-interactive flags (`-y`, `--yes`, `--non-interactive`) instead.
+2. **Gemini Web cannot view images returned via MCP**: Although `read_image` returns standard MCP `ImageContent`, Gemini Web's Custom MCP client currently strips image blocks and only delivers text to the model. Paste or upload screenshots directly in chat when using Gemini Web (works visually in clients that support MCP `ImageContent`, such as Claude Desktop/Code).
+3. **Not a GUI / mouse / keyboard automation tool**: It cannot click UI elements, solve CAPTCHAs, or drive desktop windows directly. Automated app/device testing must be driven via CLI toolchains (`xcodebuild`, `xcrun devicectl`, `xcrun simctl`, Playwright, etc.) that emit structured text or JSON logs.
+4. **Web timeouts, output caps, and concurrency limits**: Synchronous `run_command` calls default to a 120s timeout—long builds/tests must use `start_background_command` + `get_background_job` (capped at 10 concurrent running jobs). File reads and command outputs are truncated for context safety and are not meant for dumping tens of megabytes of raw logs.
+5. **Ephemeral URL on every restart (not for 24/7 hosting)**: Cloudflare Quick Tunnel assigns a fresh random `trycloudflare.com` URL on every launch. Because Gemini Web does not allow editing an existing Custom MCP URL, you must delete the old entry and re-add the new URL after each restart. There is no OAuth layer, so do not leave it running unattended 24/7.
+6. **Gemini Web context-compaction edge case**: In very long Gemini Web chats that trigger automatic context compaction, internal automated wakeup turns (e.g. after a subagent completes) may temporarily lose custom MCP tool declarations until you send a regular message or start a fresh chat.
+7. **Text-only file editing & protected paths**: `read_file`, `edit_file`, and `write_file` handle UTF-8 text files only (binary formats like PDF/DOCX/PPTX/images require running local scripts via `run_command`). Built-in guardrails block modifying protected OS directories, `.env.secrets`, `.mcp_secret`, and destructive shell commands.
+8. **Platform differences**: Windows supports file tools, PowerShell execution, process-tree cleanup, secrets isolation, and `/activity` Explorer reveal, but `run_admin_command` (native GUI elevation prompt) and `read_image`'s `sips` auto-resizing are macOS-only.
+9. **No native MCP Tasks protocol yet**: The upstream Python `mcp` SDK does not yet expose native MCP Tasks decorators; async jobs currently rely on the `start_background_command` / `get_background_job` / `stop_background_job` tool trio.
+
 ## License
 
 [MIT](./LICENSE)
