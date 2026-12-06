@@ -106,15 +106,26 @@ Once running, the script copies `https://xxxx.trycloudflare.com/mcp/<32-char-sec
 | :--- | :--- |
 | `list_files` | List files and folders (read-only, cross-drive supported) |
 | `read_file` | Read text files with line numbers (read-only) |
+| `read_image` | Read local images (PNG/JPG/WebP/GIF — simulator screenshots, UI mockups, slide previews) with automatic macOS `sips` resizing (read-only) |
 | `search_files` | Search text or regex across files (read-only) |
 | `write_file` | Create or overwrite text files (records unified diff) |
 | `edit_file` | Exact snippet replacement (records unified diff & line counts) |
-| `run_command` | Async local shell execution (`xcodebuild`, `xcrun simctl`, `git`, `swift`, etc.) with safety checks |
+| `run_command` | Async local shell execution (coding toolchains, PPT/PDF scripts, local CLIs like `lark-cli`/Feishu, `gh`, `xcodebuild`, etc.) with safety checks |
 | `start_background_command` | Launch long-running builds/tests in the background and return a `job_id` immediately |
 | `get_background_job` | Read-only status & log tail check for background jobs (avoids `for/sleep` polling) |
-| `list_skills` | Discover global and project `SKILL.md` files and `AGENTS.md` / `GEMINI.md` guides (read-only) |
+| `list_background_jobs` | List all running and recently finished background jobs (read-only) |
+| `stop_background_job` | Terminate a running background job's process group cleanly |
+| `list_skills` | On-demand discovery of local/project skills (`LOCAL_MCP_SKILL_DIRS` + `~/.agents`, `~/.claude`, `~/.codex`, `~/.cursor`, `~/.gemini`) and `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` without bloating context (read-only) |
 | `read_skill` | Read a specific `SKILL.md` and its supporting files (read-only) |
+| `get_recent_handoff` | Read universal handoff context (`HANDOFF.md`, `git status`/`log`, and recent local Antigravity brain plans if installed) (read-only) |
 | `run_admin_command` *(opt-in)* | Only exposed when `MCP_ALLOW_GUI_SUDO=1`; runs macOS admin commands via native confirmation + password/Touch ID dialog |
+
+## Universal Use Cases (Not Just Coding!)
+
+Because `web-ai-local-mcp` gives Web AI safe access to your local filesystem, skills, images, and installed CLIs, you can use it for:
+- **Software Development**: Edit code on internal or external SSDs, run tests/builds in the background, and visually inspect simulator or browser screenshots via `read_image`.
+- **Local Document & Presentation Creation**: Ask Web AI to generate `.pptx`, `.docx`, `.xlsx`, or `.pdf` files directly inside your local folder using Python/Node scripts and your own local templates/skills.
+- **Driving Any Logged-In Local CLI**: Let Web AI invoke CLIs already authenticated on your Mac (such as `lark-cli` / Feishu docs, `gh` for GitHub, `obsidian`, etc.) without exposing API tokens to the web chat.
 
 ## Optional Toggles (Off by Default)
 

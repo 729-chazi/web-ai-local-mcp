@@ -118,12 +118,27 @@ def _read_skill_entry(skill_md: Path, source: str) -> SkillEntry | None:
 
 
 def _global_skill_roots() -> list[tuple[Path, str]]:
-    roots: list[tuple[Path, str]] = [
-        (HOME_DIR / ".gemini" / "antigravity" / "skills", "global-antigravity"),
-        (HOME_DIR / ".gemini" / "skills", "global-gemini"),
-        (HOME_DIR / ".gemini" / "config" / "skills", "global-gemini-config"),
-        (HOME_DIR / ".agents" / "skills", "global-agents"),
-    ]
+    roots: list[tuple[Path, str]] = []
+    # 1. User-configured custom skill directories via LOCAL_MCP_SKILL_DIRS (colon-separated)
+    custom_dirs = os.environ.get("LOCAL_MCP_SKILL_DIRS", "").strip()
+    if custom_dirs:
+        for raw in custom_dirs.split(os.pathsep):
+            cleaned = raw.strip()
+            if cleaned:
+                roots.append((Path(os.path.expanduser(cleaned)), "custom"))
+
+    # 2. Universal auto-discovery across mainstream AI coding agents (silently skipped if absent)
+    roots.extend(
+        [
+            (HOME_DIR / ".agents" / "skills", "global-agents"),
+            (HOME_DIR / ".claude" / "skills", "global-claude"),
+            (HOME_DIR / ".codex" / "skills", "global-codex"),
+            (HOME_DIR / ".cursor" / "skills", "global-cursor"),
+            (HOME_DIR / ".gemini" / "antigravity" / "skills", "global-antigravity"),
+            (HOME_DIR / ".gemini" / "skills", "global-gemini"),
+            (HOME_DIR / ".gemini" / "config" / "skills", "global-gemini-config"),
+        ]
+    )
     plugins_dir = HOME_DIR / ".gemini" / "config" / "plugins"
     if plugins_dir.is_dir():
         try:
@@ -190,7 +205,7 @@ def _scan_project_tree(
             for fname in sorted(filenames):
                 if fname.startswith("._"):
                     continue
-                if fname.upper() in {"GEMINI.MD", "AGENTS.MD"}:
+                if fname.upper() in {"GEMINI.MD", "AGENTS.MD", "CLAUDE.MD"}:
                     fpath = root_path / fname
                     try:
                         resolved = fpath.resolve()
@@ -226,10 +241,13 @@ def discover_all(
 
     global_guide_candidates = [
         (HOME_DIR / "GEMINI.md", "global-guide"),
+        (HOME_DIR / "AGENTS.md", "global-guide"),
+        (HOME_DIR / "CLAUDE.md", "global-guide"),
         (HOME_DIR / ".gemini" / "GEMINI.md", "global-guide"),
         (HOME_DIR / ".gemini" / "config" / "GEMINI.md", "global-guide"),
         (HOME_DIR / ".gemini" / "antigravity" / "GEMINI.md", "global-guide"),
         (HOME_DIR / ".agents" / "AGENTS.md", "global-guide"),
+        (HOME_DIR / ".claude" / "CLAUDE.md", "global-guide"),
     ]
     for gpath, gsource in global_guide_candidates:
         if gpath.is_file():
