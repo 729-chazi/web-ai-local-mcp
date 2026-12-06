@@ -43,6 +43,7 @@ from project_memory import (
     save_memory_entry,
 )
 from safety import DEFAULT_WORKSPACE, is_protected_write_path, validate_command
+from secrets_guard import get_secret_env, is_protected_secret_file, redact_secrets
 from skills_scanner import (
     SKIP_DIR_NAMES,
     discover_all,
@@ -640,6 +641,8 @@ def _read_file_sync(
         return f"错误：文件不存在：{target}"
     if not target.is_file():
         return f"错误：路径不是文件：{target}"
+    if is_protected_secret_file(target):
+        return f"安全拦截：禁止直接读取隔离密钥文件：{target}"
 
     start_line = max(1, start_line)
     max_bytes = max(1024, min(max_bytes, 262144))
@@ -735,7 +738,7 @@ def _read_file_sync(
             f"\n[已截断：显示第 {start_line}-{last_shown} 行。"
             f"继续读取请传 start_line={last_shown + 1}]"
         )
-    return "\n".join(result_lines) + _build_rule_reminder_if_needed(target)
+    return redact_secrets("\n".join(result_lines)) + _build_rule_reminder_if_needed(target)
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
@@ -908,7 +911,8 @@ def _search_files_sync(
 
     def _iter_candidate_files():
         if target.is_file():
-            yield target
+            if not is_protected_secret_file(target):
+                yield target
             return
         for root_str, dirnames, filenames in os.walk(target):
             root_path = Path(root_str)
@@ -923,6 +927,8 @@ def _search_files_sync(
                 if file_glob and not fnmatch.fnmatch(fname, file_glob):
                     continue
                 fpath = root_path / fname
+                if is_protected_secret_file(fpath):
+                    continue
                 try:
                     if fpath.stat().st_size > MAX_SEARCH_FILE_BYTES:
                         continue
@@ -958,7 +964,7 @@ def _search_files_sync(
                                 display_path = str(fpath.relative_to(target))
                             except ValueError:
                                 pass
-                        snippet = line.strip()
+                        snippet = redact_secrets(line.strip())
                         if len(snippet) > 300:
                             snippet = snippet[:300] + "..."
                         matches.append(f"{display_path}:{idx}: {snippet}")
@@ -992,6 +998,8 @@ def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: 
     target = _resolve_path(path)
     if is_protected_write_path(target):
         return f"安全拦截：禁止写入系统目录：{target}"
+    if is_protected_secret_file(target):
+        return f"安全拦截：禁止修改或覆盖隔离密钥文件：{target}"
     if target.exists() and target.is_dir():
         return f"错误：目标是一个目录，无法写入文件：{target}"
 
@@ -1068,6 +1076,8 @@ def _edit_file_sync(
     target = _resolve_path(path)
     if is_protected_write_path(target):
         return f"安全拦截：禁止修改系统目录：{target}"
+    if is_protected_secret_file(target):
+        return f"安全拦截：禁止修改隔离密钥文件：{target}"
     if not old_text:
         return "错误：old_text 不能为空。"
     with _get_file_lock(target):
@@ -1121,7 +1131,7 @@ def _edit_file_sync(
         session_id=sid,
         client_name=cname,
     )
-    return f"已修改文件：{target}（替换 {replaced_count} 处）\n```diff\n{diff_text}\n```"
+    return f"已修改文件：{target}（替换 {replaced_count} 处）\n```diff\n{redact_secrets(diff_text)}\n```"
 
 
 @mcp.tool(annotations=EDIT_ANNOTATIONS)
@@ -1154,18 +1164,7 @@ async def run_command(
         return blocked_reason
 
     timeout_seconds = max(1, min(timeout_seconds, 600))
-    env = os.environ.copy()
-    extra_paths = [
-        "/usr/local/bin",
-        "/opt/homebrew/bin",
-        str(Path.home() / ".local" / "bin"),
-        "/usr/bin",
-        "/bin",
-        "/usr/sbin",
-        "/sbin",
-    ]
-    current_path = env.get("PATH", "")
-    env["PATH"] = ":".join(extra_paths + ([current_path] if current_path else []))
+    env = _build_dev_env()
 
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -1198,7 +1197,7 @@ async def run_command(
             stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=5)
         except Exception:
             stdout_bytes, stderr_bytes = b"", b""
-        partial_out = (
+        partial_out = redact_secrets(
             stdout_bytes.decode("utf-8", errors="replace")
             + ("\n" + stderr_bytes.decode("utf-8", errors="replace") if stderr_bytes else "")
         )
@@ -1233,6 +1232,7 @@ async def run_command(
         if combined and not combined.endswith("\n"):
             combined += "\n"
         combined += f"[stderr]\n{stderr_text}"
+    combined = redact_secrets(combined)
 
     total_len = len(combined)
     if total_len > MAX_COMMAND_OUTPUT_CHARS:
@@ -1288,8 +1288,11 @@ def _cleanup_bg_jobs_on_exit() -> None:
 atexit.register(_cleanup_bg_jobs_on_exit)
 
 
-def _build_dev_env() -> dict[str, str]:
+def _build_dev_env(include_secrets: bool = True) -> dict[str, str]:
     env = os.environ.copy()
+    # Inject isolated local secrets first, then enforce controlled PATH so secrets can never override PATH
+    if include_secrets:
+        env.update(get_secret_env())
     extra_paths = [
         "/usr/local/bin",
         "/opt/homebrew/bin",
@@ -1511,7 +1514,7 @@ async def get_background_job(
                 lf.seek(0)
             raw = lf.read().decode("utf-8", errors="replace")
         lines = raw.splitlines()
-        log_tail = "\n".join(lines[-tail_lines:])
+        log_tail = redact_secrets("\n".join(lines[-tail_lines:]))
         if len(log_tail) > MAX_COMMAND_OUTPUT_CHARS:
             log_tail = log_tail[-MAX_COMMAND_OUTPUT_CHARS:]
     except OSError:
@@ -1549,7 +1552,7 @@ async def list_background_jobs() -> str:
         status_str = "finished" if job["finished_at"] is not None else "running"
         elapsed = int((job["finished_at"] or now) - job["started_at"])
         rc_part = f", 退出码 {job['returncode']}" if status_str == "finished" else ""
-        short_cmd = job["command"].strip().splitlines()[0][:80]
+        short_cmd = redact_secrets(job["command"].strip().splitlines()[0][:80])
         lines.append(f"- {jid} [{status_str}, {elapsed}s{rc_part}] ({job['cwd']}): {short_cmd}")
     record_activity(
         "list_background_jobs",
@@ -1788,6 +1791,7 @@ if ALLOW_GUI_SUDO:
             if combined and not combined.endswith("\n"):
                 combined += "\n"
             combined += f"[stderr]\n{stderr_text}"
+        combined = redact_secrets(combined)
         if len(combined) > MAX_COMMAND_OUTPUT_CHARS:
             combined = (
                 f"[输出过长，以下保留最后 {MAX_COMMAND_OUTPUT_CHARS} 字符]\n"
@@ -1915,6 +1919,8 @@ def _read_skill_sync(
         candidate = Path(os.path.expanduser(target_key))
         if not candidate.is_absolute():
             candidate = DEFAULT_WORKSPACE / candidate
+        if is_protected_secret_file(candidate):
+            return f"安全拦截：禁止读取隔离密钥文件：{candidate}"
         if candidate.is_file():
             return _format_guide_or_skill_file(candidate, include_supporting_files)
         if candidate.is_dir() and (candidate / "SKILL.md").is_file():
@@ -1982,7 +1988,7 @@ def _get_recent_handoff_sync(project_path: str = "", include_antigravity: bool =
             st = subprocess.run(
                 ["git", "status", "-sb"],
                 cwd=str(target),
-                env=_build_dev_env(),
+                env=_build_dev_env(include_secrets=False),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -1994,7 +2000,7 @@ def _get_recent_handoff_sync(project_path: str = "", include_antigravity: bool =
                 lg = subprocess.run(
                     ["git", "log", "-n", "5", "--oneline"],
                     cwd=str(target),
-                    env=_build_dev_env(),
+                    env=_build_dev_env(include_secrets=False),
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
@@ -2047,7 +2053,7 @@ def _get_recent_handoff_sync(project_path: str = "", include_antigravity: bool =
     )
     if len(parts) == 1:
         parts.append("\n未在当前目录发现 HANDOFF.md 或 Git 仓库。")
-    return "\n".join(parts)
+    return redact_secrets("\n".join(parts))
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
@@ -2116,7 +2122,7 @@ def _list_project_memory_sync(
     if len(filtered) > len(shown):
         lines.append(f"\n[还有 {len(filtered) - len(shown)} 条未显示，请传 query 精准筛选或调大 limit]")
     lines.append("\n按需读取单条完整正文请调用：read_project_memory(memory_id=\"<上方ID>\", project_path=\"...\")")
-    return "\n".join(lines)
+    return redact_secrets("\n".join(lines))
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
@@ -2185,7 +2191,7 @@ def _read_project_memory_sync(memory_id: str, project_path: str = "") -> str:
         print_to_terminal=False,
         project_hint=str(project_root),
     )
-    return (
+    return redact_secrets(
         f"记忆 ID：{entry.memory_id}\n"
         f"来源：{entry.source}\n"
         f"路径：{entry.file_path}\n"
@@ -2257,6 +2263,8 @@ async def save_project_memory(
 
 
 def _format_guide_or_skill_file(main_file: Path, include_supporting_files: bool) -> str:
+    if is_protected_secret_file(main_file):
+        return f"安全拦截：禁止读取隔离密钥文件：{main_file}"
     try:
         main_content = main_file.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
@@ -2265,7 +2273,7 @@ def _format_guide_or_skill_file(main_file: Path, include_supporting_files: bool)
     parts: list[str] = [f"# {main_file.parent.name if main_file.name == 'SKILL.md' else main_file.name}", f"路径：{main_file}\n", main_content]
 
     if not include_supporting_files or main_file.name != "SKILL.md":
-        return "\n".join(parts)
+        return redact_secrets("\n".join(parts))
 
     skill_dir = main_file.parent
     supporting_files: list[Path] = []
@@ -2276,12 +2284,12 @@ def _format_guide_or_skill_file(main_file: Path, include_supporting_files: bool)
             if fname.startswith("._") or fname == ".DS_Store":
                 continue
             fpath = root_path / fname
-            if fpath == main_file:
+            if fpath == main_file or is_protected_secret_file(fpath):
                 continue
             supporting_files.append(fpath)
 
     if not supporting_files:
-        return "\n".join(parts)
+        return redact_secrets("\n".join(parts))
 
     parts.append("\n## 附属文件列表")
     for sf in supporting_files:
@@ -2305,7 +2313,7 @@ def _format_guide_or_skill_file(main_file: Path, include_supporting_files: bool)
         parts.append(f"\n### 附属文件：{rel}\n```\n{txt}\n```")
         used_chars += len(txt)
 
-    return "\n".join(parts)
+    return redact_secrets("\n".join(parts))
 
 
 def main() -> None:
