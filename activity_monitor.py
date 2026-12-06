@@ -187,19 +187,54 @@ def _infer_project_key(*paths: str) -> str:
             if not clean_parts:
                 clean_parts = [rel.parts[0]]
 
-            # Walk upward inside DEFAULT_WORKSPACE looking for a project root marker
-            cur = DEFAULT_WORKSPACE.joinpath(*clean_parts)
-            if cur.is_file() or (not cur.exists() and "." in cur.name):
-                cur = cur.parent
+            # Walk TOP-DOWN inside DEFAULT_WORKSPACE with strict priority:
+            # 1) outermost .git (true repo boundary, avoids category-folder rule files shadowing sub-repos)
+            # 2) outermost rule file (AGENTS.md / GEMINI.md / CLAUDE.md)
+            # 3) outermost package/Xcode marker (package.json / pyproject.toml / *.xcodeproj)
+            # Stop before descending into dependency/build dirs or symlinks.
+            skip_dirs = {
+                "node_modules",
+                ".venv",
+                "venv",
+                "Pods",
+                "DerivedData",
+                "build",
+                "dist",
+                ".git",
+            }
+            rule_markers = ("AGENTS.md", "GEMINI.md", "CLAUDE.md")
+            secondary_markers = ("package.json", "pyproject.toml")
 
-            markers = (".git", "AGENTS.md", "GEMINI.md", "package.json", "pyproject.toml")
-            while cur != DEFAULT_WORKSPACE and cur.is_relative_to(DEFAULT_WORKSPACE):
-                if cur.is_dir():
-                    if any((cur / m).exists() for m in markers) or any(
-                        cur.glob("*.xcodeproj")
-                    ):
+            cur = DEFAULT_WORKSPACE
+            rule_hit = ""
+            secondary_hit = ""
+            for part in clean_parts:
+                if part in skip_dirs:
+                    break
+                nxt = cur / part
+                try:
+                    if nxt.is_symlink() or not nxt.is_dir():
+                        break
+                except OSError:
+                    break
+                cur = nxt
+                try:
+                    if (cur / ".git").exists():
                         return cur.name
-                cur = cur.parent
+                    if not rule_hit and any((cur / m).exists() for m in rule_markers):
+                        rule_hit = cur.name
+                    if not secondary_hit and (
+                        any((cur / m).exists() for m in secondary_markers)
+                        or any(cur.glob("*.xcodeproj"))
+                    ):
+                        secondary_hit = cur.name
+                except OSError:
+                    break
+
+            if rule_hit:
+                return rule_hit
+            if secondary_hit:
+                return secondary_hit
 
             top = clean_parts[0]
             if top and not top.startswith("."):
@@ -414,6 +449,7 @@ def record_activity(
 def get_recent_events(
     only_mutations: bool = False,
     session_id: str = "",
+    only_errors: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Return (events newest-first with live project group labels, active groups summary)."""
     with _LOCK:
@@ -427,7 +463,9 @@ def get_recent_events(
             ev["session_label"] = info["group_label"]
             ev["session_color"] = info["group_color"]
 
-    if only_mutations:
+    if only_errors:
+        base_items = [e for e in all_items if e.get("status") not in ("ok", None, "")]
+    elif only_mutations:
         base_items = [e for e in all_items if e.get("category") == "mutation"]
     else:
         base_items = all_items
@@ -561,6 +599,47 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     }
     .dot.paused { background: var(--amber); box-shadow: none; }
     .controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .search-input {
+      background: #0b0d12;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 5px 10px;
+      font-size: 12.5px;
+      min-width: 190px;
+      outline: none;
+    }
+    .search-input:focus { border-color: var(--blue); }
+    .bg-bar {
+      margin-top: 8px;
+      display: none;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: rgba(188, 140, 255, 0.10);
+      border: 1px solid rgba(188, 140, 255, 0.35);
+      font-size: 12px;
+    }
+    .bg-bar.visible { display: flex; }
+    .bg-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--card);
+      border: 1px solid var(--border);
+    }
+    .bg-stop-btn {
+      padding: 2px 8px;
+      font-size: 11px;
+      border-radius: 999px;
+      border-color: rgba(248, 81, 73, 0.5);
+      color: var(--red);
+    }
+    .bg-stop-btn:hover { background: var(--red-bg); border-color: var(--red); }
     .session-bar {
       margin-top: 10px;
       display: flex;
@@ -686,11 +765,15 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         <span>Web AI 本地改动实时监控</span>
       </div>
       <div class="controls">
-        <button id="btnAll" class="active" onclick="setMode(false)">全部操作（含读取）</button>
-        <button id="btnMutations" onclick="setMode(true)">只看文件改动 & 命令</button>
+        <input id="searchInput" class="search-input" type="search" placeholder="搜索文件名、命令或关键词..." oninput="onSearchInput(this.value)" />
+        <button id="btnAll" class="active" onclick="setMode('all')">全部操作</button>
+        <button id="btnMutations" onclick="setMode('mutations')">只看改动 & 命令</button>
+        <button id="btnErrors" onclick="setMode('errors')">只看报错</button>
+        <button id="btnCollapse" onclick="collapseAll()">全部收起</button>
         <button id="btnPause" onclick="togglePause()">暂停刷新</button>
       </div>
     </div>
+    <div id="bgBar" class="bg-bar"></div>
     <div id="sessionBar" class="session-bar"></div>
   </header>
   <main>
@@ -698,19 +781,122 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     <div id="list"></div>
   </main>
   <script>
-    let onlyMutations = false;
+    let filterMode = 'all'; // 'all' | 'mutations' | 'errors'
+    let searchQuery = '';
     let selectedSession = 'all';
     let paused = false;
     let reqSeq = 0;
     let lastRenderSig = '';
+    let lastRawEvents = [];
+    let lastSessions = [];
     const expandedIds = new Set();
+    const stoppingIds = new Set();
 
-    function setMode(mutOnly) {
-      onlyMutations = mutOnly;
+    function updateCollapseBtn() {
+      const btn = document.getElementById('btnCollapse');
+      if (btn) btn.disabled = expandedIds.size === 0;
+    }
+
+    function setMode(mode) {
+      filterMode = mode;
       lastRenderSig = '';
-      document.getElementById('btnMutations').classList.toggle('active', mutOnly);
-      document.getElementById('btnAll').classList.toggle('active', !mutOnly);
+      document.getElementById('btnAll').classList.toggle('active', mode === 'all');
+      document.getElementById('btnMutations').classList.toggle('active', mode === 'mutations');
+      document.getElementById('btnErrors').classList.toggle('active', mode === 'errors');
       fetchEvents();
+    }
+
+    function onSearchInput(val) {
+      searchQuery = (val || '').trim().toLowerCase();
+      lastRenderSig = '';
+      renderView();
+    }
+
+    function collapseAll() {
+      if (expandedIds.size === 0) return;
+      expandedIds.clear();
+      lastRenderSig = '';
+      renderView();
+    }
+
+    async function stopBgJob(jobId) {
+      if (stoppingIds.has(jobId)) return;
+      if (!window.confirm('确认立即停止后台任务 ' + jobId + ' 吗？')) return;
+      stoppingIds.add(jobId);
+      const btn = document.querySelector(`.bg-item[data-job-id="${CSS.escape(jobId)}"] .bg-stop-btn`);
+      if (btn) { btn.disabled = true; btn.textContent = '停止中...'; }
+      try {
+        const res = await fetch('/activity/bg-jobs/stop', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ job_id: jobId })
+        });
+        let data = {};
+        try { data = await res.json(); } catch (_) {}
+        if (!res.ok || !data.ok) {
+          window.alert('停止任务失败：' + (data.message || data.error || ('HTTP ' + res.status)));
+        }
+        lastRenderSig = '';
+        await fetchEvents();
+      } catch (e) {
+        window.alert('停止任务请求失败：' + e);
+      } finally {
+        stoppingIds.delete(jobId);
+      }
+    }
+
+    function renderBgJobs(jobs) {
+      const bar = document.getElementById('bgBar');
+      if (!jobs || jobs.length === 0) {
+        bar.classList.remove('visible');
+        bar.innerHTML = '';
+        return;
+      }
+      bar.classList.add('visible');
+      let title = bar.querySelector('.bg-title');
+      if (!title) {
+        title = document.createElement('span');
+        title.className = 'bg-title';
+        title.style.color = '#d2a8ff';
+        title.style.fontWeight = '600';
+        bar.appendChild(title);
+      }
+      title.textContent = `运行中后台任务 (${jobs.length})：`;
+
+      const activeIds = new Set(jobs.map(j => j.job_id));
+      bar.querySelectorAll('.bg-item').forEach(node => {
+        if (!activeIds.has(node.dataset.jobId)) node.remove();
+      });
+
+      for (const j of jobs) {
+        let item = bar.querySelector(`.bg-item[data-job-id="${CSS.escape(j.job_id)}"]`);
+        if (!item) {
+          item = document.createElement('span');
+          item.className = 'bg-item';
+          item.dataset.jobId = j.job_id;
+          const idSpan = document.createElement('span');
+          idSpan.className = 'bg-id';
+          const elapsedSpan = document.createElement('span');
+          elapsedSpan.className = 'bg-elapsed';
+          const cmdSpan = document.createElement('span');
+          cmdSpan.className = 'bg-cmd';
+          const stopBtn = document.createElement('button');
+          stopBtn.className = 'bg-stop-btn';
+          stopBtn.addEventListener('click', () => stopBgJob(j.job_id));
+          item.appendChild(idSpan);
+          item.appendChild(elapsedSpan);
+          item.appendChild(cmdSpan);
+          item.appendChild(stopBtn);
+          bar.appendChild(item);
+        }
+        item.querySelector('.bg-id').textContent = j.job_id + ' · ';
+        item.querySelector('.bg-elapsed').textContent = j.elapsed + 's · ';
+        item.querySelector('.bg-cmd').textContent = j.command || '';
+        const stopBtn = item.querySelector('.bg-stop-btn');
+        const isStopping = stoppingIds.has(j.job_id);
+        stopBtn.disabled = isStopping;
+        stopBtn.textContent = isStopping ? '停止中...' : '停止';
+      }
     }
 
     function setSession(sid) {
@@ -772,7 +958,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       if (expandedIds.has(id)) expandedIds.delete(id);
       else expandedIds.add(id);
       lastRenderSig = '';
-      fetchEvents();
+      renderView();
     }
 
     function renderSessions(sessions) {
@@ -818,68 +1004,92 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       }
     }
 
+    function renderView() {
+      const sessions = lastSessions || [];
+      let events = lastRawEvents || [];
+      const liveIds = new Set(events.map(ev => ev.id));
+      for (const id of Array.from(expandedIds)) {
+        if (!liveIds.has(id)) expandedIds.delete(id);
+      }
+      updateCollapseBtn();
+
+      if (searchQuery) {
+        events = events.filter(ev => {
+          const hay = `${ev.target || ''} ${ev.summary || ''} ${ev.label || ''} ${ev.session_label || ''} ${ev.detail || ''}`.toLowerCase();
+          return hay.includes(searchQuery);
+        });
+      }
+      const sig = JSON.stringify({
+        m: filterMode,
+        q: searchQuery,
+        s: selectedSession,
+        e: Array.from(expandedIds).sort(),
+        sc: sessions.map(x => [x.session_id, x.session_label, x.count]),
+        ev: events.map(x => [x.id, x.session_label, x.status])
+      });
+      if (sig === lastRenderSig) return;
+      lastRenderSig = sig;
+
+      renderSessions(sessions);
+      const list = document.getElementById('list');
+      if (events.length === 0) {
+        list.innerHTML = '<div class="empty">没有匹配的记录。</div>';
+        return;
+      }
+      list.innerHTML = events.map(ev => {
+        const isOpen = expandedIds.has(ev.id);
+        const hasDetail = Boolean(ev.detail && ev.detail.trim());
+        const sColor = escapeHtml(ev.session_color || '#58a6ff');
+        const sLabel = escapeHtml(ev.session_label || '其他操作');
+        return `
+          <div class="card">
+            <div class="card-head" data-ev-id="${Number(ev.id)}">
+              <div class="card-left">
+                <span class="time">${escapeHtml(ev.time)}</span>
+                <span class="session-tag" style="color:${sColor}">${sLabel}</span>
+                <span class="${badgeClass(ev)}">${escapeHtml(ev.label)}</span>
+                <span class="target">${escapeHtml(ev.target)}</span>
+              </div>
+              <div class="summary">${escapeHtml(ev.summary)}${hasDetail ? (isOpen ? ' ▲' : ' ▼') : ''}</div>
+            </div>
+            ${isOpen && hasDetail ? `<div class="detail">${renderDiff(ev.detail)}</div>` : ''}
+          </div>
+        `;
+      }).join('');
+      list.querySelectorAll('.card-head').forEach(el => {
+        el.addEventListener('click', () => toggleExpand(Number(el.dataset.evId)));
+      });
+    }
+
     async function fetchEvents() {
       const mySeq = ++reqSeq;
       try {
         const qs = new URLSearchParams({
-          only_mutations: onlyMutations ? '1' : '0',
+          only_mutations: filterMode === 'mutations' ? '1' : '0',
+          only_errors: filterMode === 'errors' ? '1' : '0',
           session_id: selectedSession
         });
         const res = await fetch('/activity/events?' + qs.toString());
         if (mySeq !== reqSeq) return;
         const data = await res.json();
         const sessions = data.sessions || [];
+        const runningJobs = data.running_jobs || [];
         if (selectedSession !== 'all' && !sessions.some(s => s.session_id === selectedSession)) {
           selectedSession = 'all';
           lastRenderSig = '';
           fetchEvents();
           return;
         }
-        const events = data.events || [];
-        const sig = JSON.stringify({
-          m: onlyMutations,
-          s: selectedSession,
-          e: Array.from(expandedIds).sort(),
-          sc: sessions.map(x => [x.session_id, x.session_label, x.count]),
-          ev: events.map(x => [x.id, x.session_label, x.status])
-        });
-        if (sig === lastRenderSig) return;
-        lastRenderSig = sig;
-
-        renderSessions(sessions);
-        const list = document.getElementById('list');
-        if (events.length === 0) {
-          list.innerHTML = '<div class="empty">还没有记录到操作。网页 AI 修改文件或执行命令后，这里会立刻显示。</div>';
-          return;
-        }
-        list.innerHTML = events.map(ev => {
-          const isOpen = expandedIds.has(ev.id);
-          const hasDetail = Boolean(ev.detail && ev.detail.trim());
-          const sColor = escapeHtml(ev.session_color || '#58a6ff');
-          const sLabel = escapeHtml(ev.session_label || '其他操作');
-          return `
-            <div class="card">
-              <div class="card-head" data-ev-id="${Number(ev.id)}">
-                <div class="card-left">
-                  <span class="time">${escapeHtml(ev.time)}</span>
-                  <span class="session-tag" style="color:${sColor}">${sLabel}</span>
-                  <span class="${badgeClass(ev)}">${escapeHtml(ev.label)}</span>
-                  <span class="target">${escapeHtml(ev.target)}</span>
-                </div>
-                <div class="summary">${escapeHtml(ev.summary)}${hasDetail ? (isOpen ? ' ▲' : ' ▼') : ''}</div>
-              </div>
-              ${isOpen && hasDetail ? `<div class="detail">${renderDiff(ev.detail)}</div>` : ''}
-            </div>
-          `;
-        }).join('');
-        list.querySelectorAll('.card-head').forEach(el => {
-          el.addEventListener('click', () => toggleExpand(Number(el.dataset.evId)));
-        });
+        lastSessions = sessions;
+        lastRawEvents = data.events || [];
+        renderBgJobs(runningJobs);
+        renderView();
       } catch (e) {
         console.error(e);
       }
     }
 
+    updateCollapseBtn();
     fetchEvents();
     setInterval(() => { if (!paused) fetchEvents(); }, 2000);
   </script>
