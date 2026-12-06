@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import gzip
 import json
+import os
 import threading
 from collections import deque
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -16,8 +18,11 @@ from safety import DEFAULT_WORKSPACE
 BASE_DIR = Path(__file__).resolve().parent
 ACTIVITY_LOG_FILE = BASE_DIR / "activity.log"
 ACTIVITY_JSONL_FILE = BASE_DIR / "activity.jsonl"
+ARCHIVE_DIR = BASE_DIR / "logs" / "archive"
 GROUP_NAMES_FILE = BASE_DIR / "group_names.json"
 MAX_MEMORY_EVENTS = 300
+ARCHIVE_AFTER_DAYS = 30
+MAX_TEXT_LOG_BYTES = 5 * 1024 * 1024
 
 GROUP_COLORS = [
     "#58a6ff",  # blue
@@ -36,6 +41,83 @@ _EVENT_SEQ = 0
 _GROUP_REGISTRY: dict[str, dict[str, Any]] = {}
 _GROUP_SEQ = 0
 _CUSTOM_NAMES: dict[str, str] = {}
+_LAST_ARCHIVE_DAY: str = ""
+
+
+def archive_old_logs_locked(today: date | None = None) -> int:
+    """Compress activity.jsonl records older than ARCHIVE_AFTER_DAYS into daily .jsonl.gz files."""
+    global _LAST_ARCHIVE_DAY
+    ref_day = today or datetime.now().date()
+    today_str = ref_day.isoformat()
+    if _LAST_ARCHIVE_DAY == today_str:
+        return 0
+    _LAST_ARCHIVE_DAY = today_str
+
+    archived_count = 0
+    if ACTIVITY_JSONL_FILE.is_file():
+        cutoff = ref_day - timedelta(days=ARCHIVE_AFTER_DAYS)
+        to_archive: dict[str, list[str]] = {}
+        keep_lines: list[str] = []
+        try:
+            with ACTIVITY_JSONL_FILE.open("r", encoding="utf-8", errors="replace") as f:
+                for raw_line in f:
+                    stripped = raw_line.strip()
+                    if not stripped:
+                        continue
+                    day_key = ""
+                    try:
+                        obj = json.loads(stripped)
+                        iso_val = str(obj.get("iso_time") or "")
+                        if len(iso_val) >= 10:
+                            parsed = date.fromisoformat(iso_val[:10])
+                            if parsed < cutoff:
+                                day_key = iso_val[:10]
+                    except Exception:
+                        pass
+                    if day_key:
+                        to_archive.setdefault(day_key, []).append(stripped)
+                    else:
+                        keep_lines.append(stripped)
+
+            if to_archive:
+                ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.chmod(ARCHIVE_DIR, 0o700)
+                except OSError:
+                    pass
+                for day_key, lines in sorted(to_archive.items()):
+                    gz_path = ARCHIVE_DIR / f"{day_key}.jsonl.gz"
+                    with gzip.open(gz_path, "at", encoding="utf-8") as gz:
+                        for ln in lines:
+                            gz.write(ln + "\n")
+                    try:
+                        os.chmod(gz_path, 0o600)
+                    except OSError:
+                        pass
+                    archived_count += len(lines)
+
+                tmp_path = ACTIVITY_JSONL_FILE.with_suffix(".jsonl.tmp")
+                fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as tf:
+                    for ln in keep_lines:
+                        tf.write(ln + "\n")
+                os.replace(tmp_path, ACTIVITY_JSONL_FILE)
+        except OSError:
+            pass
+
+    # Keep plain-text activity.log bounded if it grows beyond MAX_TEXT_LOG_BYTES
+    try:
+        if ACTIVITY_LOG_FILE.is_file() and ACTIVITY_LOG_FILE.stat().st_size > MAX_TEXT_LOG_BYTES:
+            tail_lines = ACTIVITY_LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()[-2000:]
+            tmp_log = ACTIVITY_LOG_FILE.with_suffix(".log.tmp")
+            fd = os.open(tmp_log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as tf:
+                tf.write("\n".join(tail_lines) + "\n")
+            os.replace(tmp_log, ACTIVITY_LOG_FILE)
+    except OSError:
+        pass
+
+    return archived_count
 
 
 def _shorten_path(raw_path: str) -> str:
@@ -171,9 +253,10 @@ def _register_group_locked(group_key: str) -> dict[str, Any]:
 
 
 def _load_recent_from_disk() -> None:
-    """Preload custom names and recent events from disk on server startup (tail-seek for large logs)."""
+    """Archive logs older than 30 days, then preload custom names and recent events from disk."""
     global _EVENT_SEQ
     _load_custom_names()
+    archive_old_logs_locked()
     if not ACTIVITY_JSONL_FILE.is_file():
         return
     try:
@@ -272,6 +355,8 @@ def record_activity(
         label = f"⚠️  {label}"
 
     with _LOCK:
+        if _LAST_ARCHIVE_DAY != now.date().isoformat():
+            archive_old_logs_locked(now.date())
         _EVENT_SEQ += 1
         ginfo = _register_group_locked(gkey)
         event = {
