@@ -2,22 +2,31 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.6.1] - 2026-12-06
+
+### Improved
+- **监控页 `/activity` UI 全面打磨**：
+  - 全面移除 `999px` 大圆弧胶囊样式，改为 `6px` 利落圆角矩形，修复后台任务条「停止」按钮与长文件名卡片竖向折行挤压变形的问题。
+  - **变更统计改为 Git 风格代码行增删聚合**：统计面板汇总全局与单文件的 `+新增行 / -删除行`（兼容 `edit_file`、`write_file` 覆写 Diff 与新建文件行数），替代原先的操作次数展示。
+  - **拆分两个独立卡片板块**：顶部提供独立的「📊 变更统计」与「📦 输出产物」开关，分别渲染到独立卡片容器中互不干扰。
+  - **顶部工具栏层级重构**：重构为三层清晰布局（顶行标题与轻量辅助操作；中行分段筛选控件、搜索框与面板开关；底行矩形项目标签）。
+
 ## [v1.6.0] - 2026-12-06
 
-### Added (Batches 2–6，均通过独立安全与代码多轮审查清零)
-- **Batch 2 监控页 `/activity` 变更统计面板**：新增可折叠变更统计条（总操作、文件改动、涉及文件、执行命令、报错）与近 300 条高频修改文件榜，单次加锁一致快照，点击文件名直接筛选历史 Diff。
-- **Batch 3 输出产物清单与本机一键定位文件夹**：汇总输出产物与高频文件，新增仅限本机同源 POST 的 `/activity/reveal` 路由，校验历史白名单、严格 MIME essence、符号链接与绝对路径后调用系统原生文件管理器高亮定位（macOS `open -R` / Windows `explorer /select,` / Linux `xdg-open`）。
-- **Batch 4 隔离密钥注入与全出口自动脱敏 (`secrets_guard.py`)**：支持 `.env.secrets` / `LOCAL_MCP_SECRETS_FILE` 仅注入命令子进程（拦截 `PATH`/`DYLD_*`/`LD_*` 等系统变量），全面禁止读写/搜索 `.env.secrets` 与 `.mcp_secret`（含大小写变体与硬链接），单遍正则自动脱敏明文、URL、Base64 与 JSON 转义形式。
-- **Batch 5 Windows 跨平台完整兼容**：新增 `start.bat` 与 `start.ps1` 一键启动脚本（PowerShell 5.1 兼容、禁用系统代理健康检查、UTF-8 编码、进程树清理）；`server.py` 与 `safety.py` 补齐 PowerShell 执行、进程树终止、顺序无关的 Windows 递归删除护栏及扩展路径/UNC 保护。
-- **Batch 6 标准 MCP Resources 暴露**：新增 `local-mcp://rules/index`、`local-mcp://skills/index`、`local-mcp://skills/{skill_name}` 与 `local-mcp://memory/{project_name}` 标准资源端点。
+### Added
+- **监控页 `/activity` 变更统计面板**：新增可折叠变更统计条（总操作、文件改动、涉及文件、执行命令、报错）与近 300 条高频修改文件榜，单次加锁一致快照，点击文件名直接筛选历史 Diff。
+- **输出产物清单与本机一键定位文件夹**：汇总输出产物与高频文件，新增仅限本机同源 POST 的 `/activity/reveal` 路由，校验历史白名单、严格 MIME essence、符号链接与绝对路径后调用系统原生文件管理器高亮定位（macOS `open -R` / Windows `explorer /select,` / Linux `xdg-open`）。
+- **隔离密钥注入与全出口自动脱敏 (`secrets_guard.py`)**：支持 `.env.secrets` / `LOCAL_MCP_SECRETS_FILE` 仅注入命令子进程（拦截 `PATH`/`DYLD_*`/`LD_*` 等系统变量），全面禁止读写/搜索 `.env.secrets` 与 `.mcp_secret`（含大小写变体与硬链接），单遍正则自动脱敏明文、URL、Base64 与 JSON 转义形式。
+- **Windows 跨平台完整兼容**：新增 `start.bat` 与 `start.ps1` 一键启动脚本（PowerShell 5.1 兼容、禁用系统代理健康检查、UTF-8 编码、进程树清理）；`server.py` 与 `safety.py` 补齐 PowerShell 执行、进程树终止、顺序无关的 Windows 递归删除护栏及扩展路径/UNC 保护。
+- **标准 MCP Resources 暴露**：新增 `local-mcp://rules/index`、`local-mcp://skills/index`、`local-mcp://skills/{skill_name}` 与 `local-mcp://memory/{project_name}` 标准资源端点。
 
 ## [v1.5.0] - 2026-12-06
 
-### Added (Batch 1: 跨会话 / 多 Agent 项目级按需记忆库)
+### Added
 - **多 Agent 项目记忆自动发现 (`project_memory.py`)**：自动兼容读取项目本地 `.web-ai-memory`、`.ai-memory`、`MEMORY.md`、`memory-bank`、Claude Code 外部项目记忆目录 `~/.claude/projects/<编码路径>/memory`、Antigravity 知识库与脑图文档、Cursor `.cursor/memory` 与 `.cursor/rules/*.mdc`、Trae、Qoder、ZCode、Cline、Roo、Codex、Windsurf 及 `.env` 自定义 `LOCAL_MCP_MEMORY_DIRS`。
 - **3 个按需记忆工具**：新增 `list_project_memory`（精简索引与多词/标签检索，不撑爆上下文）、`read_project_memory`（单条正文上限 32 KB，防符号链接跟随）与 `save_project_memory`（原子写入 `.web-ai-memory/`，不覆盖其他 Agent 内部目录）。
 - **首次进入项目自动提醒**：`list_files` / `read_file` 首次触达项目时，除规范文档外同步提示该项目已积累的跨会话记忆条数。
-- **独立安全审查加固**：修复受保护路径校验、目录与文件级符号链接逃逸防护、YAML Frontmatter 反斜杠与行分隔符安全转义、坏软链容错排序与 Antigravity 词边界精准匹配。
+- **安全加固**：完善受保护路径校验、目录与文件级符号链接逃逸防护、YAML Frontmatter 反斜杠与行分隔符安全转义、坏软链容错排序与 Antigravity 词边界精准匹配。
 
 ## [v1.4.3] - 2026-12-06
 
@@ -37,7 +46,7 @@ All notable changes to `web-ai-local-mcp` are documented in this file.
 ### Added
 - **全局规则通配探测与首次进入项目自动提醒读规则**：支持 `.env` 配置 `LOCAL_MCP_RULE_FILES` 自定义规则文件，默认自动探测用户主目录下的 `AGENTS.md`、`AGENTS*.md`、`CLAUDE*.md`、`GEMINI*.md`；网页版 AI 首次调用 `list_files` 或 `read_file` 接触某个项目目录时，自动在返回末尾附带一行规范文档路径提醒。
 
-### Security & Bug Fixes (from full-repository independent review)
+### Security & Bug Fixes
 - **修复并发文件写竞态**：为 `write_file` 与 `edit_file` 增加按文件路径粒度的互斥锁与同目录临时文件 + `os.replace` 原子写，`overwrite=False` 采用 `os.O_CREAT | os.O_EXCL` 防 TOCTOU 竞态。
 - **修复日志归档阻塞与异常处理**：将 `/activity/events`、`/activity/rename` 及异步工具日志调用移入 `asyncio.to_thread`；先成功落盘再更新 `_LAST_ARCHIVE_DAY`，原子创建 `0600` `.jsonl.gz`，并在 `finally` 中清理 `.tmp`。
 - **加固 `safety.py` 危险删除护栏**：拦截系统目录通配符删除如 `rm -rf /Library/*`，剥离前导子 Shell 符号如 `(rm -rf ~)`，并拦截 `find ... -delete` 与 `xargs rm -rf`。
@@ -59,7 +68,7 @@ All notable changes to `web-ai-local-mcp` are documented in this file.
 
 ## [v1.3.1] - 2026-12-05
 
-### Security & Bug Fixes (from independent code review)
+### Security & Bug Fixes
 - **修复 `start.sh` 在 macOS 默认 Bash 3.2 下的崩溃问题**：修复 `set -u` 开启时默认空数组 `EXTRA_ARGS=()` 触发 `unbound variable` 报错的问题；新增安全 `.env` 逐行解析、`curl --noproxy '*'` 本机健康检查、`umask 077` 私有日志权限，以及同时监控本地 MCP 与 Cloudflare 隧道双进程退出。
 - **加固 `/activity` 本机访问与防 XSS/CSRF**：
   - `is_local_only_request()` 改为严格精确匹配主机名（`127.0.0.1` / `localhost` / `[::1]`），拦截 `localhost.example.com` 类前缀绕过；
