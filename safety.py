@@ -129,7 +129,7 @@ BLOCKED_REGEXES: list[tuple[re.Pattern[str], str]] = [
     ),
     (
         re.compile(
-            r"\bfind\b[^\n]*\s(?:/|/\*|~|\$HOME|\$\{HOME\}|/Users|/Volumes|/System|/Applications|/Library)\b[^\n]*\s-delete\b",
+            r"\bfind\b[^\n]*\s(?:/|/\*|~|\$HOME|\$\{HOME\}|/Users|/Volumes|/System|/Applications|/Library)(?=\s|$)[^\n]*\s-delete\b",
             re.IGNORECASE,
         ),
         "不允许对关键根目录使用 find -delete。",
