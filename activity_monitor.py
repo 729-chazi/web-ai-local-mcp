@@ -398,6 +398,9 @@ def record_activity(
         "list_skills": "📚 查看 Skills",
         "read_skill": "📘 读取 Skill",
         "get_recent_handoff": "🤝 读取交接",
+        "list_project_memory": "🧠 查看记忆",
+        "read_project_memory": "📖 读取记忆",
+        "save_project_memory": "💾 保存记忆",
     }
     label = icons.get(action, f"🔧 {action}")
     if status != "ok":
