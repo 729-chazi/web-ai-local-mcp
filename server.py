@@ -203,7 +203,7 @@ def _extract_session_info(ctx: Context | None) -> tuple[str, str]:
 
 mcp = MCPServer(
     name="web-ai-local-mcp",
-    version="1.4.2",
+    version="1.4.3",
     instructions=SERVER_INSTRUCTIONS,
 )
 
@@ -551,43 +551,89 @@ def _read_file_sync(
     except OSError as exc:
         return f"错误：读取文件失败 {target}：{exc}"
 
-    try:
-        content = target.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        return f"错误：读取文件失败 {target}：{exc}"
-
-    all_lines = content.splitlines()
-    total_lines = len(all_lines)
-    if total_lines == 0:
-        return f"文件：{target} (空文件，0 行)"
-
-    if start_line > total_lines:
-        return f"文件：{target} 共 {total_lines} 行，请求的起始行 {start_line} 超出范围。"
-
-    stop_line = total_lines if end_line is None else min(total_lines, max(start_line, end_line))
-    out_lines: list[str] = [f"文件：{target} (共 {total_lines} 行)"]
+    out_lines: list[str] = []
     used_bytes = 0
     last_shown = start_line - 1
     truncated = False
+    has_more = False
+    line_count = 0
+    max_line_chars = max(4096, max_bytes)
 
-    for line_no in range(start_line, stop_line + 1):
-        formatted = f"{line_no:5d} | {all_lines[line_no - 1]}"
-        encoded_len = len(formatted.encode("utf-8")) + 1
-        if used_bytes + encoded_len > max_bytes and last_shown >= start_line:
-            truncated = True
-            break
-        out_lines.append(formatted)
-        used_bytes += encoded_len
-        last_shown = line_no
+    def _read_bounded_line(fh) -> tuple[str, bool, bool]:
+        """Return (line_text_without_eol, reached_eof, line_was_truncated)."""
+        chunk = fh.readline(max_line_chars)
+        if not chunk:
+            return "", True, False
+        if chunk.endswith("\n") or chunk.endswith("\r"):
+            return chunk.rstrip("\r\n"), False, False
+        # Drain remainder of an overly long single line in bounded chunks without storing it
+        line_cut = False
+        while True:
+            extra = fh.readline(65536)
+            if not extra:
+                break
+            line_cut = True
+            if extra.endswith("\n") or extra.endswith("\r"):
+                break
+        return chunk.rstrip("\r\n"), False, line_cut
 
-    if end_line is None and last_shown < total_lines:
-        truncated = True
-    if truncated and last_shown < total_lines:
-        out_lines.append(
-            f"\n[已截断：显示第 {start_line}-{last_shown} 行，共 {total_lines} 行。"
+    try:
+        with target.open("r", encoding="utf-8", errors="replace") as f:
+            line_no = 0
+            while True:
+                line_text, eof, line_cut = _read_bounded_line(f)
+                if eof:
+                    break
+                line_no += 1
+                line_count = line_no
+                if line_no < start_line:
+                    continue
+                if end_line is not None and line_no > max(start_line, end_line):
+                    has_more = True
+                    break
+                if line_cut:
+                    line_text = line_text + " ... [单行过长已截断]"
+                formatted = f"{line_no:5d} | {line_text}"
+                encoded = formatted.encode("utf-8")
+                encoded_len = len(encoded) + 1
+                if used_bytes + encoded_len > max_bytes:
+                    if last_shown >= start_line:
+                        truncated = True
+                        has_more = True
+                        break
+                    # First requested line alone exceeds max_bytes: trim safely at UTF-8 boundary
+                    budget = max(256, max_bytes - 48)
+                    trimmed = encoded[:budget].decode("utf-8", errors="ignore") + " ... [单行过长已截断]"
+                    out_lines.append(trimmed)
+                    used_bytes += len(trimmed.encode("utf-8")) + 1
+                    last_shown = line_no
+                    truncated = True
+                    has_more = True
+                    break
+                out_lines.append(formatted)
+                used_bytes += encoded_len
+                last_shown = line_no
+    except OSError as exc:
+        return f"错误：读取文件失败 {target}：{exc}"
+
+    if line_count == 0:
+        return f"文件：{target} (空文件，0 行)"
+
+    if not out_lines and start_line > line_count:
+        return f"文件：{target} 共 {line_count} 行，请求的起始行 {start_line} 超出范围。"
+
+    header = (
+        f"文件：{target} (显示第 {start_line}-{last_shown} 行，文件仍有后续内容)"
+        if has_more
+        else f"文件：{target} (共 {line_count} 行)"
+    )
+    result_lines = [header] + out_lines
+    if truncated:
+        result_lines.append(
+            f"\n[已截断：显示第 {start_line}-{last_shown} 行。"
             f"继续读取请传 start_line={last_shown + 1}]"
         )
-    return "\n".join(out_lines) + _build_rule_reminder_if_needed(target)
+    return "\n".join(result_lines) + _build_rule_reminder_if_needed(target)
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
@@ -757,11 +803,11 @@ def _search_files_sync(
 
     max_results = max(1, min(max_results, 500))
     matches: list[str] = []
-    files_to_scan: list[Path] = []
 
-    if target.is_file():
-        files_to_scan.append(target)
-    else:
+    def _iter_candidate_files():
+        if target.is_file():
+            yield target
+            return
         for root_str, dirnames, filenames in os.walk(target):
             root_path = Path(root_str)
             dirnames[:] = sorted(
@@ -780,32 +826,47 @@ def _search_files_sync(
                         continue
                 except OSError:
                     continue
-                files_to_scan.append(fpath)
+                yield fpath
 
-    for fpath in files_to_scan:
+    max_search_line_chars = 8192
+    is_target_dir = target.is_dir()
+    for fpath in _iter_candidate_files():
         try:
-            with fpath.open("rb") as f:
-                if _is_binary_bytes(f.read(4096)):
+            with fpath.open("rb") as fb:
+                if _is_binary_bytes(fb.read(4096)):
                     continue
-            text = fpath.read_text(encoding="utf-8", errors="replace")
+            with fpath.open("r", encoding="utf-8", errors="replace") as ft:
+                idx = 0
+                while True:
+                    raw_line = ft.readline(max_search_line_chars)
+                    if not raw_line:
+                        break
+                    idx += 1
+                    if not (raw_line.endswith("\n") or raw_line.endswith("\r")):
+                        # Drain remainder of ultra-long minified line to avoid ReDoS / RAM spikes
+                        while True:
+                            extra = ft.readline(65536)
+                            if not extra or extra.endswith("\n") or extra.endswith("\r"):
+                                break
+                    line = raw_line.rstrip("\r\n")
+                    if pattern.search(line):
+                        display_path = str(fpath)
+                        if is_target_dir:
+                            try:
+                                display_path = str(fpath.relative_to(target))
+                            except ValueError:
+                                pass
+                        snippet = line.strip()
+                        if len(snippet) > 300:
+                            snippet = snippet[:300] + "..."
+                        matches.append(f"{display_path}:{idx}: {snippet}")
+                        if len(matches) >= max_results:
+                            matches.append(
+                                f"\n[已达到最大返回条数 {max_results}，请缩小搜索范围或提供 file_glob。]"
+                            )
+                            return f"搜索：{query}（目录：{target}）\n" + "\n".join(matches)
         except OSError:
             continue
-
-        for idx, line in enumerate(text.splitlines(), start=1):
-            if pattern.search(line):
-                display_path = str(fpath)
-                if target.is_dir():
-                    try:
-                        display_path = str(fpath.relative_to(target))
-                    except ValueError:
-                        pass
-                snippet = line.strip()
-                if len(snippet) > 300:
-                    snippet = snippet[:300] + "..."
-                matches.append(f"{display_path}:{idx}: {snippet}")
-                if len(matches) >= max_results:
-                    matches.append(f"\n[已达到最大返回条数 {max_results}，请缩小搜索范围或提供 file_glob。]")
-                    return f"搜索：{query}（目录：{target}）\n" + "\n".join(matches)
 
     if not matches:
         return f"未找到匹配内容：{query}（目录：{target}）"
@@ -1141,17 +1202,33 @@ def _build_dev_env() -> dict[str, str]:
     return env
 
 
+_MAX_RUNNING_BG_JOBS = 10
+_BG_JOB_GRACE_SECONDS = 60
+_HARD_MAX_BG_JOBS = _MAX_BG_JOBS * 3
+_BG_START_LOCK: asyncio.Lock | None = None
+
+
+def _get_bg_start_lock() -> asyncio.Lock:
+    global _BG_START_LOCK
+    if _BG_START_LOCK is None:
+        _BG_START_LOCK = asyncio.Lock()
+    return _BG_START_LOCK
+
+
 def _prune_old_bg_jobs() -> None:
-    if len(_BG_JOBS) <= _MAX_BG_JOBS:
+    if len(_BG_JOBS) < _MAX_BG_JOBS:
         return
-    finished = [
+    now_mono = time.monotonic()
+    # First prune finished jobs past the 60s grace window, ordered by finish time
+    expired = [
         (jid, job)
         for jid, job in _BG_JOBS.items()
         if job.get("finished_at") is not None
+        and (now_mono - float(job.get("finished_mono", 0.0))) >= _BG_JOB_GRACE_SECONDS
     ]
-    finished.sort(key=lambda item: item[1]["started_at"])
-    while len(_BG_JOBS) > _MAX_BG_JOBS and finished:
-        old_id, old_job = finished.pop(0)
+    expired.sort(key=lambda item: float(item[1].get("finished_mono", 0.0)))
+    while len(_BG_JOBS) >= _MAX_BG_JOBS and expired:
+        old_id, old_job = expired.pop(0)
         _BG_JOBS.pop(old_id, None)
         log_path = old_job.get("log_path")
         if log_path:
@@ -1159,6 +1236,24 @@ def _prune_old_bg_jobs() -> None:
                 Path(log_path).unlink(missing_ok=True)
             except OSError:
                 pass
+
+    # Hard cap to prevent unbounded growth during bursts of short-lived jobs
+    if len(_BG_JOBS) >= _HARD_MAX_BG_JOBS:
+        any_finished = [
+            (jid, job)
+            for jid, job in _BG_JOBS.items()
+            if job.get("finished_at") is not None
+        ]
+        any_finished.sort(key=lambda item: float(item[1].get("finished_mono", 0.0)))
+        while len(_BG_JOBS) >= _HARD_MAX_BG_JOBS and any_finished:
+            old_id, old_job = any_finished.pop(0)
+            _BG_JOBS.pop(old_id, None)
+            log_path = old_job.get("log_path")
+            if log_path:
+                try:
+                    Path(log_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 
 async def _watch_bg_job(job_id: str) -> None:
@@ -1171,13 +1266,7 @@ async def _watch_bg_job(job_id: str) -> None:
         job["returncode"] = rc
     finally:
         job["finished_at"] = time.time()
-        fp = job.get("log_fp")
-        if fp is not None:
-            try:
-                fp.close()
-            except OSError:
-                pass
-            job["log_fp"] = None
+        job["finished_mono"] = time.monotonic()
         job["done_event"].set()
 
 
@@ -1196,64 +1285,72 @@ async def start_background_command(
     if blocked_reason:
         return blocked_reason
 
-    _prune_old_bg_jobs()
-    job_id = "bg-" + secrets.token_hex(4)
-    log_fp = None
-    log_path = ""
-    try:
-        log_fp = tempfile.NamedTemporaryFile(
-            mode="wb",
-            prefix=f"web_ai_{job_id}_",
-            suffix=".log",
-            delete=False,
-        )
-        log_path = log_fp.name
-        proc = await asyncio.create_subprocess_exec(
-            "/bin/zsh",
-            "-c",
-            command,
-            cwd=str(workdir),
-            env=_build_dev_env(),
-            stdout=log_fp,
-            stderr=asyncio.subprocess.STDOUT,
-            start_new_session=True,
-        )
-    except OSError as exc:
-        if log_fp is not None:
-            try:
-                log_fp.close()
-            except OSError:
-                pass
-        if log_path:
-            try:
-                Path(log_path).unlink(missing_ok=True)
-            except OSError:
-                pass
-        return f"错误：启动后台命令失败：{exc}"
-    finally:
-        if log_fp is not None:
-            try:
-                log_fp.close()
-            except OSError:
-                pass
+    async with _get_bg_start_lock():
+        running_count = sum(1 for j in _BG_JOBS.values() if j.get("finished_at") is None)
+        if running_count >= _MAX_RUNNING_BG_JOBS:
+            return (
+                f"错误：当前运行中的后台任务已达上限（{_MAX_RUNNING_BG_JOBS} 个）。"
+                f"请先调用 list_background_jobs / stop_background_job 清理不再需要的任务后再启动。"
+            )
 
-    done_event = asyncio.Event()
-    _BG_JOBS[job_id] = {
-        "job_id": job_id,
-        "command": command,
-        "cwd": str(workdir),
-        "pid": proc.pid,
-        "proc": proc,
-        "log_path": log_path,
-        "log_fp": None,
-        "started_at": time.time(),
-        "finished_at": None,
-        "returncode": None,
-        "done_event": done_event,
-    }
-    task = asyncio.create_task(_watch_bg_job(job_id))
-    _BG_TASKS.add(task)
-    task.add_done_callback(_BG_TASKS.discard)
+        _prune_old_bg_jobs()
+        job_id = "bg-" + secrets.token_hex(4)
+        log_fp = None
+        log_path = ""
+        try:
+            log_fp = tempfile.NamedTemporaryFile(
+                mode="wb",
+                prefix=f"web_ai_{job_id}_",
+                suffix=".log",
+                delete=False,
+            )
+            log_path = log_fp.name
+            proc = await asyncio.create_subprocess_exec(
+                "/bin/zsh",
+                "-c",
+                command,
+                cwd=str(workdir),
+                env=_build_dev_env(),
+                stdout=log_fp,
+                stderr=asyncio.subprocess.STDOUT,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            if log_fp is not None:
+                try:
+                    log_fp.close()
+                except OSError:
+                    pass
+            if log_path:
+                try:
+                    Path(log_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return f"错误：启动后台命令失败：{exc}"
+        finally:
+            if log_fp is not None:
+                try:
+                    log_fp.close()
+                except OSError:
+                    pass
+
+        done_event = asyncio.Event()
+        _BG_JOBS[job_id] = {
+            "job_id": job_id,
+            "command": command,
+            "cwd": str(workdir),
+            "pid": proc.pid,
+            "proc": proc,
+            "log_path": log_path,
+            "started_at": time.time(),
+            "finished_at": None,
+            "finished_mono": 0.0,
+            "returncode": None,
+            "done_event": done_event,
+        }
+        task = asyncio.create_task(_watch_bg_job(job_id))
+        _BG_TASKS.add(task)
+        task.add_done_callback(_BG_TASKS.discard)
 
     sid, cname = _extract_session_info(ctx)
     short_cmd = command.strip().splitlines()[0][:100]

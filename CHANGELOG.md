@@ -2,6 +2,13 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.4.3] - 2026-12-06
+
+### Improved
+- **流式大文件读取与边遍历边匹配搜索**：`read_file` 改为逐行流式读取，不再将整个大文件一次加载到内存；`search_files` 改为边遍历目录边流式匹配，达到 `max_results` 时立即提前返回。
+- **后台任务并发上限与日志短保留窗口**：`start_background_command` 限制最多同时运行 10 个后台任务；`_prune_old_bg_jobs` 为刚结束的任务保留 60 秒日志读取窗口，并清理冗余 `log_fp` 死代码。
+- **文档对齐**：`SECURITY.md` 补充 `/activity/bg-jobs/stop` 本机同源路由说明。
+
 ## [v1.4.2] - 2026-12-06
 
 ### Added & Fixed
