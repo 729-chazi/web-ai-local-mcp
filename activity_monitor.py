@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import json
 import os
+import re
 import threading
 from collections import deque
 from datetime import date, datetime, timedelta
@@ -543,6 +544,48 @@ def is_recorded_file_path(raw_path: str) -> Path | None:
     return None
 
 
+_SUMMARY_DIFF_RE = re.compile(r"\+(\d+)\s*/\s*-(\d+)")
+_SUMMARY_NEW_LINES_RE = re.compile(r"新建文件，共\s*(\d+)\s*行")
+
+
+def count_unified_diff_lines(lines: list[str] | tuple[str, ...]) -> tuple[int, int]:
+    """Count (+added, -removed) content lines in a unified diff, accurately preserving lines starting with ++/--."""
+    in_hunk = False
+    added = 0
+    removed = 0
+    for ln in lines:
+        if ln.startswith("@@ "):
+            in_hunk = True
+            continue
+        if not in_hunk:
+            continue
+        if ln.startswith("+"):
+            added += 1
+        elif ln.startswith("-"):
+            removed += 1
+    return added, removed
+
+
+def _extract_diff_line_counts(ev: dict[str, Any]) -> tuple[int, int]:
+    """Extract (added_lines, removed_lines) from event summary or unified diff detail."""
+    summary = str(ev.get("summary") or "")
+    m = _SUMMARY_DIFF_RE.search(summary)
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    m_new = _SUMMARY_NEW_LINES_RE.search(summary)
+    if m_new:
+        return int(m_new.group(1)), 0
+    detail = str(ev.get("detail") or "")
+    if detail:
+        lines = detail.splitlines()
+        if any(ln.startswith("@@ ") for ln in lines):
+            return count_unified_diff_lines(lines)
+        added = sum(1 for ln in lines if ln.startswith("+"))
+        if added > 0:
+            return added, 0
+    return 0, 0
+
+
 def _compute_stats_from_items(
     all_items: list[dict[str, Any]],
     session_id: str = "all",
@@ -555,6 +598,8 @@ def _compute_stats_from_items(
 
     total_events = len(scoped)
     total_file_edits = 0
+    total_added = 0
+    total_removed = 0
     total_commands = 0
     total_errors = 0
     file_map: dict[str, dict[str, Any]] = {}
@@ -581,6 +626,9 @@ def _compute_stats_from_items(
 
         if action in _FILE_MUTATION_ACTIONS:
             total_file_edits += 1
+            added, removed = _extract_diff_line_counts(ev)
+            total_added += added
+            total_removed += removed
             key_src = abs_full or short_t
             if not key_src:
                 continue
@@ -594,11 +642,15 @@ def _compute_stats_from_items(
                     "count": 0,
                     "edits": 0,
                     "writes": 0,
+                    "added": 0,
+                    "removed": 0,
                     "last_id": 0,
                     "last_time": "",
                 }
                 file_map[norm_key] = rec
             rec["count"] += 1
+            rec["added"] += added
+            rec["removed"] += removed
             if action == "edit_file":
                 rec["edits"] += 1
             else:
@@ -622,6 +674,8 @@ def _compute_stats_from_items(
                     "count": 1,
                     "edits": 0,
                     "writes": 0,
+                    "added": 0,
+                    "removed": 0,
                     "last_id": ev_id,
                     "last_time": str(ev.get("time") or ""),
                 }
@@ -633,7 +687,7 @@ def _compute_stats_from_items(
 
     hot_files = sorted(
         file_map.values(),
-        key=lambda r: (r["count"], r["last_id"]),
+        key=lambda r: (r["added"] + r["removed"], r["count"], r["last_id"]),
         reverse=True,
     )[:cap]
 
@@ -646,6 +700,8 @@ def _compute_stats_from_items(
     return {
         "total_events": total_events,
         "total_file_edits": total_file_edits,
+        "total_added": total_added,
+        "total_removed": total_removed,
         "total_commands": total_commands,
         "total_errors": total_errors,
         "unique_files": len(file_map),
@@ -812,80 +868,154 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
+      gap: 10px;
     }
-    .title { font-size: 16px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+    .title { font-size: 15.5px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
     .dot {
       width: 9px; height: 9px; border-radius: 50%;
       background: var(--green); display: inline-block;
-      box-shadow: 0 0 8px var(--green);
+      box-shadow: 0 0 8px var(--green); flex-shrink: 0;
     }
     .dot.paused { background: var(--amber); box-shadow: none; }
-    .controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-    .search-input {
-      background: #0b0d12;
+    :where(button) {
+      background: var(--card);
       color: var(--text);
       border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 5px 10px;
+      border-radius: 6px;
+      padding: 5px 11px;
       font-size: 12.5px;
-      min-width: 190px;
-      outline: none;
+      cursor: pointer;
     }
-    .search-input:focus { border-color: var(--blue); }
-    .bg-bar {
-      margin-top: 8px;
-      display: none;
-      gap: 8px;
-      align-items: center;
-      flex-wrap: wrap;
-      padding: 8px 10px;
-      border-radius: 8px;
-      background: rgba(188, 140, 255, 0.10);
-      border: 1px solid rgba(188, 140, 255, 0.35);
-      font-size: 12px;
-    }
-    .bg-bar.visible { display: flex; }
-    .bg-item {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 2px 8px;
-      border-radius: 999px;
-      background: var(--card);
+    :where(button:hover:not(:disabled)) { border-color: var(--blue); }
+    :where(button.active) { background: rgba(88, 166, 255, 0.16); border-color: var(--blue); color: var(--blue); }
+    .header-actions { display: flex; gap: 6px; align-items: center; }
+    .btn-ghost {
+      background: transparent;
+      color: var(--muted);
       border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 10px;
+      font-size: 12px;
+      white-space: nowrap;
     }
-    .bg-stop-btn {
-      padding: 2px 8px;
-      font-size: 11px;
-      border-radius: 999px;
-      border-color: rgba(248, 81, 73, 0.5);
-      color: var(--red);
-    }
-    .bg-stop-btn:hover { background: var(--red-bg); border-color: var(--red); }
-    .session-bar {
+    .btn-ghost:hover:not(:disabled) { color: var(--text); border-color: #3a4256; }
+    .btn-ghost:disabled { opacity: 0.4; cursor: default; }
+    .toolbar {
       margin-top: 10px;
       display: flex;
       gap: 8px;
       align-items: center;
       flex-wrap: wrap;
     }
-    .session-bar-label { font-size: 12px; color: var(--muted); }
-    button {
+    .seg-group {
+      display: inline-flex;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      overflow: hidden;
+      background: #0b0d12;
+      flex-shrink: 0;
+    }
+    .seg-group button {
+      border: none;
+      border-right: 1px solid var(--border);
+      border-radius: 0;
+      background: transparent;
+      color: var(--muted);
+      padding: 5px 11px;
+      font-size: 12.5px;
+      white-space: nowrap;
+    }
+    .seg-group button:last-child { border-right: none; }
+    .seg-group button:hover { color: var(--text); background: rgba(255,255,255,0.04); }
+    .seg-group button.active { background: rgba(88, 166, 255, 0.16); color: var(--blue); }
+    .search-input {
+      background: #0b0d12;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-size: 12.5px;
+      flex: 1;
+      min-width: 170px;
+      max-width: 320px;
+      outline: none;
+    }
+    .search-input:focus { border-color: var(--blue); }
+    .panel-toggles { display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+    .btn-panel {
       background: var(--card);
       color: var(--text);
       border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 5px 11px;
+      border-radius: 6px;
+      padding: 5px 10px;
       font-size: 12.5px;
-      cursor: pointer;
+      white-space: nowrap;
     }
-    button:hover { border-color: var(--blue); }
-    button.active { background: rgba(88, 166, 255, 0.16); border-color: var(--blue); color: var(--blue); }
+    .btn-panel:hover { border-color: var(--blue); }
+    .btn-panel.active { background: rgba(88, 166, 255, 0.16); border-color: var(--blue); color: var(--blue); }
+    .bg-bar {
+      margin-top: 8px;
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: rgba(188, 140, 255, 0.08);
+      border: 1px solid rgba(188, 140, 255, 0.30);
+      font-size: 12px;
+    }
+    .bg-bar.visible { display: flex; }
+    .bg-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 10px;
+      border-radius: 6px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      width: 100%;
+      min-width: 0;
+    }
+    .bg-id, .bg-elapsed {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      white-space: nowrap;
+      flex-shrink: 0;
+      color: var(--muted);
+    }
+    .bg-id { color: #d2a8ff; font-weight: 600; }
+    .bg-cmd {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--text);
+    }
+    .bg-stop-btn {
+      padding: 3px 10px;
+      font-size: 12px;
+      border-radius: 6px;
+      border: 1px solid rgba(248, 81, 73, 0.55);
+      background: transparent;
+      color: var(--red);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .bg-stop-btn:hover { background: var(--red-bg); border-color: var(--red); }
+    .session-bar {
+      margin-top: 8px;
+      display: flex;
+      gap: 6px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    .session-bar-label { font-size: 12px; color: var(--muted); white-space: nowrap; }
     .session-group {
       display: inline-flex;
       align-items: center;
-      border-radius: 999px;
+      max-width: 100%;
+      border-radius: 6px;
       overflow: hidden;
       border: 1px solid var(--border);
       background: var(--card);
@@ -901,9 +1031,10 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       border: none;
       border-radius: 0;
       background: transparent;
-      padding: 4px 8px 4px 10px;
+      padding: 4px 8px;
       font-size: 12px;
       color: var(--text);
+      white-space: nowrap;
     }
     .session-group.active .session-pill { color: var(--blue); }
     .rename-btn {
@@ -911,29 +1042,30 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       border-left: 1px solid var(--border);
       border-radius: 0;
       background: transparent;
-      padding: 4px 8px;
+      padding: 4px 7px;
       font-size: 11px;
       color: var(--muted);
+      white-space: nowrap;
     }
     .rename-btn:hover { color: var(--text); background: rgba(255,255,255,0.06); }
     .session-dot {
-      width: 8px; height: 8px; border-radius: 50%; display: inline-block;
+      width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex-shrink: 0;
     }
-    main { max-width: 1020px; margin: 18px auto 48px; padding: 0 16px; }
-    .hint { color: var(--muted); font-size: 12px; margin-bottom: 14px; }
+    main { max-width: 1020px; margin: 16px auto 48px; padding: 0 16px; }
+    .hint { color: var(--muted); font-size: 12px; margin-bottom: 12px; }
     .empty {
       text-align: center; color: var(--muted); padding: 48px 16px;
-      background: var(--card); border: 1px dashed var(--border); border-radius: 12px;
+      background: var(--card); border: 1px dashed var(--border); border-radius: 10px;
     }
     .card {
       background: var(--card);
       border: 1px solid var(--border);
-      border-radius: 12px;
-      margin-bottom: 12px;
+      border-radius: 10px;
+      margin-bottom: 10px;
       overflow: hidden;
     }
     .card-head {
-      padding: 12px 14px;
+      padding: 11px 14px;
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -941,17 +1073,17 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       cursor: pointer;
     }
     .card-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
-    .time { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--muted); }
+    .time { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--muted); white-space: nowrap; }
     .session-tag {
       font-size: 11.5px;
       font-weight: 600;
-      padding: 2px 8px;
-      border-radius: 999px;
+      padding: 2px 7px;
+      border-radius: 5px;
       border: 1px solid currentColor;
       white-space: nowrap;
     }
     .badge {
-      font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
+      font-size: 12px; font-weight: 600; padding: 2px 7px; border-radius: 5px;
       background: rgba(88, 166, 255, 0.14); color: var(--blue); white-space: nowrap;
     }
     .badge.edit { background: rgba(227, 179, 65, 0.16); color: var(--amber); }
@@ -978,77 +1110,99 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     .diff-del { background: var(--red-bg); color: var(--red); display: block; }
     .diff-hunk { color: var(--blue); display: block; }
     .diff-norm { color: #c9d1d9; display: block; }
-    .stats-panel {
+    .panel-card {
       display: none;
-      margin-bottom: 14px;
+      margin-bottom: 12px;
       padding: 12px 14px;
       border-radius: 10px;
       background: var(--card);
       border: 1px solid var(--border);
     }
-    .stats-panel.visible { display: block; }
+    .panel-card.visible { display: block; }
+    .panel-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 10px;
+      flex-wrap: wrap;
+    }
+    .panel-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+    }
     .stats-kpis {
       display: flex;
       flex-wrap: wrap;
-      gap: 14px;
+      gap: 12px;
       font-size: 12.5px;
       color: var(--muted);
-      margin-bottom: 10px;
     }
-    .stats-kpi strong { color: var(--text); font-size: 14px; margin-right: 3px; }
+    .stats-kpi { white-space: nowrap; }
+    .stats-kpi strong { color: var(--text); font-size: 13.5px; margin-right: 3px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .stats-kpi.add strong { color: var(--green); }
+    .stats-kpi.del strong { color: var(--red); }
     .stats-kpi.err strong { color: var(--red); }
-    .hot-files {
+    .chip-grid {
       display: flex;
       flex-wrap: wrap;
       gap: 6px;
       align-items: center;
-    }
-    .hot-file-chip {
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      padding: 3px 9px;
-      border-radius: 999px;
-      font-size: 12px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      background: #0b0d12;
-      border: 1px solid var(--border);
-      color: var(--text);
-      cursor: pointer;
-    }
-    .hot-file-chip:hover { border-color: var(--blue); }
-    .hot-file-chip.active { background: rgba(88, 166, 255, 0.16); border-color: var(--blue); color: var(--blue); }
-    .hot-file-cnt {
-      font-size: 11px;
-      padding: 1px 5px;
-      border-radius: 999px;
-      background: rgba(210, 153, 34, 0.18);
-      color: var(--amber);
-    }
-    .artifact-row {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 6px;
-      align-items: center;
-      margin-top: 8px;
     }
     .chip-wrap {
       display: inline-flex;
       align-items: center;
-      border-radius: 999px;
+      max-width: 100%;
+      border-radius: 6px;
       background: #0b0d12;
       border: 1px solid var(--border);
       overflow: hidden;
     }
-    .chip-wrap .hot-file-chip { border: none; border-radius: 0; background: transparent; }
+    .hot-file-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 8px;
+      border: none;
+      border-radius: 0;
+      font-size: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      background: transparent;
+      color: var(--text);
+      cursor: pointer;
+      min-width: 0;
+    }
+    .hot-file-chip:hover { background: rgba(255,255,255,0.04); }
+    .hot-file-chip.active { background: rgba(88, 166, 255, 0.16); color: var(--blue); }
+    .chip-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 260px;
+    }
+    .diff-stat-add {
+      font-size: 11.5px;
+      color: var(--green);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .diff-stat-del {
+      font-size: 11.5px;
+      color: var(--red);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
     .reveal-btn {
       border: none;
       border-left: 1px solid var(--border);
       border-radius: 0;
-      padding: 3px 7px;
-      font-size: 11.5px;
+      padding: 4px 8px;
+      font-size: 12px;
       background: transparent;
       color: var(--muted);
+      white-space: nowrap;
+      flex-shrink: 0;
     }
     .reveal-btn:hover { color: var(--green); background: var(--green-bg); }
   </style>
@@ -1060,22 +1214,30 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         <span id="statusDot" class="dot"></span>
         <span>Web AI 本地改动实时监控</span>
       </div>
-      <div class="controls">
-        <input id="searchInput" class="search-input" type="search" placeholder="搜索文件名、命令或关键词..." oninput="onSearchInput(this.value)" />
-        <button id="btnAll" class="active" onclick="setMode('all')">全部操作</button>
-        <button id="btnMutations" onclick="setMode('mutations')">只看改动 & 命令</button>
-        <button id="btnErrors" onclick="setMode('errors')">只看报错</button>
-        <button id="btnStats" onclick="toggleStats()">变更统计</button>
-        <button id="btnCollapse" onclick="collapseAll()">全部收起</button>
-        <button id="btnPause" onclick="togglePause()">暂停刷新</button>
+      <div class="header-actions">
+        <button id="btnCollapse" class="btn-ghost" onclick="collapseAll()">全部收起</button>
+        <button id="btnPause" class="btn-ghost" onclick="togglePause()">暂停刷新</button>
+      </div>
+    </div>
+    <div class="toolbar">
+      <div class="seg-group" role="tablist">
+        <button id="btnAll" class="active" onclick="setMode('all')">全部</button>
+        <button id="btnMutations" onclick="setMode('mutations')">改动 & 命令</button>
+        <button id="btnErrors" onclick="setMode('errors')">仅报错</button>
+      </div>
+      <input id="searchInput" class="search-input" type="search" placeholder="搜索文件名、命令或关键词..." oninput="onSearchInput(this.value)" />
+      <div class="panel-toggles">
+        <button id="btnStats" class="btn-panel" onclick="toggleStats()">📊 变更统计</button>
+        <button id="btnArtifacts" class="btn-panel" onclick="toggleArtifacts()">📦 输出产物</button>
       </div>
     </div>
     <div id="bgBar" class="bg-bar"></div>
     <div id="sessionBar" class="session-bar"></div>
   </header>
   <main>
-    <div class="hint">仅限本机访问（127.0.0.1），每 2 秒自动刷新。操作会自动按所属项目/仓库归类，也可点击顶部标签旁的 ✎ 自定义显示名称。</div>
-    <div id="statsPanel" class="stats-panel"></div>
+    <div class="hint">仅限本机访问（127.0.0.1），每 2 秒自动刷新。操作按项目自动归类，点击项目标签旁的 ✎ 可改名。</div>
+    <div id="statsPanel" class="panel-card"></div>
+    <div id="artifactsPanel" class="panel-card"></div>
     <div id="list"></div>
   </main>
   <script>
@@ -1085,8 +1247,10 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     let paused = false;
     let reqSeq = 0;
     let lastRenderSig = '';
-    let lastHotSig = '';
+    let lastStatsSig = '';
+    let lastArtSig = '';
     let showStats = false;
+    let showArtifacts = false;
     let searchFromHotFile = false;
     let lastRawEvents = [];
     let lastSessions = [];
@@ -1118,23 +1282,36 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       }
     }
 
-    function buildFileChip(f, showCount) {
+    function buildFileChip(f, showDiffStats) {
       const key = String(f.target || f.name || '').trim();
       if (!key) return null;
+      const added = Number(f.added || 0);
+      const removed = Number(f.removed || 0);
       const wrap = document.createElement('span');
       wrap.className = 'chip-wrap';
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'hot-file-chip' + (searchQuery === key.toLowerCase() ? ' active' : '');
-      btn.title = `${f.full_target || key}（修改 ${f.edits} 次 / 写入 ${f.writes} 次，最近 ${f.last_time}）`;
+      btn.title = showDiffStats
+        ? `${f.full_target || key}（+${added} / -${removed}，改 ${f.edits || 0} 次 / 写 ${f.writes || 0} 次，最近 ${f.last_time || ''}）`
+        : `${f.full_target || key}（最近 ${f.last_time || ''}）`;
       const nameSpan = document.createElement('span');
+      nameSpan.className = 'chip-name';
       nameSpan.textContent = f.name || key;
       btn.appendChild(nameSpan);
-      if (showCount) {
-        const cntSpan = document.createElement('span');
-        cntSpan.className = 'hot-file-cnt';
-        cntSpan.textContent = `${f.count}次`;
-        btn.appendChild(cntSpan);
+      if (showDiffStats) {
+        if (added > 0 || removed === 0) {
+          const addSpan = document.createElement('span');
+          addSpan.className = 'diff-stat-add';
+          addSpan.textContent = `+${added}`;
+          btn.appendChild(addSpan);
+        }
+        if (removed > 0) {
+          const delSpan = document.createElement('span');
+          delSpan.className = 'diff-stat-del';
+          delSpan.textContent = `-${removed}`;
+          btn.appendChild(delSpan);
+        }
       }
       btn.addEventListener('click', () => filterByHotFile(key));
       wrap.appendChild(btn);
@@ -1154,8 +1331,15 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     function toggleStats() {
       showStats = !showStats;
       document.getElementById('btnStats').classList.toggle('active', showStats);
-      lastHotSig = '';
+      lastStatsSig = '';
       renderStats(lastStats);
+    }
+
+    function toggleArtifacts() {
+      showArtifacts = !showArtifacts;
+      document.getElementById('btnArtifacts').classList.toggle('active', showArtifacts);
+      lastArtSig = '';
+      renderArtifacts(lastStats);
     }
 
     function filterByHotFile(targetPath) {
@@ -1167,13 +1351,15 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       if (input) input.value = next;
       searchQuery = next.toLowerCase();
       searchFromHotFile = !isSame;
-      lastHotSig = '';
+      lastStatsSig = '';
+      lastArtSig = '';
       lastRenderSig = '';
       if (!isSame && filterMode === 'errors') {
         setMode('mutations');
         return;
       }
       renderStats(lastStats);
+      renderArtifacts(lastStats);
       renderView();
     }
 
@@ -1186,93 +1372,111 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       }
       panel.classList.add('visible');
 
-      let kpis = panel.querySelector('.stats-kpis');
-      if (!kpis) {
-        kpis = document.createElement('div');
-        kpis.className = 'stats-kpis';
-        const defs = [
-          ['te', '总操作（近300条）'],
-          ['tf', '文件改动'],
-          ['uf', '涉及文件'],
-          ['tc', '执行命令'],
-          ['tr', '报错']
-        ];
-        for (const [key, label] of defs) {
-          const span = document.createElement('span');
-          span.className = 'stats-kpi';
-          span.dataset.kpi = key;
-          const strong = document.createElement('strong');
-          strong.textContent = '0';
-          span.appendChild(strong);
-          span.appendChild(document.createTextNode(label));
-          kpis.appendChild(span);
-        }
-        panel.appendChild(kpis);
-      }
-      const kpiVals = {
-        te: stats.total_events || 0,
-        tf: stats.total_file_edits || 0,
-        uf: stats.unique_files || 0,
-        tc: stats.total_commands || 0,
-        tr: stats.total_errors || 0
-      };
-      for (const [k, v] of Object.entries(kpiVals)) {
-        const node = kpis.querySelector(`.stats-kpi[data-kpi="${k}"]`);
-        if (node) {
-          node.querySelector('strong').textContent = String(v);
-          if (k === 'tr') node.classList.toggle('err', v > 0);
-        }
-      }
-
       const hot = stats.hot_files || [];
-      const artifacts = stats.artifacts || [];
-      const hotSig = JSON.stringify({
+      const totalAdded = Number(stats.total_added || 0);
+      const totalRemoved = Number(stats.total_removed || 0);
+      const uniqueFiles = Number(stats.unique_files || 0);
+      const totalErrors = Number(stats.total_errors || 0);
+      const statsSig = JSON.stringify({
         q: searchQuery,
-        hf: hot.map(f => [f.full_target, f.count, f.edits, f.writes, f.last_id]),
-        ar: artifacts.map(f => [f.full_target, f.last_id])
+        ta: totalAdded,
+        trm: totalRemoved,
+        uf: uniqueFiles,
+        err: totalErrors,
+        hf: hot.map(f => [f.full_target, f.added, f.removed, f.edits, f.writes, f.last_id])
       });
-      if (hotSig === lastHotSig) return;
-      lastHotSig = hotSig;
+      if (statsSig === lastStatsSig) return;
+      lastStatsSig = statsSig;
 
-      let row = panel.querySelector('.hot-files');
+      panel.innerHTML = '';
+      const header = document.createElement('div');
+      header.className = 'panel-header';
+      const title = document.createElement('span');
+      title.className = 'panel-title';
+      title.textContent = '📊 变更统计（近 300 条）';
+      header.appendChild(title);
+
+      const kpis = document.createElement('div');
+      kpis.className = 'stats-kpis';
+      const kpiItems = [
+        { cls: 'add', val: `+${totalAdded}`, label: '新增行' },
+        { cls: 'del', val: `-${totalRemoved}`, label: '删除行' },
+        { cls: '', val: String(uniqueFiles), label: '涉及文件' },
+        { cls: totalErrors > 0 ? 'err' : '', val: String(totalErrors), label: '报错' }
+      ];
+      for (const item of kpiItems) {
+        const span = document.createElement('span');
+        span.className = 'stats-kpi' + (item.cls ? ' ' + item.cls : '');
+        const strong = document.createElement('strong');
+        strong.textContent = item.val;
+        span.appendChild(strong);
+        span.appendChild(document.createTextNode(item.label));
+        kpis.appendChild(span);
+      }
+      header.appendChild(kpis);
+      panel.appendChild(header);
+
+      const grid = document.createElement('div');
+      grid.className = 'chip-grid';
       if (hot.length === 0) {
-        if (row) row.remove();
+        const empty = document.createElement('span');
+        empty.className = 'session-bar-label';
+        empty.textContent = '当前筛选范围内暂无文件代码行变更。';
+        grid.appendChild(empty);
       } else {
-        if (!row) {
-          row = document.createElement('div');
-          row.className = 'hot-files';
-          panel.appendChild(row);
-        }
-        row.innerHTML = '';
-        const lbl = document.createElement('span');
-        lbl.className = 'session-bar-label';
-        lbl.textContent = '近 300 条内高频修改文件（点击筛选 / 📂定位）：';
-        row.appendChild(lbl);
         for (const f of hot) {
           const chip = buildFileChip(f, true);
-          if (chip) row.appendChild(chip);
+          if (chip) grid.appendChild(chip);
         }
       }
+      panel.appendChild(grid);
+    }
 
-      let artRow = panel.querySelector('.artifact-row');
+    function renderArtifacts(stats) {
+      const panel = document.getElementById('artifactsPanel');
+      if (!panel) return;
+      if (!showArtifacts || !stats) {
+        panel.classList.remove('visible');
+        return;
+      }
+      panel.classList.add('visible');
+
+      const artifacts = stats.artifacts || [];
+      const artSig = JSON.stringify({
+        q: searchQuery,
+        ar: artifacts.map(f => [f.full_target, f.last_id])
+      });
+      if (artSig === lastArtSig) return;
+      lastArtSig = artSig;
+
+      panel.innerHTML = '';
+      const header = document.createElement('div');
+      header.className = 'panel-header';
+      const title = document.createElement('span');
+      title.className = 'panel-title';
+      title.textContent = '📦 输出产物（点击筛选 / 点 📂 在本机定位）';
+      header.appendChild(title);
+
+      const meta = document.createElement('span');
+      meta.className = 'session-bar-label';
+      meta.textContent = `共 ${artifacts.length} 个`;
+      header.appendChild(meta);
+      panel.appendChild(header);
+
+      const grid = document.createElement('div');
+      grid.className = 'chip-grid';
       if (artifacts.length === 0) {
-        if (artRow) artRow.remove();
+        const empty = document.createElement('span');
+        empty.className = 'session-bar-label';
+        empty.textContent = '当前筛选范围内暂无输出产物。';
+        grid.appendChild(empty);
       } else {
-        if (!artRow) {
-          artRow = document.createElement('div');
-          artRow.className = 'artifact-row';
-          panel.appendChild(artRow);
-        }
-        artRow.innerHTML = '';
-        const albl = document.createElement('span');
-        albl.className = 'session-bar-label';
-        albl.textContent = '输出产物（点 📂 在访达/文件夹定位）：';
-        artRow.appendChild(albl);
         for (const f of artifacts) {
           const chip = buildFileChip(f, false);
-          if (chip) artRow.appendChild(chip);
+          if (chip) grid.appendChild(chip);
         }
       }
+      panel.appendChild(grid);
     }
 
     function updateCollapseBtn() {
@@ -1292,9 +1496,11 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     function onSearchInput(val) {
       searchQuery = (val || '').trim().toLowerCase();
       searchFromHotFile = false;
-      lastHotSig = '';
+      lastStatsSig = '';
+      lastArtSig = '';
       lastRenderSig = '';
       renderStats(lastStats);
+      renderArtifacts(lastStats);
       renderView();
     }
 
@@ -1375,9 +1581,11 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
           item.appendChild(stopBtn);
           bar.appendChild(item);
         }
-        item.querySelector('.bg-id').textContent = j.job_id + ' · ';
-        item.querySelector('.bg-elapsed').textContent = j.elapsed + 's · ';
-        item.querySelector('.bg-cmd').textContent = j.command || '';
+        item.querySelector('.bg-id').textContent = j.job_id;
+        item.querySelector('.bg-elapsed').textContent = j.elapsed + 's';
+        const cmdEl = item.querySelector('.bg-cmd');
+        cmdEl.textContent = j.command || '';
+        cmdEl.title = j.command || '';
         const stopBtn = item.querySelector('.bg-stop-btn');
         const isStopping = stoppingIds.has(j.job_id);
         stopBtn.disabled = isStopping;
@@ -1393,7 +1601,8 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         const input = document.getElementById('searchInput');
         if (input) input.value = '';
       }
-      lastHotSig = '';
+      lastStatsSig = '';
+      lastArtSig = '';
       lastRenderSig = '';
       fetchEvents();
     }
@@ -1466,7 +1675,6 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
 
       const total = sessions.reduce((acc, s) => acc + s.count, 0);
       const allBtn = document.createElement('button');
-      allBtn.style.borderRadius = '999px';
       if (selectedSession === 'all') allBtn.className = 'active';
       allBtn.textContent = `全部 (${total})`;
       allBtn.addEventListener('click', () => setSession('all'));
@@ -1569,6 +1777,8 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         const runningJobs = data.running_jobs || [];
         if (selectedSession !== 'all' && !sessions.some(s => s.session_id === selectedSession)) {
           selectedSession = 'all';
+          lastStatsSig = '';
+          lastArtSig = '';
           lastRenderSig = '';
           fetchEvents();
           return;
@@ -1578,6 +1788,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         lastStats = data.stats || null;
         renderBgJobs(runningJobs);
         renderStats(lastStats);
+        renderArtifacts(lastStats);
         renderView();
       } catch (e) {
         console.error(e);

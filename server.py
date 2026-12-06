@@ -30,6 +30,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse
 
 from activity_monitor import (
+    count_unified_diff_lines,
     get_activity_snapshot,
     get_recent_events,
     is_local_only_request,
@@ -214,7 +215,7 @@ def _extract_session_info(ctx: Context | None) -> tuple[str, str]:
 
 mcp = MCPServer(
     name="web-ai-local-mcp",
-    version="1.6.0",
+    version="1.6.1",
     instructions=SERVER_INSTRUCTIONS,
 )
 
@@ -1036,10 +1037,11 @@ def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: 
                 n=3,
             )
         )
+        added_cnt, removed_cnt = count_unified_diff_lines(diff_lines)
         detail = "\n".join(diff_lines[:200])
         if len(diff_lines) > 200:
             detail += "\n... (diff 已截断)"
-        summary = f"覆盖写入，共 {line_count} 行"
+        summary = f"覆盖写入，共 {line_count} 行（+{added_cnt} / -{removed_cnt}）"
     else:
         preview_lines = content.splitlines()[:120]
         detail = "\n".join(f"+{ln}" for ln in preview_lines)
@@ -1118,8 +1120,7 @@ def _edit_file_sync(
     if len(diff_lines) > 80:
         diff_text += "\n... (diff 已截断)"
     replaced_count = occurrences if replace_all else 1
-    added_cnt = sum(1 for ln in diff_lines if ln.startswith("+") and not ln.startswith("+++"))
-    removed_cnt = sum(1 for ln in diff_lines if ln.startswith("-") and not ln.startswith("---"))
+    added_cnt, removed_cnt = count_unified_diff_lines(diff_lines)
     full_diff = "\n".join(diff_lines[:200])
     if len(diff_lines) > 200:
         full_diff += "\n... (diff 已截断)"
