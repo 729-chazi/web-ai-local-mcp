@@ -79,7 +79,7 @@ chmod +x start.sh
 ./start.sh
 ```
 
-> **Tip**: Copy or symlink `start.sh` to your Desktop as `Start-Web-AI-MCP.command` for double-click launching.
+> **Tip**: Create a symlink on your Desktop (`ln -s /path/to/web-ai-local-mcp/start.sh ~/Desktop/Start-Web-AI-MCP.command`) for double-click launching (`start.sh` automatically resolves symlinks; do not copy `start.sh` alone without the repo files).
 
 Once running, the script copies `https://xxxx.trycloudflare.com/mcp/<32-char-secret>` to your macOS clipboard and prints your localhost monitor URL `http://127.0.0.1:8765/activity`.
 

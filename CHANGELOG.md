@@ -2,6 +2,19 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.4.1] - 2026-12-06
+
+### Added
+- **全局规则通配探测与首次进入项目自动提醒读规则**：支持 `.env` 配置 `LOCAL_MCP_RULE_FILES` 自定义规则文件，默认自动探测用户主目录下的 `USER-AGENTS.md`、`AGENTS*.md`、`CLAUDE*.md`、`GEMINI*.md`；网页版 AI 首次调用 `list_files` 或 `read_file` 接触某个项目目录时，自动在返回末尾附带一行规范文档路径提醒。
+
+### Security & Bug Fixes (from full-repository independent review)
+- **修复并发文件写竞态**：为 `write_file` 与 `edit_file` 增加按文件路径粒度的互斥锁与同目录临时文件 + `os.replace` 原子写，`overwrite=False` 采用 `os.O_CREAT | os.O_EXCL` 防 TOCTOU 竞态。
+- **修复日志归档阻塞与异常处理**：将 `/activity/events`、`/activity/rename` 及异步工具日志调用移入 `asyncio.to_thread`；先成功落盘再更新 `_LAST_ARCHIVE_DAY`，原子创建 `0600` `.jsonl.gz`，并在 `finally` 中清理 `.tmp`。
+- **加固 `safety.py` 危险删除护栏**：拦截系统目录通配符删除如 `rm -rf /Library/*`，剥离前导子 Shell 符号如 `(rm -rf ~)`，并拦截 `find ... -delete` 与 `xargs rm -rf`。
+- **修复 `start.sh` 桌面软链解析、日志轮转与依赖检查**：兼容 macOS Bash 3.2 逐级解析软链真实目录；`tail -n 0 -f` 改为 `tail -n 0 -F` 适配日志轮转；前置校验 Python 3.10+ 与 `import mcp` 防止残缺 `.venv`；启动 `cloudflared` 时显式豁免回环代理 `NO_PROXY=127.0.0.1,localhost`。
+- **修复 `read_image` 破坏透明 PNG 问题**：先用 `sips` 检查尺寸与 Alpha 通道，含透明通道的 PNG 优先保持 PNG 格式，仅在超 2 MB 时回退 JPEG。
+- **修复 `list_skills` 多词搜索、`read_skill` 跨目录支持、`stop_background_job` 状态准确性、`get_recent_handoff` 跨项目隔离与 `run_admin_command` 行数/控制字符校验**。
+
 ## [v1.4.0] - 2026-12-06
 
 ### Added

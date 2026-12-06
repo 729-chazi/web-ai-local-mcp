@@ -17,6 +17,7 @@ import string
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -35,7 +36,12 @@ from activity_monitor import (
     render_activity_html,
 )
 from safety import DEFAULT_WORKSPACE, is_protected_write_path, validate_command
-from skills_scanner import SKIP_DIR_NAMES, discover_all
+from skills_scanner import (
+    SKIP_DIR_NAMES,
+    discover_all,
+    discover_global_rule_files,
+    find_project_rule_files,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 SECRET_FILE = BASE_DIR / ".mcp_secret"
@@ -197,9 +203,99 @@ def _extract_session_info(ctx: Context | None) -> tuple[str, str]:
 
 mcp = MCPServer(
     name="web-ai-local-mcp",
-    version="1.4.0",
+    version="1.4.1",
     instructions=SERVER_INSTRUCTIONS,
 )
+
+_FILE_LOCKS_GUARD = threading.Lock()
+_FILE_LOCKS: dict[str, threading.Lock] = {}
+_REMINDED_RULE_ROOTS_GUARD = threading.Lock()
+_REMINDED_RULE_ROOTS: set[str] = set()
+
+
+def _get_file_lock(target: Path) -> threading.Lock:
+    try:
+        key = str(target.resolve())
+    except OSError:
+        key = str(target)
+    with _FILE_LOCKS_GUARD:
+        lock = _FILE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _FILE_LOCKS[key] = lock
+        return lock
+
+
+def _atomic_write_text(target: Path, content: str, *, exclusive: bool = False) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if exclusive:
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        return
+    tmp_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tf.write(content)
+            tmp_path = tf.name
+        if target.exists():
+            try:
+                os.chmod(tmp_path, target.stat().st_mode & 0o777)
+            except OSError:
+                pass
+        os.replace(tmp_path, target)
+    except Exception:
+        if tmp_path:
+            try:
+                Path(tmp_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
+def _find_project_root_for_rules(target: Path) -> Path | None:
+    try:
+        resolved = target.resolve()
+    except OSError:
+        resolved = target
+    if not resolved.is_relative_to(DEFAULT_WORKSPACE):
+        return None
+    cur = resolved if resolved.is_dir() else resolved.parent
+    while cur != DEFAULT_WORKSPACE and cur.is_relative_to(DEFAULT_WORKSPACE):
+        if find_project_rule_files(cur) or (cur / ".git").exists():
+            return cur
+        cur = cur.parent
+    return None
+
+
+def _build_rule_reminder_if_needed(target: Path) -> str:
+    """Emit a one-time rule reminder the first time a project root is accessed."""
+    proj_root = _find_project_root_for_rules(target)
+    if proj_root is None:
+        return ""
+    key = str(proj_root)
+    with _REMINDED_RULE_ROOTS_GUARD:
+        if key in _REMINDED_RULE_ROOTS:
+            return ""
+        _REMINDED_RULE_ROOTS.add(key)
+
+    rule_paths: list[str] = [str(g.file_path) for g in discover_global_rule_files()]
+    rule_paths.extend(str(p) for p in find_project_rule_files(proj_root))
+    if not rule_paths:
+        return ""
+    unique_paths = list(dict.fromkeys(rule_paths))
+    return (
+        "\n\n[规则提醒：检测到全局/项目规范文档，修改代码前请先用 read_file 阅读："
+        + ", ".join(unique_paths)
+        + "]"
+    )
 
 READ_ONLY_ANNOTATIONS = ToolAnnotations(
     read_only_hint=True,
@@ -239,7 +335,7 @@ async def activity_events(request: Request) -> JSONResponse:
         return JSONResponse({"error": "forbidden"}, status_code=403)
     only_mut = request.query_params.get("only_mutations", "1") == "1"
     session_id = request.query_params.get("session_id", "all")
-    events, sessions = get_recent_events(only_mutations=only_mut, session_id=session_id)
+    events, sessions = await asyncio.to_thread(get_recent_events, only_mut, session_id)
     return JSONResponse({"events": events, "sessions": sessions})
 
 
@@ -255,7 +351,7 @@ async def activity_rename(request: Request) -> JSONResponse:
     new_name = str(payload.get("name") or "")
     if not sid:
         return JSONResponse({"error": "missing_session_id"}, status_code=400)
-    updated = rename_session(sid, new_name)
+    updated = await asyncio.to_thread(rename_session, sid, new_name)
     return JSONResponse({"ok": True, "session": updated})
 
 
@@ -360,7 +456,7 @@ def _list_files_sync(
         lines.append(f"\n[已截断：仅显示前 {max_entries} 项，请指定更具体的子目录。]")
     elif count == 0:
         lines.append("(空目录)")
-    return "\n".join(lines)
+    return "\n".join(lines) + _build_rule_reminder_if_needed(target)
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
@@ -443,7 +539,7 @@ def _read_file_sync(
             f"\n[已截断：显示第 {start_line}-{last_shown} 行，共 {total_lines} 行。"
             f"继续读取请传 start_line={last_shown + 1}]"
         )
-    return "\n".join(out_lines)
+    return "\n".join(out_lines) + _build_rule_reminder_if_needed(target)
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
@@ -485,50 +581,70 @@ def _read_image_sync(path: str, max_dimension: int = 1280) -> list[TextContent |
         ]
 
     max_dimension = max(256, min(max_dimension, 2048))
-    orig_size = target.stat().st_size
+    try:
+        orig_size = target.stat().st_size
+    except OSError as exc:
+        return [TextContent(type="text", text=f"错误：无法读取图片元数据：{exc}")]
+
     data: bytes = b""
     out_mime = mime
     note = f"{_human_size(orig_size)}"
 
-    # Resize large images on macOS via built-in `sips` (zero extra Python dependencies)
-    need_resize = sys.platform == "darwin" and (orig_size > 1024 * 1024 or max_dimension < 2048) and suffix in {".png", ".jpg", ".jpeg"}
-    if need_resize:
-        tmp_out = ""
+    # Inspect dimensions & alpha on macOS via `sips`; only resize when needed, preserving alpha PNGs
+    if sys.platform == "darwin" and suffix in {".png", ".jpg", ".jpeg"}:
+        width = height = 0
+        has_alpha = False
         try:
-            with tempfile.NamedTemporaryFile(prefix="web_ai_img_", suffix=".jpg", delete=False) as tf:
-                tmp_out = tf.name
-            proc = subprocess.run(
-                [
-                    "sips",
-                    "-Z",
-                    str(max_dimension),
-                    "-s",
-                    "format",
-                    "jpeg",
-                    "-s",
-                    "formatOptions",
-                    "82",
-                    str(target),
-                    "--out",
-                    tmp_out,
-                ],
+            info_proc = subprocess.run(
+                ["sips", "-g", "pixelWidth", "-g", "pixelHeight", "-g", "hasAlpha", str(target)],
                 capture_output=True,
-                timeout=15,
+                text=True,
+                timeout=10,
             )
-            if proc.returncode == 0 and Path(tmp_out).is_file():
-                resized = Path(tmp_out).read_bytes()
-                if 0 < len(resized) <= _MAX_IMAGE_BYTES and len(resized) < orig_size:
-                    data = resized
-                    out_mime = "image/jpeg"
-                    note = f"原图 {_human_size(orig_size)} -> 压缩 {_human_size(len(data))}"
+            if info_proc.returncode == 0:
+                for ln in info_proc.stdout.splitlines():
+                    if "pixelWidth:" in ln:
+                        width = int(ln.split(":", 1)[1].strip())
+                    elif "pixelHeight:" in ln:
+                        height = int(ln.split(":", 1)[1].strip())
+                    elif "hasAlpha:" in ln:
+                        has_alpha = ln.split(":", 1)[1].strip().lower() == "yes"
         except Exception:
             pass
-        finally:
-            if tmp_out:
+
+        need_resize = max(width, height) > max_dimension or orig_size > _MAX_IMAGE_BYTES
+        if need_resize:
+            # Preserve PNG if image has alpha; fall back to JPEG only if still > 2 MB
+            attempts = (
+                [("png", ".png", "image/png"), ("jpeg", ".jpg", "image/jpeg")]
+                if (suffix == ".png" and has_alpha)
+                else [("jpeg", ".jpg", "image/jpeg")]
+            )
+            for fmt, ext, fmt_mime in attempts:
+                tmp_out = ""
                 try:
-                    Path(tmp_out).unlink(missing_ok=True)
-                except OSError:
+                    with tempfile.NamedTemporaryFile(prefix="web_ai_img_", suffix=ext, delete=False) as tf:
+                        tmp_out = tf.name
+                    cmd = ["sips", "-Z", str(max_dimension), "-s", "format", fmt]
+                    if fmt == "jpeg":
+                        cmd.extend(["-s", "formatOptions", "82"])
+                    cmd.extend([str(target), "--out", tmp_out])
+                    proc = subprocess.run(cmd, capture_output=True, timeout=15)
+                    if proc.returncode == 0 and Path(tmp_out).is_file():
+                        resized = Path(tmp_out).read_bytes()
+                        if 0 < len(resized) <= _MAX_IMAGE_BYTES:
+                            data = resized
+                            out_mime = fmt_mime
+                            note = f"原图 {_human_size(orig_size)} -> 缩放 {_human_size(len(data))}"
+                            break
+                except Exception:
                     pass
+                finally:
+                    if tmp_out:
+                        try:
+                            Path(tmp_out).unlink(missing_ok=True)
+                        except OSError:
+                            pass
 
     if not data:
         if orig_size > _MAX_IMAGE_BYTES:
@@ -667,22 +783,25 @@ def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: 
         return f"安全拦截：禁止写入系统目录：{target}"
     if target.exists() and target.is_dir():
         return f"错误：目标是一个目录，无法写入文件：{target}"
-    if target.exists() and not overwrite:
-        return f"错误：文件已存在且 overwrite=False：{target}"
 
-    existed = target.is_file()
-    old_content = ""
-    if existed:
+    with _get_file_lock(target):
+        existed = target.is_file()
+        if existed and not overwrite:
+            return f"错误：文件已存在且 overwrite=False：{target}"
+        old_content = ""
+        if existed:
+            try:
+                if target.stat().st_size <= 2 * 1024 * 1024:
+                    old_content = target.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                old_content = ""
+
         try:
-            old_content = target.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            old_content = ""
-
-    try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
-    except OSError as exc:
-        return f"错误：写入文件失败 {target}：{exc}"
+            _atomic_write_text(target, content, exclusive=not overwrite)
+        except FileExistsError:
+            return f"错误：文件已存在且 overwrite=False：{target}"
+        except OSError as exc:
+            return f"错误：写入文件失败 {target}：{exc}"
 
     line_count = len(content.splitlines())
     byte_count = len(content.encode("utf-8"))
@@ -738,30 +857,30 @@ def _edit_file_sync(
     target = _resolve_path(path)
     if is_protected_write_path(target):
         return f"安全拦截：禁止修改系统目录：{target}"
-    if not target.is_file():
-        return f"错误：文件不存在：{target}"
     if not old_text:
         return "错误：old_text 不能为空。"
+    with _get_file_lock(target):
+        if not target.is_file():
+            return f"错误：文件不存在：{target}"
+        try:
+            original = target.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return f"错误：读取文件失败 {target}：{exc}"
 
-    try:
-        original = target.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        return f"错误：读取文件失败 {target}：{exc}"
+        occurrences = original.count(old_text)
+        if occurrences == 0:
+            return f"错误：在 {target} 中未找到完全匹配的 old_text。请先用 read_file 确认精确内容和缩进。"
+        if occurrences > 1 and not replace_all:
+            return (
+                f"错误：在 {target} 中找到 {occurrences} 处匹配。"
+                "请提供更多上下文使 old_text 唯一，或设置 replace_all=True。"
+            )
 
-    occurrences = original.count(old_text)
-    if occurrences == 0:
-        return f"错误：在 {target} 中未找到完全匹配的 old_text。请先用 read_file 确认精确内容和缩进。"
-    if occurrences > 1 and not replace_all:
-        return (
-            f"错误：在 {target} 中找到 {occurrences} 处匹配。"
-            "请提供更多上下文使 old_text 唯一，或设置 replace_all=True。"
-        )
-
-    updated = original.replace(old_text, new_text) if replace_all else original.replace(old_text, new_text, 1)
-    try:
-        target.write_text(updated, encoding="utf-8")
-    except OSError as exc:
-        return f"错误：保存修改失败 {target}：{exc}"
+        updated = original.replace(old_text, new_text) if replace_all else original.replace(old_text, new_text, 1)
+        try:
+            _atomic_write_text(target, updated, exclusive=False)
+        except OSError as exc:
+            return f"错误：保存修改失败 {target}：{exc}"
 
     diff_lines = list(
         difflib.unified_diff(
@@ -1217,29 +1336,35 @@ async def stop_background_job(job_id: str, ctx: Context | None = None) -> str:
     try:
         await asyncio.wait_for(job["done_event"].wait(), timeout=3)
     except asyncio.TimeoutError:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
+        if job["finished_at"] is None and proc.returncode is None:
             try:
-                proc.kill()
+                os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                await asyncio.wait_for(job["done_event"].wait(), timeout=3)
+            except asyncio.TimeoutError:
                 pass
-        try:
-            await asyncio.wait_for(job["done_event"].wait(), timeout=3)
-        except asyncio.TimeoutError:
-            pass
 
     sid, cname = _extract_session_info(ctx)
-    record_activity(
+    still_alive = job["finished_at"] is None and proc.returncode is None
+    await asyncio.to_thread(
+        record_activity,
         "stop_background_job",
         key,
-        "已手动终止",
+        "停止超时，进程可能仍存活" if still_alive else "已手动终止",
         category="mutation",
         detail=f"停止后台任务 {key} (PID {proc.pid})\n命令：{job['command']}",
+        status="error" if still_alive else "ok",
         session_id=sid,
         client_name=cname,
         project_hint=job["cwd"],
     )
+    if still_alive:
+        return f"警告：已向后台任务 {key}（PID {proc.pid}）发送 SIGKILL，但进程暂未退出，请稍后复查。"
     return f"已终止后台任务 {key}（PID {proc.pid}）。"
 
 
@@ -1272,8 +1397,10 @@ if ALLOW_GUI_SUDO:
         short_cmd = cleaned_cmd.splitlines()[0][:100]
 
         # Step 1: Show native macOS confirmation dialog displaying the FULL command (never truncate)
-        if len(cleaned_cmd) > 800:
-            return "安全拦截：管理员命令过长（超过 800 字符），为确保弹窗能完整审核，请拆分为简短单条命令后重试。"
+        if len(cleaned_cmd) > 800 or len(cleaned_cmd.splitlines()) > 10:
+            return "安全拦截：管理员命令过长或超过 10 行，为确保弹窗能完整审核，请拆分为简短单条命令后重试。"
+        if any(ord(ch) < 32 and ch not in ("\n", "\t") for ch in cleaned_cmd):
+            return "安全拦截：管理员命令包含非法控制字符，已拒绝执行。"
         dialog_lines = []
         if reason.strip():
             dialog_lines.append(f"用途：{reason.strip()[:160]}")
@@ -1397,7 +1524,7 @@ if ALLOW_GUI_SUDO:
                     client_name=cname,
                     project_hint=str(workdir),
                 )
-                return f"管理员命令超时（超过 {timeout_seconds} 秒被终止）。"
+                return f"管理员命令超时（超过 {timeout_seconds} 秒，已终止授权包装进程，但已提权的底层命令可能仍在后台运行，请手动核查）。"
         except OSError as exc:
             return f"错误：调用系统授权弹窗失败：{exc}"
         finally:
@@ -1452,15 +1579,19 @@ def _list_skills_sync(
     total_skills = len(skills)
 
     if q:
+        tokens = [t for t in q.split() if t]
         skills = [
             s
             for s in skills
-            if q in s.name.lower() or q in s.description.lower() or q in str(s.skill_md_path).lower()
+            if all(
+                tok in f"{s.name} {s.description} {s.source} {s.skill_md_path}".lower()
+                for tok in tokens
+            )
         ]
         guides = [
             g
             for g in guides
-            if q in g.name.lower() or q in str(g.file_path).lower()
+            if all(tok in f"{g.name} {g.source} {g.file_path}".lower() for tok in tokens)
         ]
 
     limit = max(1, min(limit, 100))
@@ -1519,6 +1650,7 @@ async def list_skills(
 def _read_skill_sync(
     skill_name_or_path: str,
     include_supporting_files: bool = True,
+    project_path: str = "",
 ) -> str:
     target_key = skill_name_or_path.strip()
     if not target_key:
@@ -1531,18 +1663,19 @@ def _read_skill_sync(
         print_to_terminal=False,
     )
 
-    # 1. Direct path check
-    candidate = Path(os.path.expanduser(target_key))
-    if not candidate.is_absolute() and ("/" in target_key or "\\" in target_key):
-        candidate = DEFAULT_WORKSPACE / candidate
-
-    if candidate.is_file():
-        return _format_guide_or_skill_file(candidate, include_supporting_files)
-    if candidate.is_dir() and (candidate / "SKILL.md").is_file():
-        return _format_guide_or_skill_file(candidate / "SKILL.md", include_supporting_files)
+    # 1. Direct path check (only when explicitly path-like)
+    if "/" in target_key or "\\" in target_key or target_key.startswith("~"):
+        candidate = Path(os.path.expanduser(target_key))
+        if not candidate.is_absolute():
+            candidate = DEFAULT_WORKSPACE / candidate
+        if candidate.is_file():
+            return _format_guide_or_skill_file(candidate, include_supporting_files)
+        if candidate.is_dir() and (candidate / "SKILL.md").is_file():
+            return _format_guide_or_skill_file(candidate / "SKILL.md", include_supporting_files)
 
     # 2. Match against discovered skills and guides
-    skills, guides = discover_all(project_path=DEFAULT_WORKSPACE, include_builtin=True)
+    scan_proj = _resolve_path(project_path) if project_path.strip() else DEFAULT_WORKSPACE
+    skills, guides = discover_all(project_path=scan_proj, include_builtin=True)
 
     lowered = target_key.lower()
     exact_skills = [s for s in skills if s.name.lower() == lowered or s.skill_dir.name.lower() == lowered]
@@ -1572,20 +1705,26 @@ def _read_skill_sync(
 async def read_skill(
     skill_name_or_path: str,
     include_supporting_files: bool = True,
+    project_path: str = "",
 ) -> str:
     """Read a skill's SKILL.md and supporting files (or a GEMINI.md/AGENTS.md/CLAUDE.md guide) by name or path."""
-    return await asyncio.to_thread(_read_skill_sync, skill_name_or_path, include_supporting_files)
+    return await asyncio.to_thread(_read_skill_sync, skill_name_or_path, include_supporting_files, project_path)
 
 
-def _get_recent_handoff_sync(project_path: str = "", include_antigravity: bool = True) -> str:
+def _get_recent_handoff_sync(project_path: str = "", include_antigravity: bool = False) -> str:
     target = _resolve_path(project_path)
+    if not target.exists():
+        return f"错误：路径不存在：{target}"
     parts: list[str] = [f"# 交接上下文摘要（目录：{target}）"]
 
     # 1. Project HANDOFF.md if present
     handoff_file = target / "HANDOFF.md"
     if handoff_file.is_file():
         try:
-            content = handoff_file.read_text(encoding="utf-8", errors="replace")[:4000]
+            full_handoff = handoff_file.read_text(encoding="utf-8", errors="replace")
+            content = full_handoff[:4000]
+            if len(full_handoff) > 4000:
+                content += "\n... (HANDOFF.md 已截断，可用 read_file 查看全文)"
             parts.append(f"\n## HANDOFF.md\n{content}")
         except OSError:
             pass
@@ -1596,8 +1735,11 @@ def _get_recent_handoff_sync(project_path: str = "", include_antigravity: bool =
             st = subprocess.run(
                 ["git", "status", "-sb"],
                 cwd=str(target),
+                env=_build_dev_env(),
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=8,
             )
             if st.returncode == 0 and st.stdout.strip():
@@ -1605,8 +1747,11 @@ def _get_recent_handoff_sync(project_path: str = "", include_antigravity: bool =
                 lg = subprocess.run(
                     ["git", "log", "-n", "5", "--oneline"],
                     cwd=str(target),
+                    env=_build_dev_env(),
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=8,
                 )
                 if lg.returncode == 0 and lg.stdout.strip():
@@ -1614,7 +1759,7 @@ def _get_recent_handoff_sync(project_path: str = "", include_antigravity: bool =
         except Exception:
             pass
 
-    # 3. Optional: detect local Antigravity brain plans (~/.gemini/antigravity/brain/) if present
+    # 3. Optional: detect local Antigravity brain plans (~/.gemini/antigravity/brain/) only when explicitly requested
     brain_root = Path.home() / ".gemini" / "antigravity" / "brain"
     if include_antigravity and brain_root.is_dir():
         md_candidates: list[tuple[float, Path]] = []
@@ -1623,7 +1768,7 @@ def _get_recent_handoff_sync(project_path: str = "", include_antigravity: bool =
                 if not conv_dir.is_dir() or conv_dir.name.startswith("."):
                     continue
                 for md in conv_dir.glob("*.md"):
-                    if md.name.startswith("."):
+                    if md.name.startswith(".") or not md.is_file():
                         continue
                     try:
                         md_candidates.append((md.stat().st_mtime, md))
@@ -1635,7 +1780,10 @@ def _get_recent_handoff_sync(project_path: str = "", include_antigravity: bool =
                 for mtime, md_path in md_candidates[:3]:
                     ts_str = time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime))
                     try:
-                        excerpt = md_path.read_text(encoding="utf-8", errors="replace").strip()[:1200]
+                        raw_md = md_path.read_text(encoding="utf-8", errors="replace").strip()
+                        excerpt = raw_md[:1200]
+                        if len(raw_md) > 1200:
+                            excerpt += "\n... (已截断，可用 read_file 查看全文)"
                     except OSError:
                         excerpt = "(无法读取)"
                     parts.append(f"\n### {md_path.parent.name}/{md_path.name} ({ts_str})\n路径：{md_path}\n{excerpt}")
@@ -1651,13 +1799,13 @@ def _get_recent_handoff_sync(project_path: str = "", include_antigravity: bool =
         project_hint=str(target),
     )
     if len(parts) == 1:
-        parts.append("\n未在当前目录发现 HANDOFF.md、Git 仓库或本地 Antigravity 计划文档。")
+        parts.append("\n未在当前目录发现 HANDOFF.md 或 Git 仓库。")
     return "\n".join(parts)
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
-async def get_recent_handoff(project_path: str = "", include_antigravity: bool = True) -> str:
-    """Read universal handoff context (project HANDOFF.md, git status/log, and recent local Antigravity brain docs if installed)."""
+async def get_recent_handoff(project_path: str = "", include_antigravity: bool = False) -> str:
+    """Read universal handoff context (project HANDOFF.md and git status/log; set include_antigravity=True to also inspect ~/.gemini/antigravity/brain)."""
     return await asyncio.to_thread(_get_recent_handoff_sync, project_path, include_antigravity)
 
 

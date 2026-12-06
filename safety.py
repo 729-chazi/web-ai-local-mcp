@@ -127,6 +127,17 @@ BLOCKED_REGEXES: list[tuple[re.Pattern[str], str]] = [
         ),
         "不允许对系统或用户根目录递归修改权限或所有权。",
     ),
+    (
+        re.compile(
+            r"\bfind\b[^\n]*\s(?:/|/\*|~|\$HOME|\$\{HOME\}|/Users|/Volumes|/System|/Applications|/Library)\b[^\n]*\s-delete\b",
+            re.IGNORECASE,
+        ),
+        "不允许对关键根目录使用 find -delete。",
+    ),
+    (
+        re.compile(r"\bxargs\b[^\n]*\b(?:rm|srm|unlink)\b[^\n]*\s-(?:[a-zA-Z]*[rf][a-zA-Z]*)", re.IGNORECASE),
+        "不允许通过 xargs 批量强制/递归删除。",
+    ),
 ]
 
 
@@ -140,13 +151,20 @@ def _normalize_target_token(token: str, cwd: Path) -> str:
     cleaned = token.strip().strip("'\"")
     if _is_protected_root(cleaned):
         return cleaned
+    # Strip trailing wildcard suffix (e.g. /Library/*, /etc/*) before checking protected roots
+    stripped_glob = re.sub(r"/\*+$", "", cleaned)
+    if stripped_glob and _is_protected_root(stripped_glob):
+        return stripped_glob
     expanded = cleaned.replace("$HOME", str(HOME_DIR)).replace("${HOME}", str(HOME_DIR))
     if expanded.startswith("~"):
         expanded = str(HOME_DIR) + expanded[1:]
     if _is_protected_root(expanded):
         return expanded
+    expanded_no_glob = re.sub(r"/\*+$", "", expanded)
+    if expanded_no_glob and _is_protected_root(expanded_no_glob):
+        return expanded_no_glob
     try:
-        resolved = Path(expanded)
+        resolved = Path(expanded_no_glob or expanded)
         if not resolved.is_absolute():
             resolved = cwd / resolved
         resolved_str = str(resolved.resolve())
@@ -160,7 +178,7 @@ def _normalize_target_token(token: str, cwd: Path) -> str:
 def _check_rm_segments(command: str, cwd: Path) -> str | None:
     segments = re.split(r"(?:&&|\|\||[;\n|])", command)
     for seg in segments:
-        seg = seg.strip()
+        seg = seg.strip().lstrip("($` ").rstrip(")` ")
         if not seg:
             continue
         try:
