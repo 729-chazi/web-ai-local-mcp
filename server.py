@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import signal
 import string
 import subprocess
@@ -255,7 +256,7 @@ def _atomic_write_text(target: Path, content: str, *, exclusive: bool = False) -
         ) as tf:
             tf.write(content)
             tmp_path = tf.name
-        if target.exists():
+        if target.exists() and sys.platform != "win32":
             try:
                 os.chmod(tmp_path, target.stat().st_mode & 0o777)
             except OSError:
@@ -1168,14 +1169,12 @@ async def run_command(
 
     try:
         proc = await asyncio.create_subprocess_exec(
-            "/bin/zsh",
-            "-c",
-            command,
+            *_shell_argv(command),
             cwd=str(workdir),
             env=env,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
+            **_subprocess_group_kwargs(),
         )
     except OSError as exc:
         return f"错误：执行命令失败：{exc}"
@@ -1186,13 +1185,7 @@ async def run_command(
             timeout=timeout_seconds,
         )
     except asyncio.TimeoutError:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            try:
-                proc.kill()
-            except OSError:
-                pass
+        await asyncio.to_thread(_kill_process_tree, proc.pid, proc, force=True)
         try:
             stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=5)
         except Exception:
@@ -1270,13 +1263,7 @@ def _cleanup_bg_jobs_on_exit() -> None:
     for job in list(_BG_JOBS.values()):
         proc = job.get("proc")
         if proc is not None and proc.returncode is None:
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except OSError:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
+            _kill_process_tree(proc.pid, proc, force=(sys.platform == "win32"))
         log_path = job.get("log_path")
         if log_path:
             try:
@@ -1288,22 +1275,101 @@ def _cleanup_bg_jobs_on_exit() -> None:
 atexit.register(_cleanup_bg_jobs_on_exit)
 
 
+def _shell_argv(command: str) -> list[str]:
+    """Return platform-appropriate shell argv for running a local command."""
+    if sys.platform == "win32":
+        ps = shutil.which("pwsh") or shutil.which("powershell") or shutil.which("powershell.exe")
+        if ps:
+            utf8_cmd = (
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+                "$OutputEncoding = [System.Text.Encoding]::UTF8; "
+                + command
+            )
+            return [ps, "-NoProfile", "-NonInteractive", "-Command", utf8_cmd]
+        comspec = os.environ.get("COMSPEC", "cmd.exe")
+        return [comspec, "/c", command]
+    for sh in ("/bin/zsh", "/bin/bash", "/bin/sh"):
+        if Path(sh).is_file():
+            return [sh, "-c", command]
+    return ["sh", "-c", command]
+
+
+def _subprocess_group_kwargs() -> dict[str, Any]:
+    if sys.platform == "win32":
+        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)}
+    return {"start_new_session": True}
+
+
+def _kill_process_tree(pid: int | None, proc: Any, *, force: bool = True) -> None:
+    """Terminate a subprocess and all of its children across macOS, Linux, and Windows."""
+    if sys.platform == "win32":
+        if not force:
+            ctrl_break = getattr(signal, "CTRL_BREAK_EVENT", None)
+            if ctrl_break is not None:
+                try:
+                    proc.send_signal(ctrl_break)
+                    return
+                except OSError:
+                    pass
+        if pid:
+            try:
+                args = ["taskkill", "/F", "/T", "/PID", str(pid)] if force else ["taskkill", "/T", "/PID", str(pid)]
+                res = subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                if res.returncode == 0:
+                    return
+            except Exception:
+                pass
+        try:
+            if force:
+                proc.kill()
+            else:
+                proc.terminate()
+        except OSError:
+            pass
+        return
+
+    sig = signal.SIGKILL if force else signal.SIGTERM
+    if pid:
+        try:
+            os.killpg(pid, sig)
+            return
+        except OSError:
+            pass
+    try:
+        if force:
+            proc.kill()
+        else:
+            proc.terminate()
+    except OSError:
+        pass
+
+
+_WIN_CRITICAL_ENV_KEYS = {"PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "WINDIR"}
+
+
 def _build_dev_env(include_secrets: bool = True) -> dict[str, str]:
     env = os.environ.copy()
-    # Inject isolated local secrets first, then enforce controlled PATH so secrets can never override PATH
+    # Inject isolated local secrets while preventing override of critical OS/loader variables
     if include_secrets:
-        env.update(get_secret_env())
-    extra_paths = [
-        "/usr/local/bin",
-        "/opt/homebrew/bin",
-        str(Path.home() / ".local" / "bin"),
-        "/usr/bin",
-        "/bin",
-        "/usr/sbin",
-        "/sbin",
-    ]
-    current_path = env.get("PATH", "")
-    env["PATH"] = ":".join(extra_paths + ([current_path] if current_path else []))
+        for k, v in get_secret_env().items():
+            if k.upper() in _WIN_CRITICAL_ENV_KEYS:
+                continue
+            env[k] = v
+    if sys.platform == "win32":
+        env.setdefault("PYTHONUTF8", "1")
+        env.setdefault("PYTHONIOENCODING", "utf-8")
+    else:
+        extra_paths = [
+            "/usr/local/bin",
+            "/opt/homebrew/bin",
+            str(Path.home() / ".local" / "bin"),
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin",
+        ]
+        current_path = env.get("PATH", "")
+        env["PATH"] = os.pathsep.join(extra_paths + ([current_path] if current_path else []))
     return env
 
 
@@ -1411,14 +1477,12 @@ async def start_background_command(
             )
             log_path = log_fp.name
             proc = await asyncio.create_subprocess_exec(
-                "/bin/zsh",
-                "-c",
-                command,
+                *_shell_argv(command),
                 cwd=str(workdir),
                 env=_build_dev_env(),
                 stdout=log_fp,
                 stderr=asyncio.subprocess.STDOUT,
-                start_new_session=True,
+                **_subprocess_group_kwargs(),
             )
         except OSError as exc:
             if log_fp is not None:
@@ -1575,25 +1639,13 @@ async def stop_background_job(job_id: str, ctx: Context | None = None) -> str:
         return f"任务 {key} 已结束（退出码：{job['returncode']}），无需停止。"
 
     proc = job["proc"]
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except OSError:
-        try:
-            proc.terminate()
-        except OSError:
-            pass
+    await asyncio.to_thread(_kill_process_tree, proc.pid, proc, force=False)
 
     try:
         await asyncio.wait_for(job["done_event"].wait(), timeout=3)
     except asyncio.TimeoutError:
         if job["finished_at"] is None and proc.returncode is None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+            await asyncio.to_thread(_kill_process_tree, proc.pid, proc, force=True)
             try:
                 await asyncio.wait_for(job["done_event"].wait(), timeout=3)
             except asyncio.TimeoutError:
@@ -1614,7 +1666,7 @@ async def stop_background_job(job_id: str, ctx: Context | None = None) -> str:
         project_hint=job["cwd"],
     )
     if still_alive:
-        return f"警告：已向后台任务 {key}（PID {proc.pid}）发送 SIGKILL，但进程暂未退出，请稍后复查。"
+        return f"警告：已向后台任务 {key}（PID {proc.pid}）发送强制终止信号，但进程暂未退出，请稍后复查。"
     return f"已终止后台任务 {key}（PID {proc.pid}）。"
 
 

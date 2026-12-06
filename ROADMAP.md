@@ -42,7 +42,7 @@
   - 支持可选 `.env.secrets`（默认忽略不入库，权限 `0600`），仅注入给 `run_command` / `start_background_command` 子进程使用。
   - 在 `read_file`、`search_files` 与命令输出回传前，对已注册密钥值执行自动脱敏替换（如 `[REDACTED:KEY_NAME]`）。
 
-### Batch 5：Windows 跨平台完整兼容
+### ✅ Batch 5：Windows 跨平台完整兼容（已完成）
 - **目标**：让 Windows 用户也能零门槛一键使用 `web-ai-local-mcp`。
 - **核心设计**：
   - 新增 `start.bat` 与 `start.ps1` 一键启动脚本，自动检查 Python / `cloudflared` 并复制临时链接到剪贴板。
