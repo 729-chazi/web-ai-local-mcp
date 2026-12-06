@@ -2,6 +2,14 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.5.0] - 2026-12-06
+
+### Added (Batch 1: 跨会话 / 多 Agent 项目级按需记忆库)
+- **多 Agent 项目记忆自动发现 (`project_memory.py`)**：自动兼容读取项目本地 `.web-ai-memory`、`.ai-memory`、`MEMORY.md`、`memory-bank`、Claude Code 外部项目记忆目录 `~/.claude/projects/<编码路径>/memory`、Antigravity 知识库与脑图文档、Cursor `.cursor/memory` 与 `.cursor/rules/*.mdc`、Trae、Qoder、ZCode、Cline、Roo、Codex、Windsurf 及 `.env` 自定义 `LOCAL_MCP_MEMORY_DIRS`。
+- **3 个按需记忆工具**：新增 `list_project_memory`（精简索引与多词/标签检索，不撑爆上下文）、`read_project_memory`（单条正文上限 32 KB，防符号链接跟随）与 `save_project_memory`（原子写入 `.web-ai-memory/`，不覆盖其他 Agent 内部目录）。
+- **首次进入项目自动提醒**：`list_files` / `read_file` 首次触达项目时，除规范文档外同步提示该项目已积累的跨会话记忆条数。
+- **独立安全审查加固**：修复受保护路径校验、目录与文件级符号链接逃逸防护、YAML Frontmatter 反斜杠与行分隔符安全转义、坏软链容错排序与 Antigravity 词边界精准匹配。
+
 ## [v1.4.3] - 2026-12-06
 
 ### Improved

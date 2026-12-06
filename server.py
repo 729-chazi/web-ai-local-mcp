@@ -35,6 +35,11 @@ from activity_monitor import (
     rename_session,
     render_activity_html,
 )
+from project_memory import (
+    discover_project_memories,
+    read_memory_content,
+    save_memory_entry,
+)
 from safety import DEFAULT_WORKSPACE, is_protected_write_path, validate_command
 from skills_scanner import (
     SKIP_DIR_NAMES,
@@ -157,8 +162,10 @@ SERVER_INSTRUCTIONS = (
     "You are connected to the user's local Mac MCP bridge for general local work "
     "(coding, documents/PPT generation, local CLI tools, visual inspection, etc.). "
     f"The default workspace is {DEFAULT_WORKSPACE}, and cross-drive paths are supported. "
-    "Before starting a task, check project guides (AGENTS.md / CLAUDE.md / GEMINI.md) and call "
-    "`list_skills(query=\"<keyword>\")` on demand to find only relevant skills—avoid dumping all skills into context. "
+    "Before starting a task, check project guides (AGENTS.md / CLAUDE.md / GEMINI.md), call "
+    "`list_skills(query=\"<keyword>\")` on demand for relevant skills, and call "
+    "`list_project_memory(project_path, query=\"<keyword>\")` on demand to check accumulated "
+    "cross-session/cross-agent pitfalls and decisions—never dump all skills or memories into context. "
     "For long-running commands (>30s, such as `xcodebuild`, `swift test`, or large builds), "
     "ALWAYS use `start_background_command` followed by `get_background_job` instead of polling "
     "with `run_command` `for`/`sleep` loops."
@@ -203,7 +210,7 @@ def _extract_session_info(ctx: Context | None) -> tuple[str, str]:
 
 mcp = MCPServer(
     name="web-ai-local-mcp",
-    version="1.4.3",
+    version="1.5.0",
     instructions=SERVER_INSTRUCTIONS,
 )
 
@@ -276,7 +283,7 @@ def _find_project_root_for_rules(target: Path) -> Path | None:
 
 
 def _build_rule_reminder_if_needed(target: Path) -> str:
-    """Emit a one-time rule reminder the first time a project root is accessed."""
+    """Emit a one-time rule + memory reminder the first time a project root is accessed."""
     proj_root = _find_project_root_for_rules(target)
     if proj_root is None:
         return ""
@@ -284,18 +291,34 @@ def _build_rule_reminder_if_needed(target: Path) -> str:
     with _REMINDED_RULE_ROOTS_GUARD:
         if key in _REMINDED_RULE_ROOTS:
             return ""
-        _REMINDED_RULE_ROOTS.add(key)
 
     rule_paths: list[str] = [str(g.file_path) for g in discover_global_rule_files()]
     rule_paths.extend(str(p) for p in find_project_rule_files(proj_root))
-    if not rule_paths:
+    hints: list[str] = []
+    if rule_paths:
+        unique_paths = list(dict.fromkeys(rule_paths))
+        hints.append(
+            "[规则提醒：检测到全局/项目规范文档，修改代码前请先用 read_file 阅读："
+            + ", ".join(unique_paths)
+            + "]"
+        )
+    mem_failed = False
+    try:
+        _, mem_entries = discover_project_memories(proj_root, include_antigravity=False)
+        if mem_entries:
+            sources = ", ".join(dict.fromkeys(e.source for e in mem_entries))
+            hints.append(
+                f"[记忆提醒：该项目检测到 {len(mem_entries)} 条跨会话/多 Agent 本地记忆（来源：{sources}），"
+                f"需要查历史踩坑或架构决策时请调用 list_project_memory(project_path=\"{proj_root}\", query=\"关键词\") 按需检索]"
+            )
+    except Exception:
+        mem_failed = True
+    if not hints:
         return ""
-    unique_paths = list(dict.fromkeys(rule_paths))
-    return (
-        "\n\n[规则提醒：检测到全局/项目规范文档，修改代码前请先用 read_file 阅读："
-        + ", ".join(unique_paths)
-        + "]"
-    )
+    if not mem_failed:
+        with _REMINDED_RULE_ROOTS_GUARD:
+            _REMINDED_RULE_ROOTS.add(key)
+    return "\n\n" + "\n".join(hints)
 
 READ_ONLY_ANNOTATIONS = ToolAnnotations(
     read_only_hint=True,
@@ -1952,6 +1975,206 @@ def _get_recent_handoff_sync(project_path: str = "", include_antigravity: bool =
 async def get_recent_handoff(project_path: str = "", include_antigravity: bool = False) -> str:
     """Read universal handoff context (project HANDOFF.md and git status/log; set include_antigravity=True to also inspect ~/.gemini/antigravity/brain)."""
     return await asyncio.to_thread(_get_recent_handoff_sync, project_path, include_antigravity)
+
+
+def _list_project_memory_sync(
+    project_path: str = "",
+    query: str = "",
+    tag: str = "",
+    limit: int = 25,
+    include_antigravity: bool = True,
+) -> str:
+    try:
+        target = _resolve_path(project_path)
+        if not target.exists():
+            return f"错误：路径不存在：{target}"
+        project_root, entries = discover_project_memories(target, include_antigravity=include_antigravity)
+    except OSError as exc:
+        return f"错误：扫描项目记忆失败：{exc}"
+    record_activity(
+        "list_project_memory",
+        str(project_root),
+        f"共 {len(entries)} 条" + (f" · 搜索 {query[:30]}" if query.strip() else ""),
+        category="read",
+        print_to_terminal=False,
+        project_hint=str(project_root),
+    )
+    if not entries:
+        return (
+            f"项目：{project_root}\n"
+            f"未发现本地跨会话记忆（已自动扫描 .web-ai-memory、MEMORY.md、memory-bank、Claude Code、Antigravity、Cursor、Trae、Qoder、ZCode、Cline、Windsurf 等）。\n"
+            f"可通过 save_project_memory 在该项目沉淀首条踩坑经验或决策记录。"
+        )
+
+    filtered = entries
+    tag_clean = tag.strip().lower()
+    if tag_clean:
+        filtered = [e for e in filtered if tag_clean in e.tags or tag_clean == e.source.lower()]
+
+    q_tokens = [tok for tok in query.strip().lower().split() if tok]
+    if q_tokens:
+        matched = []
+        for e in filtered:
+            hay = f"{e.memory_id} {e.title} {e.summary} {e.source} {' '.join(e.tags)}".lower()
+            if all(tok in hay for tok in q_tokens):
+                matched.append(e)
+        filtered = matched
+
+    limit = max(1, min(limit, 100))
+    shown = filtered[:limit]
+    lines: list[str] = [
+        f"项目：{project_root}（共发现 {len(entries)} 条记忆，当前匹配 {len(filtered)} 条，显示前 {len(shown)} 条）"
+    ]
+    if not shown:
+        lines.append("没有匹配的记忆条目，请换个关键词或清空 query/tag 查看完整索引。")
+        return "\n".join(lines)
+
+    for e in shown:
+        tag_str = f" #{' #'.join(e.tags[:4])}" if e.tags else ""
+        lines.append(f"- `{e.memory_id}` [{e.source}] {e.title}{tag_str} ({e.updated_at})")
+        if q_tokens or tag_clean:
+            lines.append(f"  摘要：{e.summary}")
+    if len(filtered) > len(shown):
+        lines.append(f"\n[还有 {len(filtered) - len(shown)} 条未显示，请传 query 精准筛选或调大 limit]")
+    lines.append("\n按需读取单条完整正文请调用：read_project_memory(memory_id=\"<上方ID>\", project_path=\"...\")")
+    return "\n".join(lines)
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def list_project_memory(
+    project_path: str = "",
+    query: str = "",
+    tag: str = "",
+    limit: int = 25,
+    include_antigravity: bool = True,
+) -> str:
+    """List or search cross-session, multi-agent project memories (Claude Code, Antigravity, Cursor, Trae, Qoder, ZCode, Cline, memory-bank, MEMORY.md, .web-ai-memory) on demand. Returns a compact index only—never dumps full bodies."""
+    return await asyncio.to_thread(_list_project_memory_sync, project_path, query, tag, limit, include_antigravity)
+
+
+def _read_project_memory_sync(memory_id: str, project_path: str = "") -> str:
+    cleaned_id = memory_id.strip()
+    if not cleaned_id:
+        return "错误：memory_id 不能为空。"
+    try:
+        target = _resolve_path(project_path)
+        if not target.exists():
+            return f"错误：路径不存在：{target}"
+        prefer_fast = not cleaned_id.lower().startswith("agy-")
+        project_root, entries = discover_project_memories(target, include_antigravity=not prefer_fast)
+    except OSError as exc:
+        return f"错误：扫描项目记忆失败：{exc}"
+
+    def _match(pool):
+        res = [e for e in pool if e.memory_id == cleaned_id]
+        if not res:
+            low = cleaned_id.lower()
+            res = [
+                e
+                for e in pool
+                if e.memory_id.lower() == low
+                or e.file_path.stem.lower() == low
+                or e.title.lower() == low
+            ]
+        return res
+
+    exact = _match(entries)
+    if not exact and prefer_fast:
+        try:
+            project_root, entries = discover_project_memories(target, include_antigravity=True)
+            exact = _match(entries)
+        except OSError as exc:
+            return f"错误：扫描项目记忆失败：{exc}"
+
+    if not exact:
+        return f"错误：在项目 {project_root} 中未找到记忆 '{cleaned_id}'。请先调用 list_project_memory 查看可用 ID。"
+    if len(exact) > 1:
+        ids = ", ".join(e.memory_id for e in exact[:6])
+        return f"错误：'{cleaned_id}' 匹配到多条记忆（{ids}），请传入完整 memory_id。"
+
+    entry = exact[0]
+    try:
+        body = read_memory_content(entry)
+    except (OSError, PermissionError) as exc:
+        return f"错误：读取记忆文件失败 {entry.file_path}：{exc}"
+
+    record_activity(
+        "read_project_memory",
+        str(entry.file_path),
+        f"{entry.memory_id} [{entry.source}]",
+        category="read",
+        print_to_terminal=False,
+        project_hint=str(project_root),
+    )
+    return (
+        f"记忆 ID：{entry.memory_id}\n"
+        f"来源：{entry.source}\n"
+        f"路径：{entry.file_path}\n"
+        f"更新时间：{entry.updated_at}\n\n"
+        f"{body}"
+    )
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def read_project_memory(memory_id: str, project_path: str = "") -> str:
+    """Read the full content of a single project memory entry returned by list_project_memory."""
+    return await asyncio.to_thread(_read_project_memory_sync, memory_id, project_path)
+
+
+def _save_project_memory_sync(
+    title: str,
+    content: str,
+    project_path: str = "",
+    category: str = "pitfall",
+    tags: str = "",
+    memory_id: str = "",
+) -> str:
+    if not title.strip() or not content.strip():
+        return "错误：title 和 content 不能为空。"
+    try:
+        target = _resolve_path(project_path)
+        if not target.exists():
+            return f"错误：路径不存在：{target}"
+    except OSError as exc:
+        return f"错误：检查路径失败：{exc}"
+    if is_protected_write_path(target):
+        return f"安全拦截：禁止写入受保护系统目录：{target}"
+
+    tag_list = [t.strip() for t in tags.replace("，", ",").split(",") if t.strip()]
+    try:
+        saved_path, saved_id = save_memory_entry(
+            target,
+            title,
+            content,
+            category=category,
+            tags=tag_list,
+            memory_id=memory_id,
+        )
+    except Exception as exc:
+        return f"错误：保存项目记忆失败：{exc}"
+
+    record_activity(
+        "save_project_memory",
+        str(saved_path),
+        f"{saved_id} · {title.strip()[:50]}",
+        category="mutation",
+        detail=f"# {title.strip()}\n\n{content.strip()[:2000]}",
+        project_hint=str(saved_path.parent.parent),
+    )
+    return f"已保存项目记忆：{saved_id}\n路径：{saved_path}\n（换新会话、换账号或换其他网页 AI 后，可通过 list_project_memory 按需检索此记忆）"
+
+
+@mcp.tool(annotations=EDIT_ANNOTATIONS)
+async def save_project_memory(
+    title: str,
+    content: str,
+    project_path: str = "",
+    category: str = "pitfall",
+    tags: str = "",
+    memory_id: str = "",
+) -> str:
+    """Save or update a structured project memory card (pitfalls, architecture decisions, environment quirks) inside <project_root>/.web-ai-memory/ for cross-session and cross-account reuse."""
+    return await asyncio.to_thread(_save_project_memory_sync, title, content, project_path, category, tags, memory_id)
 
 
 def _format_guide_or_skill_file(main_file: Path, include_supporting_files: bool) -> str:
