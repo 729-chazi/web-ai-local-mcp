@@ -508,7 +508,36 @@ def get_recent_events(
 
 
 _FILE_MUTATION_ACTIONS = {"edit_file", "write_file", "save_project_memory"}
+_FILE_REVEALABLE_ACTIONS = {"edit_file", "write_file", "save_project_memory", "read_file", "read_image"}
 _COMMAND_ACTIONS = {"run_command", "start_background_command", "run_admin_command"}
+_ARTIFACT_EXTENSIONS = {
+    ".pptx", ".pdf", ".docx", ".xlsx", ".csv",
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg",
+    ".html", ".md", ".zip", ".dmg", ".ipa",
+}
+
+
+def is_recorded_file_path(raw_path: str) -> Path | None:
+    """Verify an absolute path was recorded in recent successful activity before allowing local reveal."""
+    cleaned = str(raw_path or "").strip()
+    if not cleaned:
+        return None
+    want = os.path.normcase(os.path.normpath(cleaned))
+    with _LOCK:
+        for ev in reversed(_EVENTS):
+            if ev.get("status") not in ("ok", None, ""):
+                continue
+            if str(ev.get("action") or "") not in _FILE_REVEALABLE_ACTIONS:
+                continue
+            cand = str(ev.get("full_target") or "").strip()
+            if not cand:
+                continue
+            p = Path(cand)
+            if not p.is_absolute():
+                continue
+            if os.path.normcase(os.path.normpath(cand)) == want:
+                return p
+    return None
 
 
 def _compute_stats_from_items(
@@ -526,6 +555,7 @@ def _compute_stats_from_items(
     total_commands = 0
     total_errors = 0
     file_map: dict[str, dict[str, Any]] = {}
+    artifact_map: dict[str, dict[str, Any]] = {}
 
     for ev in scoped:
         action = str(ev.get("action") or "")
@@ -535,19 +565,29 @@ def _compute_stats_from_items(
             total_errors += 1
         if action in _COMMAND_ACTIONS:
             total_commands += 1
-        if action in _FILE_MUTATION_ACTIONS and is_ok:
+        if not is_ok:
+            continue
+
+        raw_full = str(ev.get("full_target") or "").strip()
+        abs_full = raw_full if (raw_full and Path(raw_full).is_absolute()) else ""
+        short_t = str(ev.get("target") or abs_full or raw_full).strip()
+        try:
+            ev_id = int(ev.get("id") or 0)
+        except (TypeError, ValueError):
+            ev_id = 0
+
+        if action in _FILE_MUTATION_ACTIONS:
             total_file_edits += 1
-            full_t = str(ev.get("full_target") or ev.get("target") or "").strip()
-            short_t = str(ev.get("target") or full_t).strip()
-            if not full_t:
+            key_src = abs_full or short_t
+            if not key_src:
                 continue
-            norm_key = os.path.normcase(os.path.normpath(full_t))
+            norm_key = os.path.normcase(os.path.normpath(key_src))
             rec = file_map.get(norm_key)
             if rec is None:
                 rec = {
                     "target": short_t,
-                    "full_target": full_t,
-                    "name": Path(full_t).name or short_t,
+                    "full_target": abs_full,
+                    "name": Path(key_src).name or short_t,
                     "count": 0,
                     "edits": 0,
                     "writes": 0,
@@ -560,15 +600,28 @@ def _compute_stats_from_items(
                 rec["edits"] += 1
             else:
                 rec["writes"] += 1
-            try:
-                ev_id = int(ev.get("id") or 0)
-            except (TypeError, ValueError):
-                ev_id = 0
             if ev_id >= rec["last_id"]:
                 rec["last_id"] = ev_id
                 rec["last_time"] = str(ev.get("time") or "")
                 rec["target"] = short_t
-                rec["full_target"] = full_t
+                if abs_full:
+                    rec["full_target"] = abs_full
+
+            if Path(key_src).suffix.lower() in _ARTIFACT_EXTENSIONS:
+                artifact_map[norm_key] = rec
+        elif action == "read_image" and abs_full:
+            norm_key = os.path.normcase(os.path.normpath(abs_full))
+            if norm_key not in artifact_map:
+                artifact_map[norm_key] = {
+                    "target": short_t,
+                    "full_target": abs_full,
+                    "name": Path(abs_full).name or short_t,
+                    "count": 1,
+                    "edits": 0,
+                    "writes": 0,
+                    "last_id": ev_id,
+                    "last_time": str(ev.get("time") or ""),
+                }
 
     try:
         cap = max(1, int(max_hot_files))
@@ -581,6 +634,12 @@ def _compute_stats_from_items(
         reverse=True,
     )[:cap]
 
+    artifacts = sorted(
+        artifact_map.values(),
+        key=lambda r: r["last_id"],
+        reverse=True,
+    )[:20]
+
     return {
         "total_events": total_events,
         "total_file_edits": total_file_edits,
@@ -588,6 +647,7 @@ def _compute_stats_from_items(
         "total_errors": total_errors,
         "unique_files": len(file_map),
         "hot_files": hot_files,
+        "artifacts": artifacts,
     }
 
 
@@ -689,12 +749,15 @@ def is_local_only_request(request: Request, *, require_same_origin_post: bool = 
 
     if require_same_origin_post:
         ctype = (request.headers.get("content-type") or "").lower()
-        if "application/json" not in ctype:
+        media_type = ctype.split(";", 1)[0].strip()
+        if media_type != "application/json":
             return False
         sec_fetch = (request.headers.get("sec-fetch-site") or "").strip().lower()
-        if sec_fetch and sec_fetch not in ("same-origin", "none"):
-            return False
         origin = (request.headers.get("origin") or "").strip().lower()
+        if not sec_fetch and not origin:
+            return False
+        if sec_fetch and sec_fetch != "same-origin":
+            return False
         if origin and origin not in (
             f"http://{host}",
             f"https://{host}",
@@ -959,6 +1022,32 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       background: rgba(210, 153, 34, 0.18);
       color: var(--amber);
     }
+    .artifact-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+      margin-top: 8px;
+    }
+    .chip-wrap {
+      display: inline-flex;
+      align-items: center;
+      border-radius: 999px;
+      background: #0b0d12;
+      border: 1px solid var(--border);
+      overflow: hidden;
+    }
+    .chip-wrap .hot-file-chip { border: none; border-radius: 0; background: transparent; }
+    .reveal-btn {
+      border: none;
+      border-left: 1px solid var(--border);
+      border-radius: 0;
+      padding: 3px 7px;
+      font-size: 11.5px;
+      background: transparent;
+      color: var(--muted);
+    }
+    .reveal-btn:hover { color: var(--green); background: var(--green-bg); }
   </style>
 </head>
 <body>
@@ -1001,6 +1090,63 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     let lastStats = null;
     const expandedIds = new Set();
     const stoppingIds = new Set();
+    const revealingPaths = new Set();
+
+    async function revealInFolder(fullPath, btnEl) {
+      if (!fullPath || revealingPaths.has(fullPath)) return;
+      revealingPaths.add(fullPath);
+      if (btnEl) btnEl.disabled = true;
+      try {
+        const res = await fetch('/activity/reveal', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path: fullPath })
+        });
+        let data = {};
+        try { data = await res.json(); } catch (_) {}
+        if (!res.ok || !data.ok) {
+          window.alert('定位文件失败：' + (data.message || data.error || ('HTTP ' + res.status)));
+        }
+      } catch (e) {
+        window.alert('定位文件请求失败：' + e);
+      } finally {
+        revealingPaths.delete(fullPath);
+        if (btnEl) btnEl.disabled = false;
+      }
+    }
+
+    function buildFileChip(f, showCount) {
+      const key = String(f.target || f.name || '').trim();
+      if (!key) return null;
+      const wrap = document.createElement('span');
+      wrap.className = 'chip-wrap';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'hot-file-chip' + (searchQuery === key.toLowerCase() ? ' active' : '');
+      btn.title = `${f.full_target || key}（修改 ${f.edits} 次 / 写入 ${f.writes} 次，最近 ${f.last_time}）`;
+      const nameSpan = document.createElement('span');
+      nameSpan.textContent = f.name || key;
+      btn.appendChild(nameSpan);
+      if (showCount) {
+        const cntSpan = document.createElement('span');
+        cntSpan.className = 'hot-file-cnt';
+        cntSpan.textContent = `${f.count}次`;
+        btn.appendChild(cntSpan);
+      }
+      btn.addEventListener('click', () => filterByHotFile(key));
+      wrap.appendChild(btn);
+
+      if (f.full_target) {
+        const rev = document.createElement('button');
+        rev.type = 'button';
+        rev.className = 'reveal-btn';
+        rev.title = '在本地文件夹中定位查看';
+        rev.textContent = '📂';
+        rev.addEventListener('click', () => revealInFolder(f.full_target, rev));
+        wrap.appendChild(rev);
+      }
+      return wrap;
+    }
 
     function toggleStats() {
       showStats = !showStats;
@@ -1076,9 +1222,11 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       }
 
       const hot = stats.hot_files || [];
+      const artifacts = stats.artifacts || [];
       const hotSig = JSON.stringify({
         q: searchQuery,
-        hf: hot.map(f => [f.full_target, f.count, f.edits, f.writes, f.last_id])
+        hf: hot.map(f => [f.full_target, f.count, f.edits, f.writes, f.last_id]),
+        ar: artifacts.map(f => [f.full_target, f.last_id])
       });
       if (hotSig === lastHotSig) return;
       lastHotSig = hotSig;
@@ -1086,35 +1234,41 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       let row = panel.querySelector('.hot-files');
       if (hot.length === 0) {
         if (row) row.remove();
-        return;
+      } else {
+        if (!row) {
+          row = document.createElement('div');
+          row.className = 'hot-files';
+          panel.appendChild(row);
+        }
+        row.innerHTML = '';
+        const lbl = document.createElement('span');
+        lbl.className = 'session-bar-label';
+        lbl.textContent = '近 300 条内高频修改文件（点击筛选 / 📂定位）：';
+        row.appendChild(lbl);
+        for (const f of hot) {
+          const chip = buildFileChip(f, true);
+          if (chip) row.appendChild(chip);
+        }
       }
-      if (!row) {
-        row = document.createElement('div');
-        row.className = 'hot-files';
-        panel.appendChild(row);
-      }
-      row.innerHTML = '';
-      const lbl = document.createElement('span');
-      lbl.className = 'session-bar-label';
-      lbl.textContent = '近 300 条内高频修改文件（点击筛选）：';
-      row.appendChild(lbl);
 
-      for (const f of hot) {
-        const key = String(f.target || f.name || '').trim();
-        if (!key) continue;
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'hot-file-chip' + (searchQuery === key.toLowerCase() ? ' active' : '');
-        btn.title = `${f.full_target}（修改 ${f.edits} 次 / 写入 ${f.writes} 次，最近 ${f.last_time}）`;
-        const nameSpan = document.createElement('span');
-        nameSpan.textContent = f.name || key;
-        const cntSpan = document.createElement('span');
-        cntSpan.className = 'hot-file-cnt';
-        cntSpan.textContent = `${f.count}次`;
-        btn.appendChild(nameSpan);
-        btn.appendChild(cntSpan);
-        btn.addEventListener('click', () => filterByHotFile(key));
-        row.appendChild(btn);
+      let artRow = panel.querySelector('.artifact-row');
+      if (artifacts.length === 0) {
+        if (artRow) artRow.remove();
+      } else {
+        if (!artRow) {
+          artRow = document.createElement('div');
+          artRow.className = 'artifact-row';
+          panel.appendChild(artRow);
+        }
+        artRow.innerHTML = '';
+        const albl = document.createElement('span');
+        albl.className = 'session-bar-label';
+        albl.textContent = '输出产物（点 📂 在访达/文件夹定位）：';
+        artRow.appendChild(albl);
+        for (const f of artifacts) {
+          const chip = buildFileChip(f, false);
+          if (chip) artRow.appendChild(chip);
+        }
       }
     }
 

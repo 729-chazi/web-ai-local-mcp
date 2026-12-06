@@ -32,6 +32,7 @@ from activity_monitor import (
     get_activity_snapshot,
     get_recent_events,
     is_local_only_request,
+    is_recorded_file_path,
     record_activity,
     rename_session,
     render_activity_html,
@@ -429,6 +430,79 @@ async def activity_stop_bg_job(request: Request) -> JSONResponse:
         return JSONResponse({"ok": False, "message": f"停止任务异常：{e}"}, status_code=500)
     ok = not msg.startswith("错误") and not msg.startswith("警告")
     return JSONResponse({"ok": ok, "message": msg}, status_code=200 if ok else 400)
+
+
+@mcp.custom_route("/activity/reveal", methods=["POST"])
+async def activity_reveal_file(request: Request) -> JSONResponse:
+    if not is_local_only_request(request, require_same_origin_post=True):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    raw_path = str(payload.get("path") or "").strip()
+    if not raw_path:
+        return JSONResponse({"error": "missing_path"}, status_code=400)
+
+    verified = await asyncio.to_thread(is_recorded_file_path, raw_path)
+    if verified is None or not verified.is_absolute():
+        return JSONResponse({"ok": False, "message": "安全拦截：仅允许定位近期操作记录中的绝对路径文件。"}, status_code=403)
+    try:
+        if verified.is_symlink():
+            return JSONResponse({"ok": False, "message": f"安全拦截：拒绝定位符号链接：{verified}"}, status_code=403)
+        # Reject unexpected symlink ancestors (allowing macOS system links like /var -> /private/var)
+        resolved = verified.resolve(strict=True)
+        if not (resolved.is_file() or resolved.is_dir()):
+            return JSONResponse({"ok": False, "message": f"不支持的文件类型：{verified}"}, status_code=400)
+        parent = verified.parent
+        if parent.is_symlink():
+            return JSONResponse({"ok": False, "message": f"安全拦截：父目录为符号链接：{parent}"}, status_code=403)
+    except FileNotFoundError:
+        return JSONResponse({"ok": False, "message": f"文件不存在：{verified}"}, status_code=404)
+    except OSError as exc:
+        return JSONResponse({"ok": False, "message": f"无法访问文件：{exc}"}, status_code=400)
+
+    if sys.platform == "darwin":
+        cmd = ["open", "-R", str(resolved)]
+    elif sys.platform == "win32":
+        resolved_str = str(resolved)
+        if "," in resolved_str:
+            try:
+                os.startfile(str(resolved.parent if resolved.is_file() else resolved))  # type: ignore[attr-defined]
+                return JSONResponse({"ok": True, "path": resolved_str})
+            except OSError as exc:
+                return JSONResponse({"ok": False, "message": f"打开文件夹异常：{exc}"}, status_code=500)
+        cmd = ["explorer", "/select,", resolved_str]
+    else:
+        target_dir = resolved if resolved.is_dir() else resolved.parent
+        cmd = ["xdg-open", str(target_dir)]
+
+    proc = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=(sys.platform != "win32"),
+        )
+        _, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=5)
+        if proc.returncode not in (0, None) and sys.platform != "win32":
+            err_txt = (stderr_b or b"").decode("utf-8", errors="replace").strip()
+            return JSONResponse({"ok": False, "message": f"打开文件夹失败：{err_txt or proc.returncode}"}, status_code=500)
+    except asyncio.TimeoutError:
+        if proc is not None:
+            try:
+                proc.kill()
+                await asyncio.wait_for(proc.wait(), timeout=2)
+            except Exception:
+                pass
+        return JSONResponse({"ok": False, "message": "打开文件夹超时（>5s）"}, status_code=504)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "message": f"打开文件夹异常：{exc}"}, status_code=500)
+    return JSONResponse({"ok": True, "path": str(resolved)})
 
 
 def _list_files_sync(
