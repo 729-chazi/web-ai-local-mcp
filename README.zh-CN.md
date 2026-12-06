@@ -160,6 +160,20 @@ chmod +x start.sh
 .venv/bin/python server.py --rotate-secret
 ```
 
+## 本工具的局限
+
+为了避免踩坑，以下是 `web-ai-local-mcp` **做不到的事情**以及实际使用中可能遇到的边界限制：
+
+1. **不支持交互式终端与密码输入（无 PTY）**：所有命令都在非交互子进程中运行，无法使用 `vim`、`top`、交互式 `ssh` 登录，也无法中途手动输入 `y/N` 或密码；相关 CLI 需要加非交互参数（如 `-y`、`--yes`、`--non-interactive`）。
+2. **Gemini 网页版目前无法通过 MCP 直接看图**：`read_image` 虽然按标准 MCP `ImageContent` 返回图片，但 Gemini 网页版当前的自定义 MCP 客户端会丢弃图片块，只传回文本；在 Gemini 网页版中需要看截图或设计稿时，仍需直接粘贴上传到对话框（在 Claude Desktop / Code 等支持 `ImageContent` 的客户端中可正常看图）。
+3. **不是桌面 GUI 模拟点击工具**：无法控制鼠标键盘、操作图形界面窗口或代过验证码；手机真机或桌面自动化测试需要通过命令行工具链驱动（如 `xcodebuild`、`xcrun devicectl`、`xcrun simctl`、Playwright 等），并输出结构化文本或 JSON 日志供 AI 分析。
+4. **单次命令超时、输出截断与后台并发上限**：`run_command` 默认单次超时 120 秒，耗时较长的构建或测试必须改用 `start_background_command` 配合 `get_background_job` 异步轮询（最多同时运行 10 个后台任务）；大文件读取与命令输出均设上限截断，不适合一次性吐出几十 MB 原始日志。
+5. **每次重启都要换新网址，不适合 24 小时常驻**：Cloudflare 临时隧道每次重启都会生成新的随机 `trycloudflare.com` 域名，而 Gemini 网页版暂不支持修改已有自定义连接的 URL，每次重启都必须先删旧连接再重新 `+ Custom`；同时无 OAuth 鉴权，不能长期挂在公网。
+6. **超长对话压缩后的平台侧断连边界**：在 Gemini 网页版超长会话触发上下文压缩后，由后台子代理触发的内部自动唤醒回合可能暂时丢失自定义 MCP 工具声明，需发送一条普通消息或新开干净窗口恢复。
+7. **仅原生编辑文本文件且拦截敏感路径**：`read_file`、`edit_file`、`write_file` 仅面向 UTF-8 文本文件，二进制文件（PDF、DOCX、PPTX、图片等）需通过 `run_command` 调用本地脚本生成或处理；安全护栏会硬拦截受保护系统目录、`.env.secrets`、`.mcp_secret` 及危险删除命令。
+8. **跨平台能力差异**：Windows 完整支持文件读写、PowerShell 命令执行、后台进程树清理、密钥隔离与监控页资源管理器定位，但 `run_admin_command`（原生弹窗提权）与 `read_image` 的 `sips` 自动缩放仅支持 macOS。
+9. **暂未接入原生 MCP Tasks 协议**：上游 Python `mcp` SDK 尚未提供原生 MCP Tasks 装饰器，当前通过 `start_background_command`、`get_background_job` 与 `stop_background_job` 实现异步后台任务。
+
 ## License
 
 [MIT](./LICENSE)
