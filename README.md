@@ -106,7 +106,7 @@ Once running, the script copies `https://xxxx.trycloudflare.com/mcp/<32-char-sec
 | :--- | :--- |
 | `list_files` | List files and folders (read-only, cross-drive supported) |
 | `read_file` | Read text files with line numbers (read-only) |
-| `read_image` | Read local images (PNG/JPG/WebP/GIF — simulator screenshots, UI mockups, slide previews) with automatic macOS `sips` resizing (read-only) |
+| `read_image` | Read local images (PNG/JPG/WebP/GIF) and return standard MCP `ImageContent` with automatic macOS `sips` resizing (read-only). **Note**: Gemini Web's Custom MCP client currently strips `ImageContent` blocks and only passes text to the model; paste/upload images directly in chat for visual inspection on Gemini Web (works visually on clients supporting MCP `ImageContent` such as Claude Desktop/Code). |
 | `search_files` | Search text or regex across files (read-only) |
 | `write_file` | Create or overwrite text files (records unified diff) |
 | `edit_file` | Exact snippet replacement (records unified diff & line counts) |
