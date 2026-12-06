@@ -12,6 +12,7 @@ __pycache__/
 # Runtime logs & activity history
 *.log
 *.jsonl
+logs/
 session_names.json
 group_names.json
 

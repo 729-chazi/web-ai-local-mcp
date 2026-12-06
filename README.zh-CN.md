@@ -130,13 +130,19 @@ chmod +x start.sh
 1. **强制回复列出改动清单**：在 `.env` 中设置 `MCP_REQUIRE_CHANGE_SUMMARY=1`（或启动加 `--require-change-summary`）。
 2. **macOS 原生弹窗授权管理员命令（`sudo`）**：在 `.env` 中设置 `MCP_ALLOW_GUI_SUDO=1`（或启动加 `--allow-gui-sudo`）。执行前先在 Mac 桌面弹出完整命令确认框，再由 macOS 系统原生密码/指纹框授权——**密码全程不经过 AI 也不落盘**，且毁灭性红线命令依然死锁拦截。
 
-## 安全提醒
+## ⚠️ 安全定位与必读提醒
 
-- 详见 [SECURITY.md](./SECURITY.md)。干完活请按 `Control + C` 或直接关闭终端窗口，隧道与本地服务会立刻退出。
-- 请勿泄露 `.mcp_secret` 或正在运行的 `trycloudflare.com` 网址；如需更换密钥，运行：
-  ```bash
-  .venv/bin/python server.py --rotate-secret
-  ```
+> **重要定位：本工具仅为「临时隧道、随用随开」，不适合 24 小时长期开启！**
+> 为了实现零域名、10 秒上手的极简体验，本项目采用「32 位随机路径密钥 + 临时隧道」替代 OAuth 登录：
+> - **用完请务必立刻关掉终端窗口**（按 `Control + C` 或直接关闭窗口），本地服务与 Cloudflare 隧道会同时彻底销毁，公网入口归零。
+> - **切勿将正在运行中的完整 `trycloudflare.com/mcp/<密钥>` 网址分享或截屏发到公开平台**——在窗口关闭前，拿到该完整链接的人都能直接调用你的本地工具。
+> - 如果你的需求是 **24 小时常驻公网的固定服务**，请改用带完整 OAuth / Cloudflare Zero Trust Access 身份认证的方案。
+
+详细安全模型见 [SECURITY.md](./SECURITY.md)。如需随时更换 32 位随机密钥，运行：
+
+```bash
+.venv/bin/python server.py --rotate-secret
+```
 
 ## License
 

@@ -121,9 +121,15 @@ Once running, the script copies `https://xxxx.trycloudflare.com/mcp/<32-char-sec
 - **`MCP_REQUIRE_CHANGE_SUMMARY=1`** (or `--require-change-summary`): Instructs the AI to append a concise list of modified files at the end of every reply.
 - **`MCP_ALLOW_GUI_SUDO=1`** (or `--allow-gui-sudo`, macOS only): Exposes `run_admin_command`, which shows a full-command native macOS confirmation dialog (defaulting to Cancel) followed by macOS's native password/Touch ID prompt. Passwords never touch the AI or disk, and all destructive guardrails remain enforced.
 
-## Security
+## Security & Intended Scope
 
-See [SECURITY.md](./SECURITY.md) for the full security model. Always close the launcher window when finished, never share your `.mcp_secret` or active tunnel URL, and rotate your secret anytime with:
+> **⚠️ Important Positioning — Temporary On-Demand Tunnel Only**
+> `web-ai-local-mcp` is designed **strictly as an on-demand temporary tunnel for personal development sessions**. It is **NOT intended to be left running 24/7 on the public internet**.
+> - **Always close the terminal window immediately when you finish working** so both the local server and Cloudflare Quick Tunnel shut down completely.
+> - **Never share or screenshot your active `trycloudflare.com/mcp/<secret>` URL** — anyone with the live URL can invoke the exposed tools until you close the window.
+> - If you need an always-on, long-running public endpoint, use a solution with full OAuth / Cloudflare Zero Trust Access authentication instead.
+
+See [SECURITY.md](./SECURITY.md) for the full security model. You can rotate your 32-character secret anytime with:
 
 ```bash
 .venv/bin/python server.py --rotate-secret
