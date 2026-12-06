@@ -2,6 +2,15 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.6.0] - 2026-12-06
+
+### Added (Batches 2–6，均通过独立安全与代码多轮审查清零)
+- **Batch 2 监控页 `/activity` 变更统计面板**：新增可折叠变更统计条（总操作、文件改动、涉及文件、执行命令、报错）与近 300 条高频修改文件榜，单次加锁一致快照，点击文件名直接筛选历史 Diff。
+- **Batch 3 输出产物清单与本机一键定位文件夹**：汇总输出产物与高频文件，新增仅限本机同源 POST 的 `/activity/reveal` 路由，校验历史白名单、严格 MIME essence、符号链接与绝对路径后调用系统原生文件管理器高亮定位（macOS `open -R` / Windows `explorer /select,` / Linux `xdg-open`）。
+- **Batch 4 隔离密钥注入与全出口自动脱敏 (`secrets_guard.py`)**：支持 `.env.secrets` / `LOCAL_MCP_SECRETS_FILE` 仅注入命令子进程（拦截 `PATH`/`DYLD_*`/`LD_*` 等系统变量），全面禁止读写/搜索 `.env.secrets` 与 `.mcp_secret`（含大小写变体与硬链接），单遍正则自动脱敏明文、URL、Base64 与 JSON 转义形式。
+- **Batch 5 Windows 跨平台完整兼容**：新增 `start.bat` 与 `start.ps1` 一键启动脚本（PowerShell 5.1 兼容、禁用系统代理健康检查、UTF-8 编码、进程树清理）；`server.py` 与 `safety.py` 补齐 PowerShell 执行、进程树终止、顺序无关的 Windows 递归删除护栏及扩展路径/UNC 保护。
+- **Batch 6 标准 MCP Resources 暴露**：新增 `local-mcp://rules/index`、`local-mcp://skills/index`、`local-mcp://skills/{skill_name}` 与 `local-mcp://memory/{project_name}` 标准资源端点。
+
 ## [v1.5.0] - 2026-12-06
 
 ### Added (Batch 1: 跨会话 / 多 Agent 项目级按需记忆库)

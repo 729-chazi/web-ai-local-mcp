@@ -50,12 +50,10 @@
   - `safety.py` 补充拦截 Windows 受保护系统目录与危险删除命令（如 `Remove-Item -Recurse -Force`、`rd /s /q`）。
   - `read_image` 在非 macOS 环境下平滑回退；`run_admin_command` 仅 macOS 暴露。
 
-### Batch 6：标准 MCP Resources 暴露本地 Skills 与项目规范
+### ✅ Batch 6：标准 MCP Resources 暴露本地 Skills 与项目规范（已完成于 v1.6.0）
 - **目标**：借鉴 Claude Code「MCP Server 直接交付 Skills」思路，兼容更多原生支持 MCP Resources 的客户端。
 - **核心设计**：
   - 保留现有 `list_skills` / `read_skill` 工具，同时按标准 MCP Resource URI 暴露全局规范、项目规范与本地 Skills 索引。
 
-### Batch 7：标准 MCP Tasks 原生后台任务协议适配
-- **目标**：跟进新版 MCP 协议的原生异步任务机制。
-- **核心设计**：
-  - 待 Python `mcp` SDK 稳定支持新版 MCP Tasks 协议后，为长耗时命令接入标准原生后台任务回传，同时保持对现有 `start_background_command` / `get_background_job` 的完全向后兼容。
+### ⏳ Batch 7：标准 MCP Tasks 原生后台任务协议适配（等待上游 SDK 支持）
+- **状态**：实测当前安装的 Python `mcp` SDK 尚未提供原生 MCP Tasks 装饰器/协议接口；现有 `start_background_command` / `get_background_job` / `stop_background_job` 闭环已完整可用，待上游 Python `mcp` SDK 正式发布 MCP Tasks 支持后接入。

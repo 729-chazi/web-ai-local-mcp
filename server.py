@@ -214,7 +214,7 @@ def _extract_session_info(ctx: Context | None) -> tuple[str, str]:
 
 mcp = MCPServer(
     name="web-ai-local-mcp",
-    version="1.5.0",
+    version="1.6.0",
     instructions=SERVER_INSTRUCTIONS,
 )
 
@@ -2366,6 +2366,80 @@ def _format_guide_or_skill_file(main_file: Path, include_supporting_files: bool)
         used_chars += len(txt)
 
     return redact_secrets("\n".join(parts))
+
+
+@mcp.resource("local-mcp://rules/index", mime_type="text/markdown")
+async def resource_rules_index() -> str:
+    """Standard MCP Resource: compact index of discovered global and workspace rule documents."""
+    def _build() -> str:
+        _, guides = discover_all(project_path=DEFAULT_WORKSPACE, include_builtin=False)
+        safe_guides = [g for g in guides if not is_protected_secret_file(g.file_path)]
+        if not safe_guides:
+            return "# Local Rules Index\n\n(No global or workspace rule documents found.)"
+        lines = [f"# Local Rules Index ({len(safe_guides)} files)\n"]
+        for g in safe_guides[:50]:
+            lines.append(f"- [{g.source}] `{g.name}` -> `{g.file_path}`")
+        if len(safe_guides) > 50:
+            lines.append(f"\n... ({len(safe_guides) - 50} more; use `list_skills` to inspect)")
+        return redact_secrets("\n".join(lines))
+
+    return await asyncio.to_thread(_build)
+
+
+@mcp.resource("local-mcp://skills/index", mime_type="text/markdown")
+async def resource_skills_index() -> str:
+    """Standard MCP Resource: compact index of discovered local skills (without full bodies)."""
+    def _build() -> str:
+        skills, _ = discover_all(project_path=DEFAULT_WORKSPACE, include_builtin=True)
+        if not skills:
+            return "# Local Skills Index\n\n(No local skills found.)"
+        lines = [f"# Local Skills Index ({len(skills)} skills)\n"]
+        for s in skills[:50]:
+            desc = (s.description or "").replace("\r", " ").replace("\n", " ")[:140]
+            lines.append(f"- `{s.name}` [{s.source}]: {desc}")
+        if len(skills) > 50:
+            lines.append(f"\n... ({len(skills) - 50} more; use `list_skills(query=...)` to filter)")
+        return redact_secrets("\n".join(lines))
+
+    return await asyncio.to_thread(_build)
+
+
+@mcp.resource("local-mcp://skills/{skill_name}", mime_type="text/markdown")
+async def resource_skill_detail(skill_name: str) -> str:
+    """Standard MCP Resource: read a single discovered skill's SKILL.md by exact name."""
+    cleaned = skill_name.strip()
+    if not cleaned or "\x00" in cleaned or "/" in cleaned or "\\" in cleaned or ".." in cleaned:
+        return "错误：非法的 skill_name（仅支持技能名，不支持路径）。"
+
+    def _build() -> str:
+        skills, _ = discover_all(project_path=DEFAULT_WORKSPACE, include_builtin=True)
+        low = cleaned.lower()
+        exact = [s for s in skills if s.name.lower() == low or s.skill_dir.name.lower() == low]
+        if not exact:
+            return f"未找到技能 '{cleaned}'。"
+        return _format_guide_or_skill_file(exact[0].skill_md_path, include_supporting_files=False)
+
+    return await asyncio.to_thread(_build)
+
+
+@mcp.resource("local-mcp://memory/{project_name}", mime_type="text/markdown")
+async def resource_project_memory_index(project_name: str) -> str:
+    """Standard MCP Resource: compact on-demand memory index for a project folder inside DEFAULT_WORKSPACE."""
+    cleaned = project_name.strip()
+    if not cleaned or "\x00" in cleaned or "/" in cleaned or "\\" in cleaned or ".." in cleaned or cleaned in {".", "~"}:
+        return "错误：非法的 project_name（仅支持工作区内的单层项目目录名）。"
+
+    def _build() -> str:
+        try:
+            ws = DEFAULT_WORKSPACE.resolve()
+            candidate = (ws / cleaned).resolve()
+            if candidate == ws or not candidate.is_relative_to(ws) or not candidate.is_dir():
+                return f"错误：工作区内未找到项目目录 '{cleaned}'。"
+        except (OSError, RuntimeError, ValueError):
+            return f"错误：无法访问项目目录 '{cleaned}'。"
+        return _list_project_memory_sync(project_path=str(candidate), limit=25, include_antigravity=False)
+
+    return await asyncio.to_thread(_build)
 
 
 def main() -> None:
