@@ -145,6 +145,7 @@ chmod +x start.sh
 
 1. **强制回复列出改动清单**：在 `.env` 中设置 `MCP_REQUIRE_CHANGE_SUMMARY=1`（或启动加 `--require-change-summary`）。
 2. **macOS 原生弹窗授权管理员命令（`sudo`）**：在 `.env` 中设置 `MCP_ALLOW_GUI_SUDO=1`（或启动加 `--allow-gui-sudo`）。执行前先在 Mac 桌面弹出完整命令确认框，再由 macOS 系统原生密码/指纹框授权——**密码全程不经过 AI 也不落盘**，且毁灭性红线命令依然死锁拦截。
+3. **可插拔本地视觉代理桥（`LOCAL_MCP_VISION_CMD`，专为 Gemini 网页版等无法接收 MCP 图片的客户端准备）**：在 `.env` 中配置本机任意视觉 CLI 命令模板（使用 `{image}` 与可选 `{prompt}` 占位符，例如无头浏览器视觉桥、本地 Ollama/MLX 多模态模型或 API 脚本）。开启后，AI 调用 `read_image(path, question=...)` 会安全调用该命令（`shell=False`）并将看图质检报告直接附在纯文本返回值里，绕开 Gemini 网页版丢弃 `ImageContent` 图片块的限制。
 
 ## ⚠️ 安全定位与必读提醒
 
@@ -165,7 +166,7 @@ chmod +x start.sh
 为了避免踩坑，以下是 `web-ai-local-mcp` **做不到的事情**以及实际使用中可能遇到的边界限制：
 
 1. **不支持交互式终端与密码输入（无 PTY）**：所有命令都在非交互子进程中运行，无法使用 `vim`、`top`、交互式 `ssh` 登录，也无法中途手动输入 `y/N` 或密码；相关 CLI 需要加非交互参数（如 `-y`、`--yes`、`--non-interactive`）。
-2. **Gemini 网页版目前无法通过 MCP 直接看图**：`read_image` 虽然按标准 MCP `ImageContent` 返回图片，但 Gemini 网页版当前的自定义 MCP 客户端会丢弃图片块，只传回文本；在 Gemini 网页版中需要看截图或设计稿时，仍需直接粘贴上传到对话框（在 Claude Desktop / Code 等支持 `ImageContent` 的客户端中可正常看图）。
+2. **Gemini 网页版原生不支持接收 MCP 图片块**：`read_image` 虽然按标准 MCP `ImageContent` 返回图片，但 Gemini 网页版当前的自定义 MCP 客户端会丢弃图片块，只传回文本。**应对方式**：日常可手动粘贴截图到对话框；如需让 AI 跑完模拟器/真机截图后自动看图验收，请在 `.env` 中配置专为该限制设计的可选视觉代理钩子 **`LOCAL_MCP_VISION_CMD`**，让 `read_image(path, question=...)` 直接返回文本版视觉质检报告（在 Claude Desktop / Code 等原生支持 `ImageContent` 的客户端中无需配置即可直接看图）。
 3. **不是桌面 GUI 模拟点击工具**：无法控制鼠标键盘、操作图形界面窗口或代过验证码；手机真机或桌面自动化测试需要通过命令行工具链驱动（如 `xcodebuild`、`xcrun devicectl`、`xcrun simctl`、Playwright 等），并输出结构化文本或 JSON 日志供 AI 分析。
 4. **单次命令超时、输出截断与后台并发上限**：`run_command` 默认单次超时 120 秒，耗时较长的构建或测试必须改用 `start_background_command` 配合 `get_background_job` 异步轮询（最多同时运行 10 个后台任务）；大文件读取与命令输出均设上限截断，不适合一次性吐出几十 MB 原始日志。
 5. **每次重启都要换新网址，不适合 24 小时常驻**：Cloudflare 临时隧道每次重启都会生成新的随机 `trycloudflare.com` 域名，而 Gemini 网页版暂不支持修改已有自定义连接的 URL，每次重启都必须先删旧连接再重新 `+ Custom`；同时无 OAuth 鉴权，不能长期挂在公网。
