@@ -363,6 +363,12 @@ def rename_session(session_id: str, new_name: str) -> dict[str, Any]:
         }
 
 
+def _terminal_log_all_enabled() -> bool:
+    """Return True when terminal activity.log should include read-only operations as well."""
+    raw = os.environ.get("MCP_TERMINAL_LOG_ALL", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
 def record_activity(
     action: str,
     target: str,
@@ -440,7 +446,8 @@ def record_activity(
         except OSError:
             pass
 
-        if print_to_terminal:
+        should_print = print_to_terminal or _terminal_log_all_enabled() or (status != "ok")
+        if should_print:
             log_line = f"[{ts_display}] [{ginfo['group_label']}] {label}：{short_target}"
             if safe_summary:
                 log_line += f"（{safe_summary}）"

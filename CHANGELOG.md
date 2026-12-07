@@ -2,6 +2,11 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.6.2] - 2026-12-07
+
+### Improved
+- **终端实时日志默认输出全部操作**：除编辑、写入与命令执行外，`read_file`、`list_files`、`search_files`、`read_image`、`list_skills`、`read_skill`、`list_project_memory`、`read_project_memory`、`get_background_job` 等只读操作与报错现均默认实时播报到终端窗口；如需恢复仅看改动与报错，可在 `.env` 中设置 `MCP_TERMINAL_LOG_ALL=0`。
+
 ## [v1.6.1] - 2026-12-06
 
 ### Improved

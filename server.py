@@ -215,7 +215,7 @@ def _extract_session_info(ctx: Context | None) -> tuple[str, str]:
 
 mcp = MCPServer(
     name="web-ai-local-mcp",
-    version="1.6.1",
+    version="1.6.2",
     instructions=SERVER_INSTRUCTIONS,
 )
 

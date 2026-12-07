@@ -258,7 +258,14 @@ echo "  2. 连上后建议将关联应用权限设为「始终允许」，避免
 echo "  3. 用完按 Control + C 或直接关闭此窗口即可安全断开。"
 echo "======================================================================"
 echo ""
-echo "📡 实时操作播报（网页 AI 修改文件或执行命令时会立刻显示在下方）："
+case "$(printf '%s' "${MCP_TERMINAL_LOG_ALL:-1}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" in
+  0|false|no|off)
+    echo "📡 实时操作播报（当前仅显示修改、写入、命令与报错；设 MCP_TERMINAL_LOG_ALL=1 可显示全部操作）："
+    ;;
+  *)
+    echo "📡 实时操作播报（网页 AI 读写文件、搜索、查记忆或执行命令都会实时显示在下方）："
+    ;;
+esac
 echo ""
 
 touch "$ACTIVITY_LOG"
