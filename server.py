@@ -26,9 +26,9 @@ from typing import Any
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import ImageContent, TextContent, ToolAnnotations
+from mcp.types import Icon, ImageContent, TextContent, ToolAnnotations
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse
+from starlette.responses import HTMLResponse, JSONResponse, Response
 
 from activity_monitor import (
     count_unified_diff_lines,
@@ -223,9 +223,47 @@ def _extract_session_info(ctx: Context | None) -> tuple[str, str]:
     return sid or "default", client_name
 
 
+_ICON_FILE = Path(__file__).resolve().parent / "assets" / "icon.png"
+_ICON_PUBLIC_URL = "https://raw.githubusercontent.com/729-chazi/web-ai-local-mcp/main/assets/icon.png"
+_MAX_SERVER_ICON_BYTES = 64 * 1024
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+
+def _load_server_icon_bytes() -> bytes:
+    try:
+        if not _ICON_FILE.is_file():
+            return b""
+        raw = _ICON_FILE.read_bytes()
+        if 0 < len(raw) <= _MAX_SERVER_ICON_BYTES and raw.startswith(_PNG_MAGIC):
+            return raw
+    except OSError:
+        pass
+    return b""
+
+
+_SERVER_ICON_BYTES = _load_server_icon_bytes()
+
+
+def _build_server_icons() -> list[Icon]:
+    icons: list[Icon] = []
+    if _SERVER_ICON_BYTES:
+        b64 = base64.b64encode(_SERVER_ICON_BYTES).decode("ascii")
+        icons.append(
+            Icon(src=f"data:image/png;base64,{b64}", mime_type="image/png", sizes=["128x128"])
+        )
+    icons.append(
+        Icon(src=_ICON_PUBLIC_URL, mime_type="image/png", sizes=["128x128"]),
+    )
+    return icons
+
+
 mcp = MCPServer(
     name="web-ai-local-mcp",
-    version="1.7.0",
+    title="Web AI Local MCP",
+    description="读写本地代码与文件、执行终端与后台任务、按需加载 Skills 与项目记忆。",
+    website_url="https://github.com/729-chazi/web-ai-local-mcp",
+    icons=_build_server_icons(),
+    version="1.7.1",
     instructions=SERVER_INSTRUCTIONS,
 )
 
@@ -358,6 +396,21 @@ COMMAND_ANNOTATIONS = ToolAnnotations(
 @mcp.custom_route("/health", methods=["GET"])
 async def health_check(_request: Request) -> JSONResponse:
     return JSONResponse({"status": "ok", "workspace_exists": DEFAULT_WORKSPACE.is_dir()})
+
+
+@mcp.custom_route("/favicon.ico", methods=["GET"])
+@mcp.custom_route("/favicon.png", methods=["GET"])
+async def favicon_route(_request: Request) -> Response:
+    if not _SERVER_ICON_BYTES:
+        return Response(status_code=404)
+    return Response(
+        content=_SERVER_ICON_BYTES,
+        media_type="image/png",
+        headers={
+            "Cache-Control": "public, max-age=86400",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @mcp.custom_route("/activity", methods=["GET"])

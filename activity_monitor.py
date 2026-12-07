@@ -839,6 +839,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Web AI 本地改动实时监控</title>
+  <link rel="icon" type="image/png" href="/favicon.png" />
   <style>
     :root {
       --bg: #0f1117;

@@ -2,6 +2,11 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.7.1] - 2026-12-07
+
+### Added
+- **专属 MCP 品牌图标与站点 Favicon**：新增 `assets/icon.svg` 与 `assets/icon.png`（128×128），通过 MCP 标准 `icons`（同时提供 GitHub 永久 PNG 地址与内联 Data URI）、`description` 与 `website_url` 暴露给客户端，并新增 `/favicon.ico` 与 `/favicon.png` 路由及监控页 `/activity` 标签页图标，修复网页端 `@` 提及自定义 MCP 时的破损占位图标。
+
 ## [v1.7.0] - 2026-12-07
 
 ### Added
