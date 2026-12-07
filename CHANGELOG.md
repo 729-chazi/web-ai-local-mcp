@@ -2,6 +2,11 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.7.0] - 2026-12-07
+
+### Added
+- **可插拔本地视觉代理桥 (`LOCAL_MCP_VISION_CMD`)**：为 `read_image` 新增可选 `question` 参数；在 `.env` 配置 `LOCAL_MCP_VISION_CMD`（支持 `{image}` 与 `{prompt}` 占位符，全程 `shlex.split` + `shell=False` 无注入执行，支持 JSON `{"ok": true, "text": "..."}` 与纯文本输出，自动脱敏）后，即使在会丢弃 MCP `ImageContent` 的网页端客户端（如 Gemini 网页版）中，AI 调用 `read_image` 也能直接获取本地视觉模型返回的界面质检报告；开启后 `SERVER_INSTRUCTIONS` 自动告知客户端该能力。
+
 ## [v1.6.4] - 2026-12-07
 
 ### Improved

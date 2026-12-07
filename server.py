@@ -8,6 +8,7 @@ import atexit
 import base64
 import difflib
 import fnmatch
+import json
 import os
 import re
 import secrets
@@ -177,6 +178,13 @@ SERVER_INSTRUCTIONS = (
     "when any background job finishes, exits with an error, or stalls without log output, a notice "
     "is automatically appended to your subsequent tool results."
     + (
+        " Visual inspection is enabled via `read_image(path, question=...)`: after UI changes, "
+        "capture simulator or device screenshots and call `read_image` with a concrete checklist "
+        "to verify layout, alignment, overlap, text truncation, and contrast before finishing."
+        if os.environ.get("LOCAL_MCP_VISION_CMD", "").strip()
+        else ""
+    )
+    + (
         " Whenever you call `write_file` or `edit_file` to create or modify any file, "
         "you MUST include a concise summary list at the end of your reply stating every "
         "modified file path and what was changed."
@@ -217,7 +225,7 @@ def _extract_session_info(ctx: Context | None) -> tuple[str, str]:
 
 mcp = MCPServer(
     name="web-ai-local-mcp",
-    version="1.6.4",
+    version="1.7.0",
     instructions=SERVER_INSTRUCTIONS,
 )
 
@@ -769,11 +777,123 @@ _IMAGE_MIME_BY_SUFFIX = {
     ".webp": "image/webp",
     ".gif": "image/gif",
 }
+_IMAGE_SUFFIX_BY_MIME = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+}
 _MAX_IMAGE_BYTES = 2 * 1024 * 1024
+_DEFAULT_VISION_QUESTION = (
+    "请客观描述这张图片中的主要内容、界面布局、文字内容、元素对齐，"
+    "以及是否存在重叠、遮挡、截断或对比度问题。"
+)
+_VISION_PLACEHOLDER_RE = re.compile(r"\{image\}|\{prompt\}")
+_VISION_SEMAPHORE = threading.Semaphore(2)
+_VISION_BLOCKED_SHELLS = {"sh", "bash", "zsh", "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh"}
 
 
-def _read_image_sync(path: str, max_dimension: int = 1280) -> list[TextContent | ImageContent]:
+def _get_vision_timeout_seconds() -> int:
+    try:
+        return max(15, min(int(os.environ.get("LOCAL_MCP_VISION_TIMEOUT", "120")), 300))
+    except ValueError:
+        return 120
+
+
+def _split_vision_template(template: str) -> list[str]:
+    """Split LOCAL_MCP_VISION_CMD safely on both POSIX and Windows (preserving Windows backslashes)."""
+    if os.name == "nt":
+        raw_tokens = shlex.split(template, posix=False)
+        cleaned: list[str] = []
+        for tok in raw_tokens:
+            if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"'):
+                tok = tok[1:-1]
+            cleaned.append(tok)
+        return cleaned
+    return shlex.split(template)
+
+
+def _run_local_vision_bridge(image_path: Path, question: str = "") -> tuple[bool, str]:
+    """Invoke the optional LOCAL_MCP_VISION_CMD (shell=False) to visually inspect an image."""
+    template = os.environ.get("LOCAL_MCP_VISION_CMD", "").strip()
+    if not template:
+        return False, ""
+    try:
+        tokens = _split_vision_template(template)
+    except ValueError as exc:
+        return False, redact_secrets(f"LOCAL_MCP_VISION_CMD 语法无效：{exc}")[:2000]
+    if not tokens:
+        return False, "LOCAL_MCP_VISION_CMD 为空。"
+    if "{image}" in tokens[0] or "{prompt}" in tokens[0]:
+        return False, "LOCAL_MCP_VISION_CMD 的可执行程序名不允许包含占位符。"
+    exe_name = Path(tokens[0]).name.lower()
+    if exe_name in _VISION_BLOCKED_SHELLS and any(
+        t.lower() in {"-c", "/c", "-command"} for t in tokens[1:]
+    ):
+        return False, "出于安全原因，LOCAL_MCP_VISION_CMD 不允许通过 shell -c / cmd /c 包装执行，请直接指定视觉 CLI 可执行文件。"
+    if not any("{image}" in tok for tok in tokens[1:]):
+        return False, "LOCAL_MCP_VISION_CMD 缺少必需的 {image} 占位符。"
+
+    cleaned_q = (question or "").replace("\x00", "").strip()[:4000]
+    effective_question = cleaned_q or _DEFAULT_VISION_QUESTION
+    image_str = str(image_path)
+    argv = [tokens[0]] + [
+        _VISION_PLACEHOLDER_RE.sub(
+            lambda m: image_str if m.group(0) == "{image}" else effective_question,
+            tok,
+        )
+        for tok in tokens[1:]
+    ]
+    timeout_sec = _get_vision_timeout_seconds()
+    with _VISION_SEMAPHORE:
+        try:
+            proc = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_sec,
+                env=_build_dev_env(),
+                shell=False,
+            )
+        except subprocess.TimeoutExpired:
+            return False, f"本地视觉代理超时（>{timeout_sec}s）。"
+        except (OSError, ValueError) as exc:
+            return False, redact_secrets(f"启动本地视觉代理失败：{exc}")[:2000]
+
+    raw_out = (proc.stdout or "").strip()
+    raw_err = (proc.stderr or "").strip()
+    if raw_out:
+        try:
+            parsed = json.loads(raw_out)
+            if isinstance(parsed, dict):
+                if parsed.get("ok") is False or proc.returncode != 0:
+                    err_msg = str(parsed.get("error") or parsed.get("message") or raw_err or raw_out)
+                    return False, redact_secrets(err_msg)[:2000]
+                text_val = parsed.get("text")
+                if isinstance(text_val, str):
+                    if text_val.strip():
+                        return True, redact_secrets(text_val.strip())[:8000]
+                    return False, "本地视觉代理返回空文本。"
+        except json.JSONDecodeError:
+            pass
+    if proc.returncode == 0 and raw_out:
+        return True, redact_secrets(raw_out)[:8000]
+    err_detail = raw_err or raw_out or f"退出码 {proc.returncode}"
+    return False, redact_secrets(err_detail)[:2000]
+
+
+def _read_image_sync(
+    path: str,
+    max_dimension: int = 1280,
+    question: str = "",
+    sid: str = "default",
+    cname: str = "",
+) -> list[TextContent | ImageContent]:
     target = _resolve_path(path)
+    if is_protected_secret_file(target):
+        return [TextContent(type="text", text=f"安全拦截：禁止读取隔离密钥文件：{target}")]
     if not target.exists():
         return [TextContent(type="text", text=f"错误：图片文件不存在：{target}")]
     if not target.is_file():
@@ -798,6 +918,7 @@ def _read_image_sync(path: str, max_dimension: int = 1280) -> list[TextContent |
     data: bytes = b""
     out_mime = mime
     note = f"{_human_size(orig_size)}"
+    was_resized = False
 
     # Inspect dimensions & alpha on macOS via `sips`; only resize when needed, preserving alpha PNGs
     if sys.platform == "darwin" and suffix in {".png", ".jpg", ".jpeg"}:
@@ -844,6 +965,7 @@ def _read_image_sync(path: str, max_dimension: int = 1280) -> list[TextContent |
                         if 0 < len(resized) <= _MAX_IMAGE_BYTES:
                             data = resized
                             out_mime = fmt_mime
+                            was_resized = True
                             note = f"原图 {_human_size(orig_size)} -> 缩放 {_human_size(len(data))}"
                             break
                 except Exception:
@@ -868,24 +990,65 @@ def _read_image_sync(path: str, max_dimension: int = 1280) -> list[TextContent |
         except OSError as exc:
             return [TextContent(type="text", text=f"错误：读取图片失败：{exc}")]
 
+    vision_block = ""
+    vision_status = "ok"
+    if os.environ.get("LOCAL_MCP_VISION_CMD", "").strip():
+        vis_tmp = ""
+        try:
+            if was_resized:
+                ext = _IMAGE_SUFFIX_BY_MIME.get(out_mime, ".jpg")
+                with tempfile.NamedTemporaryFile(prefix="web_ai_vis_", suffix=ext, delete=False) as vtf:
+                    vtf.write(data)
+                    vis_tmp = vtf.name
+                vis_path = Path(vis_tmp)
+            else:
+                vis_path = target
+            ok_vis, vis_text = _run_local_vision_bridge(vis_path, question)
+            if ok_vis and vis_text:
+                vision_block = f"\n\n[本地视觉核验结果]\n{vis_text}"
+                note += " · 视觉桥接"
+            elif vis_text:
+                vision_block = f"\n\n[本地视觉桥接失败]\n{vis_text}"
+                vision_status = "error"
+                note += " · 视觉桥接失败"
+        finally:
+            if vis_tmp:
+                try:
+                    Path(vis_tmp).unlink(missing_ok=True)
+                except OSError:
+                    pass
+
     record_activity(
         "read_image",
         str(target),
         note,
         category="read",
+        status=vision_status,
         print_to_terminal=False,
+        session_id=sid,
+        client_name=cname,
     )
     encoded = base64.b64encode(data).decode("ascii")
     return [
-        TextContent(type="text", text=f"已读取图片：{target}（{note}）"),
+        TextContent(type="text", text=f"已读取图片：{target}（{note}）{vision_block}"),
         ImageContent(type="image", data=encoded, mimeType=out_mime),
     ]
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
-async def read_image(path: str, max_dimension: int = 1280) -> list[TextContent | ImageContent]:
-    """Read a local image (PNG/JPG/WebP/GIF) and return standard MCP ImageContent. Note: Gemini Web Custom MCP currently strips ImageContent blocks and only delivers text to the model (upload/paste the image in chat for Gemini Web visual inspection; works visually on clients that support MCP ImageContent such as Claude Desktop/Code)."""
-    return await asyncio.to_thread(_read_image_sync, path, max_dimension)
+async def read_image(
+    path: str,
+    max_dimension: int = 1280,
+    question: str = "",
+    ctx: Context | None = None,
+) -> list[TextContent | ImageContent]:
+    """Read a local image (PNG/JPG/WebP/GIF) and return standard MCP ImageContent. When LOCAL_MCP_VISION_CMD is configured, also runs the local vision bridge with optional `question` and embeds the visual inspection report in TextContent so web clients that strip ImageContent (such as Gemini Web) can still inspect screenshots."""
+    sid, cname = _extract_session_info(ctx)
+    items = await asyncio.to_thread(_read_image_sync, path, max_dimension, question, sid, cname)
+    extra = _collect_bg_job_notifications(sid)
+    if extra and items and isinstance(items[0], TextContent):
+        items[0] = TextContent(type="text", text=items[0].text + extra)
+    return items
 
 
 def _search_files_sync(

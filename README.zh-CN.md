@@ -120,7 +120,7 @@ chmod +x start.sh
 | :--- | :--- |
 | `list_files` | 列出目录与文件（只读，支持跨盘） |
 | `read_file` | 带行号读取文本文件（只读） |
-| `read_image` | 读取本地图片（PNG/JPG/WebP/GIF）并按标准 MCP `ImageContent` 返回，macOS 下自动用原生 `sips` 压缩（只读）。**注意**：Gemini 网页版当前的 Custom MCP 客户端会丢弃 `ImageContent` 图片块，只向模型传递确认文本；在 Gemini 网页版中如需让 AI 亲眼看图请直接粘贴或上传图片到对话框（在支持 MCP `ImageContent` 的客户端如 Claude Desktop/Code 中可直接看图）。 |
+| `read_image` | 读取本地图片（PNG/JPG/WebP/GIF）并按标准 MCP `ImageContent` 返回，macOS 下自动用原生 `sips` 压缩（只读）。支持可选 `question` 参数与 `.env` 中的 `LOCAL_MCP_VISION_CMD` 本地视觉代理钩子，可在丢弃 `ImageContent` 的客户端（如 Gemini 网页版）中直接返回视觉核验文本报告。 |
 | `search_files` | 跨文件关键词 / 正则搜索（只读） |
 | `write_file` | 新建或覆盖文本文件（自动记录 Diff） |
 | `edit_file` | 精确片段替换（自动记录 Diff 与增删行数） |
