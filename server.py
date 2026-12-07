@@ -263,7 +263,7 @@ mcp = MCPServer(
     description="读写本地代码与文件、执行终端与后台任务、按需加载 Skills 与项目记忆。",
     website_url="https://github.com/729-chazi/web-ai-local-mcp",
     icons=_build_server_icons(),
-    version="1.7.1",
+    version="1.7.2",
     instructions=SERVER_INSTRUCTIONS,
 )
 
@@ -842,8 +842,8 @@ _DEFAULT_VISION_QUESTION = (
     "以及是否存在重叠、遮挡、截断或对比度问题。"
 )
 _VISION_PLACEHOLDER_RE = re.compile(r"\{image\}|\{prompt\}")
-_VISION_SEMAPHORE = threading.Semaphore(2)
-_VISION_BLOCKED_SHELLS = {"sh", "bash", "zsh", "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh"}
+_VISION_SEMAPHORE = threading.Semaphore(1)
+_VISION_BLOCKED_SHELLS = {"sh", "bash", "zsh", "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe"}
 
 
 def _get_vision_timeout_seconds() -> int:
@@ -898,7 +898,10 @@ def _run_local_vision_bridge(image_path: Path, question: str = "") -> tuple[bool
         for tok in tokens[1:]
     ]
     timeout_sec = _get_vision_timeout_seconds()
-    with _VISION_SEMAPHORE:
+    acquired = _VISION_SEMAPHORE.acquire(timeout=timeout_sec)
+    if not acquired:
+        return False, f"本地视觉代理排队超时（>{timeout_sec}s）。"
+    try:
         try:
             proc = subprocess.run(
                 argv,
@@ -914,6 +917,8 @@ def _run_local_vision_bridge(image_path: Path, question: str = "") -> tuple[bool
             return False, f"本地视觉代理超时（>{timeout_sec}s）。"
         except (OSError, ValueError) as exc:
             return False, redact_secrets(f"启动本地视觉代理失败：{exc}")[:2000]
+    finally:
+        _VISION_SEMAPHORE.release()
 
     raw_out = (proc.stdout or "").strip()
     raw_err = (proc.stderr or "").strip()
@@ -972,10 +977,10 @@ def _read_image_sync(
     out_mime = mime
     note = f"{_human_size(orig_size)}"
     was_resized = False
+    width = height = 0
 
     # Inspect dimensions & alpha on macOS via `sips`; only resize when needed, preserving alpha PNGs
     if sys.platform == "darwin" and suffix in {".png", ".jpg", ".jpeg"}:
-        width = height = 0
         has_alpha = False
         try:
             info_proc = subprocess.run(
@@ -1044,24 +1049,51 @@ def _read_image_sync(
             return [TextContent(type="text", text=f"错误：读取图片失败：{exc}")]
 
     vision_block = ""
+    vision_detail = ""
     vision_status = "ok"
     if os.environ.get("LOCAL_MCP_VISION_CMD", "").strip():
         vis_tmp = ""
         try:
-            if was_resized:
+            vis_path = target
+            # On macOS, convert PNG screenshots to JPEG for the vision bridge (faster & avoids Web UI PNG upload quirks)
+            if sys.platform == "darwin" and suffix == ".png":
+                try:
+                    with tempfile.NamedTemporaryFile(prefix="web_ai_vis_", suffix=".jpg", delete=False) as vtf:
+                        vis_tmp = vtf.name
+                    sips_cmd = ["sips"]
+                    if max(width, height) > max_dimension:
+                        sips_cmd.extend(["-Z", str(max_dimension)])
+                    sips_cmd.extend(["-s", "format", "jpeg", "-s", "formatOptions", "85", str(target), "--out", vis_tmp])
+                    conv = subprocess.run(sips_cmd, capture_output=True, timeout=15)
+                    if conv.returncode == 0 and Path(vis_tmp).is_file() and Path(vis_tmp).stat().st_size > 0:
+                        vis_path = Path(vis_tmp)
+                    else:
+                        try:
+                            Path(vis_tmp).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        vis_tmp = ""
+                except (OSError, subprocess.TimeoutExpired):
+                    if vis_tmp:
+                        try:
+                            Path(vis_tmp).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        vis_tmp = ""
+            if not vis_tmp and was_resized:
                 ext = _IMAGE_SUFFIX_BY_MIME.get(out_mime, ".jpg")
                 with tempfile.NamedTemporaryFile(prefix="web_ai_vis_", suffix=ext, delete=False) as vtf:
-                    vtf.write(data)
                     vis_tmp = vtf.name
+                    vtf.write(data)
                 vis_path = Path(vis_tmp)
-            else:
-                vis_path = target
             ok_vis, vis_text = _run_local_vision_bridge(vis_path, question)
             if ok_vis and vis_text:
                 vision_block = f"\n\n[本地视觉核验结果]\n{vis_text}"
+                vision_detail = vis_text
                 note += " · 视觉桥接"
             elif vis_text:
                 vision_block = f"\n\n[本地视觉桥接失败]\n{vis_text}"
+                vision_detail = vis_text
                 vision_status = "error"
                 note += " · 视觉桥接失败"
         finally:
@@ -1076,6 +1108,7 @@ def _read_image_sync(
         str(target),
         note,
         category="read",
+        detail=vision_detail,
         status=vision_status,
         print_to_terminal=False,
         session_id=sid,

@@ -2,6 +2,11 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.7.2] - 2026-12-07
+
+### Fixed
+- **视觉代理桥串行化、PNG 自动转 JPEG 与详情日志**：将 `LOCAL_MCP_VISION_CMD` 并发信号量收紧为 1，避免多路并行调用无头 Chrome 视觉 CLI 时抢占调试端口；macOS 下向视觉桥传递 PNG 截图前自动通过 `sips` 转为临时 JPEG（保留原 `ImageContent` 透明通道），解决部分网页端上传 PNG 失败的问题；同时将视觉核验报告与桥接失败详情写入 `read_image` 活动记录 `detail`，方便在 `/activity` 监控页直接展开排查。
+
 ## [v1.7.1] - 2026-12-07
 
 ### Added
