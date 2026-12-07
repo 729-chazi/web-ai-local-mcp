@@ -2,6 +2,12 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.6.4] - 2026-12-07
+
+### Improved
+- **命令日志智能摘要**：`run_command`、`start_background_command`、`list_background_jobs` 与 `run_admin_command` 统一改用 `_summarize_command`，自动拼接 `\` 续行命令（如多行 `git add \`）并提取 `<< 'EOF'` heredoc 脚本的首行注释或有效代码，避免终端与 `/activity` 列表出现一连串相同的 `python3 - << 'EOF'` 或 `git add \`。
+- **放宽后台任务默认卡死静默阈值**：`MCP_BG_STALL_SECONDS` 默认值由 90 秒调整为 180 秒（3 分钟），更好适配 `xcodebuild` 链接与冷启动阶段。
+
 ## [v1.6.3] - 2026-12-07
 
 ### Improved

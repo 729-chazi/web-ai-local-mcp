@@ -217,7 +217,7 @@ def _extract_session_info(ctx: Context | None) -> tuple[str, str]:
 
 mcp = MCPServer(
     name="web-ai-local-mcp",
-    version="1.6.3",
+    version="1.6.4",
     instructions=SERVER_INSTRUCTIONS,
 )
 
@@ -1162,6 +1162,60 @@ async def edit_file(
     return res + _collect_bg_job_notifications(sid)
 
 
+_HEREDOC_START_RE = re.compile(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?")
+
+
+def _summarize_command(command: str, max_len: int = 100) -> str:
+    """Build a readable single-line command summary (joins \\ continuations and extracts heredoc hints)."""
+    raw = str(command or "").strip()
+    if not raw:
+        return ""
+    lines = raw.splitlines()
+    first = lines[0].strip()
+
+    if first.endswith("\\") and len(lines) > 1:
+        parts: list[str] = []
+        for ln in lines:
+            s = ln.strip()
+            if not s:
+                continue
+            cont = s.endswith("\\")
+            parts.append(s[:-1].strip() if cont else s)
+            if not cont:
+                break
+        joined = " ".join(p for p in parts if p)
+        return redact_secrets(joined)[:max_len]
+
+    m_hd = _HEREDOC_START_RE.search(first)
+    if m_hd and len(lines) > 1:
+        delim = m_hd.group(1)
+        hint = ""
+        fallback = ""
+        for ln in lines[1:]:
+            s = ln.strip()
+            if s == delim:
+                break
+            if not s:
+                continue
+            if not fallback:
+                fallback = s
+            if s.startswith("#"):
+                comment_body = s.lstrip("#").strip()
+                if comment_body:
+                    hint = f"# {comment_body}"
+                    break
+                continue
+            if s.startswith(("import ", "from ")):
+                continue
+            hint = s
+            break
+        chosen = hint or fallback
+        if chosen:
+            return redact_secrets(f"{first} · {chosen}")[:max_len]
+
+    return redact_secrets(first)[:max_len]
+
+
 @mcp.tool(annotations=COMMAND_ANNOTATIONS)
 async def run_command(
     command: str,
@@ -1210,7 +1264,7 @@ async def run_command(
         )
         if len(partial_out) > 4000:
             partial_out = partial_out[-4000:]
-        short_cmd = command.strip().splitlines()[0][:100]
+        short_cmd = _summarize_command(command, 100)
         sid, cname = _extract_session_info(ctx)
         record_activity(
             "run_command",
@@ -1248,7 +1302,7 @@ async def run_command(
             + combined[-MAX_COMMAND_OUTPUT_CHARS:]
         )
 
-    short_cmd = command.strip().splitlines()[0][:100]
+    short_cmd = _summarize_command(command, 100)
     sid, cname = _extract_session_info(ctx)
     record_activity(
         "run_command",
@@ -1273,9 +1327,9 @@ _BG_JOBS: dict[str, dict[str, Any]] = {}
 _BG_TASKS: set[asyncio.Task[Any]] = set()
 _MAX_BG_JOBS = 30
 try:
-    _BG_STALL_SECONDS = max(30, int(os.environ.get("MCP_BG_STALL_SECONDS", "90")))
+    _BG_STALL_SECONDS = max(30, int(os.environ.get("MCP_BG_STALL_SECONDS", "180")))
 except ValueError:
-    _BG_STALL_SECONDS = 90
+    _BG_STALL_SECONDS = 180
 
 
 def _refresh_bg_job_output_activity(job: dict[str, Any], now_mono: float) -> float:
@@ -1321,9 +1375,7 @@ def _collect_bg_job_notifications(session_id: str = "", exclude_job_id: str = ""
         req_sid = session_id or "default"
         if job_sid != "default" and req_sid != job_sid:
             continue
-        raw_cmd = str(job.get("command") or "").strip()
-        first_line = raw_cmd.splitlines()[0] if raw_cmd else ""
-        short_cmd = redact_secrets(first_line)[:60]
+        short_cmd = _summarize_command(str(job.get("command") or ""), 60)
         if job.get("finished_at") is not None:
             if not job.get("notified_finished"):
                 job["notified_finished"] = True
@@ -1618,7 +1670,7 @@ async def start_background_command(
         _BG_TASKS.add(task)
         task.add_done_callback(_BG_TASKS.discard)
 
-    short_cmd = command.strip().splitlines()[0][:100]
+    short_cmd = _summarize_command(command, 100)
     record_activity(
         "start_background_command",
         short_cmd,
@@ -1732,7 +1784,7 @@ async def list_background_jobs() -> str:
         status_str = "finished" if job["finished_at"] is not None else "running"
         elapsed = int((job["finished_at"] or now) - job["started_at"])
         rc_part = f", 退出码 {job['returncode']}" if status_str == "finished" else ""
-        short_cmd = redact_secrets(job["command"].strip().splitlines()[0][:80])
+        short_cmd = _summarize_command(str(job.get("command") or ""), 80)
         lines.append(f"- {jid} [{status_str}, {elapsed}s{rc_part}] ({job['cwd']}): {short_cmd}")
     record_activity(
         "list_background_jobs",
@@ -1814,7 +1866,7 @@ if ALLOW_GUI_SUDO:
 
         timeout_seconds = max(10, min(timeout_seconds, 300))
         sid, cname = _extract_session_info(ctx)
-        short_cmd = cleaned_cmd.splitlines()[0][:100]
+        short_cmd = _summarize_command(cleaned_cmd, 100)
 
         # Step 1: Show native macOS confirmation dialog displaying the FULL command (never truncate)
         if len(cleaned_cmd) > 800 or len(cleaned_cmd.splitlines()) > 10:
