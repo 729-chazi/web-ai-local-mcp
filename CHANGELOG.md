@@ -2,6 +2,12 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.6.3] - 2026-12-07
+
+### Improved
+- **后台任务顺路通知与卡死无输出告警**：启动后台长任务后，AI 可直接继续并行处理其他独立读写任务，无需原地空等；当后台任务结束、异常退出或连续静默无新日志输出达到阈值（默认 90 秒，可用 `MCP_BG_STALL_SECONDS` 调整）时，后续任意工具返回末尾自动附带一次性提醒。
+- **监控页 `/activity` 后台任务体验升级**：顶部「运行中后台任务」耗时改为客户端每秒平滑跳动；下方历史列表中同一 `job_id` 的多次正常 `get_background_job` 查询自动折叠为最新一条并标注已查询次数。
+
 ## [v1.6.2] - 2026-12-07
 
 ### Improved

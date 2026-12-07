@@ -1544,9 +1544,26 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       }
     }
 
+    const bgJobClocks = new Map();
+
+    function tickBgJobClocks() {
+      if (paused || bgJobClocks.size === 0) return;
+      const bar = document.getElementById('bgBar');
+      if (!bar) return;
+      const now = Date.now();
+      for (const [jobId, clock] of bgJobClocks.entries()) {
+        const node = bar.querySelector(`.bg-item[data-job-id="${CSS.escape(jobId)}"] .bg-elapsed`);
+        if (node) {
+          const cur = Math.max(0, clock.baseElapsed + Math.floor((now - clock.syncedAtMs) / 1000));
+          node.textContent = cur + 's';
+        }
+      }
+    }
+
     function renderBgJobs(jobs) {
       const bar = document.getElementById('bgBar');
       if (!jobs || jobs.length === 0) {
+        bgJobClocks.clear();
         bar.classList.remove('visible');
         bar.innerHTML = '';
         return;
@@ -1563,10 +1580,14 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       title.textContent = `运行中后台任务 (${jobs.length})：`;
 
       const activeIds = new Set(jobs.map(j => j.job_id));
+      for (const id of Array.from(bgJobClocks.keys())) {
+        if (!activeIds.has(id)) bgJobClocks.delete(id);
+      }
       bar.querySelectorAll('.bg-item').forEach(node => {
         if (!activeIds.has(node.dataset.jobId)) node.remove();
       });
 
+      const nowMs = Date.now();
       for (const j of jobs) {
         let item = bar.querySelector(`.bg-item[data-job-id="${CSS.escape(j.job_id)}"]`);
         if (!item) {
@@ -1588,8 +1609,19 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
           item.appendChild(stopBtn);
           bar.appendChild(item);
         }
+        const rawElapsed = Number(j.elapsed);
+        const serverElapsed = Number.isFinite(rawElapsed) ? Math.max(0, Math.floor(rawElapsed)) : 0;
+        const prevClock = bgJobClocks.get(j.job_id);
+        let displayElapsed = serverElapsed;
+        if (prevClock) {
+          const prevDisplayed = Math.max(0, prevClock.baseElapsed + Math.floor((nowMs - prevClock.syncedAtMs) / 1000));
+          if (prevDisplayed === serverElapsed + 1) {
+            displayElapsed = prevDisplayed;
+          }
+        }
+        bgJobClocks.set(j.job_id, { baseElapsed: displayElapsed, syncedAtMs: nowMs });
         item.querySelector('.bg-id').textContent = j.job_id;
-        item.querySelector('.bg-elapsed').textContent = j.elapsed + 's';
+        item.querySelector('.bg-elapsed').textContent = displayElapsed + 's';
         const cmdEl = item.querySelector('.bg-cmd');
         cmdEl.textContent = j.command || '';
         cmdEl.title = j.command || '';
@@ -1727,28 +1759,45 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
           return hay.includes(searchQuery);
         });
       }
+      const collapsedEvents = [];
+      const seenBgPollIdx = new Map();
+      for (const ev of events) {
+        if (ev.action === 'get_background_job' && ev.status === 'ok' && ev.target) {
+          const prevIdx = seenBgPollIdx.get(ev.target);
+          if (prevIdx !== undefined) {
+            collapsedEvents[prevIdx]._pollCount += 1;
+            continue;
+          }
+          const clone = Object.assign({}, ev, { _pollCount: 1 });
+          seenBgPollIdx.set(ev.target, collapsedEvents.length);
+          collapsedEvents.push(clone);
+        } else {
+          collapsedEvents.push(ev);
+        }
+      }
       const sig = JSON.stringify({
         m: filterMode,
         q: searchQuery,
         s: selectedSession,
         e: Array.from(expandedIds).sort(),
         sc: sessions.map(x => [x.session_id, x.session_label, x.count]),
-        ev: events.map(x => [x.id, x.session_label, x.status])
+        ev: collapsedEvents.map(x => [x.id, x.session_label, x.status, x._pollCount || 1])
       });
       if (sig === lastRenderSig) return;
       lastRenderSig = sig;
 
       renderSessions(sessions);
       const list = document.getElementById('list');
-      if (events.length === 0) {
+      if (collapsedEvents.length === 0) {
         list.innerHTML = '<div class="empty">没有匹配的记录。</div>';
         return;
       }
-      list.innerHTML = events.map(ev => {
+      list.innerHTML = collapsedEvents.map(ev => {
         const isOpen = expandedIds.has(ev.id);
         const hasDetail = Boolean(ev.detail && ev.detail.trim());
         const sColor = escapeHtml(ev.session_color || '#58a6ff');
         const sLabel = escapeHtml(ev.session_label || '其他操作');
+        const pollSuffix = ev._pollCount > 1 ? ` · 已查询 ${ev._pollCount} 次` : '';
         return `
           <div class="card">
             <div class="card-head" data-ev-id="${Number(ev.id)}">
@@ -1758,7 +1807,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
                 <span class="${badgeClass(ev)}">${escapeHtml(ev.label)}</span>
                 <span class="target">${escapeHtml(ev.target)}</span>
               </div>
-              <div class="summary">${escapeHtml(ev.summary)}${hasDetail ? (isOpen ? ' ▲' : ' ▼') : ''}</div>
+              <div class="summary">${escapeHtml((ev.summary || '') + pollSuffix)}${hasDetail ? (isOpen ? ' ▲' : ' ▼') : ''}</div>
             </div>
             ${isOpen && hasDetail ? `<div class="detail">${renderDiff(ev.detail)}</div>` : ''}
           </div>
@@ -1805,6 +1854,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     updateCollapseBtn();
     fetchEvents();
     setInterval(() => { if (!paused) fetchEvents(); }, 2000);
+    setInterval(tickBgJobClocks, 1000);
   </script>
 </body>
 </html>

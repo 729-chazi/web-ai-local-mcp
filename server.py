@@ -172,8 +172,10 @@ SERVER_INSTRUCTIONS = (
     "`list_project_memory(project_path, query=\"<keyword>\")` on demand to check accumulated "
     "cross-session/cross-agent pitfalls and decisions—never dump all skills or memories into context. "
     "For long-running commands (>30s, such as `xcodebuild`, `swift test`, or large builds), "
-    "ALWAYS use `start_background_command` followed by `get_background_job` instead of polling "
-    "with `run_command` `for`/`sleep` loops."
+    "ALWAYS use `start_background_command` instead of polling with `run_command` `for`/`sleep` loops. "
+    "After starting a background job, you may continue other independent file/code work immediately—"
+    "when any background job finishes, exits with an error, or stalls without log output, a notice "
+    "is automatically appended to your subsequent tool results."
     + (
         " Whenever you call `write_file` or `edit_file` to create or modify any file, "
         "you MUST include a concise summary list at the end of your reply stating every "
@@ -215,7 +217,7 @@ def _extract_session_info(ctx: Context | None) -> tuple[str, str]:
 
 mcp = MCPServer(
     name="web-ai-local-mcp",
-    version="1.6.2",
+    version="1.6.3",
     instructions=SERVER_INSTRUCTIONS,
 )
 
@@ -619,9 +621,12 @@ async def list_files(
     max_depth: int = 3,
     include_hidden: bool = False,
     max_entries: int = 300,
+    ctx: Context | None = None,
 ) -> str:
     """List files and folders. Defaults to the configured workspace (LOCAL_MCP_WORKSPACE); supports cross-drive paths."""
-    return await asyncio.to_thread(_list_files_sync, path, recursive, max_depth, include_hidden, max_entries)
+    sid, _ = _extract_session_info(ctx)
+    res = await asyncio.to_thread(_list_files_sync, path, recursive, max_depth, include_hidden, max_entries)
+    return res + _collect_bg_job_notifications(sid)
 
 
 def _read_file_sync(
@@ -749,9 +754,12 @@ async def read_file(
     start_line: int = 1,
     end_line: int | None = None,
     max_bytes: int = MAX_READ_BYTES,
+    ctx: Context | None = None,
 ) -> str:
     """Read a text file with line numbers. Supports cross-drive paths (e.g. Xcode logs in ~/Library)."""
-    return await asyncio.to_thread(_read_file_sync, path, start_line, end_line, max_bytes)
+    sid, _ = _extract_session_info(ctx)
+    res = await asyncio.to_thread(_read_file_sync, path, start_line, end_line, max_bytes)
+    return res + _collect_bg_job_notifications(sid)
 
 
 _IMAGE_MIME_BY_SUFFIX = {
@@ -991,9 +999,12 @@ async def search_files(
     case_sensitive: bool = False,
     file_glob: str = "",
     max_results: int = 100,
+    ctx: Context | None = None,
 ) -> str:
     """Search text or regex across files. Defaults to the configured workspace (LOCAL_MCP_WORKSPACE); supports cross-drive paths."""
-    return await asyncio.to_thread(_search_files_sync, query, path, is_regex, case_sensitive, file_glob, max_results)
+    sid, _ = _extract_session_info(ctx)
+    res = await asyncio.to_thread(_search_files_sync, query, path, is_regex, case_sensitive, file_glob, max_results)
+    return res + _collect_bg_job_notifications(sid)
 
 
 def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: str) -> str:
@@ -1065,7 +1076,8 @@ def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: 
 async def write_file(path: str, content: str, overwrite: bool = True, ctx: Context | None = None) -> str:
     """Create or overwrite a text file. Automatically creates parent directories."""
     sid, cname = _extract_session_info(ctx)
-    return await asyncio.to_thread(_write_file_sync, path, content, overwrite, sid, cname)
+    res = await asyncio.to_thread(_write_file_sync, path, content, overwrite, sid, cname)
+    return res + _collect_bg_job_notifications(sid)
 
 
 def _edit_file_sync(
@@ -1146,7 +1158,8 @@ async def edit_file(
 ) -> str:
     """Modify an existing file by replacing exact old_text with new_text."""
     sid, cname = _extract_session_info(ctx)
-    return await asyncio.to_thread(_edit_file_sync, path, old_text, new_text, replace_all, sid, cname)
+    res = await asyncio.to_thread(_edit_file_sync, path, old_text, new_text, replace_all, sid, cname)
+    return res + _collect_bg_job_notifications(sid)
 
 
 @mcp.tool(annotations=COMMAND_ANNOTATIONS)
@@ -1252,12 +1265,86 @@ async def run_command(
         f"退出码：{proc.returncode}\n"
         f"工作目录：{workdir}\n"
         f"{combined.strip() if combined.strip() else '(无输出)'}"
+        + _collect_bg_job_notifications(sid)
     )
 
 
 _BG_JOBS: dict[str, dict[str, Any]] = {}
 _BG_TASKS: set[asyncio.Task[Any]] = set()
 _MAX_BG_JOBS = 30
+try:
+    _BG_STALL_SECONDS = max(30, int(os.environ.get("MCP_BG_STALL_SECONDS", "90")))
+except ValueError:
+    _BG_STALL_SECONDS = 90
+
+
+def _refresh_bg_job_output_activity(job: dict[str, Any], now_mono: float) -> float:
+    """Check background job log growth using st_size + st_mtime and return real silence seconds."""
+    try:
+        st = Path(job["log_path"]).stat()
+        cur_size = st.st_size
+        st_mtime = st.st_mtime
+    except OSError:
+        cur_size = int(job.get("last_output_size", 0))
+        st_mtime = None
+    prev_size = int(job.get("last_output_size", 0))
+    if cur_size > prev_size:
+        max_idle = max(0.0, now_mono - float(job.get("started_mono", now_mono)))
+        if st_mtime is not None:
+            mtime_idle = max(0.0, time.time() - st_mtime)
+            real_idle = min(mtime_idle, max_idle)
+        else:
+            real_idle = 0.0
+        job["last_output_size"] = cur_size
+        job["last_output_mono"] = now_mono - real_idle
+        if real_idle < _BG_STALL_SECONDS:
+            job["last_stall_warn_mono"] = 0.0
+        return real_idle
+    if cur_size < prev_size:
+        job["last_output_size"] = cur_size
+    last_mono = float(job.get("last_output_mono", job.get("started_mono", now_mono)))
+    return max(0.0, now_mono - last_mono)
+
+
+def _collect_bg_job_notifications(session_id: str = "", exclude_job_id: str = "") -> str:
+    """Build piggyback completion/stall notices for background jobs belonging to this session."""
+    if not _BG_JOBS:
+        return ""
+    now_wall = time.time()
+    now_mono = time.monotonic()
+    notices: list[str] = []
+    for job in list(_BG_JOBS.values()):
+        jid = str(job.get("job_id") or "")
+        if not jid or jid == exclude_job_id:
+            continue
+        job_sid = str(job.get("session_id") or "default")
+        req_sid = session_id or "default"
+        if job_sid != "default" and req_sid != job_sid:
+            continue
+        raw_cmd = str(job.get("command") or "").strip()
+        first_line = raw_cmd.splitlines()[0] if raw_cmd else ""
+        short_cmd = redact_secrets(first_line)[:60]
+        if job.get("finished_at") is not None:
+            if not job.get("notified_finished"):
+                job["notified_finished"] = True
+                elapsed = max(0, int(float(job["finished_at"]) - float(job["started_at"])))
+                rc = job.get("returncode")
+                state = "成功完成" if rc == 0 else f"异常结束（退出码 {rc}）"
+                notices.append(
+                    f"[后台任务通知] {jid} 已{state}（耗时 {elapsed}s，命令：{short_cmd}），"
+                    f"请调用 get_background_job(\"{jid}\") 读取完整日志结果。"
+                )
+        else:
+            idle = _refresh_bg_job_output_activity(job, now_mono)
+            last_warn = float(job.get("last_stall_warn_mono", 0.0))
+            if idle >= _BG_STALL_SECONDS and (last_warn == 0.0 or (now_mono - last_warn) >= _BG_STALL_SECONDS):
+                job["last_stall_warn_mono"] = now_mono
+                elapsed = max(0, int(now_wall - float(job["started_at"])))
+                notices.append(
+                    f"[⚠️ 后台任务疑似卡住] {jid} 已连续 {int(idle)}s 无新日志输出（总耗时 {elapsed}s，命令：{short_cmd}），"
+                    f"建议调用 get_background_job(\"{jid}\") 检查状态或 stop_background_job 终止。"
+                )
+    return ("\n\n" + "\n".join(notices)) if notices else ""
 
 
 def _cleanup_bg_jobs_on_exit() -> None:
@@ -1504,15 +1591,24 @@ async def start_background_command(
                 except OSError:
                     pass
 
+        sid, cname = _extract_session_info(ctx)
+        now_wall = time.time()
+        now_mono = time.monotonic()
         done_event = asyncio.Event()
         _BG_JOBS[job_id] = {
             "job_id": job_id,
+            "session_id": sid,
             "command": command,
             "cwd": str(workdir),
             "pid": proc.pid,
             "proc": proc,
             "log_path": log_path,
-            "started_at": time.time(),
+            "started_at": now_wall,
+            "started_mono": now_mono,
+            "last_output_size": 0,
+            "last_output_mono": now_mono,
+            "last_stall_warn_mono": 0.0,
+            "notified_finished": False,
             "finished_at": None,
             "finished_mono": 0.0,
             "returncode": None,
@@ -1522,7 +1618,6 @@ async def start_background_command(
         _BG_TASKS.add(task)
         task.add_done_callback(_BG_TASKS.discard)
 
-    sid, cname = _extract_session_info(ctx)
     short_cmd = command.strip().splitlines()[0][:100]
     record_activity(
         "start_background_command",
@@ -1537,7 +1632,8 @@ async def start_background_command(
     return (
         f"已启动后台任务：{job_id}（PID {proc.pid}）\n"
         f"工作目录：{workdir}\n"
-        f"请调用 get_background_job(job_id=\"{job_id}\", wait_seconds=35) 查看完成状态与最新日志，无需使用 run_command 轮询。"
+        f"可先并行处理其他独立读写任务，无需原地空等；任务结束或连续无新日志输出卡住时，后续任意工具返回末尾会自动附带通知。"
+        f"需要主动查看日志时调用 get_background_job(job_id=\"{job_id}\", wait_seconds=35)。"
     )
 
 
@@ -1546,6 +1642,7 @@ async def get_background_job(
     job_id: str,
     wait_seconds: int = 30,
     tail_lines: int = 80,
+    ctx: Context | None = None,
 ) -> str:
     """Read-only check for a background job started by start_background_command. Waits up to wait_seconds (max 55s) for completion and returns status + log tail."""
     key = job_id.strip()
@@ -1565,6 +1662,11 @@ async def get_background_job(
 
     elapsed = int((job["finished_at"] or time.time()) - job["started_at"])
     status_str = "finished" if job["finished_at"] is not None else "running"
+    idle_secs = 0.0
+    if status_str == "finished":
+        job["notified_finished"] = True
+    else:
+        idle_secs = _refresh_bg_job_output_activity(job, time.monotonic())
 
     log_tail = ""
     try:
@@ -1585,12 +1687,15 @@ async def get_background_job(
     except OSError:
         log_tail = "(暂无日志输出)"
 
+    sid, cname = _extract_session_info(ctx)
     record_activity(
         "get_background_job",
         key,
         f"{status_str}（已运行 {elapsed}s" + (f", 退出码 {job['returncode']}" if status_str == "finished" else "") + "）",
         category="read",
         print_to_terminal=False,
+        session_id=sid,
+        client_name=cname,
         project_hint=job["cwd"],
     )
 
@@ -1601,9 +1706,19 @@ async def get_background_job(
     if status_str == "finished":
         header.append(f"退出码：{job['returncode']}")
     else:
-        header.append(f"提示：任务仍在运行，可再次调用 get_background_job(job_id=\"{key}\", wait_seconds=35) 继续等待。")
+        if idle_secs >= _BG_STALL_SECONDS:
+            job["last_stall_warn_mono"] = time.monotonic()
+            header.append(
+                f"⚠️ 警告：该任务已连续 {int(idle_secs)} 秒无新日志输出，可能已卡住或等待交互输入；"
+                f"如确认异常可调用 stop_background_job(job_id=\"{key}\") 终止。"
+            )
+        else:
+            header.append(
+                f"提示：任务仍在运行（距上次日志输出约 {int(idle_secs)} 秒），可先做其他独立工作或再次调用 get_background_job(job_id=\"{key}\", wait_seconds=35)。"
+            )
 
-    return "\n".join(header) + "\n\n" + (log_tail.strip() if log_tail.strip() else "(暂无输出)")
+    extra = _collect_bg_job_notifications(sid, exclude_job_id=key)
+    return "\n".join(header) + "\n\n" + (log_tail.strip() if log_tail.strip() else "(暂无输出)") + extra
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
@@ -1654,6 +1769,8 @@ async def stop_background_job(job_id: str, ctx: Context | None = None) -> str:
 
     sid, cname = _extract_session_info(ctx)
     still_alive = job["finished_at"] is None and proc.returncode is None
+    if not still_alive and ctx is not None:
+        job["notified_finished"] = True
     await asyncio.to_thread(
         record_activity,
         "stop_background_job",
