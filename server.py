@@ -266,7 +266,7 @@ mcp = MCPServer(
     description="读写本地代码与文件、执行终端与后台任务、按需加载 Skills 与项目记忆。",
     website_url="https://github.com/729-chazi/web-ai-local-mcp",
     icons=_build_server_icons(),
-    version="1.7.7",
+    version="1.7.8",
     instructions=SERVER_INSTRUCTIONS,
 )
 
@@ -414,6 +414,7 @@ async def health_check(_request: Request) -> JSONResponse:
 
 @mcp.custom_route("/favicon.ico", methods=["GET"])
 @mcp.custom_route("/favicon.png", methods=["GET"])
+@mcp.custom_route("/apple-touch-icon.png", methods=["GET"])
 async def favicon_route(_request: Request) -> Response:
     if not _SERVER_ICON_BYTES:
         return Response(status_code=404)

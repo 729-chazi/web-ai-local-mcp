@@ -2,6 +2,11 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.7.8] - 2026-12-08
+
+### Changed
+- **品牌图标视觉升级**：重新设计 `assets/icon.svg` 与 `assets/icon.png`（128×128），采用暖白陶瓷圆角底配深石墨终端尖括号与靛紫渐变四芒星，在小尺寸 Favicon 与监控页标签栏中辨识度更高；同步新增 `/apple-touch-icon.png` 图标路由。
+
 ## [v1.7.7] - 2026-12-08
 
 ### Added
