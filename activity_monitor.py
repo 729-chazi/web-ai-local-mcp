@@ -449,10 +449,14 @@ def record_activity(
         "stop_background_job": "🛑 停止任务",
         "run_admin_command": "🔐 管理员命令",
         "read_file": "📖 读取文件",
+        "batch_read_files": "📚 批量读取",
         "read_image": "🖼️  查看图片",
         "capture_simulator": "📱 模拟器截图",
         "list_files": "📂 查看目录",
+        "inspect_project": "🧭 项目速览",
         "search_files": "🔍 搜索代码",
+        "batch_search_files": "🔎 批量搜索",
+        "permission_change": "🛡️ 权限切换",
         "list_skills": "📚 查看 Skills",
         "read_skill": "📘 读取 Skill",
         "get_recent_handoff": "🤝 读取交接",
@@ -461,7 +465,9 @@ def record_activity(
         "save_project_memory": "💾 保存记忆",
     }
     label = icons.get(action, f"🔧 {action}")
-    if status != "ok":
+    if status == "blocked":
+        label = f"🚫 已拦截·{label}"
+    elif status != "ok":
         label = f"⚠️  {label}"
 
     clean_duration: int | None = None
@@ -626,10 +632,14 @@ _ACTION_CLEAN_LABELS = {
     "stop_background_job": "停止任务",
     "run_admin_command": "管理员命令",
     "read_file": "读取文件",
+    "batch_read_files": "批量读取",
     "read_image": "查看图片",
     "capture_simulator": "模拟器截图",
     "list_files": "查看目录",
+    "inspect_project": "项目速览",
     "search_files": "搜索代码",
+    "batch_search_files": "批量搜索",
+    "permission_change": "权限切换",
     "list_skills": "查看 Skills",
     "read_skill": "读取 Skill",
     "get_recent_handoff": "读取交接",
@@ -1683,6 +1693,36 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     .badge.cmd { background: var(--accent-soft); color: var(--accent); }
     .badge.rollback { background: var(--surface-subtle); color: var(--text-secondary); }
     .badge.err { background: var(--red-bg); color: var(--red); }
+    .badge.blocked { background: var(--red-bg); color: var(--red); box-shadow: inset 0 0 0 1px rgba(220, 38, 38, 0.25); }
+    .card.blocked { border-left: 3px solid var(--red-line); }
+    .perm-group {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface-subtle);
+      flex-shrink: 0;
+    }
+    .perm-group button {
+      border: none;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--text-secondary);
+      padding: 3px 9px;
+      font-size: 11.5px;
+      white-space: nowrap;
+    }
+    .perm-group button:hover:not(:disabled) { color: var(--text); background: transparent; }
+    .perm-group button.active-full { background: var(--surface); color: var(--text); box-shadow: var(--shadow-sm); }
+    .perm-group button.active-edit { background: var(--amber-bg); color: var(--amber); }
+    .perm-group button.active-readonly { background: var(--red-bg); color: var(--red); }
+    [data-theme="dark"] .perm-group { background: rgba(255, 255, 255, 0.03); }
+    [data-theme="dark"] .perm-group button.active-full {
+      background: #232329;
+      color: #f4f4f5;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 1px 2px rgba(0, 0, 0, 0.4);
+    }
     .target {
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 12.5px;
@@ -1778,6 +1818,11 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
           <span class="live-pill"><span id="statusDot" class="dot"></span><span id="statusText">本机实时监控</span></span>
         </div>
         <div class="header-actions">
+          <div class="perm-group" title="实时切换 AI 操作权限，无需重启服务">
+            <button id="permFull" class="active-full" onclick="setPermissionMode('full')">全权限</button>
+            <button id="permEdit" onclick="setPermissionMode('edit')">仅改代码</button>
+            <button id="permReadonly" onclick="setPermissionMode('readonly')">只读锁</button>
+          </div>
           <button id="btnTheme" class="btn-ghost btn-icon" title="切换浅色 / 深色主题" onclick="toggleTheme()"></button>
           <button id="btnRestart" class="btn-ghost" onclick="restartServer()">
             <svg class="ic" viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
@@ -2557,11 +2602,50 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       }).join('');
     }
 
+    let permissionMode = 'full';
+    let switchingPerm = false;
+
+    function renderPermissionMode(mode) {
+      const m = (mode === 'edit' || mode === 'readonly') ? mode : 'full';
+      permissionMode = m;
+      const bFull = document.getElementById('permFull');
+      const bEdit = document.getElementById('permEdit');
+      const bRo = document.getElementById('permReadonly');
+      if (bFull) bFull.className = m === 'full' ? 'active-full' : '';
+      if (bEdit) bEdit.className = m === 'edit' ? 'active-edit' : '';
+      if (bRo) bRo.className = m === 'readonly' ? 'active-readonly' : '';
+    }
+
+    async function setPermissionMode(mode) {
+      if (switchingPerm || mode === permissionMode) return;
+      switchingPerm = true;
+      try {
+        const res = await fetch('/activity/permission', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          window.alert('切换权限失败：' + (data.message || data.error || ('HTTP ' + res.status)));
+          return;
+        }
+        renderPermissionMode(data.mode || mode);
+        lastRenderSig = '';
+        await fetchEvents();
+      } catch (e) {
+        window.alert('切换权限请求失败：' + e);
+      } finally {
+        switchingPerm = false;
+      }
+    }
+
     function badgeClass(ev) {
+      if (ev.status === 'blocked') return 'badge blocked';
       if (ev.status !== 'ok') return 'badge err';
       if (ev.action === 'edit_file') return 'badge edit';
       if (ev.action === 'write_file') return 'badge write';
-      if (ev.action === 'rollback_file') return 'badge rollback';
+      if (ev.action === 'rollback_file' || ev.action === 'permission_change') return 'badge rollback';
       if (ev.action === 'run_command' || ev.action === 'start_background_command' || ev.action === 'stop_background_job' || ev.action === 'run_admin_command') return 'badge cmd';
       return 'badge';
     }
@@ -2681,8 +2765,9 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
           rbHtml = `<button type="button" class="rollback-btn" data-rb-id="${Number(ev.id)}" data-rb-target="${escapeHtml(ev.target || '')}" ${busy ? 'disabled' : ''}>${ICON_UNDO}<span>${busy ? '撤销中…' : '撤销改动'}</span></button>`;
         }
         const chevHtml = hasDetail ? ICON_CHEVRON.replace('class="ic chevron"', `class="ic chevron${isOpen ? ' open' : ''}"`) : '';
+        const cardCls = ev.status === 'blocked' ? 'card blocked' : 'card';
         return `
-          <div class="card">
+          <div class="${cardCls}">
             <div class="card-head" data-ev-id="${Number(ev.id)}">
               <div class="card-left">
                 <span class="time">${escapeHtml(ev.time)}</span>
@@ -2725,6 +2810,9 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         const data = await res.json();
         const sessions = data.sessions || [];
         const runningJobs = data.running_jobs || [];
+        if (data.permission_mode) {
+          renderPermissionMode(data.permission_mode);
+        }
         if (selectedSession !== 'all' && !sessions.some(s => s.session_id === selectedSession)) {
           selectedSession = 'all';
           lastStatsSig = '';

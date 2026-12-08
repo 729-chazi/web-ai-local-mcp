@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import atexit
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import difflib
 import fnmatch
 import hashlib
@@ -170,10 +171,85 @@ def _is_gui_sudo_enabled() -> bool:
 REQUIRE_CHANGE_SUMMARY = _is_change_summary_enabled()
 ALLOW_GUI_SUDO = _is_gui_sudo_enabled()
 
+_VALID_PERMISSION_MODES = ("full", "edit", "readonly")
+_PERMISSION_MODE_LABELS = {
+    "full": "全权限",
+    "edit": "仅改代码",
+    "readonly": "只读锁",
+}
+_PERMISSION_LOCK = threading.Lock()
+_raw_init_perm = os.environ.get("LOCAL_MCP_PERMISSION_MODE", "").strip().lower()
+if not _raw_init_perm:
+    _PERMISSION_MODE = "full"
+elif _raw_init_perm in _VALID_PERMISSION_MODES:
+    _PERMISSION_MODE = _raw_init_perm
+else:
+    _PERMISSION_MODE = "readonly"
+    print(
+        f"[web-ai-local-mcp] 警告：LOCAL_MCP_PERMISSION_MODE={_raw_init_perm!r} 无效，"
+        "已按安全降级原则默认锁定为 readonly 模式。",
+        file=sys.stderr,
+    )
+
+
+def get_permission_mode() -> str:
+    with _PERMISSION_LOCK:
+        return _PERMISSION_MODE
+
+
+def set_permission_mode(mode: str) -> str:
+    global _PERMISSION_MODE
+    cleaned = str(mode or "").strip().lower()
+    if cleaned not in _VALID_PERMISSION_MODES:
+        raise ValueError(f"invalid_permission_mode:{mode}")
+    with _PERMISSION_LOCK:
+        _PERMISSION_MODE = cleaned
+    return cleaned
+
+
+def _check_permission(
+    action: str,
+    target: str,
+    *,
+    required: str,
+    sid: str = "default",
+    cname: str = "",
+    detail: str = "",
+    project_hint: str = "",
+) -> str | None:
+    """Enforce live permission profile ('full' | 'edit' | 'readonly') and log blocked attempts."""
+    mode = get_permission_mode()
+    if mode == "full":
+        return None
+    if required == "edit" and mode == "edit":
+        return None
+    mode_label = _PERMISSION_MODE_LABELS.get(mode, mode)
+    need_label = "仅改代码或全权限" if required == "edit" else "全权限"
+    record_activity(
+        action,
+        target,
+        f"当前处于「{mode_label}」模式，已拦截",
+        category="mutation",
+        detail=detail,
+        status="blocked",
+        print_to_terminal=True,
+        session_id=sid,
+        client_name=cname,
+        project_hint=project_hint,
+    )
+    return (
+        f"权限拦截：当前本机监控页处于「{mode_label}」模式，已禁止执行 {action}。"
+        f"如需放行，请用户在本地监控页顶部将权限切换为「{need_label}」。"
+    )
+
 SERVER_INSTRUCTIONS = (
     "You are connected to the user's local Mac MCP bridge for general local work "
     "(coding, documents/PPT generation, local CLI tools, visual inspection, etc.). "
     f"The default workspace is {DEFAULT_WORKSPACE}, and cross-drive paths are supported. "
+    "For fast web-client orientation, prefer `inspect_project(path)` to get the directory tree, "
+    "Git status, tech stack, rule guides, and recent project memory titles in a single call; "
+    "use `batch_search_files` (up to 8 queries) and `batch_read_files` (up to 6 files) to avoid "
+    "multi-turn round-trips. "
     "Before starting a task, check project guides (AGENTS.md / CLAUDE.md / GEMINI.md), call "
     "`list_skills(query=\"<keyword>\")` on demand for relevant skills, and call "
     "`list_project_memory(project_path, query=\"<keyword>\")` on demand to check accumulated "
@@ -273,7 +349,7 @@ mcp = MCPServer(
     description="读写本地代码与文件、执行终端与后台任务、按需加载 Skills 与项目记忆。",
     website_url="https://github.com/729-chazi/web-ai-local-mcp",
     icons=_build_server_icons(),
-    version="1.8.1",
+    version="1.9.0",
     instructions=SERVER_INSTRUCTIONS,
 )
 
@@ -477,8 +553,35 @@ async def activity_events(request: Request) -> JSONResponse:
             "sessions": sessions,
             "stats": stats,
             "running_jobs": _get_running_bg_jobs_summary(),
+            "permission_mode": get_permission_mode(),
         }
     )
+
+
+@mcp.custom_route("/activity/permission", methods=["POST"])
+async def activity_set_permission(request: Request) -> JSONResponse:
+    if not is_local_only_request(request, require_same_origin_post=True):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    raw_mode = str(payload.get("mode") or "").strip().lower()
+    if raw_mode not in _VALID_PERMISSION_MODES:
+        return JSONResponse({"ok": False, "error": "invalid_mode", "message": "无效的权限模式"}, status_code=400)
+    prev = get_permission_mode()
+    updated = set_permission_mode(raw_mode)
+    if updated != prev:
+        record_activity(
+            "permission_change",
+            f"{_PERMISSION_MODE_LABELS[prev]} → {_PERMISSION_MODE_LABELS[updated]}",
+            f"当前权限：{_PERMISSION_MODE_LABELS[updated]}",
+            category="mutation",
+            print_to_terminal=True,
+        )
+    return JSONResponse({"ok": True, "mode": updated, "label": _PERMISSION_MODE_LABELS[updated]})
 
 
 @mcp.custom_route("/activity/rename", methods=["POST"])
@@ -513,7 +616,7 @@ async def activity_stop_bg_job(request: Request) -> JSONResponse:
     if not jid:
         return JSONResponse({"error": "missing_job_id"}, status_code=400)
     try:
-        msg = await stop_background_job(jid)
+        msg = await _stop_background_job_impl(jid, ctx=None)
     except Exception as e:
         return JSONResponse({"ok": False, "message": f"停止任务异常：{e}"}, status_code=500)
     ok = not msg.startswith("错误") and not msg.startswith("警告")
@@ -1660,9 +1763,397 @@ async def search_files(
     return res + _collect_bg_job_notifications(sid)
 
 
+_MAX_BATCH_SEARCH_QUERIES = 8
+_MAX_BATCH_SEARCH_BYTES = 48 * 1024
+_MAX_BATCH_READ_FILES = 6
+_STACK_MARKERS = (
+    "Package.swift",
+    "Podfile",
+    "package.json",
+    "pyproject.toml",
+    "requirements.txt",
+    "Cargo.toml",
+    "go.mod",
+    "Makefile",
+    "Dockerfile",
+)
+
+
+_MAX_INSPECT_BYTES = 32 * 1024
+
+
+def _safe_int(val: Any, default: int) -> int:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _run_git_probe(cwd: Path, args: list[str]) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            shell=False,
+        )
+        if proc.returncode == 0:
+            return redact_secrets((proc.stdout or "")[:16384].strip())
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return ""
+
+
+def _inspect_project_sync(path: str, max_depth: int, max_entries: int, sid: str, cname: str) -> str:
+    t0 = time.monotonic()
+    target = _resolve_path(path)
+    if not target.exists():
+        return f"错误：路径不存在：{target}"
+    if not target.is_dir():
+        return f"错误：路径不是目录：{target}"
+
+    depth_cap = max(1, min(_safe_int(max_depth, 2), 4))
+    entry_cap = max(20, min(_safe_int(max_entries, 120), 250))
+
+    # 1. Detect tech stack markers at root
+    stack_hits: list[str] = []
+    try:
+        root_children = sorted(target.iterdir(), key=lambda p: p.name.lower())
+    except OSError as exc:
+        return f"错误：无法读取目录 {target}：{exc}"
+
+    for child in root_children:
+        if child.name.endswith((".xcodeproj", ".xcworkspace")):
+            stack_hits.append(child.name)
+        elif child.name in _STACK_MARKERS:
+            stack_hits.append(child.name)
+
+    # 2. Git summary (branch, recent commits, short status)
+    git_lines: list[str] = []
+    branch = _run_git_probe(target, ["rev-parse", "--abbrev-ref", "HEAD"])
+    if branch:
+        git_lines.append(f"分支：{branch}")
+        log_out = _run_git_probe(target, ["log", "-n", "3", "--oneline"])
+        if log_out:
+            git_lines.append("最近提交：\n" + "\n".join(f"  {ln}" for ln in log_out.splitlines()[:3]))
+        st_out = _run_git_probe(target, ["status", "--short"])
+        if st_out:
+            st_rows = st_out.splitlines()
+            shown = st_rows[:30]
+            git_lines.append(f"未提交改动（共 {len(st_rows)} 项）：\n" + "\n".join(f"  {ln}" for ln in shown))
+            if len(st_rows) > 30:
+                git_lines.append(f"  ... 其余 {len(st_rows) - 30} 项已省略")
+        else:
+            git_lines.append("工作区干净（无未提交改动）")
+
+    # 3. Compact directory tree (never follow symlinks)
+    tree_lines: list[str] = []
+    truncated_tree = False
+
+    def _walk_tree(cur: Path, depth: int) -> None:
+        nonlocal truncated_tree
+        if depth > depth_cap or truncated_tree:
+            return
+        try:
+            items = sorted(cur.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+        except OSError:
+            return
+        indent = "  " * (depth - 1)
+        for item in items:
+            if item.name in (".DS_Store", ".git") or item.name.startswith("._"):
+                continue
+            is_link = item.is_symlink()
+            is_real_dir = (not is_link) and item.is_dir()
+            if is_real_dir and _should_skip_dir(item, target):
+                continue
+            if len(tree_lines) >= entry_cap:
+                truncated_tree = True
+                return
+            suffix = "@" if is_link else ("/" if is_real_dir else "")
+            tree_lines.append(f"{indent}{item.name}{suffix}")
+            if is_real_dir and depth < depth_cap:
+                _walk_tree(item, depth + 1)
+
+    _walk_tree(target, 1)
+
+    # 4. Project rule guides & recent project memories
+    rule_files = find_project_rule_files(target)
+    try:
+        _, mem_entries = discover_project_memories(target, include_antigravity=False)
+        memories = list(mem_entries)[:5]
+    except Exception:
+        memories = []
+
+    sections: list[str] = [f"# 项目速览：{target}"]
+    if stack_hits:
+        sections.append(f"## 技术栈标识\n{', '.join(stack_hits)}")
+    if git_lines:
+        sections.append("## Git 状态\n" + "\n".join(git_lines))
+    if rule_files:
+        sections.append("## 规范文档（建议按需 read_file）\n" + "\n".join(f"- {rf}" for rf in rule_files))
+    if memories:
+        mem_lines = [
+            f"- `{getattr(m, 'id', '')}` [{getattr(m, 'source', 'memory')}] {getattr(m, 'title', '')}"
+            for m in memories
+        ]
+        sections.append("## 近期项目记忆（前 5 条，可用 read_project_memory 读取）\n" + "\n".join(mem_lines))
+    tree_block = "\n".join(tree_lines) if tree_lines else "(空目录)"
+    if truncated_tree:
+        tree_block += f"\n... (已达最大条目数 {entry_cap})"
+    sections.append(f"## 目录树（深度 {depth_cap}）\n{tree_block}")
+
+    result_text = redact_secrets("\n\n".join(sections))
+    if len(result_text.encode("utf-8")) > _MAX_INSPECT_BYTES:
+        result_text = result_text.encode("utf-8")[:_MAX_INSPECT_BYTES].decode("utf-8", errors="ignore") + "\n... (项目速览已达 32 KB 上限)"
+
+    dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+    record_activity(
+        "inspect_project",
+        str(target),
+        f"{len(tree_lines)} 项 · {len(rule_files)} 规范 · {len(memories)} 记忆",
+        category="read",
+        print_to_terminal=False,
+        session_id=sid,
+        client_name=cname,
+        project_hint=str(target),
+        duration_ms=dur_ms,
+    )
+    return result_text
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def inspect_project(
+    path: str = "",
+    max_depth: int = 2,
+    max_entries: int = 120,
+    ctx: Context | None = None,
+) -> str:
+    """One-shot project orientation returning tech stack markers, Git status/recent commits, compact directory tree, discovered rule guides (AGENTS.md/CLAUDE.md), and recent project memory titles in a single call."""
+    sid, cname = _extract_session_info(ctx)
+    res = await asyncio.to_thread(_inspect_project_sync, path, max_depth, max_entries, sid, cname)
+    return res + _collect_bg_job_notifications(sid)
+
+
+def _batch_search_files_sync(
+    queries: list[Any],
+    path: str,
+    is_regex: bool,
+    case_sensitive: bool,
+    file_glob: str,
+    max_results_per_query: int,
+    sid: str,
+    cname: str,
+) -> str:
+    t0 = time.monotonic()
+    if not isinstance(queries, list) or not queries:
+        return "错误：queries 必须是非空列表（最多 8 条）。"
+
+    specs: list[dict[str, Any]] = []
+    for item in queries:
+        if len(specs) >= _MAX_BATCH_SEARCH_QUERIES:
+            break
+        if isinstance(item, str):
+            q = item.strip()
+            if q:
+                specs.append(
+                    {
+                        "query": q,
+                        "path": path,
+                        "is_regex": is_regex,
+                        "case_sensitive": case_sensitive,
+                        "file_glob": file_glob,
+                    }
+                )
+        elif isinstance(item, dict):
+            q = str(item.get("query") or "").strip()
+            if q:
+                specs.append(
+                    {
+                        "query": q,
+                        "path": str(item.get("path") if item.get("path") is not None else path),
+                        "is_regex": bool(item.get("is_regex", is_regex)),
+                        "case_sensitive": bool(item.get("case_sensitive", case_sensitive)),
+                        "file_glob": str(item.get("file_glob") if item.get("file_glob") is not None else file_glob),
+                    }
+                )
+
+    if not specs:
+        return "错误：queries 中未包含有效关键词。"
+
+    per_cap = max(1, min(_safe_int(max_results_per_query, 20), 50))
+    default_target = _resolve_path(path)
+
+    def _run_one(spec: dict[str, Any]) -> tuple[str, str]:
+        try:
+            tgt = _resolve_path(spec["path"])
+            out = _search_files_body(
+                spec["query"],
+                tgt,
+                spec["is_regex"],
+                spec["case_sensitive"],
+                spec["file_glob"],
+                per_cap,
+            )
+            return spec["query"], out
+        except Exception as exc:
+            return spec["query"], f"错误：子查询执行失败：{exc}"
+
+    with ThreadPoolExecutor(max_workers=min(4, len(specs))) as pool:
+        results = list(pool.map(_run_one, specs))
+
+    parts: list[str] = [f"批量搜索完成（共 {len(specs)} 组查询）"]
+    if len(queries) > _MAX_BATCH_SEARCH_QUERIES:
+        parts.append(f"[提示：超过上限，仅执行前 {_MAX_BATCH_SEARCH_QUERIES} 组查询]")
+
+    used_bytes = len(parts[0].encode("utf-8"))
+    for idx, (q, text) in enumerate(results, start=1):
+        block = f"\n--- [{idx}/{len(results)}] {q} ---\n{text}"
+        b_len = len(block.encode("utf-8"))
+        if used_bytes + b_len > _MAX_BATCH_SEARCH_BYTES and idx > 1:
+            parts.append(f"\n[输出已达 48 KB 上限，后续 {len(results) - idx + 1} 组结果已省略，请缩小查询范围。]")
+            break
+        parts.append(block)
+        used_bytes += b_len
+
+    dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+    record_activity(
+        "batch_search_files",
+        str(default_target),
+        f"{len(specs)} 组并发查询",
+        category="read",
+        print_to_terminal=False,
+        session_id=sid,
+        client_name=cname,
+        project_hint=str(default_target),
+        duration_ms=dur_ms,
+    )
+    return "\n".join(parts)
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def batch_search_files(
+    queries: list[str | dict[str, Any]],
+    path: str = "",
+    is_regex: bool = False,
+    case_sensitive: bool = False,
+    file_glob: str = "",
+    max_results_per_query: int = 20,
+    ctx: Context | None = None,
+) -> str:
+    """Run up to 8 concurrent text/regex searches in a single call to minimize web-client round-trips. Each entry in `queries` may be a string or an object `{query, path?, is_regex?, case_sensitive?, file_glob?}`."""
+    sid, cname = _extract_session_info(ctx)
+    res = await asyncio.to_thread(
+        _batch_search_files_sync,
+        queries,
+        path,
+        is_regex,
+        case_sensitive,
+        file_glob,
+        max_results_per_query,
+        sid,
+        cname,
+    )
+    return res + _collect_bg_job_notifications(sid)
+
+
+def _batch_read_files_sync(
+    files: list[Any],
+    total_max_bytes: int,
+    sid: str,
+    cname: str,
+) -> str:
+    t0 = time.monotonic()
+    if not isinstance(files, list) or not files:
+        return "错误：files 必须是非空列表（最多 6 个文件）。"
+
+    specs: list[dict[str, Any]] = []
+    for item in files:
+        if len(specs) >= _MAX_BATCH_READ_FILES:
+            break
+        if isinstance(item, str):
+            p = item.strip()
+            if p:
+                specs.append({"path": p, "start_line": 1, "end_line": None})
+        elif isinstance(item, dict):
+            p = str(item.get("path") or "").strip()
+            if p:
+                sl = max(1, _safe_int(item.get("start_line"), 1))
+                raw_el = item.get("end_line")
+                el: int | None = None
+                if raw_el is not None and not isinstance(raw_el, bool):
+                    parsed_el = _safe_int(raw_el, 0)
+                    if parsed_el >= 1:
+                        el = max(sl, parsed_el)
+                specs.append({"path": p, "start_line": sl, "end_line": el})
+
+    if not specs:
+        return "错误：files 中未包含有效文件路径。"
+
+    budget = max(4096, min(_safe_int(total_max_bytes, 65536), 131072))
+    parts: list[str] = [f"批量读取完成（共 {len(specs)} 个文件，总预算 {_human_size(budget)}）"]
+    if len(files) > _MAX_BATCH_READ_FILES:
+        parts.append(f"[提示：超过上限，仅读取前 {_MAX_BATCH_READ_FILES} 个文件]")
+
+    first_target: Path | None = None
+    remaining_budget = budget
+    for idx, spec in enumerate(specs, start=1):
+        remaining_files = len(specs) - idx + 1
+        if remaining_budget <= 0:
+            parts.append(f"\n[已达本批总预算 {_human_size(budget)}，其余 {remaining_files} 个文件已省略。]")
+            break
+        slot_budget = max(256, remaining_budget // remaining_files)
+        target = _resolve_path(spec["path"])
+        if first_target is None:
+            first_target = target
+        try:
+            body = _read_file_body(target, spec["start_line"], spec["end_line"], slot_budget)
+        except Exception as exc:
+            body = f"错误：读取文件异常：{exc}"
+        block = f"\n=== [{idx}/{len(specs)}] {spec['path']} ===\n{body}"
+        b_len = len(block.encode("utf-8"))
+        if b_len > slot_budget:
+            block = block.encode("utf-8")[:slot_budget].decode("utf-8", errors="ignore") + "\n... (单文件预算截断)"
+            b_len = len(block.encode("utf-8"))
+        parts.append(block)
+        remaining_budget = max(0, remaining_budget - b_len)
+
+    dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+    record_activity(
+        "batch_read_files",
+        str(first_target or DEFAULT_WORKSPACE),
+        f"批量读取 {len(specs)} 个文件",
+        category="read",
+        print_to_terminal=False,
+        session_id=sid,
+        client_name=cname,
+        project_hint=str(first_target or DEFAULT_WORKSPACE),
+        duration_ms=dur_ms,
+    )
+    return "\n".join(parts)
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def batch_read_files(
+    files: list[str | dict[str, Any]],
+    total_max_bytes: int = 65536,
+    ctx: Context | None = None,
+) -> str:
+    """Read up to 6 local text files or line ranges in a single call with balanced byte budgets. Each entry in `files` may be a file path string or `{path, start_line?, end_line?}`."""
+    sid, cname = _extract_session_info(ctx)
+    res = await asyncio.to_thread(_batch_read_files_sync, files, total_max_bytes, sid, cname)
+    return res + _collect_bg_job_notifications(sid)
+
+
 def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: str) -> str:
     t0 = time.monotonic()
     target = _resolve_path(path)
+    perm_err = _check_permission("write_file", str(target), required="edit", sid=sid, cname=cname)
+    if perm_err:
+        return perm_err
     if is_protected_write_path(target):
         return f"安全拦截：禁止写入系统目录：{target}"
     if is_protected_secret_file(target):
@@ -1767,6 +2258,9 @@ def _edit_file_sync(
 ) -> str:
     t0 = time.monotonic()
     target = _resolve_path(path)
+    perm_err = _check_permission("edit_file", str(target), required="edit", sid=sid, cname=cname)
+    if perm_err:
+        return perm_err
     if is_protected_write_path(target):
         return f"安全拦截：禁止修改系统目录：{target}"
     if is_protected_secret_file(target):
@@ -1966,6 +2460,18 @@ async def run_command(
 ) -> str:
     """Run a local terminal command (xcodebuild, xcrun simctl, git, swift, etc.) with safety checks."""
     workdir = _resolve_path(cwd)
+    sid, cname = _extract_session_info(ctx)
+    perm_err = _check_permission(
+        "run_command",
+        _summarize_command(command, 100),
+        required="command",
+        sid=sid,
+        cname=cname,
+        detail=f"$ {command}\n(cwd: {workdir})",
+        project_hint=str(workdir),
+    )
+    if perm_err:
+        return perm_err
     if not workdir.exists() or not workdir.is_dir():
         return f"错误：工作目录不存在或不是文件夹：{workdir}"
 
@@ -2363,6 +2869,18 @@ async def start_background_command(
 ) -> str:
     """Start a long-running local command (e.g. xcodebuild, swift test) in the background and return a job_id immediately."""
     workdir = _resolve_path(cwd)
+    sid, cname = _extract_session_info(ctx)
+    perm_err = _check_permission(
+        "start_background_command",
+        _summarize_command(command, 100),
+        required="command",
+        sid=sid,
+        cname=cname,
+        detail=f"$ {command}\n(cwd: {workdir})",
+        project_hint=str(workdir),
+    )
+    if perm_err:
+        return perm_err
     if not workdir.exists() or not workdir.is_dir():
         return f"错误：工作目录不存在或不是文件夹：{workdir}"
 
@@ -2582,9 +3100,7 @@ async def list_background_jobs() -> str:
     return "\n".join(lines)
 
 
-@mcp.tool(annotations=COMMAND_ANNOTATIONS)
-async def stop_background_job(job_id: str, ctx: Context | None = None) -> str:
-    """Stop a running background job started by start_background_command."""
+async def _stop_background_job_impl(job_id: str, ctx: Context | None = None) -> str:
     key = job_id.strip()
     job = _BG_JOBS.get(key)
     if not job:
@@ -2626,6 +3142,22 @@ async def stop_background_job(job_id: str, ctx: Context | None = None) -> str:
     return f"已终止后台任务 {key}（PID {proc.pid}）。"
 
 
+@mcp.tool(annotations=COMMAND_ANNOTATIONS)
+async def stop_background_job(job_id: str, ctx: Context | None = None) -> str:
+    """Stop a running background job started by start_background_command."""
+    sid, cname = _extract_session_info(ctx)
+    perm_err = _check_permission(
+        "stop_background_job",
+        str(job_id or "").strip() or "(empty)",
+        required="command",
+        sid=sid,
+        cname=cname,
+    )
+    if perm_err:
+        return perm_err
+    return await _stop_background_job_impl(job_id, ctx=ctx)
+
+
 if ALLOW_GUI_SUDO:
 
     @mcp.tool(annotations=COMMAND_ANNOTATIONS)
@@ -2641,6 +3173,18 @@ if ALLOW_GUI_SUDO:
             return "错误：run_admin_command 仅支持 macOS 原生弹窗授权。"
 
         workdir = _resolve_path(cwd)
+        sid, cname = _extract_session_info(ctx)
+        perm_err = _check_permission(
+            "run_admin_command",
+            _summarize_command(command, 100),
+            required="command",
+            sid=sid,
+            cname=cname,
+            detail=f"$ {command}\n(cwd: {workdir})",
+            project_hint=str(workdir),
+        )
+        if perm_err:
+            return perm_err
         if not workdir.exists() or not workdir.is_dir():
             return f"错误：工作目录不存在或不是文件夹：{workdir}"
 
@@ -3265,8 +3809,21 @@ async def save_project_memory(
     category: str = "pitfall",
     tags: str = "",
     memory_id: str = "",
+    ctx: Context | None = None,
 ) -> str:
     """Save or update a structured project memory card (pitfalls, architecture decisions, environment quirks) inside <project_root>/.web-ai-memory/ for cross-session and cross-account reuse."""
+    sid, cname = _extract_session_info(ctx)
+    perm_err = _check_permission(
+        "save_project_memory",
+        str(_resolve_path(project_path)),
+        required="edit",
+        sid=sid,
+        cname=cname,
+        detail=f"title={title}",
+        project_hint=str(_resolve_path(project_path)),
+    )
+    if perm_err:
+        return perm_err
     return await asyncio.to_thread(_save_project_memory_sync, title, content, project_path, category, tags, memory_id)
 
 

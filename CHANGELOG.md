@@ -2,6 +2,15 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.9.0] - 2026-12-08
+
+### Added
+- **实时三档权限锁与拦截审计**：新增 `LOCAL_MCP_PERMISSION_MODE` 与本机同源保护路由 `POST /activity/permission`，支持在监控页顶栏无需重启实时切换「全权限」「仅改代码」「只读锁」三档模式。`仅改代码` 拦截所有终端命令，`只读锁` 拦截所有写文件、保存记忆与命令操作；每次拦截均会在监控页记录醒目的红色「已拦截」审计卡片。
+- **网页端提速聚合三件套**：
+  - `inspect_project`：单次调用返回项目技术栈标识、Git 分支与未提交改动摘要、精简目录树、规范文档入口与近期项目记忆标题。
+  - `batch_search_files`：单轮最多并发 8 组关键词或正则搜索，支持字符串或精细参数对象，内置 48 KB 输出上限。
+  - `batch_read_files`：单轮最多同时读取 6 个文件或行区间，自动按总字节预算均衡分配。
+
 ## [v1.8.1] - 2026-12-08
 
 ### Fixed
