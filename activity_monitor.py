@@ -48,6 +48,17 @@ _GROUP_REGISTRY: dict[str, dict[str, Any]] = {}
 _GROUP_SEQ = 0
 _CUSTOM_NAMES: dict[str, str] = {}
 _LAST_ARCHIVE_DAY: str = ""
+_STATE_VERSION = 0
+_SNAPSHOT_CACHE_VERSION = -1
+_SNAPSHOT_CACHE: dict[tuple[bool, str, bool], tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]] = {}
+
+
+def _bump_state_version_locked() -> None:
+    global _STATE_VERSION, _SNAPSHOT_CACHE_VERSION
+    _STATE_VERSION += 1
+    if _SNAPSHOT_CACHE:
+        _SNAPSHOT_CACHE.clear()
+    _SNAPSHOT_CACHE_VERSION = _STATE_VERSION
 
 
 def claim_rollback_snapshot(event_id: int) -> tuple[str, dict[str, Any] | None]:
@@ -88,6 +99,7 @@ def commit_rollback_snapshot(event_id: int) -> None:
                 ev["can_rollback"] = False
                 ev["rolled_back"] = True
                 break
+        _bump_state_version_locked()
 
 
 def archive_old_logs_locked(today: date | None = None) -> int:
@@ -399,6 +411,7 @@ def rename_session(session_id: str, new_name: str) -> dict[str, Any]:
         info = _register_group_locked(key)
         info["custom_name"] = cleaned
         info["group_label"] = _format_group_label(info)
+        _bump_state_version_locked()
         return {
             "session_id": info["group_key"],
             "session_label": info["group_label"],
@@ -538,6 +551,7 @@ def record_activity(
                 event["rolled_back"] = False
 
         _EVENTS.append(event)
+        _bump_state_version_locked()
 
         should_print = print_to_terminal or _terminal_log_all_enabled() or (status != "ok")
         if should_print:
@@ -937,8 +951,15 @@ def get_activity_snapshot(
     session_id: str = "",
     only_errors: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
-    """Return consistent single-lock snapshot of (events, groups, stats)."""
+    """Return consistent single-lock snapshot of (events, groups, stats) with idle O(1) caching."""
+    global _SNAPSHOT_CACHE_VERSION
+    cache_key = (bool(only_mutations), str(session_id or "all"), bool(only_errors))
     with _LOCK:
+        cur_ver = _STATE_VERSION
+        if _SNAPSHOT_CACHE_VERSION == cur_ver:
+            cached = _SNAPSHOT_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
         all_items = [dict(e) for e in _EVENTS]
         registry_copy = {k: dict(v) for k, v in _GROUP_REGISTRY.items()}
 
@@ -992,7 +1013,15 @@ def get_activity_snapshot(
         filtered = [e for e in base_items if str(e.get("session_id") or "其他操作") == session_id]
     filtered = list(reversed(filtered))
     stats = _compute_stats_from_items(all_items, session_id=session_id or "all")
-    return filtered, groups, stats
+    result = (filtered, groups, stats)
+    with _LOCK:
+        if _STATE_VERSION == cur_ver:
+            if _SNAPSHOT_CACHE_VERSION != cur_ver:
+                _SNAPSHOT_CACHE.clear()
+                _SNAPSHOT_CACHE_VERSION = cur_ver
+            if len(_SNAPSHOT_CACHE) < 16:
+                _SNAPSHOT_CACHE[cache_key] = result
+    return result
 
 
 _SWARM_LOCK = threading.Lock()
@@ -2150,6 +2179,59 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       word-break: break-word;
       white-space: pre-wrap;
     }
+    .ver-pill {
+      display: none;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      padding: 1px 6px;
+      border-radius: 5px;
+      white-space: nowrap;
+    }
+    .ver-pill.visible { display: inline-flex; align-items: center; }
+    .toast {
+      position: fixed;
+      right: 18px;
+      bottom: 18px;
+      z-index: 999;
+      max-width: min(380px, calc(100vw - 36px));
+      padding: 10px 14px;
+      border-radius: 10px;
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border-strong);
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.18);
+      font-size: 12.5px;
+      line-height: 1.45;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      opacity: 0;
+      transform: translateY(10px);
+      pointer-events: none;
+      transition: opacity 0.18s ease, transform 0.18s ease;
+    }
+    .toast.visible { opacity: 1; transform: translateY(0); pointer-events: auto; }
+    .toast.ok { border-color: var(--green-line); background: var(--surface); }
+    .toast.err { border-color: var(--red-line); background: var(--surface); }
+    .toast.info { border-color: var(--accent); background: var(--surface); }
+    .toast-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: var(--accent); }
+    .toast.ok .toast-dot { background: var(--green); }
+    .toast.err .toast-dot { background: var(--red); }
+    .toast-close {
+      margin-left: auto;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      padding: 2px 4px;
+      font-size: 14px;
+      line-height: 1;
+      cursor: pointer;
+    }
+    .toast-close:hover { color: var(--text); background: transparent; }
   </style>
 </head>
 <body>
@@ -2174,6 +2256,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
             <path d="M83 40 Q85 62 107 64 Q85 66 83 88 Q81 66 59 64 Q81 62 83 40 Z" fill="url(#mlStar)"/>
           </svg>
           <span class="brand-title">Web AI Local MCP</span>
+          <span id="versionBadge" class="ver-pill"></span>
           <span class="live-pill"><span id="statusDot" class="dot"></span><span id="statusText">本机实时监控</span></span>
         </div>
         <div class="header-actions">
@@ -2238,6 +2321,11 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     <div id="swarmPanel" class="panel-card"></div>
     <div id="list"></div>
   </main>
+  <div id="toast" class="toast" role="status" aria-live="polite">
+    <span class="toast-dot"></span>
+    <span id="toastMsg"></span>
+    <button type="button" class="toast-close" aria-label="关闭提示" onclick="hideToast()">&times;</button>
+  </div>
   <script>
     const ICON_SUN = '<svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>';
     const ICON_MOON = '<svg class="ic" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>';
@@ -2265,6 +2353,46 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     let lastSessions = [];
     let lastStats = null;
     let lastSwarm = null;
+    let currentBootId = '';
+    let currentVersion = '';
+    let toastTimer = null;
+
+    function showToast(msg, kind = 'info', durationMs = 5000) {
+      const el = document.getElementById('toast');
+      const txt = document.getElementById('toastMsg');
+      if (!el || !txt) return;
+      txt.textContent = String(msg || '');
+      el.className = 'toast visible ' + (kind === 'ok' || kind === 'err' ? kind : 'info');
+      if (toastTimer) {
+        clearTimeout(toastTimer);
+        toastTimer = null;
+      }
+      if (durationMs > 0) {
+        toastTimer = setTimeout(() => { el.classList.remove('visible'); }, durationMs);
+      }
+    }
+
+    function hideToast() {
+      const el = document.getElementById('toast');
+      if (el) el.classList.remove('visible');
+      if (toastTimer) {
+        clearTimeout(toastTimer);
+        toastTimer = null;
+      }
+    }
+
+    function checkPendingRestartToast() {
+      try {
+        const raw = sessionStorage.getItem('mcp_restart_toast');
+        if (!raw) return;
+        sessionStorage.removeItem('mcp_restart_toast');
+        const info = JSON.parse(raw);
+        if (info && info.ok && Date.now() - Number(info.ts || 0) < 20000) {
+          const ver = info.version ? ` · v${info.version}` : '';
+          showToast(`服务已热重启成功${ver}`, 'ok', 6000);
+        }
+      } catch (_) {}
+    }
     const expandedIds = new Set();
     const stoppingIds = new Set();
     const revealingPaths = new Set();
@@ -3111,6 +3239,9 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       if (!btn || btn.disabled) return;
       btn.disabled = true;
       if (lbl) lbl.textContent = '重启中…';
+      showToast('正在原地热重启 MCP 服务，隧道保持在线…', 'info', 0);
+      let prevBootId = currentBootId || '';
+      let requestSent = false;
       try {
         const res = await fetch('/activity/restart', {
           method: 'POST',
@@ -3119,6 +3250,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         });
         const data = await res.json().catch(() => ({}));
         if (res.status === 409 && data.has_running_jobs) {
+          hideToast();
           btn.disabled = false;
           if (lbl) lbl.textContent = '重启服务';
           const ok = window.confirm((data.message || '当前有后台任务正在运行。') + '\\n确认仍要热重启 MCP 服务吗？');
@@ -3126,38 +3258,54 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
           return;
         }
         if (!res.ok || !data.ok) {
-          alert(data.message || data.error || '热重启失败');
+          const errMsg = data.message || data.error || ('HTTP ' + res.status);
+          showToast('热重启失败：' + errMsg, 'err', 9000);
           btn.disabled = false;
           if (lbl) lbl.textContent = '重启服务';
           return;
         }
-        const prevBootId = data.previous_boot_id || '';
-        const deadline = Date.now() + 15000;
-        await new Promise(r => setTimeout(r, 600));
-        while (Date.now() < deadline) {
-          try {
-            const h = await fetch('/health', { cache: 'no-store' });
-            if (h.ok) {
-              const hd = await h.json().catch(() => ({}));
-              if (!prevBootId || (hd.boot_id && hd.boot_id !== prevBootId)) {
-                if (lbl) lbl.textContent = '已热重启';
-                setTimeout(() => {
-                  btn.disabled = false;
-                  if (lbl) lbl.textContent = '重启服务';
-                }, 2000);
-                return;
-              }
-            }
-          } catch (_) {}
-          await new Promise(r => setTimeout(r, 450));
-        }
-        alert('热重启超时或未检测到新实例启动，请检查本地终端日志。');
-        btn.disabled = false;
-        if (lbl) lbl.textContent = '重启服务';
+        prevBootId = data.previous_boot_id || prevBootId;
+        requestSent = true;
       } catch (e) {
+        if (!prevBootId) {
+          showToast('热重启请求失败：' + (e && e.message ? e.message : String(e)), 'err', 9000);
+          btn.disabled = false;
+          if (lbl) lbl.textContent = '重启服务';
+          return;
+        }
+        requestSent = true;
+      }
+
+      if (!requestSent) {
         btn.disabled = false;
         if (lbl) lbl.textContent = '重启服务';
+        return;
       }
+
+      const deadline = Date.now() + 18000;
+      await new Promise(r => setTimeout(r, 650));
+      while (Date.now() < deadline) {
+        try {
+          const h = await fetch('/health', { cache: 'no-store' });
+          if (h.ok) {
+            const hd = await h.json().catch(() => ({}));
+            if (hd.boot_id && (!prevBootId || hd.boot_id !== prevBootId)) {
+              const newVer = hd.version || '';
+              if (lbl) lbl.textContent = '重启成功';
+              showToast(`服务已热重启成功${newVer ? ' · v' + newVer : ''}，正在刷新页面…`, 'ok', 4000);
+              try {
+                sessionStorage.setItem('mcp_restart_toast', JSON.stringify({ ok: true, version: newVer, ts: Date.now() }));
+              } catch (_) {}
+              setTimeout(() => { window.location.reload(); }, 650);
+              return;
+            }
+          }
+        } catch (_) {}
+        await new Promise(r => setTimeout(r, 450));
+      }
+      showToast('热重启超时：18 秒内未检测到新进程启动，请检查本地终端日志。', 'err', 0);
+      btn.disabled = false;
+      if (lbl) lbl.textContent = '重启服务';
     }
 
     function escapeHtml(s) {
@@ -3390,6 +3538,15 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         if (data.permission_mode) {
           renderPermissionMode(data.permission_mode);
         }
+        if (data.boot_id) currentBootId = String(data.boot_id);
+        if (data.version && data.version !== currentVersion) {
+          currentVersion = String(data.version);
+          const vb = document.getElementById('versionBadge');
+          if (vb) {
+            vb.textContent = 'v' + currentVersion;
+            vb.classList.add('visible');
+          }
+        }
         if (selectedSession !== 'all' && !sessions.some(s => s.session_id === selectedSession)) {
           selectedSession = 'all';
           lastStatsSig = '';
@@ -3415,6 +3572,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     }
 
     updateCollapseBtn();
+    checkPendingRestartToast();
     fetchEvents();
     setInterval(() => { if (!paused) fetchEvents(); }, 2000);
     setInterval(tickBgJobClocks, 1000);

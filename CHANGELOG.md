@@ -2,6 +2,16 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.10.1] - 2026-12-08
+
+### Fixed
+- **修复热重启缺少成功与失败反馈**：`/health` 与 `/activity/events` 新增返回 `version` 与 `boot_id`，监控页顶栏实时展示当前版本号；点击「重启服务」新增非阻塞浮动 Toast 提示，探测到新进程 `boot_id` 后自动刷新页面并在刷新后弹出绿色「服务已热重启成功 · vX.Y.Z」确认，失败或超时则弹出醒目红色错误提示；`/activity/restart` 重启前语法预检同步覆盖 `server.py`、`activity_monitor.py` 与 `skills_scanner.py`。
+- **细节安全加固**：`batch_edit_files` 改为严格 UTF-8 解码，遇到非 UTF-8 文件直接取消整批修改以防静默乱码；收紧 `_GIT_REF_RE` 正则禁止前导 `-`。
+
+### Improved
+- **监控页空闲轮询 O(1) 缓存**：`activity_monitor.py` 引入状态版本号 `_STATE_VERSION` 与快照缓存 `_SNAPSHOT_CACHE`，当无新事件、改名或回滚发生时，`/activity/events` 每 2 秒轮询直接命中缓存，避免重复复制事件与重算统计。
+- **Agent 端编辑与速览提效**：`edit_file` 与 `batch_edit_files` 在 `old_text` 未匹配时自动定位并附上最接近行号与上下文片段（自动脱敏），减少无效重读轮次；`inspect_project` 头部新增返回当前 MCP 版本号与实时权限模式。
+
 ## [v1.10.0] - 2026-12-08
 
 ### Added

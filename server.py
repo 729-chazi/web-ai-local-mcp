@@ -352,13 +352,15 @@ def _build_server_icons() -> list[Icon]:
     return icons
 
 
+SERVER_VERSION = "1.10.1"
+
 mcp = MCPServer(
     name="web-ai-local-mcp",
     title="Web AI Local MCP",
     description="读写本地代码与文件、执行终端与后台任务、按需加载 Skills 与项目记忆。",
     website_url="https://github.com/729-chazi/web-ai-local-mcp",
     icons=_build_server_icons(),
-    version="1.10.0",
+    version=SERVER_VERSION,
     instructions=SERVER_INSTRUCTIONS,
 )
 
@@ -513,6 +515,7 @@ async def health_check(_request: Request) -> JSONResponse:
     return JSONResponse(
         {
             "status": "ok",
+            "version": SERVER_VERSION,
             "workspace_exists": DEFAULT_WORKSPACE.is_dir(),
             "boot_id": _SERVER_BOOT_ID,
         }
@@ -578,6 +581,8 @@ async def activity_events(request: Request) -> JSONResponse:
             "stats": stats,
             "running_jobs": _get_running_bg_jobs_summary(),
             "permission_mode": get_permission_mode(),
+            "version": SERVER_VERSION,
+            "boot_id": _SERVER_BOOT_ID,
             "swarm": get_swarm_snapshot(),
         }
     )
@@ -829,11 +834,17 @@ async def activity_restart_server(request: Request) -> JSONResponse:
             status_code=409,
         )
 
-    # Syntax preflight before execv so a broken server.py never kills the live server or tunnel
+    # Syntax preflight across core modules before execv so a broken file never kills the live server
     try:
         import py_compile
 
-        py_compile.compile(_START_SCRIPT, doraise=True)
+        for mod_path in (
+            _START_SCRIPT,
+            str(BASE_DIR / "activity_monitor.py"),
+            str(BASE_DIR / "skills_scanner.py"),
+        ):
+            if Path(mod_path).is_file():
+                py_compile.compile(mod_path, doraise=True)
     except Exception as exc:
         return JSONResponse(
             {"ok": False, "error": "syntax_error", "message": f"重启前语法检查未通过，已保留当前服务在线：{exc}"},
@@ -1918,7 +1929,11 @@ def _inspect_project_sync(path: str, max_depth: int, max_entries: int, sid: str,
     except Exception:
         memories = []
 
-    sections: list[str] = [f"# 项目速览：{target}"]
+    cur_perm = get_permission_mode()
+    perm_label = _PERMISSION_MODE_LABELS.get(cur_perm, cur_perm)
+    sections: list[str] = [
+        f"# 项目速览：{target}\nMCP 服务：v{SERVER_VERSION}（权限模式：{perm_label}）"
+    ]
     if stack_hits:
         sections.append(f"## 技术栈标识\n{', '.join(stack_hits)}")
     if git_lines:
@@ -2278,6 +2293,40 @@ async def write_file(path: str, content: str, overwrite: bool = True, ctx: Conte
     return res + _collect_bg_job_notifications(sid)
 
 
+def _find_closest_match_hint(content: str, old_text: str) -> str:
+    """Return a concise redacted line-number snippet near the closest matching line when old_text fails."""
+    old_lines = [ln.strip() for ln in old_text.splitlines() if ln.strip()]
+    if not old_lines:
+        return ""
+    anchor = old_lines[0]
+    lines = content.splitlines()
+    if not lines or len(lines) > 5000:
+        return ""
+    best_idx = -1
+    best_score = 0.0
+    for i, raw_ln in enumerate(lines):
+        s = raw_ln.strip()
+        if not s:
+            continue
+        if s == anchor:
+            best_idx = i
+            best_score = 1.0
+            break
+        if anchor in s or (len(s) >= 8 and s in anchor):
+            score = 0.85
+        else:
+            score = difflib.SequenceMatcher(None, anchor[:120], s[:120]).ratio()
+        if score > best_score:
+            best_score = score
+            best_idx = i
+    if best_idx < 0 or best_score < 0.55:
+        return ""
+    lo = max(0, best_idx - 1)
+    hi = min(len(lines), best_idx + 3)
+    snippet = "\n".join(f"  {n + 1:5d} | {lines[n][:160]}" for n in range(lo, hi))
+    return f"\n最接近位置（第 {best_idx + 1} 行附近）：\n{redact_secrets(snippet)}"
+
+
 def _edit_file_sync(
     path: str,
     old_text: str,
@@ -2311,7 +2360,8 @@ def _edit_file_sync(
 
         occurrences = original.count(old_text)
         if occurrences == 0:
-            return f"错误：在 {target} 中未找到完全匹配的 old_text。请先用 read_file 确认精确内容和缩进。"
+            hint = _find_closest_match_hint(original, old_text)
+            return f"错误：在 {target} 中未找到完全匹配的 old_text。请先用 read_file 确认精确内容和缩进。{hint}"
         if occurrences > 1 and not replace_all:
             return (
                 f"错误：在 {target} 中找到 {occurrences} 处匹配。"
@@ -2473,7 +2523,10 @@ def _batch_edit_files_sync(
             except OSError as exc:
                 return f"错误：读取文件失败 {raw_target}，已取消整批修改：{exc}"
             orig_bytes_map[key] = raw_b
-            decoded = raw_b.decode("utf-8", errors="replace")
+            try:
+                decoded = raw_b.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                return f"错误：文件 {raw_target} 不是有效的 UTF-8 编码，已取消整批修改以防乱码：{exc}"
             orig_text_map[key] = decoded
             cur_text_map[key] = decoded
 
@@ -2481,9 +2534,10 @@ def _batch_edit_files_sync(
             buf = cur_text_map[canon]
             occ = buf.count(old_text)
             if occ == 0:
+                hint = _find_closest_match_hint(buf, old_text)
                 return (
                     f"错误：第 {idx} 项在 {target} 中未找到完全匹配的 old_text，"
-                    "已取消整批修改（未写入任何文件）。"
+                    f"已取消整批修改（未写入任何文件）。{hint}"
                 )
             if occ > 1 and not replace_all:
                 return (
@@ -2589,7 +2643,7 @@ async def batch_edit_files(
 
 
 _WORKTREE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
-_GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/@~^+-]{1,120}$")
+_GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/@~^+][A-Za-z0-9._/@~^+-]{0,119}$")
 _WORKTREE_DIR_NAME = ".web-ai-worktrees"
 
 
