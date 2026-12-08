@@ -2,6 +2,18 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.10.0] - 2026-12-08
+
+### Added
+- **零外部 CLI 依赖原生 Swarm 协作工具集**：
+  - `batch_edit_files`：单次原子批量修改最多 8 处跨文件编辑，按规范路径排序加锁防死锁，全量内存校验通过后才落盘，写盘中途出错自动回滚，并为每个修改文件生成独立的一键撤销快照。
+  - `worktree_manage`：安全的 Git Worktree 隔离管理工具，支持只读 `list` / `diff` 与需编辑权限的 `create` / `merge` / `remove`，严格限定在 `<repo_parent>/.web-ai-worktrees/` 与 `swarm/<name>` 分支范围，合并冲突时自动 `merge --abort` 保持主仓库干净。
+  - `swarm_board` 与监控页「Swarm 协作板」面板：内置轻量共享任务板与追加式消息板，`status` 只读、`init` / `update_task` / `post` / `clear` 需编辑权限，在 `/activity` 顶部可一键展开实时查看任务分工、状态进度与 `@mention` 协作流。
+  - 内置 `swarm-mode` Skill：`skills/swarm-mode/SKILL.md` 随仓库内置并由 `skills_scanner.py` 自动发现，提供 Coordinator 分工、并行子代理、原子落盘与独立 `@verifier` 审查的标准工作流。
+
+### Fixed
+- **修复 `/activity` 窄屏显示错位**：修复窄分屏下事件卡片 `.card-head` 右侧挤压左侧导致文件名竖排折行的问题，修复「耗时与高频工具」面板在窄屏下溢出 `.panel-card` 右边界的问题，并补充 `hot_restart` 的中文标签「服务热重启」。
+
 ## [v1.9.0] - 2026-12-08
 
 ### Added

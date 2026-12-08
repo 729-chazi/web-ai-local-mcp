@@ -7,6 +7,7 @@ import asyncio
 import atexit
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import difflib
 import fnmatch
 import hashlib
@@ -36,16 +37,21 @@ from starlette.responses import HTMLResponse, JSONResponse, Response
 from activity_monitor import (
     MAX_ROLLBACK_BYTES,
     claim_rollback_snapshot,
+    clear_swarm_board,
     commit_rollback_snapshot,
     count_unified_diff_lines,
     get_activity_snapshot,
     get_recent_events,
+    get_swarm_snapshot,
+    init_swarm_board,
     is_local_only_request,
     is_recorded_file_path,
+    post_swarm_message,
     record_activity,
     release_rollback_claim,
     rename_session,
     render_activity_html,
+    update_swarm_task,
 )
 from project_memory import (
     discover_project_memories,
@@ -248,8 +254,11 @@ SERVER_INSTRUCTIONS = (
     f"The default workspace is {DEFAULT_WORKSPACE}, and cross-drive paths are supported. "
     "For fast web-client orientation, prefer `inspect_project(path)` to get the directory tree, "
     "Git status, tech stack, rule guides, and recent project memory titles in a single call; "
-    "use `batch_search_files` (up to 8 queries) and `batch_read_files` (up to 6 files) to avoid "
-    "multi-turn round-trips. "
+    "use `batch_search_files` (up to 8 queries), `batch_read_files` (up to 6 files), and "
+    "`batch_edit_files` (up to 8 atomic edits) to avoid multi-turn round-trips. "
+    "For complex multi-module tasks or parallel Swarm workflows, load the bundled `swarm-mode` "
+    "skill via `list_skills(query=\"swarm\")`, coordinate task ownership on `swarm_board`, "
+    "and use `worktree_manage` when isolated Git branches are needed. "
     "Before starting a task, check project guides (AGENTS.md / CLAUDE.md / GEMINI.md), call "
     "`list_skills(query=\"<keyword>\")` on demand for relevant skills, and call "
     "`list_project_memory(project_path, query=\"<keyword>\")` on demand to check accumulated "
@@ -349,26 +358,41 @@ mcp = MCPServer(
     description="读写本地代码与文件、执行终端与后台任务、按需加载 Skills 与项目记忆。",
     website_url="https://github.com/729-chazi/web-ai-local-mcp",
     icons=_build_server_icons(),
-    version="1.9.0",
+    version="1.10.0",
     instructions=SERVER_INSTRUCTIONS,
 )
 
 _FILE_LOCKS_GUARD = threading.Lock()
 _FILE_LOCKS: dict[str, threading.Lock] = {}
+_REPO_LOCKS_GUARD = threading.Lock()
+_REPO_LOCKS: dict[str, threading.Lock] = {}
 _REMINDED_RULE_ROOTS_GUARD = threading.Lock()
 _REMINDED_RULE_ROOTS: set[str] = set()
 
 
 def _get_file_lock(target: Path) -> threading.Lock:
     try:
-        key = str(target.resolve())
+        key = os.path.normcase(str(target.resolve()))
     except OSError:
-        key = str(target)
+        key = os.path.normcase(str(target))
     with _FILE_LOCKS_GUARD:
         lock = _FILE_LOCKS.get(key)
         if lock is None:
             lock = threading.Lock()
             _FILE_LOCKS[key] = lock
+        return lock
+
+
+def _get_repo_lock(repo_root: Path) -> threading.Lock:
+    try:
+        key = os.path.normcase(str(repo_root.resolve()))
+    except OSError:
+        key = os.path.normcase(str(repo_root))
+    with _REPO_LOCKS_GUARD:
+        lock = _REPO_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _REPO_LOCKS[key] = lock
         return lock
 
 
@@ -554,6 +578,7 @@ async def activity_events(request: Request) -> JSONResponse:
             "stats": stats,
             "running_jobs": _get_running_bg_jobs_summary(),
             "permission_mode": get_permission_mode(),
+            "swarm": get_swarm_snapshot(),
         }
     )
 
@@ -633,6 +658,11 @@ def _atomic_write_bytes(target: Path, data: bytes) -> None:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
+        if target.exists() and sys.platform != "win32":
+            try:
+                os.chmod(tmp_path, target.stat().st_mode & 0o777)
+            except OSError:
+                pass
         os.replace(tmp_path, target)
     except Exception:
         try:
@@ -2348,6 +2378,731 @@ async def edit_file(
     """Modify an existing file by replacing exact old_text with new_text."""
     sid, cname = _extract_session_info(ctx)
     res = await asyncio.to_thread(_edit_file_sync, path, old_text, new_text, replace_all, sid, cname)
+    return res + _collect_bg_job_notifications(sid)
+
+
+_MAX_BATCH_EDITS = 8
+_MAX_BATCH_FILE_BYTES = 4 * 1024 * 1024
+_MAX_BATCH_TOTAL_BYTES = 16 * 1024 * 1024
+
+
+def _batch_edit_files_sync(
+    edits: list[dict[str, Any]],
+    sid: str,
+    cname: str,
+) -> str:
+    t0 = time.monotonic()
+    if not isinstance(edits, list) or not edits:
+        return "错误：edits 必须是非空数组，每项包含 path、old_text、new_text（可选 replace_all）。"
+    if len(edits) > _MAX_BATCH_EDITS:
+        return f"错误：单次 batch_edit_files 最多支持 {_MAX_BATCH_EDITS} 条修改，当前传入 {len(edits)} 条。"
+
+    parsed: list[tuple[int, Path, Path, str, str, str, bool]] = []
+    for idx, item in enumerate(edits, start=1):
+        if not isinstance(item, dict):
+            return f"错误：第 {idx} 项不是对象。"
+        raw_path = str(item.get("path") or "").strip()
+        if not raw_path:
+            return f"错误：第 {idx} 项缺少 path。"
+        old_text = item.get("old_text")
+        new_text = item.get("new_text")
+        if not isinstance(old_text, str) or not old_text:
+            return f"错误：第 {idx} 项（{raw_path}）的 old_text 必须是非空字符串。"
+        if not isinstance(new_text, str):
+            return f"错误：第 {idx} 项（{raw_path}）的 new_text 必须是字符串。"
+        replace_all = bool(item.get("replace_all", False))
+        target = _resolve_path(raw_path)
+        try:
+            resolved = target.resolve()
+        except OSError:
+            resolved = target
+        canon = os.path.normcase(str(resolved))
+        parsed.append((idx, target, resolved, canon, old_text, new_text, replace_all))
+
+    unique_targets: dict[str, tuple[Path, Path]] = {}
+    for _idx, target, resolved, canon, _old, _new, _ra in parsed:
+        unique_targets.setdefault(canon, (target, resolved))
+    sorted_keys = sorted(unique_targets.keys())
+
+    # Check permission across all unique targets (covers audit target visibility)
+    all_targets_summary = ", ".join(str(unique_targets[k][0]) for k in sorted_keys)
+    perm_err = _check_permission("batch_edit_files", all_targets_summary, required="edit", sid=sid, cname=cname)
+    if perm_err:
+        return perm_err
+
+    # Pre-lock security validation on both raw and resolved paths
+    for idx, target, resolved, _canon, _old, _new, _ra in parsed:
+        if is_protected_write_path(target) or is_protected_write_path(resolved):
+            return f"安全拦截：第 {idx} 项禁止修改系统目录：{target}"
+        if is_protected_secret_file(target) or is_protected_secret_file(resolved):
+            return f"安全拦截：第 {idx} 项禁止修改隔离密钥文件：{target}"
+
+    orig_bytes_map: dict[str, bytes] = {}
+    orig_text_map: dict[str, str] = {}
+    cur_text_map: dict[str, str] = {}
+    encoded_map: dict[str, bytes] = {}
+    replace_counts: dict[str, int] = {k: 0 for k in sorted_keys}
+    out_parts: list[str] = []
+
+    with ExitStack() as stack:
+        for key in sorted_keys:
+            stack.enter_context(_get_file_lock(unique_targets[key][1]))
+
+        # Phase 1: Re-verify paths under lock, read, validate, and pre-encode all edits in memory
+        total_read_bytes = 0
+        for key in sorted_keys:
+            raw_target, _ = unique_targets[key]
+            try:
+                cur_resolved = raw_target.resolve()
+            except OSError:
+                cur_resolved = raw_target
+            if is_protected_write_path(raw_target) or is_protected_write_path(cur_resolved):
+                return f"安全拦截：禁止修改系统目录：{raw_target}"
+            if is_protected_secret_file(raw_target) or is_protected_secret_file(cur_resolved):
+                return f"安全拦截：禁止修改隔离密钥文件：{raw_target}"
+            if not raw_target.is_file():
+                return f"错误：文件不存在，已取消整批修改：{raw_target}"
+            try:
+                fsize = raw_target.stat().st_size
+                if fsize > _MAX_BATCH_FILE_BYTES:
+                    return f"错误：文件过大（超过 {_MAX_BATCH_FILE_BYTES // (1024 * 1024)} MB），已取消整批修改：{raw_target}"
+                total_read_bytes += fsize
+                if total_read_bytes > _MAX_BATCH_TOTAL_BYTES:
+                    return f"错误：本批次总文件体积超过 {_MAX_BATCH_TOTAL_BYTES // (1024 * 1024)} MB 上限，已取消整批修改。"
+                raw_b = raw_target.read_bytes()
+            except OSError as exc:
+                return f"错误：读取文件失败 {raw_target}，已取消整批修改：{exc}"
+            orig_bytes_map[key] = raw_b
+            decoded = raw_b.decode("utf-8", errors="replace")
+            orig_text_map[key] = decoded
+            cur_text_map[key] = decoded
+
+        for idx, target, _resolved, canon, old_text, new_text, replace_all in parsed:
+            buf = cur_text_map[canon]
+            occ = buf.count(old_text)
+            if occ == 0:
+                return (
+                    f"错误：第 {idx} 项在 {target} 中未找到完全匹配的 old_text，"
+                    "已取消整批修改（未写入任何文件）。"
+                )
+            if occ > 1 and not replace_all:
+                return (
+                    f"错误：第 {idx} 项在 {target} 中找到 {occ} 处匹配且 replace_all=False，"
+                    "已取消整批修改（未写入任何文件）。"
+                )
+            cur_text_map[canon] = buf.replace(old_text, new_text) if replace_all else buf.replace(old_text, new_text, 1)
+            replace_counts[canon] += occ if replace_all else 1
+
+        modified_keys = [k for k in sorted_keys if cur_text_map[k] != orig_text_map[k]]
+        for key in modified_keys:
+            try:
+                encoded_map[key] = cur_text_map[key].encode("utf-8")
+            except UnicodeEncodeError as exc:
+                return f"错误：编码文件 {unique_targets[key][0]} 失败，已取消整批修改：{exc}"
+
+        # Phase 2: Write pre-encoded bytes with full rollback on any write exception
+        written: list[tuple[Path, bytes]] = []
+        for key in modified_keys:
+            target = unique_targets[key][0]
+            try:
+                _atomic_write_bytes(target, encoded_map[key])
+                written.append((target, orig_bytes_map[key]))
+            except Exception as exc:
+                rb_errors: list[str] = []
+                for prev_target, prev_bytes in reversed(written):
+                    try:
+                        _atomic_write_bytes(prev_target, prev_bytes)
+                    except Exception as rb_exc:
+                        rb_errors.append(f"{prev_target}: {rb_exc}")
+                if rb_errors:
+                    return (
+                        f"错误：写入 {target} 失败（{exc}），自动回滚已写入文件时部分失败："
+                        + "; ".join(rb_errors)
+                    )
+                return f"错误：写入 {target} 失败（{exc}），已自动回滚前 {len(written)} 个已写入文件。"
+
+        # Phase 3: Record per-file activity + rollback snapshots while locks are still held
+        dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+        out_parts.append(f"批量原子修改完成：共应用 {len(parsed)} 处编辑，更新 {len(modified_keys)} 个文件。")
+
+        for key in modified_keys:
+            target = unique_targets[key][0]
+            original = orig_text_map[key]
+            updated = cur_text_map[key]
+            orig_raw = orig_bytes_map[key]
+            new_raw = encoded_map[key]
+            diff_lines = list(
+                difflib.unified_diff(
+                    original.splitlines(),
+                    updated.splitlines(),
+                    fromfile=f"a/{target.name}",
+                    tofile=f"b/{target.name}",
+                    lineterm="",
+                    n=3,
+                )
+            )
+            added_cnt, removed_cnt = count_unified_diff_lines(diff_lines)
+            full_diff = "\n".join(diff_lines[:200])
+            if len(diff_lines) > 200:
+                full_diff += "\n... (diff 已截断)"
+            short_diff = "\n".join(diff_lines[:40])
+            if len(diff_lines) > 40:
+                short_diff += "\n... (diff 已截断)"
+            rollback_snap = (
+                {
+                    "target_path": str(target),
+                    "before_existed": True,
+                    "before_bytes": orig_raw,
+                    "after_sha256": hashlib.sha256(new_raw).hexdigest(),
+                }
+                if len(orig_raw) <= MAX_ROLLBACK_BYTES
+                else None
+            )
+            record_activity(
+                "batch_edit_files",
+                str(target),
+                f"批量替换 {replace_counts[key]} 处，+{added_cnt} / -{removed_cnt} 行",
+                category="mutation",
+                detail=full_diff,
+                session_id=sid,
+                client_name=cname,
+                duration_ms=dur_ms,
+                rollback_snapshot=rollback_snap,
+            )
+            out_parts.append(
+                f"\n### {target}（替换 {replace_counts[key]} 处，+{added_cnt} / -{removed_cnt}）\n"
+                f"```diff\n{redact_secrets(short_diff)}\n```"
+            )
+
+    return "\n".join(out_parts)
+
+
+@mcp.tool(annotations=EDIT_ANNOTATIONS)
+async def batch_edit_files(
+    edits: list[dict[str, Any]],
+    ctx: Context | None = None,
+) -> str:
+    """Atomically apply up to 8 exact text edits across one or more local files (all-or-nothing validation with automatic rollback on write error). Each item requires {path, old_text, new_text, replace_all?}."""
+    sid, cname = _extract_session_info(ctx)
+    res = await asyncio.to_thread(_batch_edit_files_sync, edits, sid, cname)
+    return res + _collect_bg_job_notifications(sid)
+
+
+_WORKTREE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
+_GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/@~^+-]{1,120}$")
+_WORKTREE_DIR_NAME = ".web-ai-worktrees"
+
+
+def _run_git_cmd(args: list[str], cwd: Path, timeout: int = 30) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", f"git 命令超时（{timeout}s）"
+    except OSError as exc:
+        return 127, "", str(exc)
+
+
+def _validate_worktree_name(name: str) -> str | None:
+    cleaned = str(name or "").strip()
+    if not cleaned:
+        return "错误：name 不能为空（仅允许字母、数字、点、下划线、连字符）。"
+    if (
+        ".." in cleaned
+        or cleaned.endswith(".")
+        or cleaned.endswith(".lock")
+        or not _WORKTREE_NAME_RE.match(cleaned)
+    ):
+        return f"错误：无效的 worktree 名称 {cleaned!r}（仅允许 1-48 位字母/数字/._-，不能包含 '..' 或以 '.' / '.lock' 结尾）。"
+    return None
+
+
+def _worktree_manage_sync(
+    action: str,
+    repo_path: str,
+    name: str,
+    base_ref: str,
+    force: bool,
+    sid: str,
+    cname: str,
+) -> str:
+    t0 = time.monotonic()
+    act = str(action or "").strip().lower()
+    if act not in ("list", "create", "diff", "merge", "remove"):
+        return f"错误：不支持的 action {act!r}，可选值：list / create / diff / merge / remove。"
+
+    target_dir = _resolve_path(repo_path) if str(repo_path or "").strip() else DEFAULT_WORKSPACE
+    if act in ("create", "merge", "remove"):
+        perm_target = f"{act} {name.strip()} @ {target_dir}" if str(name or "").strip() else f"{act} @ {target_dir}"
+        perm_err = _check_permission("worktree_manage", perm_target, required="edit", sid=sid, cname=cname)
+        if perm_err:
+            return perm_err
+
+    if not target_dir.is_dir():
+        return f"错误：仓库目录不存在：{target_dir}"
+    if is_protected_write_path(target_dir):
+        return f"安全拦截：禁止对系统目录执行 worktree 操作：{target_dir}"
+
+    rc, out, err = _run_git_cmd(["--no-optional-locks", "rev-parse", "--show-toplevel"], target_dir)
+    if rc != 0 or not out.strip():
+        return f"错误：{target_dir} 不是有效的 Git 仓库（{err.strip() or 'rev-parse 失败'}）。"
+    repo_root = Path(out.strip()).resolve()
+    if is_protected_write_path(repo_root):
+        return f"安全拦截：禁止对系统目录执行 worktree 操作：{repo_root}"
+
+    raw_wt_root = repo_root.parent / _WORKTREE_DIR_NAME
+    if raw_wt_root.is_symlink():
+        return f"安全拦截：拒绝符号链接 worktree 根目录：{raw_wt_root}"
+    wt_root = raw_wt_root.resolve()
+    if is_protected_write_path(wt_root):
+        return f"安全拦截：worktree 根目录位于受保护系统目录：{wt_root}"
+
+    if act == "list":
+        rc, out, err = _run_git_cmd(["--no-optional-locks", "worktree", "list", "--porcelain"], repo_root)
+        if rc != 0:
+            return f"错误：查询 worktree 列表失败：{redact_secrets(err.strip())}"
+        entries: list[dict[str, str]] = []
+        cur: dict[str, str] = {}
+        for ln in out.splitlines():
+            if not ln.strip():
+                if cur:
+                    entries.append(cur)
+                    cur = {}
+                continue
+            if " " in ln:
+                k, v = ln.split(" ", 1)
+                cur[k] = v.strip()
+            else:
+                cur[ln.strip()] = "true"
+        if cur:
+            entries.append(cur)
+
+        lines = [f"Git Worktree 列表（仓库：{repo_root}，共 {len(entries)} 个）："]
+        for e in entries:
+            wp = e.get("worktree", "")
+            br = e.get("branch", "").replace("refs/heads/", "") or "(detached)"
+            managed = ""
+            try:
+                if Path(wp).resolve().parent == wt_root and br.startswith("swarm/"):
+                    managed = " [swarm-managed]"
+            except OSError:
+                pass
+            lines.append(f"- {wp} | branch: {br}{managed}")
+        dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+        record_activity(
+            "worktree_manage",
+            str(repo_root),
+            f"列出 {len(entries)} 个 worktree",
+            category="read",
+            print_to_terminal=False,
+            session_id=sid,
+            client_name=cname,
+            project_hint=str(repo_root),
+            duration_ms=dur_ms,
+        )
+        return "\n".join(lines)
+
+    name_err = _validate_worktree_name(name)
+    if name_err:
+        return name_err
+    clean_name = name.strip()
+    raw_wt_path = wt_root / f"{repo_root.name}-{clean_name}"
+    if raw_wt_path.is_symlink():
+        return f"安全拦截：worktree 目标路径是符号链接：{raw_wt_path}"
+    wt_path = raw_wt_path.resolve()
+    if wt_path.parent != wt_root or wt_path == repo_root or is_protected_write_path(wt_path):
+        return f"安全拦截：worktree 路径越界：{wt_path}"
+    branch = f"swarm/{clean_name}"
+
+    if act == "diff":
+        if not wt_path.is_dir():
+            return f"错误：worktree 不存在：{wt_path}"
+        _, st_out, _ = _run_git_cmd(["--no-optional-locks", "status", "--short"], wt_path)
+        _, head_ref, _ = _run_git_cmd(["--no-optional-locks", "rev-parse", "HEAD"], repo_root)
+        main_head = head_ref.strip() or "HEAD"
+        _, stat_out, _ = _run_git_cmd(
+            ["--no-optional-locks", "diff", "--no-ext-diff", "--no-textconv", "--stat", f"{main_head}...HEAD"],
+            wt_path,
+        )
+        _, wt_diff, _ = _run_git_cmd(
+            ["--no-optional-locks", "diff", "--no-ext-diff", "--no-textconv", main_head],
+            wt_path,
+        )
+        body = (
+            f"Worktree 差异（{branch} @ {wt_path}）：\n"
+            f"## 工作区未提交状态\n{st_out.strip() or '(clean)'}\n\n"
+            f"## 相对主仓库 HEAD 提交统计\n{stat_out.strip() or '(无新提交)'}\n\n"
+            f"## 差异详情\n{wt_diff.strip() or '(无差异)'}"
+        )
+        body = redact_secrets(body)
+        if len(body) > MAX_COMMAND_OUTPUT_CHARS:
+            body = body[:MAX_COMMAND_OUTPUT_CHARS] + "\n... (diff 已截断)"
+        dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+        record_activity(
+            "worktree_manage",
+            str(wt_path),
+            f"查看 {branch} 差异",
+            category="read",
+            print_to_terminal=False,
+            session_id=sid,
+            client_name=cname,
+            project_hint=str(repo_root),
+            duration_ms=dur_ms,
+        )
+        return body
+
+    # Mutating actions: prevent nested worktree operations and serialize per repo_root
+    if _WORKTREE_DIR_NAME in repo_root.parts or (repo_root / ".git").is_file():
+        return f"错误：请传入主仓库根目录，禁止在 worktree 目录内嵌套执行 {act}：{repo_root}"
+
+    with _get_repo_lock(repo_root):
+        if act == "create":
+            ref = str(base_ref or "HEAD").strip() or "HEAD"
+            if ref.startswith("-") or ".." in ref or not _GIT_REF_RE.match(ref):
+                return f"错误：无效的 base_ref：{ref!r}"
+            if wt_path.exists():
+                return f"错误：worktree 目录已存在：{wt_path}"
+            wt_root.mkdir(parents=True, exist_ok=True)
+            rc, out, err = _run_git_cmd(
+                ["-c", "core.hooksPath=/dev/null", "worktree", "add", "-b", branch, str(wt_path), ref],
+                repo_root,
+            )
+            dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+            if rc != 0:
+                record_activity(
+                    "worktree_manage",
+                    f"create {branch}",
+                    "创建失败",
+                    category="mutation",
+                    status="error",
+                    detail=redact_secrets(err.strip() or out.strip()),
+                    session_id=sid,
+                    client_name=cname,
+                    project_hint=str(repo_root),
+                    duration_ms=dur_ms,
+                )
+                return f"错误：创建 worktree 失败：{redact_secrets(err.strip() or out.strip())}"
+            record_activity(
+                "worktree_manage",
+                str(wt_path),
+                f"创建 worktree（分支 {branch}）",
+                category="mutation",
+                detail=f"repo: {repo_root}\nworktree: {wt_path}\nbranch: {branch}\nbase: {ref}",
+                session_id=sid,
+                client_name=cname,
+                project_hint=str(repo_root),
+                duration_ms=dur_ms,
+            )
+            return f"已创建隔离 worktree：\n- 路径：{wt_path}\n- 分支：{branch}\n- 基线：{ref}"
+
+        if act == "merge":
+            if not wt_path.is_dir():
+                return f"错误：worktree 不存在：{wt_path}"
+            for state_ref in ("MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD"):
+                rc_state, _, _ = _run_git_cmd(["rev-parse", "-q", "--verify", state_ref], repo_root)
+                if rc_state == 0:
+                    return f"错误：主仓库当前正处于 {state_ref} 状态，已拒绝合并以免破坏进行中的 Git 操作。"
+            _, wt_st, _ = _run_git_cmd(["--no-optional-locks", "status", "--porcelain"], wt_path)
+            if wt_st.strip():
+                return (
+                    f"错误：worktree（{wt_path}）仍有未提交改动，请先在 worktree 内提交后再 merge：\n"
+                    f"{redact_secrets(wt_st.strip()[:1000])}"
+                )
+            _, main_st, _ = _run_git_cmd(
+                ["--no-optional-locks", "status", "--porcelain", "--untracked-files=no"], repo_root
+            )
+            if main_st.strip():
+                return (
+                    f"错误：主仓库（{repo_root}）存在未提交的已追踪改动，已拒绝合并以防覆盖：\n"
+                    f"{redact_secrets(main_st.strip()[:1000])}"
+                )
+            rc, out, err = _run_git_cmd(
+                ["-c", "core.hooksPath=/dev/null", "merge", "--no-ff", branch, "-m", f"Merge {branch}"],
+                repo_root,
+            )
+            dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+            if rc != 0:
+                rc_mh, _, _ = _run_git_cmd(["rev-parse", "-q", "--verify", "MERGE_HEAD"], repo_root)
+                if rc_mh == 0:
+                    _run_git_cmd(["-c", "core.hooksPath=/dev/null", "merge", "--abort"], repo_root)
+                detail = redact_secrets((out + "\n" + err).strip())
+                record_activity(
+                    "worktree_manage",
+                    f"merge {branch}",
+                    "合并冲突已中止",
+                    category="mutation",
+                    status="error",
+                    detail=detail[:4000],
+                    session_id=sid,
+                    client_name=cname,
+                    project_hint=str(repo_root),
+                    duration_ms=dur_ms,
+                )
+                return f"合并 {branch} 失败（已自动执行 merge --abort 保持主仓库干净）：\n{detail[:3000]}"
+            record_activity(
+                "worktree_manage",
+                str(repo_root),
+                f"已合并分支 {branch}",
+                category="mutation",
+                detail=redact_secrets(out.strip())[:4000],
+                session_id=sid,
+                client_name=cname,
+                project_hint=str(repo_root),
+                duration_ms=dur_ms,
+            )
+            return f"已将 {branch} 合并到主仓库（{repo_root}）：\n{redact_secrets(out.strip())}"
+
+        # act == "remove"
+        msgs: list[str] = []
+        if wt_path.exists():
+            if not force:
+                _, wt_st, _ = _run_git_cmd(["--no-optional-locks", "status", "--porcelain"], wt_path)
+                if wt_st.strip():
+                    return (
+                        f"错误：worktree（{wt_path}）存在未提交改动，已拒绝移除以防丢数据。"
+                        f"请先提交或显式传入 force=True：\n{redact_secrets(wt_st.strip()[:1000])}"
+                    )
+            rm_args = (
+                ["-c", "core.hooksPath=/dev/null", "worktree", "remove", "--force", str(wt_path)]
+                if force
+                else ["-c", "core.hooksPath=/dev/null", "worktree", "remove", str(wt_path)]
+            )
+            rc, out, err = _run_git_cmd(rm_args, repo_root)
+            if rc != 0:
+                return f"错误：移除 worktree 失败：{redact_secrets(err.strip() or out.strip())}"
+            msgs.append(f"已移除 worktree：{wt_path}")
+        else:
+            _run_git_cmd(["-c", "core.hooksPath=/dev/null", "worktree", "prune"], repo_root)
+            msgs.append(f"worktree 目录已不存在：{wt_path}（已执行 prune）")
+
+        rc_br, _, _ = _run_git_cmd(["show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], repo_root)
+        if rc_br == 0:
+            if not force:
+                rc_anc, _, _ = _run_git_cmd(["merge-base", "--is-ancestor", branch, "HEAD"], repo_root)
+                if rc_anc != 0:
+                    msgs.append(f"保留未合并分支：{branch}（如需强制删除请传入 force=True）")
+                    dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+                    record_activity(
+                        "worktree_manage",
+                        str(wt_path),
+                        f"移除 worktree（保留未合并分支 {branch}）",
+                        category="mutation",
+                        detail="\n".join(msgs),
+                        session_id=sid,
+                        client_name=cname,
+                        project_hint=str(repo_root),
+                        duration_ms=dur_ms,
+                    )
+                    return "\n".join(msgs)
+            br_flag = "-D" if force else "-d"
+            rc_d, _, err_d = _run_git_cmd(["-c", "core.hooksPath=/dev/null", "branch", br_flag, branch], repo_root)
+            if rc_d == 0:
+                msgs.append(f"已删除临时分支：{branch}")
+            else:
+                msgs.append(f"警告：分支 {branch} 删除失败：{redact_secrets(err_d.strip())}")
+
+        dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+        record_activity(
+            "worktree_manage",
+            str(wt_path),
+            f"清理 worktree（{branch}）",
+            category="mutation",
+            detail="\n".join(msgs),
+            session_id=sid,
+            client_name=cname,
+            project_hint=str(repo_root),
+            duration_ms=dur_ms,
+        )
+        return "\n".join(msgs)
+
+
+@mcp.tool(annotations=EDIT_ANNOTATIONS)
+async def worktree_manage(
+    action: str,
+    repo_path: str = "",
+    name: str = "",
+    base_ref: str = "HEAD",
+    force: bool = False,
+    ctx: Context | None = None,
+) -> str:
+    """Manage isolated Git worktrees for Swarm parallel work (`list` and `diff` are read-only; `create`, `merge`, `remove` require edit permission; `remove` refuses dirty worktrees or unmerged branches unless `force=True`). Strictly scoped to `<repo_parent>/.web-ai-worktrees/<repo>-<name>` and `swarm/<name>` branches."""
+    sid, cname = _extract_session_info(ctx)
+    res = await asyncio.to_thread(_worktree_manage_sync, action, repo_path, name, base_ref, force, sid, cname)
+    return res + _collect_bg_job_notifications(sid)
+
+
+def _format_swarm_snapshot(snap: dict[str, Any]) -> str:
+    if not snap.get("active"):
+        return "Swarm 协作板当前未激活。可调用 swarm_board(action='init', goal='...', tasks=[...]) 初始化。"
+    tasks = snap.get("tasks") or []
+    posts = snap.get("posts") or []
+    done_cnt = sum(1 for t in tasks if t.get("status") == "done")
+    lines = [
+        f"Swarm 协作板：{snap.get('goal', '')}（已完成 {done_cnt}/{len(tasks)}，更新于 {snap.get('updated_at', '')}）",
+        "\n## 分工任务",
+    ]
+    if not tasks:
+        lines.append("- （无子任务）")
+    else:
+        for t in tasks:
+            files_part = f" | files: {', '.join(t['files'])}" if t.get("files") else ""
+            note_part = f" | note: {t['note']}" if t.get("note") else ""
+            lines.append(f"- [{t['id']}] ({t['status']}) @{t['owner']}: {t['title']}{files_part}{note_part}")
+    lines.append("\n## 最近协作消息")
+    if not posts:
+        lines.append("- （无消息）")
+    else:
+        for p in posts[-10:]:
+            lines.append(f"- [{p['time']}] #{p['id']} @{p['author']}: {p['message']}")
+    return "\n".join(lines)
+
+
+def _swarm_board_sync(
+    action: str,
+    goal: str,
+    tasks: list[dict[str, Any]] | None,
+    task_id: str,
+    status: str,
+    owner: str,
+    note: str,
+    files: list[str] | None,
+    author: str,
+    message: str,
+    mentions: list[str] | None,
+    sid: str,
+    cname: str,
+) -> str:
+    t0 = time.monotonic()
+    act = str(action or "").strip().lower()
+    if act not in ("status", "init", "update_task", "post", "clear"):
+        return f"错误：不支持的 action {act!r}，可选值：status / init / update_task / post / clear。"
+
+    if act == "status":
+        snap = get_swarm_snapshot()
+        dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+        record_activity(
+            "swarm_board",
+            "status",
+            "查看协作板状态",
+            category="read",
+            print_to_terminal=False,
+            session_id=sid,
+            client_name=cname,
+            duration_ms=dur_ms,
+        )
+        return _format_swarm_snapshot(snap)
+
+    perm_err = _check_permission("swarm_board", act, required="edit", sid=sid, cname=cname)
+    if perm_err:
+        return perm_err
+
+    if act == "init":
+        if not str(goal or "").strip():
+            return "错误：init 需要提供非空 goal。"
+        snap = init_swarm_board(goal, tasks)
+        dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+        record_activity(
+            "swarm_board",
+            snap["goal"],
+            f"初始化 Swarm（{len(snap['tasks'])} 项任务）",
+            category="mutation",
+            detail=_format_swarm_snapshot(snap),
+            session_id=sid,
+            client_name=cname,
+            duration_ms=dur_ms,
+        )
+        return _format_swarm_snapshot(snap)
+
+    if act == "update_task":
+        ok, msg, snap = update_swarm_task(task_id=task_id, status=status, owner=owner, note=note, files=files)
+        dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+        if not ok or snap is None:
+            return msg
+        record_activity(
+            "swarm_board",
+            f"task:{task_id}",
+            msg,
+            category="mutation",
+            detail=_format_swarm_snapshot(snap),
+            session_id=sid,
+            client_name=cname,
+            duration_ms=dur_ms,
+        )
+        return f"{msg}\n\n{_format_swarm_snapshot(snap)}"
+
+    if act == "post":
+        ok, msg, snap = post_swarm_message(author=author or "coordinator", message=message, mentions=mentions)
+        dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+        if not ok or snap is None:
+            return msg
+        record_activity(
+            "swarm_board",
+            f"@{str(author or 'coordinator').strip().lstrip('@')}",
+            msg,
+            category="mutation",
+            detail=redact_secrets(message)[:2000],
+            session_id=sid,
+            client_name=cname,
+            duration_ms=dur_ms,
+        )
+        return f"{msg}\n\n{_format_swarm_snapshot(snap)}"
+
+    # act == "clear"
+    clear_swarm_board()
+    dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+    record_activity(
+        "swarm_board",
+        "clear",
+        "已清空 Swarm 协作板",
+        category="mutation",
+        session_id=sid,
+        client_name=cname,
+        duration_ms=dur_ms,
+    )
+    return "已清空并重置 Swarm 协作板。"
+
+
+@mcp.tool(annotations=EDIT_ANNOTATIONS)
+async def swarm_board(
+    action: str,
+    goal: str = "",
+    tasks: list[dict[str, Any]] | None = None,
+    task_id: str = "",
+    status: str = "",
+    owner: str = "",
+    note: str = "",
+    files: list[str] | None = None,
+    author: str = "",
+    message: str = "",
+    mentions: list[str] | None = None,
+    ctx: Context | None = None,
+) -> str:
+    """Coordinate multi-agent Swarm work on a shared local board rendered live in `/activity` (`status` is read-only; `init`, `update_task`, `post`, `clear` require edit permission)."""
+    sid, cname = _extract_session_info(ctx)
+    res = await asyncio.to_thread(
+        _swarm_board_sync,
+        action,
+        goal,
+        tasks,
+        task_id,
+        status,
+        owner,
+        note,
+        files,
+        author,
+        message,
+        mentions,
+        sid,
+        cname,
+    )
     return res + _collect_bg_job_notifications(sid)
 
 

@@ -611,18 +611,20 @@ def get_recent_events(
     return filtered, groups
 
 
-_FILE_MUTATION_ACTIONS = {"edit_file", "write_file", "save_project_memory"}
+_FILE_MUTATION_ACTIONS = {"edit_file", "batch_edit_files", "write_file", "save_project_memory"}
 _FILE_REVEALABLE_ACTIONS = {
     "edit_file",
+    "batch_edit_files",
     "write_file",
     "save_project_memory",
     "read_file",
     "read_image",
     "capture_simulator",
 }
-_COMMAND_ACTIONS = {"run_command", "start_background_command", "run_admin_command"}
+_COMMAND_ACTIONS = {"run_command", "start_background_command", "run_admin_command", "worktree_manage"}
 _ACTION_CLEAN_LABELS = {
     "edit_file": "修改文件",
+    "batch_edit_files": "批量修改",
     "write_file": "写入文件",
     "rollback_file": "撤销改动",
     "run_command": "执行命令",
@@ -631,6 +633,9 @@ _ACTION_CLEAN_LABELS = {
     "list_background_jobs": "后台列表",
     "stop_background_job": "停止任务",
     "run_admin_command": "管理员命令",
+    "worktree_manage": "分支工作树",
+    "swarm_board": "Swarm 协作板",
+    "hot_restart": "服务热重启",
     "read_file": "读取文件",
     "batch_read_files": "批量读取",
     "read_image": "查看图片",
@@ -833,7 +838,7 @@ def _compute_stats_from_items(
             rec["count"] += 1
             rec["added"] += added
             rec["removed"] += removed
-            if action == "edit_file":
+            if action in ("edit_file", "batch_edit_files"):
                 rec["edits"] += 1
             else:
                 rec["writes"] += 1
@@ -988,6 +993,219 @@ def get_activity_snapshot(
     filtered = list(reversed(filtered))
     stats = _compute_stats_from_items(all_items, session_id=session_id or "all")
     return filtered, groups, stats
+
+
+_SWARM_LOCK = threading.Lock()
+_SWARM_MAX_TASKS = 20
+_SWARM_MAX_POSTS = 100
+_SWARM_VALID_TASK_STATUSES = {"pending", "in_progress", "review", "done", "blocked"}
+_SWARM_MENTION_RE = re.compile(r"@([A-Za-z0-9_.-]{1,32})")
+_SWARM_BOARD: dict[str, Any] = {
+    "active": False,
+    "goal": "",
+    "created_at": "",
+    "updated_at": "",
+    "tasks": [],
+    "posts": [],
+    "next_post_id": 1,
+}
+
+
+def _now_hms() -> str:
+    return datetime.now().strftime("%H:%M:%S")
+
+
+def _normalize_swarm_files(files: list[str] | None) -> list[str]:
+    if not isinstance(files, list):
+        return []
+    out: list[str] = []
+    for f in files[:10]:
+        s = str(f or "").strip()
+        if s and s not in out:
+            out.append(s[:160])
+    return out
+
+
+def _copy_swarm_board_locked() -> dict[str, Any]:
+    tasks_copy = [
+        {
+            "id": t["id"],
+            "title": t["title"],
+            "owner": t["owner"],
+            "status": t["status"],
+            "files": list(t.get("files") or []),
+            "note": t.get("note", ""),
+            "updated_at": t.get("updated_at", ""),
+        }
+        for t in _SWARM_BOARD["tasks"]
+    ]
+    posts_copy = [
+        {
+            "id": p["id"],
+            "time": p["time"],
+            "author": p["author"],
+            "mentions": list(p.get("mentions") or []),
+            "message": p["message"],
+        }
+        for p in _SWARM_BOARD["posts"]
+    ]
+    return {
+        "active": bool(_SWARM_BOARD["active"]),
+        "goal": str(_SWARM_BOARD["goal"]),
+        "created_at": str(_SWARM_BOARD["created_at"]),
+        "updated_at": str(_SWARM_BOARD["updated_at"]),
+        "tasks": tasks_copy,
+        "posts": posts_copy,
+    }
+
+
+def get_swarm_snapshot() -> dict[str, Any]:
+    """Return a thread-safe snapshot of the in-memory Swarm coordination board."""
+    with _SWARM_LOCK:
+        return _copy_swarm_board_locked()
+
+
+def init_swarm_board(goal: str, tasks: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Initialize or reset the Swarm coordination board with a goal and task list."""
+    clean_goal = redact_secrets(str(goal or "").strip())[:300]
+    now = _now_hms()
+    norm_tasks: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    if isinstance(tasks, list):
+        for idx, item in enumerate(tasks[:_SWARM_MAX_TASKS], start=1):
+            if not isinstance(item, dict):
+                continue
+            tid = str(item.get("id") or f"T{idx}").strip()[:24]
+            if not tid or tid in seen_ids:
+                tid = f"T{idx}"
+            seen_ids.add(tid)
+            title = redact_secrets(str(item.get("title") or "").strip())[:160]
+            if not title:
+                continue
+            owner = str(item.get("owner") or "worker").strip().lstrip("@")[:32] or "worker"
+            raw_status = str(item.get("status") or "pending").strip().lower()
+            status = raw_status if raw_status in _SWARM_VALID_TASK_STATUSES else "pending"
+            note = redact_secrets(str(item.get("note") or "").strip())[:240]
+            norm_tasks.append(
+                {
+                    "id": tid,
+                    "title": title,
+                    "owner": owner,
+                    "status": status,
+                    "files": _normalize_swarm_files(item.get("files")),
+                    "note": note,
+                    "updated_at": now,
+                }
+            )
+    with _SWARM_LOCK:
+        _SWARM_BOARD["active"] = True
+        _SWARM_BOARD["goal"] = clean_goal
+        _SWARM_BOARD["created_at"] = now
+        _SWARM_BOARD["updated_at"] = now
+        _SWARM_BOARD["tasks"] = norm_tasks
+        _SWARM_BOARD["posts"] = [
+            {
+                "id": 1,
+                "time": now,
+                "author": "coordinator",
+                "mentions": [],
+                "message": f"初始化 Swarm 任务板：{clean_goal}（共 {len(norm_tasks)} 项任务）",
+            }
+        ]
+        _SWARM_BOARD["next_post_id"] = 2
+        return _copy_swarm_board_locked()
+
+
+def update_swarm_task(
+    task_id: str,
+    status: str = "",
+    owner: str = "",
+    note: str = "",
+    files: list[str] | None = None,
+) -> tuple[bool, str, dict[str, Any] | None]:
+    """Update an existing Swarm task's status, owner, note, or owned file list."""
+    tid = str(task_id or "").strip()
+    if not tid:
+        return False, "错误：task_id 不能为空。", None
+    clean_status = str(status or "").strip().lower()
+    if clean_status and clean_status not in _SWARM_VALID_TASK_STATUSES:
+        allowed = ", ".join(sorted(_SWARM_VALID_TASK_STATUSES))
+        return False, f"错误：无效状态 {clean_status!r}，可选值：{allowed}。", None
+    now = _now_hms()
+    with _SWARM_LOCK:
+        if not _SWARM_BOARD["active"]:
+            return False, "错误：Swarm 协作板尚未初始化，请先调用 action='init'。", None
+        target = None
+        for t in _SWARM_BOARD["tasks"]:
+            if t["id"] == tid:
+                target = t
+                break
+        if target is None:
+            return False, f"错误：未找到任务 {tid}。", None
+        if clean_status:
+            target["status"] = clean_status
+        if owner and str(owner).strip():
+            target["owner"] = str(owner).strip().lstrip("@")[:32]
+        if note is not None and str(note).strip():
+            target["note"] = redact_secrets(str(note).strip())[:240]
+        if files is not None:
+            target["files"] = _normalize_swarm_files(files)
+        target["updated_at"] = now
+        _SWARM_BOARD["updated_at"] = now
+        return True, f"已更新任务 {tid}（状态：{target['status']}，负责人：@{target['owner']}）。", _copy_swarm_board_locked()
+
+
+def post_swarm_message(
+    author: str,
+    message: str,
+    mentions: list[str] | None = None,
+) -> tuple[bool, str, dict[str, Any] | None]:
+    """Append a message to the Swarm shared message board."""
+    clean_msg = redact_secrets(str(message or "").strip())[:600]
+    if not clean_msg:
+        return False, "错误：message 不能为空。", None
+    clean_author = str(author or "coordinator").strip().lstrip("@")[:32] or "coordinator"
+    norm_mentions: list[str] = []
+    if isinstance(mentions, list):
+        for m in mentions[:8]:
+            s = str(m or "").strip().lstrip("@")[:32]
+            if s and s not in norm_mentions:
+                norm_mentions.append(s)
+    for m in _SWARM_MENTION_RE.findall(clean_msg):
+        if m not in norm_mentions and len(norm_mentions) < 8:
+            norm_mentions.append(m)
+    now = _now_hms()
+    with _SWARM_LOCK:
+        if not _SWARM_BOARD["active"]:
+            return False, "错误：Swarm 协作板尚未初始化，请先调用 action='init'。", None
+        pid = int(_SWARM_BOARD["next_post_id"])
+        _SWARM_BOARD["next_post_id"] = pid + 1
+        _SWARM_BOARD["posts"].append(
+            {
+                "id": pid,
+                "time": now,
+                "author": clean_author,
+                "mentions": norm_mentions,
+                "message": clean_msg,
+            }
+        )
+        if len(_SWARM_BOARD["posts"]) > _SWARM_MAX_POSTS:
+            _SWARM_BOARD["posts"] = _SWARM_BOARD["posts"][-_SWARM_MAX_POSTS:]
+        _SWARM_BOARD["updated_at"] = now
+        return True, f"已发布协作板消息 #{pid}（@{clean_author}）。", _copy_swarm_board_locked()
+
+
+def clear_swarm_board() -> dict[str, Any]:
+    """Reset the Swarm coordination board back to inactive."""
+    with _SWARM_LOCK:
+        _SWARM_BOARD["active"] = False
+        _SWARM_BOARD["goal"] = ""
+        _SWARM_BOARD["created_at"] = ""
+        _SWARM_BOARD["updated_at"] = ""
+        _SWARM_BOARD["tasks"] = []
+        _SWARM_BOARD["posts"] = []
+        _SWARM_BOARD["next_post_id"] = 1
+        return _copy_swarm_board_locked()
 
 
 def is_local_only_request(request: Request, *, require_same_origin_post: bool = False) -> bool:
@@ -1444,6 +1662,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       background: var(--surface);
       border: 1px solid var(--border);
       box-shadow: var(--shadow-card);
+      overflow: hidden;
     }
     .panel-card.visible { display: block; }
     .panel-header {
@@ -1532,8 +1751,12 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
       gap: 16px;
     }
+    .metrics-grid > div {
+      min-width: 0;
+      overflow: hidden;
+    }
     @media (max-width: 760px) {
-      .metrics-grid { grid-template-columns: 1fr; }
+      .metrics-grid { grid-template-columns: minmax(0, 1fr); }
     }
     .metrics-col-title {
       font-size: 11.5px;
@@ -1551,6 +1774,8 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       border-radius: 7px;
       cursor: pointer;
       transition: background 0.12s ease;
+      min-width: 0;
+      overflow: hidden;
     }
     .metric-row:hover { background: var(--surface-subtle); }
     .metric-name {
@@ -1559,6 +1784,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       color: var(--text);
       min-width: 74px;
       white-space: nowrap;
+      flex-shrink: 0;
     }
     .metric-bar-track {
       flex: 1;
@@ -1566,7 +1792,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       border-radius: 999px;
       background: var(--surface-subtle);
       overflow: hidden;
-      min-width: 40px;
+      min-width: 24px;
     }
     .metric-bar-fill {
       height: 100%;
@@ -1578,7 +1804,10 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       font-size: 11px;
       color: var(--text-secondary);
       white-space: nowrap;
-      flex-shrink: 0;
+      flex-shrink: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     .metric-err-pill {
       font-size: 10.5px;
@@ -1587,6 +1816,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       padding: 1px 5px;
       border-radius: 4px;
       white-space: nowrap;
+      flex-shrink: 0;
     }
     .slow-row {
       display: flex;
@@ -1596,6 +1826,8 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       border-radius: 7px;
       cursor: pointer;
       transition: background 0.12s ease;
+      min-width: 0;
+      overflow: hidden;
     }
     .slow-row:hover { background: var(--surface-subtle); }
     .slow-dur {
@@ -1634,7 +1866,8 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
+      flex-wrap: wrap;
+      gap: 6px 10px;
       cursor: pointer;
     }
     .card-left {
@@ -1642,13 +1875,17 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       align-items: center;
       gap: 8px;
       min-width: 0;
-      flex: 1;
+      max-width: 100%;
+      flex: 1 1 280px;
       flex-wrap: wrap;
     }
     .card-right {
       display: flex;
       align-items: center;
-      gap: 8px;
+      flex-wrap: wrap;
+      gap: 6px 8px;
+      max-width: 100%;
+      margin-left: auto;
       flex-shrink: 0;
     }
     .time {
@@ -1733,6 +1970,10 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       font-size: 12px;
       color: var(--text-secondary);
       white-space: nowrap;
+      min-width: 0;
+      max-width: min(260px, 100%);
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     .dur-pill {
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -1791,6 +2032,124 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     .diff-del { background: var(--red-bg); color: var(--red); border-left-color: var(--red-line); }
     .diff-hunk { color: var(--accent); padding-top: 4px; padding-bottom: 2px; }
     .diff-norm { color: var(--code-norm); }
+    .swarm-active-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--green);
+      display: none;
+      flex-shrink: 0;
+    }
+    .btn-panel.has-swarm .swarm-active-dot { display: inline-block; }
+    .swarm-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+      gap: 14px;
+    }
+    .swarm-grid > div { min-width: 0; overflow: hidden; }
+    @media (max-width: 760px) {
+      .swarm-grid { grid-template-columns: minmax(0, 1fr); }
+    }
+    .swarm-task-list, .swarm-feed {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-height: 300px;
+      overflow-y: auto;
+    }
+    .swarm-task {
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      min-width: 0;
+    }
+    .swarm-task-top {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 4px;
+    }
+    .swarm-tid {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    .swarm-status {
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 1px 6px;
+      border-radius: 4px;
+      white-space: nowrap;
+    }
+    .swarm-status.pending { background: var(--surface); color: var(--text-secondary); border: 1px solid var(--border); }
+    .swarm-status.in_progress { background: var(--blue-bg); color: var(--blue); }
+    .swarm-status.review { background: var(--amber-bg); color: var(--amber); }
+    .swarm-status.done { background: var(--green-bg); color: var(--green); }
+    .swarm-status.blocked { background: var(--red-bg); color: var(--red); }
+    .swarm-owner {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      color: var(--accent);
+      background: var(--accent-soft);
+      padding: 1px 6px;
+      border-radius: 4px;
+      white-space: nowrap;
+    }
+    .swarm-task-title {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--text);
+      word-break: break-word;
+    }
+    .swarm-task-meta {
+      margin-top: 4px;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      word-break: break-word;
+    }
+    .swarm-files {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin-top: 5px;
+    }
+    .swarm-file-pill {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10.5px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text-secondary);
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .swarm-post {
+      padding: 7px 10px;
+      border-radius: 8px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      line-height: 1.45;
+      min-width: 0;
+    }
+    .swarm-post-head {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 3px;
+    }
+    .swarm-post-body {
+      color: var(--text);
+      word-break: break-word;
+      white-space: pre-wrap;
+    }
   </style>
 </head>
 <body>
@@ -1861,6 +2220,11 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
             <svg class="ic" viewBox="0 0 24 24"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>
             <span>输出产物</span>
           </button>
+          <button id="btnSwarm" class="btn-panel" onclick="toggleSwarm()">
+            <span class="swarm-active-dot"></span>
+            <svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M10.5 7.2 6.5 15.8"/><path d="M13.5 7.2 17.5 15.8"/><path d="M7.5 18h9"/></svg>
+            <span id="swarmBtnLabel">Swarm 协作板</span>
+          </button>
         </div>
       </div>
       <div id="bgBar" class="bg-bar"></div>
@@ -1871,6 +2235,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     <div id="statsPanel" class="panel-card"></div>
     <div id="metricsPanel" class="panel-card"></div>
     <div id="artifactsPanel" class="panel-card"></div>
+    <div id="swarmPanel" class="panel-card"></div>
     <div id="list"></div>
   </main>
   <script>
@@ -1890,13 +2255,16 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     let lastStatsSig = '';
     let lastMetricsSig = '';
     let lastArtSig = '';
+    let lastSwarmSig = '';
     let showStats = false;
     let showMetrics = false;
     let showArtifacts = false;
+    let showSwarm = false;
     let searchFromHotFile = false;
     let lastRawEvents = [];
     let lastSessions = [];
     let lastStats = null;
+    let lastSwarm = null;
     const expandedIds = new Set();
     const stoppingIds = new Set();
     const revealingPaths = new Set();
@@ -2059,6 +2427,215 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       document.getElementById('btnArtifacts').classList.toggle('active', showArtifacts);
       lastArtSig = '';
       renderArtifacts(lastStats);
+    }
+
+    function toggleSwarm() {
+      showSwarm = !showSwarm;
+      document.getElementById('btnSwarm').classList.toggle('active', showSwarm);
+      lastSwarmSig = '';
+      renderSwarm(lastSwarm);
+    }
+
+    const SWARM_STATUS_LABELS = {
+      pending: '待开始',
+      in_progress: '进行中',
+      review: '待审查',
+      done: '已完成',
+      blocked: '阻塞'
+    };
+
+    function renderSwarm(swarm) {
+      const btn = document.getElementById('btnSwarm');
+      const btnLabel = document.getElementById('swarmBtnLabel');
+      const isActive = Boolean(swarm && swarm.active);
+      const tasks = (swarm && swarm.tasks) || [];
+      const posts = (swarm && swarm.posts) || [];
+      const doneCnt = tasks.filter(t => t.status === 'done').length;
+      if (btn) btn.classList.toggle('has-swarm', isActive);
+      if (btnLabel) {
+        btnLabel.textContent = isActive && tasks.length > 0
+          ? `Swarm ${doneCnt}/${tasks.length}`
+          : 'Swarm 协作板';
+      }
+
+      const panel = document.getElementById('swarmPanel');
+      if (!panel) return;
+      if (!showSwarm) {
+        panel.classList.remove('visible');
+        return;
+      }
+      panel.classList.add('visible');
+
+      const sig = JSON.stringify({
+        a: isActive,
+        g: swarm ? swarm.goal : '',
+        u: swarm ? swarm.updated_at : '',
+        t: tasks.map(x => [x.id, x.status, x.owner, x.note, (x.files || []).length]),
+        p: posts.map(x => [x.id, x.author, x.message])
+      });
+      if (sig === lastSwarmSig) return;
+      lastSwarmSig = sig;
+
+      panel.innerHTML = '';
+      const header = document.createElement('div');
+      header.className = 'panel-header';
+      const title = document.createElement('span');
+      title.className = 'panel-title';
+      title.textContent = isActive ? `Swarm 协作板 · ${swarm.goal || '进行中'}` : 'Swarm 协作板';
+      header.appendChild(title);
+
+      if (isActive) {
+        const kpis = document.createElement('div');
+        kpis.className = 'stats-kpis';
+        const activeCnt = tasks.filter(t => t.status === 'in_progress' || t.status === 'review').length;
+        const items = [
+          { cls: 'accent', val: `${doneCnt}/${tasks.length}`, label: '已完成' },
+          { cls: '', val: String(activeCnt), label: '进行中' },
+          { cls: '', val: String(posts.length), label: '协作消息' }
+        ];
+        for (const it of items) {
+          const sp = document.createElement('span');
+          sp.className = 'stats-kpi' + (it.cls ? ' ' + it.cls : '');
+          const st = document.createElement('strong');
+          st.textContent = it.val;
+          sp.appendChild(st);
+          sp.appendChild(document.createTextNode(it.label));
+          kpis.appendChild(sp);
+        }
+        header.appendChild(kpis);
+      }
+      panel.appendChild(header);
+
+      if (!isActive) {
+        const empty = document.createElement('span');
+        empty.className = 'session-bar-label';
+        empty.textContent = '当前暂无进行中的 Swarm 任务。在复杂多模块改动时，AI 可通过 swarm_board 工具创建协作任务板与共享消息流。';
+        panel.appendChild(empty);
+        return;
+      }
+
+      const grid = document.createElement('div');
+      grid.className = 'swarm-grid';
+
+      const colTasks = document.createElement('div');
+      const tTitle = document.createElement('div');
+      tTitle.className = 'metrics-col-title';
+      tTitle.textContent = '分工任务';
+      colTasks.appendChild(tTitle);
+
+      const tList = document.createElement('div');
+      tList.className = 'swarm-task-list';
+      if (tasks.length === 0) {
+        const em = document.createElement('span');
+        em.className = 'session-bar-label';
+        em.textContent = '暂无子任务。';
+        tList.appendChild(em);
+      } else {
+        for (const t of tasks) {
+          const card = document.createElement('div');
+          card.className = 'swarm-task';
+
+          const top = document.createElement('div');
+          top.className = 'swarm-task-top';
+          const tid = document.createElement('span');
+          tid.className = 'swarm-tid';
+          tid.textContent = t.id || '';
+          top.appendChild(tid);
+
+          const st = document.createElement('span');
+          const stKey = SWARM_STATUS_LABELS[t.status] ? t.status : 'pending';
+          st.className = 'swarm-status ' + stKey;
+          st.textContent = SWARM_STATUS_LABELS[stKey] || stKey;
+          top.appendChild(st);
+
+          const ow = document.createElement('span');
+          ow.className = 'swarm-owner';
+          ow.textContent = '@' + (t.owner || 'worker');
+          top.appendChild(ow);
+          card.appendChild(top);
+
+          const tt = document.createElement('div');
+          tt.className = 'swarm-task-title';
+          tt.textContent = t.title || '';
+          card.appendChild(tt);
+
+          if (t.note) {
+            const nt = document.createElement('div');
+            nt.className = 'swarm-task-meta';
+            nt.textContent = t.note;
+            card.appendChild(nt);
+          }
+
+          if (Array.isArray(t.files) && t.files.length > 0) {
+            const fl = document.createElement('div');
+            fl.className = 'swarm-files';
+            for (const f of t.files) {
+              const fp = document.createElement('span');
+              fp.className = 'swarm-file-pill';
+              fp.title = f;
+              fp.textContent = f;
+              fl.appendChild(fp);
+            }
+            card.appendChild(fl);
+          }
+          tList.appendChild(card);
+        }
+      }
+      colTasks.appendChild(tList);
+
+      const colPosts = document.createElement('div');
+      const pTitle = document.createElement('div');
+      pTitle.className = 'metrics-col-title';
+      pTitle.textContent = '共享消息板';
+      colPosts.appendChild(pTitle);
+
+      const feed = document.createElement('div');
+      feed.className = 'swarm-feed';
+      if (posts.length === 0) {
+        const em = document.createElement('span');
+        em.className = 'session-bar-label';
+        em.textContent = '暂无协作消息。';
+        feed.appendChild(em);
+      } else {
+        for (const p of posts.slice().reverse()) {
+          const item = document.createElement('div');
+          item.className = 'swarm-post';
+
+          const hd = document.createElement('div');
+          hd.className = 'swarm-post-head';
+          const tm = document.createElement('span');
+          tm.className = 'time';
+          tm.textContent = p.time || '';
+          hd.appendChild(tm);
+
+          const au = document.createElement('span');
+          au.className = 'swarm-owner';
+          au.textContent = '@' + (p.author || 'coordinator');
+          hd.appendChild(au);
+
+          if (Array.isArray(p.mentions) && p.mentions.length > 0) {
+            for (const m of p.mentions) {
+              const mp = document.createElement('span');
+              mp.className = 'swarm-file-pill';
+              mp.textContent = '→ @' + m;
+              hd.appendChild(mp);
+            }
+          }
+          item.appendChild(hd);
+
+          const bd = document.createElement('div');
+          bd.className = 'swarm-post-body';
+          bd.textContent = p.message || '';
+          item.appendChild(bd);
+
+          feed.appendChild(item);
+        }
+      }
+      colPosts.appendChild(feed);
+
+      grid.appendChild(colTasks);
+      grid.appendChild(colPosts);
+      panel.appendChild(grid);
     }
 
     function filterByHotFile(targetPath) {
@@ -2643,10 +3220,10 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     function badgeClass(ev) {
       if (ev.status === 'blocked') return 'badge blocked';
       if (ev.status !== 'ok') return 'badge err';
-      if (ev.action === 'edit_file') return 'badge edit';
+      if (ev.action === 'edit_file' || ev.action === 'batch_edit_files') return 'badge edit';
       if (ev.action === 'write_file') return 'badge write';
-      if (ev.action === 'rollback_file' || ev.action === 'permission_change') return 'badge rollback';
-      if (ev.action === 'run_command' || ev.action === 'start_background_command' || ev.action === 'stop_background_job' || ev.action === 'run_admin_command') return 'badge cmd';
+      if (ev.action === 'rollback_file' || ev.action === 'permission_change' || ev.action === 'swarm_board') return 'badge rollback';
+      if (ev.action === 'run_command' || ev.action === 'start_background_command' || ev.action === 'stop_background_job' || ev.action === 'run_admin_command' || ev.action === 'worktree_manage') return 'badge cmd';
       return 'badge';
     }
 
@@ -2825,10 +3402,12 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         lastSessions = sessions;
         lastRawEvents = data.events || [];
         lastStats = data.stats || null;
+        lastSwarm = data.swarm || null;
         renderBgJobs(runningJobs);
         renderStats(lastStats);
         renderMetrics(lastStats);
         renderArtifacts(lastStats);
+        renderSwarm(lastSwarm);
         renderView();
       } catch (e) {
         console.error(e);

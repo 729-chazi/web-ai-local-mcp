@@ -150,6 +150,9 @@ def _global_skill_roots() -> list[tuple[Path, str]]:
         except OSError:
             pass
 
+    bundled_skills = Path(__file__).resolve().parent / "skills"
+    if bundled_skills.is_dir():
+        roots.append((bundled_skills, "bundled-mcp"))
     roots.append((HOME_DIR / ".gemini" / "antigravity" / "builtin" / "skills", "builtin"))
     return roots
 
