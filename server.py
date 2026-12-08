@@ -266,7 +266,7 @@ mcp = MCPServer(
     description="读写本地代码与文件、执行终端与后台任务、按需加载 Skills 与项目记忆。",
     website_url="https://github.com/729-chazi/web-ai-local-mcp",
     icons=_build_server_icons(),
-    version="1.7.5",
+    version="1.7.6",
     instructions=SERVER_INSTRUCTIONS,
 )
 
@@ -1669,6 +1669,33 @@ def _refresh_bg_job_output_activity(job: dict[str, Any], now_mono: float) -> flo
     return max(0.0, now_mono - last_mono)
 
 
+_HEAVY_BG_CMD_RE = re.compile(
+    r"(?:^|[\s;&|/\"'])(?:xcodebuild|swift\s+(?:test|build)|fastlane|gradle|gradlew|mvn"
+    r"|cargo\s+(?:build|test|check)|docker\s+build|pod\s+install|brew\s+(?:install|upgrade)"
+    r"|xcrun\s+(?:simctl|devicectl)|pytest|jest|vitest|playwright)(?:$|[\s;&|\"'])",
+    re.IGNORECASE,
+)
+
+
+def _classify_bg_job_profile(command: str) -> dict[str, Any]:
+    """Classify a background command into heavy (long build/test) vs normal profile."""
+    if _HEAVY_BG_CMD_RE.search(command or ""):
+        return {
+            "profile": "heavy",
+            "profile_label": "长耗时构建/测试",
+            "recommended_wait": 45,
+            "stall_seconds": max(_BG_STALL_SECONDS, 360),
+            "running_tail_lines": 25,
+        }
+    return {
+        "profile": "normal",
+        "profile_label": "常规后台任务",
+        "recommended_wait": 25,
+        "stall_seconds": _BG_STALL_SECONDS,
+        "running_tail_lines": 35,
+    }
+
+
 def _collect_bg_job_notifications(session_id: str = "", exclude_job_id: str = "") -> str:
     """Build piggyback completion/stall notices for background jobs belonging to this session."""
     if not _BG_JOBS:
@@ -1697,8 +1724,9 @@ def _collect_bg_job_notifications(session_id: str = "", exclude_job_id: str = ""
                 )
         else:
             idle = _refresh_bg_job_output_activity(job, now_mono)
+            stall_limit = int(job.get("stall_seconds") or _BG_STALL_SECONDS)
             last_warn = float(job.get("last_stall_warn_mono", 0.0))
-            if idle >= _BG_STALL_SECONDS and (last_warn == 0.0 or (now_mono - last_warn) >= _BG_STALL_SECONDS):
+            if idle >= stall_limit and (last_warn == 0.0 or (now_mono - last_warn) >= stall_limit):
                 job["last_stall_warn_mono"] = now_mono
                 elapsed = max(0, int(now_wall - float(job["started_at"])))
                 notices.append(
@@ -1956,6 +1984,7 @@ async def start_background_command(
         now_wall = time.time()
         now_mono = time.monotonic()
         done_event = asyncio.Event()
+        job_profile = _classify_bg_job_profile(command)
         _BG_JOBS[job_id] = {
             "job_id": job_id,
             "session_id": sid,
@@ -1974,6 +2003,7 @@ async def start_background_command(
             "finished_mono": 0.0,
             "returncode": None,
             "done_event": done_event,
+            **job_profile,
         }
         task = asyncio.create_task(_watch_bg_job(job_id))
         _BG_TASKS.add(task)
@@ -1985,39 +2015,41 @@ async def start_background_command(
         short_cmd,
         f"已启动 ({job_id}, PID {proc.pid})",
         category="mutation",
-        detail=f"$ {command}\n(cwd: {workdir})\njob_id: {job_id}, pid: {proc.pid}",
+        detail=f"$ {command}\n(cwd: {workdir})\njob_id: {job_id}, pid: {proc.pid}, profile: {job_profile['profile']}",
         session_id=sid,
         client_name=cname,
         project_hint=str(workdir),
     )
+    rec_wait = job_profile["recommended_wait"]
     return (
-        f"已启动后台任务：{job_id}（PID {proc.pid}）\n"
+        f"已启动后台任务：{job_id}（PID {proc.pid}，类型：{job_profile['profile_label']}）\n"
         f"工作目录：{workdir}\n"
         f"可先并行处理其他独立读写任务，无需原地空等；任务结束或连续无新日志输出卡住时，后续任意工具返回末尾会自动附带通知。"
-        f"需要主动查看日志时调用 get_background_job(job_id=\"{job_id}\", wait_seconds=35)。"
+        f"需要主动查看日志时调用 get_background_job(job_id=\"{job_id}\", wait_seconds={rec_wait})。"
     )
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def get_background_job(
     job_id: str,
-    wait_seconds: int = 30,
-    tail_lines: int = 80,
+    wait_seconds: int | None = None,
+    tail_lines: int | None = None,
     ctx: Context | None = None,
 ) -> str:
-    """Read-only check for a background job started by start_background_command. Waits up to wait_seconds (max 55s) for completion and returns status + log tail."""
+    """Read-only check for a background job started by start_background_command. Auto-selects wait duration (45s for heavy builds/tests, 25s for normal jobs; wakes immediately on completion) and returns compact progress while running or full log tail when finished."""
     key = job_id.strip()
     job = _BG_JOBS.get(key)
     if not job:
         active_ids = ", ".join(list(_BG_JOBS.keys())[-10:]) or "无"
         return f"错误：未找到后台任务 '{key}'。最近任务：{active_ids}"
 
-    wait_seconds = max(0, min(wait_seconds, 55))
-    tail_lines = max(10, min(tail_lines, 300))
+    rec_wait = int(job.get("recommended_wait") or 30)
+    eff_wait = rec_wait if wait_seconds is None else wait_seconds
+    eff_wait = max(0, min(eff_wait, 50))
 
-    if job["finished_at"] is None and wait_seconds > 0:
+    if job["finished_at"] is None and eff_wait > 0:
         try:
-            await asyncio.wait_for(job["done_event"].wait(), timeout=wait_seconds)
+            await asyncio.wait_for(job["done_event"].wait(), timeout=eff_wait)
         except asyncio.TimeoutError:
             pass
 
@@ -2028,6 +2060,11 @@ async def get_background_job(
         job["notified_finished"] = True
     else:
         idle_secs = _refresh_bg_job_output_activity(job, time.monotonic())
+
+    if tail_lines is None:
+        eff_tail = 80 if status_str == "finished" else int(job.get("running_tail_lines") or 30)
+    else:
+        eff_tail = max(10, min(tail_lines, 300))
 
     log_tail = ""
     try:
@@ -2042,7 +2079,7 @@ async def get_background_job(
                 lf.seek(0)
             raw = lf.read().decode("utf-8", errors="replace")
         lines = raw.splitlines()
-        log_tail = redact_secrets("\n".join(lines[-tail_lines:]))
+        log_tail = redact_secrets("\n".join(lines[-eff_tail:]))
         if len(log_tail) > MAX_COMMAND_OUTPUT_CHARS:
             log_tail = log_tail[-MAX_COMMAND_OUTPUT_CHARS:]
     except OSError:
@@ -2060,22 +2097,25 @@ async def get_background_job(
         project_hint=job["cwd"],
     )
 
+    profile_label = str(job.get("profile_label") or "常规后台任务")
+    stall_limit = int(job.get("stall_seconds") or _BG_STALL_SECONDS)
     header = [
-        f"任务：{key}（状态：{status_str}，耗时：{elapsed} 秒）",
+        f"任务：{key}（状态：{status_str}，类型：{profile_label}，耗时：{elapsed} 秒）",
         f"工作目录：{job['cwd']}",
     ]
     if status_str == "finished":
         header.append(f"退出码：{job['returncode']}")
     else:
-        if idle_secs >= _BG_STALL_SECONDS:
+        if idle_secs >= stall_limit:
             job["last_stall_warn_mono"] = time.monotonic()
             header.append(
-                f"⚠️ 警告：该任务已连续 {int(idle_secs)} 秒无新日志输出，可能已卡住或等待交互输入；"
+                f"⚠️ 警告：该任务已连续 {int(idle_secs)} 秒无新日志输出（阈值 {stall_limit} 秒），可能已卡住或等待交互输入；"
                 f"如确认异常可调用 stop_background_job(job_id=\"{key}\") 终止。"
             )
         else:
             header.append(
-                f"提示：任务仍在运行（距上次日志输出约 {int(idle_secs)} 秒），可先做其他独立工作或再次调用 get_background_job(job_id=\"{key}\", wait_seconds=35)。"
+                f"提示：任务仍在运行（距上次日志输出约 {int(idle_secs)} 秒，运行中仅展示最新 {eff_tail} 行以节省上下文），"
+                f"可先做其他独立工作或再次调用 get_background_job(job_id=\"{key}\", wait_seconds={rec_wait})。"
             )
 
     extra = _collect_bg_job_notifications(sid, exclude_job_id=key)

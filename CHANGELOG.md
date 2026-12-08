@@ -2,6 +2,11 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.7.6] - 2026-12-08
+
+### Improved
+- **后台长短任务自动分类与省上下文轮询**：新增 `_classify_bg_job_profile`，自动将 `xcodebuild`、`swift test`/`swift build`、`xcrun simctl`/`devicectl`、`pytest`、`cargo`、`gradle`、`docker build` 等重型命令归为「长耗时构建/测试」（默认单次等待 `45s`、静默告警放宽至 `360s`、运行中仅回最新 `25` 行精简日志），其他常规命令归为「常规后台任务」（默认单次等待 `25s`、静默告警 `180s`、运行中回最新 `35` 行）；所有任务提前结束均立即唤醒返回，结束后返回完整 `80` 行尾日志，并将单次等待上限收敛至 `50s` 以避开网页端超时。
+
 ## [v1.7.5] - 2026-12-08
 
 ### Improved
