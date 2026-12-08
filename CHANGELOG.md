@@ -2,6 +2,11 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.7.7] - 2026-12-08
+
+### Added
+- **不断隧道原地热重启**：新增本机同源保护路由 `POST /activity/restart` 与 `/activity` 监控页顶部「重启服务」按钮。触发后在保持相同 PID 与 `cloudflared` 隧道在线的前提下通过 `os.execv` 原地热重启 Python MCP 服务（2 秒加载最新代码，无需重新复制隧道地址）；若存在运行中的后台任务，先返回 `409` 由页面弹窗二次确认后再执行。
+
 ## [v1.7.6] - 2026-12-08
 
 ### Improved

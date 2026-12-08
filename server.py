@@ -266,7 +266,7 @@ mcp = MCPServer(
     description="读写本地代码与文件、执行终端与后台任务、按需加载 Skills 与项目记忆。",
     website_url="https://github.com/729-chazi/web-ai-local-mcp",
     icons=_build_server_icons(),
-    version="1.7.6",
+    version="1.7.7",
     instructions=SERVER_INSTRUCTIONS,
 )
 
@@ -396,9 +396,20 @@ COMMAND_ANNOTATIONS = ToolAnnotations(
 )
 
 
+_SERVER_BOOT_ID = secrets.token_hex(8)
+_START_CWD = os.getcwd()
+_START_SCRIPT = str(Path(sys.argv[0]).resolve()) if sys.argv and sys.argv[0] else str(Path(__file__).resolve())
+
+
 @mcp.custom_route("/health", methods=["GET"])
 async def health_check(_request: Request) -> JSONResponse:
-    return JSONResponse({"status": "ok", "workspace_exists": DEFAULT_WORKSPACE.is_dir()})
+    return JSONResponse(
+        {
+            "status": "ok",
+            "workspace_exists": DEFAULT_WORKSPACE.is_dir(),
+            "boot_id": _SERVER_BOOT_ID,
+        }
+    )
 
 
 @mcp.custom_route("/favicon.ico", methods=["GET"])
@@ -499,6 +510,99 @@ async def activity_stop_bg_job(request: Request) -> JSONResponse:
         return JSONResponse({"ok": False, "message": f"停止任务异常：{e}"}, status_code=500)
     ok = not msg.startswith("错误") and not msg.startswith("警告")
     return JSONResponse({"ok": ok, "message": msg}, status_code=200 if ok else 400)
+
+
+_RESTART_LOCK = threading.Lock()
+_RESTART_PENDING = False
+
+
+def _perform_hot_restart() -> None:
+    """Cleanly terminate tracked child processes and exec-replace the current Python server in-place."""
+    global _RESTART_PENDING
+    try:
+        _cleanup_bg_jobs_on_exit()
+    except Exception:
+        pass
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:
+        pass
+    try:
+        os.chdir(_START_CWD)
+    except OSError:
+        pass
+    try:
+        os.execv(sys.executable, [sys.executable, _START_SCRIPT, *sys.argv[1:]])
+    except Exception as exc:
+        with _RESTART_LOCK:
+            _RESTART_PENDING = False
+        try:
+            sys.stderr.write(f"[hot_restart] os.execv 失败：{exc}\n")
+            sys.stderr.flush()
+        except Exception:
+            pass
+
+
+@mcp.custom_route("/activity/restart", methods=["POST"])
+async def activity_restart_server(request: Request) -> JSONResponse:
+    global _RESTART_PENDING
+    if not is_local_only_request(request, require_same_origin_post=True):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+
+    force = payload.get("force") is True
+    running = _get_running_bg_jobs_summary()
+    if running and not force:
+        return JSONResponse(
+            {
+                "ok": False,
+                "has_running_jobs": True,
+                "running_count": len(running),
+                "message": f"当前还有 {len(running)} 个后台任务正在运行，热重启会终止这些后台任务。",
+            },
+            status_code=409,
+        )
+
+    # Syntax preflight before execv so a broken server.py never kills the live server or tunnel
+    try:
+        import py_compile
+
+        py_compile.compile(_START_SCRIPT, doraise=True)
+    except Exception as exc:
+        return JSONResponse(
+            {"ok": False, "error": "syntax_error", "message": f"重启前语法检查未通过，已保留当前服务在线：{exc}"},
+            status_code=400,
+        )
+
+    with _RESTART_LOCK:
+        if _RESTART_PENDING:
+            return JSONResponse(
+                {"ok": True, "previous_boot_id": _SERVER_BOOT_ID, "message": "服务已在重启中"}
+            )
+        _RESTART_PENDING = True
+
+    record_activity(
+        "hot_restart",
+        "server.py",
+        "本机监控页触发不断隧道热重启",
+        category="mutation",
+    )
+    timer = threading.Timer(0.25, _perform_hot_restart)
+    timer.daemon = True
+    timer.start()
+    return JSONResponse(
+        {
+            "ok": True,
+            "previous_boot_id": _SERVER_BOOT_ID,
+            "message": "正在原地热重启 MCP 服务，隧道保持在线",
+        }
+    )
 
 
 @mcp.custom_route("/activity/reveal", methods=["POST"])

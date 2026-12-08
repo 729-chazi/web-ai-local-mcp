@@ -1223,6 +1223,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         <span>Web AI 本地改动实时监控</span>
       </div>
       <div class="header-actions">
+        <button id="btnRestart" class="btn-ghost" onclick="restartServer()">重启服务</button>
         <button id="btnCollapse" class="btn-ghost" onclick="collapseAll()">全部收起</button>
         <button id="btnPause" class="btn-ghost" onclick="togglePause()">暂停刷新</button>
       </div>
@@ -1667,6 +1668,61 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       paused = !paused;
       document.getElementById('btnPause').textContent = paused ? '恢复刷新' : '暂停刷新';
       document.getElementById('statusDot').classList.toggle('paused', paused);
+    }
+
+    async function restartServer(force = false) {
+      const btn = document.getElementById('btnRestart');
+      if (!btn || btn.disabled) return;
+      btn.disabled = true;
+      btn.textContent = '重启中…';
+      try {
+        const res = await fetch('/activity/restart', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ force: !!force })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 409 && data.has_running_jobs) {
+          btn.disabled = false;
+          btn.textContent = '重启服务';
+          const ok = window.confirm((data.message || '当前有后台任务正在运行。') + '\\n确认仍要热重启 MCP 服务吗？');
+          if (ok) return restartServer(true);
+          return;
+        }
+        if (!res.ok || !data.ok) {
+          alert(data.message || data.error || '热重启失败');
+          btn.disabled = false;
+          btn.textContent = '重启服务';
+          return;
+        }
+        // Poll /health until the exec-replaced Python server returns a NEW boot_id (tunnel stays untouched)
+        const prevBootId = data.previous_boot_id || '';
+        const deadline = Date.now() + 15000;
+        await new Promise(r => setTimeout(r, 600));
+        while (Date.now() < deadline) {
+          try {
+            const h = await fetch('/health', { cache: 'no-store' });
+            if (h.ok) {
+              const hd = await h.json().catch(() => ({}));
+              if (!prevBootId || (hd.boot_id && hd.boot_id !== prevBootId)) {
+                btn.textContent = '已热重启 ✓';
+                setTimeout(() => {
+                  btn.disabled = false;
+                  btn.textContent = '重启服务';
+                }, 2000);
+                return;
+              }
+            }
+          } catch (_) {}
+          await new Promise(r => setTimeout(r, 450));
+        }
+        alert('热重启超时或未检测到新实例启动，请检查本地终端日志。');
+        btn.disabled = false;
+        btn.textContent = '重启服务';
+      } catch (e) {
+        btn.disabled = false;
+        btn.textContent = '重启服务';
+      }
     }
 
     function escapeHtml(s) {
