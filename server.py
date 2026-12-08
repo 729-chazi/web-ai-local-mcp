@@ -8,6 +8,7 @@ import atexit
 import base64
 import difflib
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -15,6 +16,7 @@ import secrets
 import shlex
 import shutil
 import signal
+import stat
 import string
 import subprocess
 import sys
@@ -31,12 +33,16 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 
 from activity_monitor import (
+    MAX_ROLLBACK_BYTES,
+    claim_rollback_snapshot,
+    commit_rollback_snapshot,
     count_unified_diff_lines,
     get_activity_snapshot,
     get_recent_events,
     is_local_only_request,
     is_recorded_file_path,
     record_activity,
+    release_rollback_claim,
     rename_session,
     render_activity_html,
 )
@@ -182,11 +188,12 @@ SERVER_INSTRUCTIONS = (
     "when any background job finishes, exits with an error, or stalls without log output, a notice "
     "is automatically appended to your subsequent tool results."
     + (
-        " Visual inspection is enabled via `read_image(path, question=...)`: after UI changes, "
-        "capture simulator or device screenshots and call `read_image` with a concrete checklist "
-        "to verify layout, alignment, overlap, text truncation, and contrast before finishing."
+        " Visual inspection is enabled via `read_image(path, question=...)` and "
+        "`capture_simulator(question=..., device='booted')`: after iOS UI changes, "
+        "call `capture_simulator` directly with a concrete checklist to capture the booted "
+        "simulator and inspect layout, alignment, overlap, text truncation, and contrast in one call."
         if os.environ.get("LOCAL_MCP_VISION_CMD", "").strip()
-        else ""
+        else " On macOS, you can call `capture_simulator(device='booted')` to capture a booted iOS Simulator screenshot in one call."
     )
     + (
         " Whenever you call `write_file` or `edit_file` to create or modify any file, "
@@ -266,7 +273,7 @@ mcp = MCPServer(
     description="读写本地代码与文件、执行终端与后台任务、按需加载 Skills 与项目记忆。",
     website_url="https://github.com/729-chazi/web-ai-local-mcp",
     icons=_build_server_icons(),
-    version="1.7.8",
+    version="1.8.0",
     instructions=SERVER_INSTRUCTIONS,
 )
 
@@ -511,6 +518,125 @@ async def activity_stop_bg_job(request: Request) -> JSONResponse:
         return JSONResponse({"ok": False, "message": f"停止任务异常：{e}"}, status_code=500)
     ok = not msg.startswith("错误") and not msg.startswith("警告")
     return JSONResponse({"ok": ok, "message": msg}, status_code=200 if ok else 400)
+
+
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    """Atomically write exact raw bytes to target without newline or encoding normalization."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.parent / f".{target.name}.tmp.{secrets.token_hex(4)}"
+    try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _perform_rollback_sync(event_id: int, force: bool = False) -> tuple[int, dict[str, Any]]:
+    t0 = time.monotonic()
+    claim_state, snap = claim_rollback_snapshot(event_id)
+    if claim_state == "already_rolled_back":
+        return 409, {"ok": False, "error": "already_rolled_back", "message": "该改动已经撤销过了。"}
+    if claim_state == "in_progress":
+        return 409, {"ok": False, "error": "in_progress", "message": "该改动正在撤销中，请稍候。"}
+    if claim_state != "claimed" or snap is None:
+        return 404, {"ok": False, "error": "not_found", "message": "未找到该改动的回滚快照（可能服务已重启或超出近期快照缓存）。"}
+
+    committed = False
+    try:
+        raw_target = Path(str(snap["target_path"]))
+        before_existed = bool(snap.get("before_existed"))
+        before_bytes = snap.get("before_bytes")
+        expected_sha = str(snap.get("after_sha256") or "")
+
+        with _get_file_lock(raw_target):
+            if raw_target.is_symlink():
+                return 409, {"ok": False, "error": "symlink_blocked", "message": "目标路径已被替换为符号链接，已拒绝回滚以防误改链接目标。"}
+            if raw_target.exists() and raw_target.is_dir():
+                return 409, {"ok": False, "error": "is_directory", "message": "目标路径当前是目录而非文件，无法回滚。"}
+
+            target = _resolve_path(str(raw_target))
+            if is_protected_write_path(target) or is_protected_secret_file(target):
+                return 403, {"ok": False, "error": "forbidden", "message": f"安全拦截：禁止回滚受保护路径 {target}"}
+
+            if target.is_file():
+                try:
+                    cur_bytes = target.read_bytes()
+                except OSError as exc:
+                    return 500, {"ok": False, "error": "read_failed", "message": f"读取当前文件失败：{exc}"}
+                cur_sha = hashlib.sha256(cur_bytes).hexdigest()
+                if not force and (not expected_sha or cur_sha != expected_sha):
+                    return 409, {
+                        "ok": False,
+                        "conflict": True,
+                        "message": "该文件在这次改动之后又被修改过，强制撤销会覆盖后续改动。",
+                    }
+            else:
+                if not force:
+                    return 409, {
+                        "ok": False,
+                        "conflict": True,
+                        "message": "目标文件当前已不存在，确认仍要恢复回滚前的状态吗？",
+                    }
+
+            try:
+                if before_existed:
+                    if not isinstance(before_bytes, (bytes, bytearray)):
+                        return 500, {"ok": False, "error": "missing_snapshot", "message": "快照内容缺失，无法恢复。"}
+                    _atomic_write_bytes(target, bytes(before_bytes))
+                    action_desc = f"已恢复到事件 #{event_id} 修改前的版本"
+                else:
+                    target.unlink(missing_ok=True)
+                    action_desc = f"已删除事件 #{event_id} 新建的文件"
+            except OSError as exc:
+                return 500, {"ok": False, "error": "write_failed", "message": f"回滚写入失败：{exc}"}
+
+            commit_rollback_snapshot(event_id)
+            committed = True
+
+        dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+        record_activity(
+            "rollback_file",
+            str(target),
+            action_desc,
+            category="mutation",
+            duration_ms=dur_ms,
+        )
+        return 200, {"ok": True, "message": action_desc, "event_id": event_id}
+    finally:
+        if not committed:
+            release_rollback_claim(event_id)
+
+
+@mcp.custom_route("/activity/rollback", methods=["POST"])
+async def activity_rollback_file(request: Request) -> JSONResponse:
+    if not is_local_only_request(request, require_same_origin_post=True):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    raw_eid = payload.get("event_id")
+    if isinstance(raw_eid, bool) or raw_eid is None:
+        return JSONResponse({"error": "invalid_event_id"}, status_code=400)
+    try:
+        event_id = int(raw_eid)
+    except (TypeError, ValueError):
+        return JSONResponse({"error": "invalid_event_id"}, status_code=400)
+    if event_id <= 0:
+        return JSONResponse({"error": "invalid_event_id"}, status_code=400)
+    force = bool(payload.get("force", False))
+    status_code, body = await asyncio.to_thread(_perform_rollback_sync, event_id, force)
+    return JSONResponse(body, status_code=status_code)
 
 
 _RESTART_LOCK = threading.Lock()
@@ -804,15 +930,28 @@ def _read_file_sync(
     end_line: int | None = None,
     max_bytes: int = MAX_READ_BYTES,
 ) -> str:
+    t0 = time.monotonic()
     target = _resolve_path(path)
     line_hint = f"第 {start_line}–{end_line} 行" if end_line else (f"从第 {start_line} 行起" if start_line > 1 else "全文")
-    record_activity(
-        "read_file",
-        str(target),
-        line_hint,
-        category="read",
-        print_to_terminal=False,
-    )
+    try:
+        return _read_file_body(target, start_line, end_line, max_bytes)
+    finally:
+        record_activity(
+            "read_file",
+            str(target),
+            line_hint,
+            category="read",
+            print_to_terminal=False,
+            duration_ms=max(0, int((time.monotonic() - t0) * 1000)),
+        )
+
+
+def _read_file_body(
+    target: Path,
+    start_line: int = 1,
+    end_line: int | None = None,
+    max_bytes: int = MAX_READ_BYTES,
+) -> str:
     if not target.exists():
         return f"错误：文件不存在：{target}"
     if not target.is_file():
@@ -1056,7 +1195,10 @@ def _read_image_sync(
     question: str = "",
     sid: str = "default",
     cname: str = "",
+    action_name: str = "read_image",
+    started_monotonic: float | None = None,
 ) -> list[TextContent | ImageContent]:
+    t0 = started_monotonic if started_monotonic is not None else time.monotonic()
     target = _resolve_path(path)
     if is_protected_secret_file(target):
         return [TextContent(type="text", text=f"安全拦截：禁止读取隔离密钥文件：{target}")]
@@ -1222,8 +1364,9 @@ def _read_image_sync(
                 except OSError:
                     pass
 
+    dur_ms = max(0, int((time.monotonic() - t0) * 1000))
     record_activity(
-        "read_image",
+        action_name,
         str(target),
         note,
         category="read",
@@ -1232,10 +1375,12 @@ def _read_image_sync(
         print_to_terminal=False,
         session_id=sid,
         client_name=cname,
+        duration_ms=dur_ms,
     )
     encoded = base64.b64encode(data).decode("ascii")
+    prefix = "已完成模拟器截图" if action_name == "capture_simulator" else "已读取图片"
     return [
-        TextContent(type="text", text=f"已读取图片：{target}（{note}）{vision_block}"),
+        TextContent(type="text", text=f"{prefix}：{target}（{note}）{vision_block}"),
         ImageContent(type="image", data=encoded, mimeType=out_mime),
     ]
 
@@ -1256,6 +1401,131 @@ async def read_image(
     return items
 
 
+_SIM_SCREENSHOT_DIR = Path(tempfile.gettempdir()) / "web-ai-local-mcp-sim"
+_MAX_SIM_SCREENSHOTS = 20
+
+
+def _capture_simulator_sync(
+    question: str = "",
+    device: str = "booted",
+    max_dimension: int = 2560,
+    sid: str = "default",
+    cname: str = "",
+) -> list[TextContent | ImageContent]:
+    t0 = time.monotonic()
+    if sys.platform != "darwin":
+        return [TextContent(type="text", text="错误：capture_simulator 仅支持 macOS + Xcode iOS 模拟器。")]
+    dev = str(device or "booted").strip()
+    if not dev or len(dev) > 128 or dev.startswith("-") or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in dev):
+        return [TextContent(type="text", text="错误：device 参数无效，请传 'booted' 或有效的模拟器 UDID。")]
+
+    try:
+        _SIM_SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
+        st = os.lstat(_SIM_SCREENSHOT_DIR)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            return [TextContent(type="text", text="安全拦截：模拟器临时截图目录权限或类型异常。")]
+        try:
+            os.chmod(_SIM_SCREENSHOT_DIR, 0o700)
+        except OSError:
+            pass
+        now_ts = time.time()
+        existing = []
+        for p in _SIM_SCREENSHOT_DIR.glob("sim-*.png"):
+            try:
+                pst = p.stat()
+                existing.append((pst.st_mtime, p))
+            except OSError:
+                continue
+        existing.sort(key=lambda item: item[0], reverse=True)
+        for mtime, old_png in existing[_MAX_SIM_SCREENSHOTS:]:
+            if (now_ts - mtime) < 10:
+                continue
+            try:
+                old_png.unlink(missing_ok=True)
+            except OSError:
+                pass
+    except OSError as exc:
+        return [TextContent(type="text", text=f"错误：创建模拟器截图目录失败：{exc}")]
+
+    out_path = _SIM_SCREENSHOT_DIR / f"sim-{int(time.time())}-{secrets.token_hex(3)}.png"
+    try:
+        proc = subprocess.run(
+            ["xcrun", "simctl", "io", dev, "screenshot", "--type=png", str(out_path)],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            shell=False,
+        )
+    except FileNotFoundError:
+        out_path.unlink(missing_ok=True)
+        return [TextContent(type="text", text="错误：未找到 xcrun，请确认已安装 Xcode Command Line Tools。")]
+    except subprocess.TimeoutExpired:
+        try:
+            out_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+        record_activity(
+            "capture_simulator",
+            dev,
+            "模拟器截图超时",
+            category="read",
+            status="error",
+            session_id=sid,
+            client_name=cname,
+            duration_ms=dur_ms,
+        )
+        return [TextContent(type="text", text="错误：模拟器截图超时（>20s），请确认 iOS 模拟器响应正常。")]
+    except OSError as exc:
+        return [TextContent(type="text", text=f"错误：调用 xcrun simctl 失败：{exc}")]
+
+    if proc.returncode != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
+        err_msg = (proc.stderr or proc.stdout or "").strip() or f"退出码 {proc.returncode}"
+        try:
+            out_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+        record_activity(
+            "capture_simulator",
+            dev,
+            f"截图失败：{err_msg[:80]}",
+            category="read",
+            detail=err_msg,
+            status="error",
+            session_id=sid,
+            client_name=cname,
+            duration_ms=dur_ms,
+        )
+        return [TextContent(type="text", text=f"错误：模拟器截图失败（设备：{dev}）：{err_msg}")]
+
+    return _read_image_sync(
+        str(out_path),
+        max_dimension=max_dimension,
+        question=question,
+        sid=sid,
+        cname=cname,
+        action_name="capture_simulator",
+        started_monotonic=t0,
+    )
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def capture_simulator(
+    question: str = "",
+    device: str = "booted",
+    max_dimension: int = 2560,
+    ctx: Context | None = None,
+) -> list[TextContent | ImageContent]:
+    """Capture a screenshot of the booted macOS iOS Simulator (via xcrun simctl) and immediately run visual inspection (ImageContent + optional LOCAL_MCP_VISION_CMD report) in a single call."""
+    sid, cname = _extract_session_info(ctx)
+    items = await asyncio.to_thread(_capture_simulator_sync, question, device, max_dimension, sid, cname)
+    extra = _collect_bg_job_notifications(sid)
+    if extra and items and isinstance(items[0], TextContent):
+        items[0] = TextContent(type="text", text=items[0].text + extra)
+    return items
+
+
 def _search_files_sync(
     query: str,
     path: str = "",
@@ -1267,14 +1537,29 @@ def _search_files_sync(
     if not query:
         return "错误：query 不能为空。"
 
+    t0 = time.monotonic()
     target = _resolve_path(path)
-    record_activity(
-        "search_files",
-        str(target),
-        f"关键词：{query[:60]}",
-        category="read",
-        print_to_terminal=False,
-    )
+    try:
+        return _search_files_body(query, target, is_regex, case_sensitive, file_glob, max_results)
+    finally:
+        record_activity(
+            "search_files",
+            str(target),
+            f"关键词：{query[:60]}",
+            category="read",
+            print_to_terminal=False,
+            duration_ms=max(0, int((time.monotonic() - t0) * 1000)),
+        )
+
+
+def _search_files_body(
+    query: str,
+    target: Path,
+    is_regex: bool = False,
+    case_sensitive: bool = False,
+    file_glob: str = "",
+    max_results: int = 100,
+) -> str:
     if not target.exists():
         return f"错误：路径不存在：{target}"
 
@@ -1376,6 +1661,7 @@ async def search_files(
 
 
 def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: str) -> str:
+    t0 = time.monotonic()
     target = _resolve_path(path)
     if is_protected_write_path(target):
         return f"安全拦截：禁止写入系统目录：{target}"
@@ -1384,17 +1670,26 @@ def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: 
     if target.exists() and target.is_dir():
         return f"错误：目标是一个目录，无法写入文件：{target}"
 
+    can_snapshot = False
+    old_content = ""
+    old_raw_bytes: bytes | None = None
     with _get_file_lock(target):
         existed = target.is_file()
         if existed and not overwrite:
             return f"错误：文件已存在且 overwrite=False：{target}"
-        old_content = ""
         if existed:
             try:
-                if target.stat().st_size <= 2 * 1024 * 1024:
-                    old_content = target.read_text(encoding="utf-8", errors="replace")
+                if target.stat().st_size <= MAX_ROLLBACK_BYTES:
+                    raw_b = target.read_bytes()
+                    if len(raw_b) <= MAX_ROLLBACK_BYTES:
+                        old_raw_bytes = raw_b
+                        old_content = raw_b.decode("utf-8", errors="replace")
+                        can_snapshot = True
             except OSError:
                 old_content = ""
+                old_raw_bytes = None
+        else:
+            can_snapshot = True
 
         try:
             _atomic_write_text(target, content, exclusive=not overwrite)
@@ -1404,7 +1699,8 @@ def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: 
             return f"错误：写入文件失败 {target}：{exc}"
 
     line_count = len(content.splitlines())
-    byte_count = len(content.encode("utf-8"))
+    content_bytes = content.encode("utf-8")
+    byte_count = len(content_bytes)
     if existed:
         diff_lines = list(
             difflib.unified_diff(
@@ -1428,6 +1724,17 @@ def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: 
             detail += "\n... (新文件内容预览已截断)"
         summary = f"新建文件，共 {line_count} 行"
 
+    rollback_snap = (
+        {
+            "target_path": str(target),
+            "before_existed": existed,
+            "before_bytes": old_raw_bytes if existed else None,
+            "after_sha256": hashlib.sha256(content_bytes).hexdigest(),
+        }
+        if can_snapshot
+        else None
+    )
+    dur_ms = max(0, int((time.monotonic() - t0) * 1000))
     record_activity(
         "write_file",
         str(target),
@@ -1436,6 +1743,8 @@ def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: 
         detail=detail,
         session_id=sid,
         client_name=cname,
+        duration_ms=dur_ms,
+        rollback_snapshot=rollback_snap,
     )
     return f"已写入文件：{target}（{line_count} 行，{_human_size(byte_count)}）"
 
@@ -1456,6 +1765,7 @@ def _edit_file_sync(
     sid: str,
     cname: str,
 ) -> str:
+    t0 = time.monotonic()
     target = _resolve_path(path)
     if is_protected_write_path(target):
         return f"安全拦截：禁止修改系统目录：{target}"
@@ -1463,11 +1773,15 @@ def _edit_file_sync(
         return f"安全拦截：禁止修改隔离密钥文件：{target}"
     if not old_text:
         return "错误：old_text 不能为空。"
+    orig_raw_bytes: bytes | None = None
     with _get_file_lock(target):
         if not target.is_file():
             return f"错误：文件不存在：{target}"
         try:
-            original = target.read_text(encoding="utf-8", errors="replace")
+            raw_b = target.read_bytes()
+            if len(raw_b) <= MAX_ROLLBACK_BYTES:
+                orig_raw_bytes = raw_b
+            original = raw_b.decode("utf-8", errors="replace")
         except OSError as exc:
             return f"错误：读取文件失败 {target}：{exc}"
 
@@ -1504,6 +1818,17 @@ def _edit_file_sync(
     full_diff = "\n".join(diff_lines[:200])
     if len(diff_lines) > 200:
         full_diff += "\n... (diff 已截断)"
+    rollback_snap = (
+        {
+            "target_path": str(target),
+            "before_existed": True,
+            "before_bytes": orig_raw_bytes,
+            "after_sha256": hashlib.sha256(updated.encode("utf-8")).hexdigest(),
+        }
+        if orig_raw_bytes is not None
+        else None
+    )
+    dur_ms = max(0, int((time.monotonic() - t0) * 1000))
     record_activity(
         "edit_file",
         str(target),
@@ -1512,6 +1837,8 @@ def _edit_file_sync(
         detail=full_diff,
         session_id=sid,
         client_name=cname,
+        duration_ms=dur_ms,
+        rollback_snapshot=rollback_snap,
     )
     return f"已修改文件：{target}（替换 {replaced_count} 处）\n```diff\n{redact_secrets(diff_text)}\n```"
 
@@ -1648,6 +1975,7 @@ async def run_command(
 
     timeout_seconds = max(1, min(timeout_seconds, 600))
     env = _build_dev_env()
+    t0 = time.monotonic()
 
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -1680,6 +2008,7 @@ async def run_command(
             partial_out = partial_out[-4000:]
         short_cmd = _summarize_command(command, 100)
         sid, cname = _extract_session_info(ctx)
+        dur_ms = max(0, int((time.monotonic() - t0) * 1000))
         record_activity(
             "run_command",
             short_cmd,
@@ -1690,6 +2019,7 @@ async def run_command(
             session_id=sid,
             client_name=cname,
             project_hint=str(workdir),
+            duration_ms=dur_ms,
         )
         return (
             f"命令超时（超过 {timeout_seconds} 秒被终止）。\n"
@@ -1718,6 +2048,7 @@ async def run_command(
 
     short_cmd = _summarize_command(command, 100)
     sid, cname = _extract_session_info(ctx)
+    dur_ms = max(0, int((time.monotonic() - t0) * 1000))
     record_activity(
         "run_command",
         short_cmd,
@@ -1728,6 +2059,7 @@ async def run_command(
         session_id=sid,
         client_name=cname,
         project_hint=str(workdir),
+        duration_ms=dur_ms,
     )
     return (
         f"退出码：{proc.returncode}\n"

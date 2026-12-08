@@ -2,6 +2,16 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.8.0] - 2026-12-08
+
+### Added
+- **单次改动一键回滚**：`edit_file` 与 `write_file` 在内存中保存有界（最多 80 条、单文件上限 2 MB、不落盘）的修改前快照与内容 SHA-256；新增本机同源保护路由 `POST /activity/rollback`，在监控页单条改动卡片上可直接点击「撤销改动」恢复修改前内容或删除新建文件，若文件后续又被修改过会先返回 `409` 提示二次确认。
+- **模拟器一键截图质检工具 (`capture_simulator`)**：新增 macOS iOS 模拟器专用工具，单次调用即可通过 `xcrun simctl io <device> screenshot` 截取当前运行中的模拟器画面（自动清理临时截图历史，上限保留 20 张）并直接走 `read_image` + `LOCAL_MCP_VISION_CMD` 返回原图与视觉核验报告。
+- **会话耗时与高频工具面板**：为核心读写、搜索、命令、图片与回滚工具补充毫秒级耗时统计 `duration_ms`，在 `/activity/events` 中返回 `tool_metrics`（累计耗时、高频工具排行与 Top 6 最慢操作），并在监控页新增「耗时与工具」面板与事件耗时标签。
+
+### Improved
+- **监控页 `/activity` 现代视觉重构**：全面改版为浅色暖白陶瓷底配深石墨与靛紫高亮的现代开发者界面，内置一键切换低饱和哑光深色主题；将界面按钮与标签图标统一替换为细线条矢量 SVG，升级顶部工具栏、分段筛选器、指标面板与红绿 Diff 对比视图。
+
 ## [v1.7.8] - 2026-12-08
 
 ### Changed

@@ -23,27 +23,71 @@ ACTIVITY_JSONL_FILE = BASE_DIR / "activity.jsonl"
 ARCHIVE_DIR = BASE_DIR / "logs" / "archive"
 GROUP_NAMES_FILE = BASE_DIR / "group_names.json"
 MAX_MEMORY_EVENTS = 300
+MAX_ROLLBACK_SNAPSHOTS = 80
+MAX_ROLLBACK_BYTES = 2 * 1024 * 1024
 ARCHIVE_AFTER_DAYS = 30
 MAX_TEXT_LOG_BYTES = 5 * 1024 * 1024
 
 GROUP_COLORS = [
-    "#58a6ff",  # blue
-    "#d2a8ff",  # purple
-    "#3fb950",  # green
-    "#f0883e",  # orange
-    "#ff7b72",  # red-pink
-    "#39c5cf",  # cyan
-    "#e3b341",  # amber
-    "#f778ba",  # magenta
+    "#5b46e8",  # indigo-violet
+    "#2563eb",  # cobalt blue
+    "#0f766e",  # teal
+    "#d97706",  # amber
+    "#dc2626",  # crimson
+    "#7c3aed",  # purple
+    "#0284c7",  # sky
+    "#be185d",  # rose
 ]
 
 _LOCK = threading.Lock()
 _EVENTS: deque[dict[str, Any]] = deque(maxlen=MAX_MEMORY_EVENTS)
 _EVENT_SEQ = 0
+_ROLLBACK_STORE: dict[int, dict[str, Any]] = {}
+_ROLLBACK_ORDER: deque[int] = deque()
 _GROUP_REGISTRY: dict[str, dict[str, Any]] = {}
 _GROUP_SEQ = 0
 _CUSTOM_NAMES: dict[str, str] = {}
 _LAST_ARCHIVE_DAY: str = ""
+
+
+def claim_rollback_snapshot(event_id: int) -> tuple[str, dict[str, Any] | None]:
+    """Atomically claim an in-memory rollback snapshot to prevent concurrent double-rollback."""
+    eid = int(event_id)
+    with _LOCK:
+        snap = _ROLLBACK_STORE.get(eid)
+        if snap is None:
+            return "not_found", None
+        if snap.get("rolled_back"):
+            return "already_rolled_back", None
+        if snap.get("rolling_back"):
+            return "in_progress", None
+        snap["rolling_back"] = True
+        return "claimed", dict(snap)
+
+
+def release_rollback_claim(event_id: int) -> None:
+    """Release an in-progress rollback claim when rollback aborts due to conflict or error."""
+    eid = int(event_id)
+    with _LOCK:
+        snap = _ROLLBACK_STORE.get(eid)
+        if snap is not None and not snap.get("rolled_back"):
+            snap["rolling_back"] = False
+
+
+def commit_rollback_snapshot(event_id: int) -> None:
+    """Mark a claimed rollback snapshot as consumed and free its stored before_bytes."""
+    eid = int(event_id)
+    with _LOCK:
+        snap = _ROLLBACK_STORE.get(eid)
+        if snap is not None:
+            snap["rolling_back"] = False
+            snap["rolled_back"] = True
+            snap["before_bytes"] = None
+        for ev in _EVENTS:
+            if ev.get("id") == eid:
+                ev["can_rollback"] = False
+                ev["rolled_back"] = True
+                break
 
 
 def archive_old_logs_locked(today: date | None = None) -> int:
@@ -381,6 +425,8 @@ def record_activity(
     session_id: str = "",
     client_name: str = "",
     project_hint: str = "",
+    duration_ms: int | None = None,
+    rollback_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Record a tool event grouped cleanly by project/repo."""
     global _EVENT_SEQ
@@ -395,6 +441,7 @@ def record_activity(
     icons = {
         "edit_file": "✏️  修改文件",
         "write_file": "📝 写入文件",
+        "rollback_file": "↩️ 撤销改动",
         "run_command": "💻 执行命令",
         "start_background_command": "🚀 后台任务",
         "get_background_job": "⏳ 查询进度",
@@ -403,6 +450,7 @@ def record_activity(
         "run_admin_command": "🔐 管理员命令",
         "read_file": "📖 读取文件",
         "read_image": "🖼️  查看图片",
+        "capture_simulator": "📱 模拟器截图",
         "list_files": "📂 查看目录",
         "search_files": "🔍 搜索代码",
         "list_skills": "📚 查看 Skills",
@@ -416,12 +464,19 @@ def record_activity(
     if status != "ok":
         label = f"⚠️  {label}"
 
+    clean_duration: int | None = None
+    if duration_ms is not None:
+        try:
+            clean_duration = max(0, int(duration_ms))
+        except (TypeError, ValueError):
+            clean_duration = None
+
     with _LOCK:
         if _LAST_ARCHIVE_DAY != now.date().isoformat():
             archive_old_logs_locked(now.date())
         _EVENT_SEQ += 1
         ginfo = _register_group_locked(gkey)
-        event = {
+        event: dict[str, Any] = {
             "id": _EVENT_SEQ,
             "time": ts_display,
             "iso_time": ts_iso,
@@ -438,13 +493,45 @@ def record_activity(
             "session_color": ginfo["group_color"],
             "client_name": client_name,
         }
-        _EVENTS.append(event)
+        if clean_duration is not None:
+            event["duration_ms"] = clean_duration
 
         try:
             with ACTIVITY_JSONL_FILE.open("a", encoding="utf-8") as jf:
                 jf.write(json.dumps(event, ensure_ascii=False) + "\n")
         except OSError:
             pass
+
+        if rollback_snapshot is not None and status == "ok":
+            before_existed = bool(rollback_snapshot.get("before_existed"))
+            before_bytes = rollback_snapshot.get("before_bytes")
+            valid_before = (not before_existed) or (
+                isinstance(before_bytes, (bytes, bytearray)) and len(before_bytes) <= MAX_ROLLBACK_BYTES
+            )
+            snap_copy = {
+                "event_id": _EVENT_SEQ,
+                "action": action,
+                "target_path": str(rollback_snapshot.get("target_path") or ""),
+                "before_existed": before_existed,
+                "before_bytes": bytes(before_bytes) if (before_existed and isinstance(before_bytes, (bytes, bytearray))) else None,
+                "after_sha256": str(rollback_snapshot.get("after_sha256") or ""),
+                "rolling_back": False,
+                "rolled_back": False,
+            }
+            if valid_before and snap_copy["target_path"] and snap_copy["after_sha256"]:
+                _ROLLBACK_STORE[_EVENT_SEQ] = snap_copy
+                _ROLLBACK_ORDER.append(_EVENT_SEQ)
+                while len(_ROLLBACK_STORE) > MAX_ROLLBACK_SNAPSHOTS and _ROLLBACK_ORDER:
+                    old_id = _ROLLBACK_ORDER.popleft()
+                    _ROLLBACK_STORE.pop(old_id, None)
+                    for old_ev in _EVENTS:
+                        if old_ev.get("id") == old_id:
+                            old_ev["can_rollback"] = False
+                            break
+                event["can_rollback"] = True
+                event["rolled_back"] = False
+
+        _EVENTS.append(event)
 
         should_print = print_to_terminal or _terminal_log_all_enabled() or (status != "ok")
         if should_print:
@@ -519,8 +606,37 @@ def get_recent_events(
 
 
 _FILE_MUTATION_ACTIONS = {"edit_file", "write_file", "save_project_memory"}
-_FILE_REVEALABLE_ACTIONS = {"edit_file", "write_file", "save_project_memory", "read_file", "read_image"}
+_FILE_REVEALABLE_ACTIONS = {
+    "edit_file",
+    "write_file",
+    "save_project_memory",
+    "read_file",
+    "read_image",
+    "capture_simulator",
+}
 _COMMAND_ACTIONS = {"run_command", "start_background_command", "run_admin_command"}
+_ACTION_CLEAN_LABELS = {
+    "edit_file": "修改文件",
+    "write_file": "写入文件",
+    "rollback_file": "撤销改动",
+    "run_command": "执行命令",
+    "start_background_command": "后台任务",
+    "get_background_job": "查询进度",
+    "list_background_jobs": "后台列表",
+    "stop_background_job": "停止任务",
+    "run_admin_command": "管理员命令",
+    "read_file": "读取文件",
+    "read_image": "查看图片",
+    "capture_simulator": "模拟器截图",
+    "list_files": "查看目录",
+    "search_files": "搜索代码",
+    "list_skills": "查看 Skills",
+    "read_skill": "读取 Skill",
+    "get_recent_handoff": "读取交接",
+    "list_project_memory": "查看记忆",
+    "read_project_memory": "读取记忆",
+    "save_project_memory": "保存记忆",
+}
 _ARTIFACT_EXTENSIONS = {
     ".pptx", ".pdf", ".docx", ".xlsx", ".csv",
     ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg",
@@ -609,8 +725,12 @@ def _compute_stats_from_items(
     total_removed = 0
     total_commands = 0
     total_errors = 0
+    total_duration_ms = 0
+    timed_events = 0
     file_map: dict[str, dict[str, Any]] = {}
     artifact_map: dict[str, dict[str, Any]] = {}
+    tool_map: dict[str, dict[str, Any]] = {}
+    timed_records: list[dict[str, Any]] = []
 
     for ev in scoped:
         action = str(ev.get("action") or "")
@@ -620,16 +740,61 @@ def _compute_stats_from_items(
             total_errors += 1
         if action in _COMMAND_ACTIONS:
             total_commands += 1
+
+        try:
+            ev_id = int(ev.get("id") or 0)
+        except (TypeError, ValueError):
+            ev_id = 0
+
+        raw_dur = ev.get("duration_ms")
+        dur_ms: int | None = None
+        if raw_dur is not None:
+            try:
+                dur_ms = max(0, int(raw_dur))
+            except (TypeError, ValueError):
+                dur_ms = None
+
+        if action:
+            trec = tool_map.get(action)
+            if trec is None:
+                trec = {
+                    "action": action,
+                    "label": _ACTION_CLEAN_LABELS.get(action, action),
+                    "count": 0,
+                    "errors": 0,
+                    "timed_count": 0,
+                    "total_ms": 0,
+                    "max_ms": 0,
+                }
+                tool_map[action] = trec
+            trec["count"] += 1
+            if not is_ok:
+                trec["errors"] += 1
+            if dur_ms is not None:
+                trec["timed_count"] += 1
+                trec["total_ms"] += dur_ms
+                if dur_ms > trec["max_ms"]:
+                    trec["max_ms"] = dur_ms
+                total_duration_ms += dur_ms
+                timed_events += 1
+                timed_records.append(
+                    {
+                        "id": ev_id,
+                        "time": str(ev.get("time") or ""),
+                        "action": action,
+                        "label": trec["label"],
+                        "target": str(ev.get("target") or ""),
+                        "duration_ms": dur_ms,
+                        "status": "ok" if is_ok else "error",
+                    }
+                )
+
         if not is_ok:
             continue
 
         raw_full = str(ev.get("full_target") or "").strip()
         abs_full = raw_full if (raw_full and Path(raw_full).is_absolute()) else ""
         short_t = str(ev.get("target") or abs_full or raw_full).strip()
-        try:
-            ev_id = int(ev.get("id") or 0)
-        except (TypeError, ValueError):
-            ev_id = 0
 
         if action in _FILE_MUTATION_ACTIONS:
             total_file_edits += 1
@@ -671,7 +836,7 @@ def _compute_stats_from_items(
 
             if Path(key_src).suffix.lower() in _ARTIFACT_EXTENSIONS:
                 artifact_map[norm_key] = rec
-        elif action == "read_image" and abs_full:
+        elif action in ("read_image", "capture_simulator") and abs_full:
             norm_key = os.path.normcase(os.path.normpath(abs_full))
             if norm_key not in artifact_map:
                 artifact_map[norm_key] = {
@@ -704,6 +869,28 @@ def _compute_stats_from_items(
         reverse=True,
     )[:20]
 
+    by_tool = []
+    for trec in sorted(tool_map.values(), key=lambda r: (r["count"], r["total_ms"]), reverse=True):
+        tc = trec["timed_count"]
+        by_tool.append(
+            {
+                "action": trec["action"],
+                "label": trec["label"],
+                "count": trec["count"],
+                "errors": trec["errors"],
+                "timed_count": tc,
+                "total_ms": trec["total_ms"],
+                "avg_ms": int(round(trec["total_ms"] / tc)) if tc > 0 else 0,
+                "max_ms": trec["max_ms"],
+            }
+        )
+
+    slowest = sorted(
+        timed_records,
+        key=lambda r: (r["duration_ms"], r["id"]),
+        reverse=True,
+    )[:6]
+
     return {
         "total_events": total_events,
         "total_file_edits": total_file_edits,
@@ -714,6 +901,12 @@ def _compute_stats_from_items(
         "unique_files": len(file_map),
         "hot_files": hot_files,
         "artifacts": artifacts,
+        "tool_metrics": {
+            "total_duration_ms": total_duration_ms,
+            "timed_events": timed_events,
+            "by_tool": by_tool,
+            "slowest": slowest,
+        },
     }
 
 
@@ -834,42 +1027,104 @@ def is_local_only_request(request: Request, *, require_same_origin_post: bool = 
 
 
 ACTIVITY_PAGE_HTML = """<!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Web AI 本地改动实时监控</title>
+  <title>Web AI Local MCP · 实时监控</title>
   <link rel="icon" type="image/png" href="/favicon.png" />
   <style>
-    :root {
-      --bg: #0f1117;
-      --card: #171a23;
-      --border: #262b38;
-      --text: #e6e9f2;
-      --muted: #8b93a7;
-      --green-bg: rgba(46, 160, 67, 0.16);
-      --green: #56d364;
-      --red-bg: rgba(248, 81, 73, 0.16);
-      --red: #ff7b72;
-      --blue: #58a6ff;
-      --amber: #e3b341;
+    :root, [data-theme="light"] {
+      --bg: #f6f5f1;
+      --header-bg: rgba(246, 245, 241, 0.88);
+      --surface: #ffffff;
+      --surface-subtle: #efeee9;
+      --surface-hover: #f3f2ed;
+      --code-bg: #faf9f6;
+      --border: #e5e3db;
+      --border-strong: #d4d1c7;
+      --shadow-sm: 0 1px 2px rgba(24, 24, 27, 0.04);
+      --shadow-card: 0 1px 3px rgba(24, 24, 27, 0.04), 0 1px 2px rgba(24, 24, 27, 0.02);
+      --text: #1c1e24;
+      --text-secondary: #525764;
+      --muted: #848996;
+      --accent: #5b46e8;
+      --accent-soft: rgba(91, 70, 232, 0.10);
+      --accent-border: rgba(91, 70, 232, 0.30);
+      --green: #15803d;
+      --green-bg: rgba(22, 163, 74, 0.10);
+      --green-line: #22c55e;
+      --red: #dc2626;
+      --red-bg: rgba(220, 38, 38, 0.09);
+      --red-line: #ef4444;
+      --amber: #b45309;
+      --amber-bg: rgba(217, 119, 6, 0.11);
+      --blue: #2563eb;
+      --blue-bg: rgba(37, 99, 235, 0.10);
+      --code-norm: #3f4450;
+    }
+    [data-theme="dark"] {
+      --bg: #111216;
+      --header-bg: rgba(17, 18, 22, 0.88);
+      --surface: #181a20;
+      --surface-subtle: #13151a;
+      --surface-hover: #1f222a;
+      --code-bg: #121419;
+      --border: #252832;
+      --border-strong: #343947;
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25);
+      --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.28);
+      --text: #eceef4;
+      --text-secondary: #a1a7b5;
+      --muted: #6f7687;
+      --accent: #818cf8;
+      --accent-soft: rgba(129, 140, 248, 0.15);
+      --accent-border: rgba(129, 140, 248, 0.38);
+      --green: #4ade80;
+      --green-bg: rgba(74, 222, 128, 0.12);
+      --green-line: #22c55e;
+      --red: #f87171;
+      --red-bg: rgba(248, 113, 113, 0.13);
+      --red-line: #ef4444;
+      --amber: #fbbf24;
+      --amber-bg: rgba(251, 191, 36, 0.13);
+      --blue: #60a5fa;
+      --blue-bg: rgba(96, 165, 250, 0.14);
+      --code-norm: #c9d1d9;
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", sans-serif;
       background: var(--bg);
       color: var(--text);
       line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
     }
+    svg.ic {
+      width: 14px;
+      height: 14px;
+      stroke: currentColor;
+      fill: none;
+      stroke-width: 1.75;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      flex-shrink: 0;
+    }
+    svg.ic-sm { width: 12px; height: 12px; }
     header {
       position: sticky;
       top: 0;
-      z-index: 10;
-      background: rgba(15, 17, 23, 0.94);
-      backdrop-filter: blur(10px);
+      z-index: 20;
+      background: var(--header-bg);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
       border-bottom: 1px solid var(--border);
-      padding: 14px 20px 10px;
+    }
+    .header-inner {
+      max-width: 1060px;
+      margin: 0 auto;
+      padding: 12px 20px 10px;
     }
     .header-top {
       display: flex;
@@ -878,36 +1133,88 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       justify-content: space-between;
       gap: 10px;
     }
-    .title { font-size: 15.5px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
-    .dot {
-      width: 9px; height: 9px; border-radius: 50%;
-      background: var(--green); display: inline-block;
-      box-shadow: 0 0 8px var(--green); flex-shrink: 0;
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
     }
-    .dot.paused { background: var(--amber); box-shadow: none; }
-    :where(button) {
-      background: var(--card);
+    .brand-logo {
+      width: 22px;
+      height: 22px;
+      border-radius: 6px;
+      flex-shrink: 0;
+      box-shadow: var(--shadow-sm);
+    }
+    .brand-title {
+      font-size: 14.5px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
       color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 5px 11px;
-      font-size: 12.5px;
-      cursor: pointer;
-    }
-    :where(button:hover:not(:disabled)) { border-color: var(--blue); }
-    :where(button.active) { background: rgba(88, 166, 255, 0.16); border-color: var(--blue); color: var(--blue); }
-    .header-actions { display: flex; gap: 6px; align-items: center; }
-    .btn-ghost {
-      background: transparent;
-      color: var(--muted);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 4px 10px;
-      font-size: 12px;
       white-space: nowrap;
     }
-    .btn-ghost:hover:not(:disabled) { color: var(--text); border-color: #3a4256; }
-    .btn-ghost:disabled { opacity: 0.4; cursor: default; }
+    .live-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 2px 8px;
+      white-space: nowrap;
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--green-line);
+      display: inline-block;
+      box-shadow: 0 0 0 2px var(--green-bg);
+      flex-shrink: 0;
+    }
+    .dot.paused { background: var(--amber); box-shadow: none; }
+    .header-actions {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    :where(button) {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      font-family: inherit;
+      background: var(--surface);
+      color: var(--text-secondary);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 5px 10px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+    }
+    :where(button:hover:not(:disabled)) {
+      color: var(--text);
+      border-color: var(--border-strong);
+      background: var(--surface-hover);
+    }
+    :where(button:disabled) { opacity: 0.45; cursor: default; }
+    .btn-icon { padding: 5px 7px; }
+    .btn-ghost {
+      background: transparent;
+      border-color: transparent;
+      color: var(--text-secondary);
+    }
+    .btn-ghost:hover:not(:disabled) {
+      background: var(--surface);
+      border-color: var(--border);
+      color: var(--text);
+    }
     .toolbar {
       margin-top: 10px;
       display: flex;
@@ -917,82 +1224,113 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     }
     .seg-group {
       display: inline-flex;
+      padding: 2px;
       border: 1px solid var(--border);
-      border-radius: 6px;
-      overflow: hidden;
-      background: #0b0d12;
+      border-radius: 9px;
+      background: var(--surface-subtle);
       flex-shrink: 0;
     }
     .seg-group button {
       border: none;
-      border-right: 1px solid var(--border);
-      border-radius: 0;
+      border-radius: 7px;
       background: transparent;
-      color: var(--muted);
-      padding: 5px 11px;
-      font-size: 12.5px;
+      color: var(--text-secondary);
+      padding: 4px 11px;
+      font-size: 12px;
       white-space: nowrap;
     }
-    .seg-group button:last-child { border-right: none; }
-    .seg-group button:hover { color: var(--text); background: rgba(255,255,255,0.04); }
-    .seg-group button.active { background: rgba(88, 166, 255, 0.16); color: var(--blue); }
-    .search-input {
-      background: #0b0d12;
+    .seg-group button:hover { color: var(--text); background: transparent; }
+    .seg-group button.active {
+      background: var(--surface);
       color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 5px 10px;
-      font-size: 12.5px;
+      box-shadow: var(--shadow-sm);
+    }
+    .search-wrap {
+      position: relative;
       flex: 1;
       min-width: 170px;
       max-width: 320px;
-      outline: none;
     }
-    .search-input:focus { border-color: var(--blue); }
-    .panel-toggles { display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap; }
-    .btn-panel {
-      background: var(--card);
+    .search-wrap svg.ic {
+      position: absolute;
+      left: 9px;
+      top: 50%;
+      transform: translateY(-50%);
+      color: var(--muted);
+      pointer-events: none;
+    }
+    .search-input {
+      width: 100%;
+      background: var(--surface);
       color: var(--text);
       border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 5px 10px;
+      border-radius: 8px;
+      padding: 5px 10px 5px 29px;
       font-size: 12.5px;
+      font-family: inherit;
+      outline: none;
+      transition: border-color 0.14s ease, box-shadow 0.14s ease;
+    }
+    .search-input::placeholder { color: var(--muted); }
+    .search-input:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-soft);
+    }
+    .panel-toggles {
+      display: inline-flex;
+      gap: 6px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    .btn-panel {
+      background: var(--surface);
+      color: var(--text-secondary);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 5px 10px;
+      font-size: 12px;
       white-space: nowrap;
     }
-    .btn-panel:hover { border-color: var(--blue); }
-    .btn-panel.active { background: rgba(88, 166, 255, 0.16); border-color: var(--blue); color: var(--blue); }
+    .btn-panel.active {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+      color: var(--accent);
+    }
     .bg-bar {
       margin-top: 8px;
       display: none;
       flex-direction: column;
       gap: 6px;
-      padding: 8px 10px;
-      border-radius: 8px;
-      background: rgba(188, 140, 255, 0.08);
-      border: 1px solid rgba(188, 140, 255, 0.30);
+      padding: 9px 11px;
+      border-radius: 10px;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
       font-size: 12px;
     }
     .bg-bar.visible { display: flex; }
+    .bg-title { color: var(--accent); font-weight: 600; font-size: 12px; }
     .bg-item {
       display: flex;
       align-items: center;
       gap: 8px;
       padding: 6px 10px;
-      border-radius: 6px;
-      background: var(--card);
+      border-radius: 8px;
+      background: var(--surface);
       border: 1px solid var(--border);
       width: 100%;
       min-width: 0;
     }
     .bg-id, .bg-elapsed {
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
       white-space: nowrap;
       flex-shrink: 0;
       color: var(--muted);
     }
-    .bg-id { color: #d2a8ff; font-weight: 600; }
+    .bg-id { color: var(--accent); font-weight: 600; }
     .bg-cmd {
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
       flex: 1;
       min-width: 0;
       overflow: hidden;
@@ -1001,16 +1339,20 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       color: var(--text);
     }
     .bg-stop-btn {
-      padding: 3px 10px;
-      font-size: 12px;
+      padding: 3px 9px;
+      font-size: 11.5px;
       border-radius: 6px;
-      border: 1px solid rgba(248, 81, 73, 0.55);
+      border: 1px solid rgba(220, 38, 38, 0.35);
       background: transparent;
       color: var(--red);
       white-space: nowrap;
       flex-shrink: 0;
     }
-    .bg-stop-btn:hover { background: var(--red-bg); border-color: var(--red); }
+    .bg-stop-btn:hover:not(:disabled) {
+      background: var(--red-bg);
+      border-color: var(--red);
+      color: var(--red);
+    }
     .session-bar {
       margin-top: 8px;
       display: flex;
@@ -1018,19 +1360,29 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       align-items: center;
       flex-wrap: wrap;
     }
-    .session-bar-label { font-size: 12px; color: var(--muted); white-space: nowrap; }
+    .session-bar-label { font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+    .session-all-btn {
+      padding: 3px 9px;
+      font-size: 11.5px;
+      border-radius: 7px;
+    }
+    .session-all-btn.active {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+      color: var(--accent);
+    }
     .session-group {
       display: inline-flex;
       align-items: center;
       max-width: 100%;
-      border-radius: 6px;
+      border-radius: 7px;
       overflow: hidden;
       border: 1px solid var(--border);
-      background: var(--card);
+      background: var(--surface);
     }
     .session-group.active {
-      border-color: var(--blue);
-      background: rgba(88, 166, 255, 0.14);
+      border-color: var(--accent-border);
+      background: var(--accent-soft);
     }
     .session-pill {
       display: inline-flex;
@@ -1039,92 +1391,42 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       border: none;
       border-radius: 0;
       background: transparent;
-      padding: 4px 8px;
-      font-size: 12px;
-      color: var(--text);
+      padding: 3px 8px;
+      font-size: 11.5px;
+      color: var(--text-secondary);
       white-space: nowrap;
     }
-    .session-group.active .session-pill { color: var(--blue); }
+    .session-group.active .session-pill { color: var(--accent); }
     .rename-btn {
       border: none;
       border-left: 1px solid var(--border);
       border-radius: 0;
       background: transparent;
-      padding: 4px 7px;
-      font-size: 11px;
+      padding: 3px 6px;
       color: var(--muted);
-      white-space: nowrap;
     }
-    .rename-btn:hover { color: var(--text); background: rgba(255,255,255,0.06); }
+    .rename-btn:hover { color: var(--text); background: var(--surface-hover); }
     .session-dot {
-      width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex-shrink: 0;
+      width: 6px; height: 6px; border-radius: 50%; display: inline-block; flex-shrink: 0;
     }
-    main { max-width: 1020px; margin: 16px auto 48px; padding: 0 16px; }
-    .hint { color: var(--muted); font-size: 12px; margin-bottom: 12px; }
+    main { max-width: 1060px; margin: 16px auto 56px; padding: 0 20px; }
     .empty {
-      text-align: center; color: var(--muted); padding: 48px 16px;
-      background: var(--card); border: 1px dashed var(--border); border-radius: 10px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 13px;
+      padding: 52px 16px;
+      background: var(--surface);
+      border: 1px dashed var(--border-strong);
+      border-radius: 12px;
     }
-    .card {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      margin-bottom: 10px;
-      overflow: hidden;
-    }
-    .card-head {
-      padding: 11px 14px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      cursor: pointer;
-    }
-    .card-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
-    .time { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--muted); white-space: nowrap; }
-    .session-tag {
-      font-size: 11.5px;
-      font-weight: 600;
-      padding: 2px 7px;
-      border-radius: 5px;
-      border: 1px solid currentColor;
-      white-space: nowrap;
-    }
-    .badge {
-      font-size: 12px; font-weight: 600; padding: 2px 7px; border-radius: 5px;
-      background: rgba(88, 166, 255, 0.14); color: var(--blue); white-space: nowrap;
-    }
-    .badge.edit { background: rgba(227, 179, 65, 0.16); color: var(--amber); }
-    .badge.write { background: rgba(86, 211, 100, 0.16); color: var(--green); }
-    .badge.cmd { background: rgba(188, 140, 255, 0.16); color: #d2a8ff; }
-    .badge.err { background: var(--red-bg); color: var(--red); }
-    .target {
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 13px; color: var(--text); word-break: break-all;
-    }
-    .summary { font-size: 12px; color: var(--muted); white-space: nowrap; }
-    .detail {
-      border-top: 1px solid var(--border);
-      background: #0b0d12;
-      padding: 10px 12px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 12px;
-      overflow-x: auto;
-      white-space: pre;
-      max-height: 460px;
-      overflow-y: auto;
-    }
-    .diff-add { background: var(--green-bg); color: var(--green); display: block; }
-    .diff-del { background: var(--red-bg); color: var(--red); display: block; }
-    .diff-hunk { color: var(--blue); display: block; }
-    .diff-norm { color: #c9d1d9; display: block; }
     .panel-card {
       display: none;
       margin-bottom: 12px;
-      padding: 12px 14px;
-      border-radius: 10px;
-      background: var(--card);
+      padding: 14px 16px;
+      border-radius: 12px;
+      background: var(--surface);
       border: 1px solid var(--border);
+      box-shadow: var(--shadow-card);
     }
     .panel-card.visible { display: block; }
     .panel-header {
@@ -1132,10 +1434,13 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       align-items: center;
       justify-content: space-between;
       gap: 10px;
-      margin-bottom: 10px;
+      margin-bottom: 12px;
       flex-wrap: wrap;
     }
     .panel-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
       font-size: 13px;
       font-weight: 600;
       color: var(--text);
@@ -1143,15 +1448,21 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     .stats-kpis {
       display: flex;
       flex-wrap: wrap;
-      gap: 12px;
-      font-size: 12.5px;
-      color: var(--muted);
+      gap: 14px;
+      font-size: 12px;
+      color: var(--text-secondary);
     }
     .stats-kpi { white-space: nowrap; }
-    .stats-kpi strong { color: var(--text); font-size: 13.5px; margin-right: 3px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .stats-kpi strong {
+      color: var(--text);
+      font-size: 13px;
+      margin-right: 3px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
     .stats-kpi.add strong { color: var(--green); }
     .stats-kpi.del strong { color: var(--red); }
     .stats-kpi.err strong { color: var(--red); }
+    .stats-kpi.accent strong { color: var(--accent); }
     .chip-grid {
       display: flex;
       flex-wrap: wrap;
@@ -1162,8 +1473,8 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       display: inline-flex;
       align-items: center;
       max-width: 100%;
-      border-radius: 6px;
-      background: #0b0d12;
+      border-radius: 7px;
+      background: var(--surface-subtle);
       border: 1px solid var(--border);
       overflow: hidden;
     }
@@ -1174,91 +1485,337 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       padding: 4px 8px;
       border: none;
       border-radius: 0;
-      font-size: 12px;
+      font-size: 11.5px;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       background: transparent;
       color: var(--text);
-      cursor: pointer;
       min-width: 0;
     }
-    .hot-file-chip:hover { background: rgba(255,255,255,0.04); }
-    .hot-file-chip.active { background: rgba(88, 166, 255, 0.16); color: var(--blue); }
+    .hot-file-chip:hover { background: var(--surface-hover); }
+    .hot-file-chip.active { background: var(--accent-soft); color: var(--accent); }
     .chip-name {
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
-      max-width: 260px;
+      max-width: 240px;
     }
-    .diff-stat-add {
-      font-size: 11.5px;
-      color: var(--green);
-      white-space: nowrap;
-      flex-shrink: 0;
-    }
-    .diff-stat-del {
-      font-size: 11.5px;
-      color: var(--red);
-      white-space: nowrap;
-      flex-shrink: 0;
-    }
+    .diff-stat-add { font-size: 11px; color: var(--green); white-space: nowrap; flex-shrink: 0; }
+    .diff-stat-del { font-size: 11px; color: var(--red); white-space: nowrap; flex-shrink: 0; }
     .reveal-btn {
       border: none;
       border-left: 1px solid var(--border);
       border-radius: 0;
-      padding: 4px 8px;
-      font-size: 12px;
+      padding: 4px 7px;
       background: transparent;
       color: var(--muted);
+    }
+    .reveal-btn:hover { color: var(--accent); background: var(--accent-soft); }
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+      gap: 16px;
+    }
+    @media (max-width: 760px) {
+      .metrics-grid { grid-template-columns: 1fr; }
+    }
+    .metrics-col-title {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--muted);
+      margin-bottom: 8px;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+    .metric-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 8px;
+      border-radius: 7px;
+      cursor: pointer;
+      transition: background 0.12s ease;
+    }
+    .metric-row:hover { background: var(--surface-subtle); }
+    .metric-name {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text);
+      min-width: 74px;
+      white-space: nowrap;
+    }
+    .metric-bar-track {
+      flex: 1;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--surface-subtle);
+      overflow: hidden;
+      min-width: 40px;
+    }
+    .metric-bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: var(--accent);
+    }
+    .metric-nums {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      color: var(--text-secondary);
       white-space: nowrap;
       flex-shrink: 0;
     }
-    .reveal-btn:hover { color: var(--green); background: var(--green-bg); }
+    .metric-err-pill {
+      font-size: 10.5px;
+      color: var(--red);
+      background: var(--red-bg);
+      padding: 1px 5px;
+      border-radius: 4px;
+      white-space: nowrap;
+    }
+    .slow-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 8px;
+      border-radius: 7px;
+      cursor: pointer;
+      transition: background 0.12s ease;
+    }
+    .slow-row:hover { background: var(--surface-subtle); }
+    .slow-dur {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--accent);
+      background: var(--accent-soft);
+      padding: 1px 6px;
+      border-radius: 5px;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .slow-target {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      margin-bottom: 8px;
+      overflow: hidden;
+      box-shadow: var(--shadow-card);
+      transition: border-color 0.14s ease;
+    }
+    .card:hover { border-color: var(--border-strong); }
+    .card-head {
+      padding: 10px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      cursor: pointer;
+    }
+    .card-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      flex: 1;
+      flex-wrap: wrap;
+    }
+    .card-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .time {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+    .session-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      font-weight: 500;
+      padding: 2px 7px;
+      border-radius: 5px;
+      background: var(--surface-subtle);
+      color: var(--text-secondary);
+      border: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    .badge {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 5px;
+      background: var(--blue-bg);
+      color: var(--blue);
+      white-space: nowrap;
+    }
+    .badge.edit { background: var(--amber-bg); color: var(--amber); }
+    .badge.write { background: var(--green-bg); color: var(--green); }
+    .badge.cmd { background: var(--accent-soft); color: var(--accent); }
+    .badge.rollback { background: var(--surface-subtle); color: var(--text-secondary); }
+    .badge.err { background: var(--red-bg); color: var(--red); }
+    .target {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12.5px;
+      color: var(--text);
+      word-break: break-all;
+    }
+    .summary {
+      font-size: 12px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+    .dur-pill {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      color: var(--muted);
+      background: var(--surface-subtle);
+      padding: 1px 6px;
+      border-radius: 5px;
+      white-space: nowrap;
+    }
+    .rollback-btn {
+      padding: 3px 8px;
+      font-size: 11.5px;
+      border-radius: 6px;
+      background: var(--surface);
+      color: var(--text-secondary);
+      border: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    .rollback-btn:hover:not(:disabled) {
+      color: var(--red);
+      border-color: rgba(220, 38, 38, 0.40);
+      background: var(--red-bg);
+    }
+    .rolled-pill {
+      font-size: 11px;
+      color: var(--muted);
+      background: var(--surface-subtle);
+      padding: 2px 7px;
+      border-radius: 5px;
+      white-space: nowrap;
+    }
+    .chevron {
+      color: var(--muted);
+      transition: transform 0.16s ease;
+    }
+    .chevron.open { transform: rotate(180deg); }
+    .detail {
+      border-top: 1px solid var(--border);
+      background: var(--code-bg);
+      padding: 10px 0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      line-height: 1.55;
+      overflow-x: auto;
+      white-space: pre;
+      max-height: 460px;
+      overflow-y: auto;
+    }
+    .diff-add, .diff-del, .diff-hunk, .diff-norm {
+      display: block;
+      padding: 0 14px;
+      border-left: 3px solid transparent;
+    }
+    .diff-add { background: var(--green-bg); color: var(--green); border-left-color: var(--green-line); }
+    .diff-del { background: var(--red-bg); color: var(--red); border-left-color: var(--red-line); }
+    .diff-hunk { color: var(--accent); padding-top: 4px; padding-bottom: 2px; }
+    .diff-norm { color: var(--code-norm); }
   </style>
 </head>
 <body>
   <header>
-    <div class="header-top">
-      <div class="title">
-        <span id="statusDot" class="dot"></span>
-        <span>Web AI 本地改动实时监控</span>
+    <div class="header-inner">
+      <div class="header-top">
+        <div class="brand">
+          <img class="brand-logo" src="/favicon.png" alt="" />
+          <span class="brand-title">Web AI Local MCP</span>
+          <span class="live-pill"><span id="statusDot" class="dot"></span><span id="statusText">本机实时监控</span></span>
+        </div>
+        <div class="header-actions">
+          <button id="btnTheme" class="btn-ghost btn-icon" title="切换浅色 / 深色主题" onclick="toggleTheme()"></button>
+          <button id="btnRestart" class="btn-ghost" onclick="restartServer()">
+            <svg class="ic" viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+            <span id="restartLabel">重启服务</span>
+          </button>
+          <button id="btnCollapse" class="btn-ghost" onclick="collapseAll()">
+            <svg class="ic" viewBox="0 0 24 24"><path d="m17 11-5-5-5 5"/><path d="m17 18-5-5-5 5"/></svg>
+            <span>全部收起</span>
+          </button>
+          <button id="btnPause" class="btn-ghost" onclick="togglePause()">
+            <svg class="ic" id="pauseIcon" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
+            <span id="pauseLabel">暂停刷新</span>
+          </button>
+        </div>
       </div>
-      <div class="header-actions">
-        <button id="btnRestart" class="btn-ghost" onclick="restartServer()">重启服务</button>
-        <button id="btnCollapse" class="btn-ghost" onclick="collapseAll()">全部收起</button>
-        <button id="btnPause" class="btn-ghost" onclick="togglePause()">暂停刷新</button>
+      <div class="toolbar">
+        <div class="seg-group" role="tablist">
+          <button id="btnAll" class="active" onclick="setMode('all')">全部</button>
+          <button id="btnMutations" onclick="setMode('mutations')">改动 &amp; 命令</button>
+          <button id="btnErrors" onclick="setMode('errors')">仅报错</button>
+        </div>
+        <div class="search-wrap">
+          <svg class="ic" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+          <input id="searchInput" class="search-input" type="search" placeholder="搜索文件名、工具或关键词..." oninput="onSearchInput(this.value)" />
+        </div>
+        <div class="panel-toggles">
+          <button id="btnStats" class="btn-panel" onclick="toggleStats()">
+            <svg class="ic" viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>
+            <span>变更统计</span>
+          </button>
+          <button id="btnMetrics" class="btn-panel" onclick="toggleMetrics()">
+            <svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+            <span>耗时与工具</span>
+          </button>
+          <button id="btnArtifacts" class="btn-panel" onclick="toggleArtifacts()">
+            <svg class="ic" viewBox="0 0 24 24"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>
+            <span>输出产物</span>
+          </button>
+        </div>
       </div>
+      <div id="bgBar" class="bg-bar"></div>
+      <div id="sessionBar" class="session-bar"></div>
     </div>
-    <div class="toolbar">
-      <div class="seg-group" role="tablist">
-        <button id="btnAll" class="active" onclick="setMode('all')">全部</button>
-        <button id="btnMutations" onclick="setMode('mutations')">改动 & 命令</button>
-        <button id="btnErrors" onclick="setMode('errors')">仅报错</button>
-      </div>
-      <input id="searchInput" class="search-input" type="search" placeholder="搜索文件名、命令或关键词..." oninput="onSearchInput(this.value)" />
-      <div class="panel-toggles">
-        <button id="btnStats" class="btn-panel" onclick="toggleStats()">📊 变更统计</button>
-        <button id="btnArtifacts" class="btn-panel" onclick="toggleArtifacts()">📦 输出产物</button>
-      </div>
-    </div>
-    <div id="bgBar" class="bg-bar"></div>
-    <div id="sessionBar" class="session-bar"></div>
   </header>
   <main>
-    <div class="hint">仅限本机访问（127.0.0.1），每 2 秒自动刷新。操作按项目自动归类，点击项目标签旁的 ✎ 可改名。</div>
     <div id="statsPanel" class="panel-card"></div>
+    <div id="metricsPanel" class="panel-card"></div>
     <div id="artifactsPanel" class="panel-card"></div>
     <div id="list"></div>
   </main>
   <script>
-    let filterMode = 'all'; // 'all' | 'mutations' | 'errors'
+    const ICON_SUN = '<svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>';
+    const ICON_MOON = '<svg class="ic" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>';
+    const ICON_FOLDER = '<svg class="ic ic-sm" viewBox="0 0 24 24"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/></svg>';
+    const ICON_PENCIL = '<svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>';
+    const ICON_UNDO = '<svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>';
+    const ICON_CHEVRON = '<svg class="ic chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>';
+
+    let filterMode = 'all';
     let searchQuery = '';
     let selectedSession = 'all';
     let paused = false;
     let reqSeq = 0;
     let lastRenderSig = '';
     let lastStatsSig = '';
+    let lastMetricsSig = '';
     let lastArtSig = '';
     let showStats = false;
+    let showMetrics = false;
     let showArtifacts = false;
     let searchFromHotFile = false;
     let lastRawEvents = [];
@@ -1267,6 +1824,40 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     const expandedIds = new Set();
     const stoppingIds = new Set();
     const revealingPaths = new Set();
+    const rollingBackIds = new Set();
+
+    function applyTheme(theme) {
+      const t = theme === 'dark' ? 'dark' : 'light';
+      document.documentElement.setAttribute('data-theme', t);
+      const btn = document.getElementById('btnTheme');
+      if (btn) btn.innerHTML = t === 'dark' ? ICON_SUN : ICON_MOON;
+      try { localStorage.setItem('mcp_activity_theme', t); } catch (_) {}
+    }
+
+    function toggleTheme() {
+      const cur = document.documentElement.getAttribute('data-theme') || 'light';
+      applyTheme(cur === 'dark' ? 'light' : 'dark');
+    }
+
+    (function initTheme() {
+      let saved = 'light';
+      try { saved = localStorage.getItem('mcp_activity_theme') || 'light'; } catch (_) {}
+      applyTheme(saved);
+    })();
+
+    function stripEmoji(label) {
+      return String(label || '').replace(/^[\\u2600-\\u27BF\\uFE0F\\u200D\\uD83C-\\uDBFF\\uDC00-\\uDFFF\\s]+/g, '').trim() || String(label || '');
+    }
+
+    function formatDuration(ms) {
+      const n = Number(ms);
+      if (!Number.isFinite(n) || n < 0) return '';
+      if (n < 1000) return `${Math.round(n)}ms`;
+      if (n < 60000) return `${(n / 1000).toFixed(n < 10000 ? 1 : 0)}s`;
+      const mins = Math.floor(n / 60000);
+      const secs = Math.round((n % 60000) / 1000);
+      return `${mins}m${secs}s`;
+    }
 
     async function revealInFolder(fullPath, btnEl) {
       if (!fullPath || revealingPaths.has(fullPath)) return;
@@ -1291,6 +1882,42 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       }
     }
 
+    async function rollbackEvent(eventId, targetName, force = false) {
+      if (rollingBackIds.has(eventId)) return;
+      if (!force && !window.confirm(`确认撤销对 ${targetName || '该文件'} 的这次改动吗？`)) return;
+      rollingBackIds.add(eventId);
+      lastRenderSig = '';
+      renderView();
+      try {
+        const res = await fetch('/activity/rollback', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ event_id: eventId, force: !!force })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 409 && data.conflict) {
+          rollingBackIds.delete(eventId);
+          lastRenderSig = '';
+          renderView();
+          if (window.confirm((data.message || '文件之后又被修改过。') + '\\n确认仍要强制撤销吗？')) {
+            return rollbackEvent(eventId, targetName, true);
+          }
+          return;
+        }
+        if (!res.ok || !data.ok) {
+          window.alert('撤销失败：' + (data.message || data.error || ('HTTP ' + res.status)));
+        }
+        lastRenderSig = '';
+        await fetchEvents();
+      } catch (e) {
+        window.alert('撤销请求失败：' + e);
+      } finally {
+        rollingBackIds.delete(eventId);
+        lastRenderSig = '';
+        renderView();
+      }
+    }
+
     function buildFileChip(f, showDiffStats) {
       const key = String(f.target || f.name || '').trim();
       if (!key) return null;
@@ -1302,8 +1929,8 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       btn.type = 'button';
       btn.className = 'hot-file-chip' + (searchQuery === key.toLowerCase() ? ' active' : '');
       btn.title = showDiffStats
-        ? `${f.full_target || key}（+${added} / -${removed}，改 ${f.edits || 0} 次 / 写 ${f.writes || 0} 次，最近 ${f.last_time || ''}）`
-        : `${f.full_target || key}（最近 ${f.last_time || ''}）`;
+        ? `${f.full_target || key} (+${added} / -${removed})`
+        : `${f.full_target || key}`;
       const nameSpan = document.createElement('span');
       nameSpan.className = 'chip-name';
       nameSpan.textContent = f.name || key;
@@ -1330,7 +1957,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         rev.type = 'button';
         rev.className = 'reveal-btn';
         rev.title = '在本地文件夹中定位查看';
-        rev.textContent = '📂';
+        rev.innerHTML = ICON_FOLDER;
         rev.addEventListener('click', () => revealInFolder(f.full_target, rev));
         wrap.appendChild(rev);
       }
@@ -1342,6 +1969,13 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       document.getElementById('btnStats').classList.toggle('active', showStats);
       lastStatsSig = '';
       renderStats(lastStats);
+    }
+
+    function toggleMetrics() {
+      showMetrics = !showMetrics;
+      document.getElementById('btnMetrics').classList.toggle('active', showMetrics);
+      lastMetricsSig = '';
+      renderMetrics(lastStats);
     }
 
     function toggleArtifacts() {
@@ -1361,13 +1995,15 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       searchQuery = next.toLowerCase();
       searchFromHotFile = !isSame;
       lastStatsSig = '';
+      lastMetricsSig = '';
       lastArtSig = '';
       lastRenderSig = '';
       if (!isSame && filterMode === 'errors') {
-        setMode('mutations');
+        setMode('all');
         return;
       }
       renderStats(lastStats);
+      renderMetrics(lastStats);
       renderArtifacts(lastStats);
       renderView();
     }
@@ -1402,7 +2038,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       header.className = 'panel-header';
       const title = document.createElement('span');
       title.className = 'panel-title';
-      title.textContent = '📊 变更统计（近 300 条）';
+      title.textContent = '变更统计 · 近 300 条';
       header.appendChild(title);
 
       const kpis = document.createElement('div');
@@ -1441,6 +2077,150 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       panel.appendChild(grid);
     }
 
+    function renderMetrics(stats) {
+      const panel = document.getElementById('metricsPanel');
+      if (!panel) return;
+      if (!showMetrics || !stats) {
+        panel.classList.remove('visible');
+        return;
+      }
+      panel.classList.add('visible');
+
+      const tm = stats.tool_metrics || { total_duration_ms: 0, timed_events: 0, by_tool: [], slowest: [] };
+      const byTool = tm.by_tool || [];
+      const slowest = tm.slowest || [];
+      const sig = JSON.stringify({
+        q: searchQuery,
+        td: tm.total_duration_ms,
+        te: tm.timed_events,
+        bt: byTool.map(t => [t.action, t.count, t.total_ms, t.errors]),
+        sl: slowest.map(s => [s.id, s.duration_ms])
+      });
+      if (sig === lastMetricsSig) return;
+      lastMetricsSig = sig;
+
+      panel.innerHTML = '';
+      const header = document.createElement('div');
+      header.className = 'panel-header';
+      const title = document.createElement('span');
+      title.className = 'panel-title';
+      title.textContent = '耗时与高频工具';
+      header.appendChild(title);
+
+      const kpis = document.createElement('div');
+      kpis.className = 'stats-kpis';
+      const maxDur = slowest.length > 0 ? formatDuration(slowest[0].duration_ms) : '—';
+      const kpiItems = [
+        { cls: 'accent', val: formatDuration(tm.total_duration_ms || 0) || '0ms', label: '累计耗时' },
+        { cls: '', val: String(stats.total_events || 0), label: '总调用' },
+        { cls: '', val: maxDur, label: '最慢单次' }
+      ];
+      for (const item of kpiItems) {
+        const span = document.createElement('span');
+        span.className = 'stats-kpi' + (item.cls ? ' ' + item.cls : '');
+        const strong = document.createElement('strong');
+        strong.textContent = item.val;
+        span.appendChild(strong);
+        span.appendChild(document.createTextNode(item.label));
+        kpis.appendChild(span);
+      }
+      header.appendChild(kpis);
+      panel.appendChild(header);
+
+      const grid = document.createElement('div');
+      grid.className = 'metrics-grid';
+
+      const colLeft = document.createElement('div');
+      const leftTitle = document.createElement('div');
+      leftTitle.className = 'metrics-col-title';
+      leftTitle.textContent = '高频工具排行';
+      colLeft.appendChild(leftTitle);
+
+      if (byTool.length === 0) {
+        const empty = document.createElement('span');
+        empty.className = 'session-bar-label';
+        empty.textContent = '暂无调用记录。';
+        colLeft.appendChild(empty);
+      } else {
+        const maxCnt = Math.max(1, ...byTool.map(t => Number(t.count || 0)));
+        for (const t of byTool.slice(0, 8)) {
+          const row = document.createElement('div');
+          row.className = 'metric-row';
+          row.title = `点击筛选 ${t.label}`;
+          row.addEventListener('click', () => filterByHotFile(t.label));
+
+          const name = document.createElement('span');
+          name.className = 'metric-name';
+          name.textContent = t.label;
+          row.appendChild(name);
+
+          const track = document.createElement('div');
+          track.className = 'metric-bar-track';
+          const fill = document.createElement('div');
+          fill.className = 'metric-bar-fill';
+          fill.style.width = `${Math.max(6, Math.round((t.count / maxCnt) * 100))}%`;
+          track.appendChild(fill);
+          row.appendChild(track);
+
+          const nums = document.createElement('span');
+          nums.className = 'metric-nums';
+          const durPart = t.timed_count > 0 ? ` · ${formatDuration(t.total_ms)} / 均 ${formatDuration(t.avg_ms)}` : '';
+          nums.textContent = `${t.count} 次${durPart}`;
+          row.appendChild(nums);
+
+          if (t.errors > 0) {
+            const ep = document.createElement('span');
+            ep.className = 'metric-err-pill';
+            ep.textContent = `${t.errors} 错`;
+            row.appendChild(ep);
+          }
+          colLeft.appendChild(row);
+        }
+      }
+
+      const colRight = document.createElement('div');
+      const rightTitle = document.createElement('div');
+      rightTitle.className = 'metrics-col-title';
+      rightTitle.textContent = '最慢操作 Top 6';
+      colRight.appendChild(rightTitle);
+
+      if (slowest.length === 0) {
+        const empty = document.createElement('span');
+        empty.className = 'session-bar-label';
+        empty.textContent = '新执行的工具调用会自动记录耗时。';
+        colRight.appendChild(empty);
+      } else {
+        for (const s of slowest) {
+          const row = document.createElement('div');
+          row.className = 'slow-row';
+          row.title = `${s.label} · ${s.target}`;
+          row.addEventListener('click', () => filterByHotFile(s.target || s.label));
+
+          const dur = document.createElement('span');
+          dur.className = 'slow-dur';
+          dur.textContent = formatDuration(s.duration_ms);
+          row.appendChild(dur);
+
+          const name = document.createElement('span');
+          name.className = 'metric-name';
+          name.style.minWidth = '60px';
+          name.textContent = s.label;
+          row.appendChild(name);
+
+          const tgt = document.createElement('span');
+          tgt.className = 'slow-target';
+          tgt.textContent = s.target || '';
+          row.appendChild(tgt);
+
+          colRight.appendChild(row);
+        }
+      }
+
+      grid.appendChild(colLeft);
+      grid.appendChild(colRight);
+      panel.appendChild(grid);
+    }
+
     function renderArtifacts(stats) {
       const panel = document.getElementById('artifactsPanel');
       if (!panel) return;
@@ -1463,7 +2243,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       header.className = 'panel-header';
       const title = document.createElement('span');
       title.className = 'panel-title';
-      title.textContent = '📦 输出产物（点击筛选 / 点 📂 在本机定位）';
+      title.textContent = '输出产物';
       header.appendChild(title);
 
       const meta = document.createElement('span');
@@ -1506,9 +2286,11 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       searchQuery = (val || '').trim().toLowerCase();
       searchFromHotFile = false;
       lastStatsSig = '';
+      lastMetricsSig = '';
       lastArtSig = '';
       lastRenderSig = '';
       renderStats(lastStats);
+      renderMetrics(lastStats);
       renderArtifacts(lastStats);
       renderView();
     }
@@ -1575,11 +2357,9 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       if (!title) {
         title = document.createElement('span');
         title.className = 'bg-title';
-        title.style.color = '#d2a8ff';
-        title.style.fontWeight = '600';
         bar.appendChild(title);
       }
-      title.textContent = `运行中后台任务 (${jobs.length})：`;
+      title.textContent = `运行中后台任务 (${jobs.length})`;
 
       const activeIds = new Set(jobs.map(j => j.job_id));
       for (const id of Array.from(bgJobClocks.keys())) {
@@ -1643,6 +2423,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         if (input) input.value = '';
       }
       lastStatsSig = '';
+      lastMetricsSig = '';
       lastArtSig = '';
       lastRenderSig = '';
       fetchEvents();
@@ -1666,15 +2447,17 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
 
     function togglePause() {
       paused = !paused;
-      document.getElementById('btnPause').textContent = paused ? '恢复刷新' : '暂停刷新';
+      document.getElementById('pauseLabel').textContent = paused ? '恢复刷新' : '暂停刷新';
+      document.getElementById('statusText').textContent = paused ? '已暂停刷新' : '本机实时监控';
       document.getElementById('statusDot').classList.toggle('paused', paused);
     }
 
     async function restartServer(force = false) {
       const btn = document.getElementById('btnRestart');
+      const lbl = document.getElementById('restartLabel');
       if (!btn || btn.disabled) return;
       btn.disabled = true;
-      btn.textContent = '重启中…';
+      if (lbl) lbl.textContent = '重启中…';
       try {
         const res = await fetch('/activity/restart', {
           method: 'POST',
@@ -1684,7 +2467,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         const data = await res.json().catch(() => ({}));
         if (res.status === 409 && data.has_running_jobs) {
           btn.disabled = false;
-          btn.textContent = '重启服务';
+          if (lbl) lbl.textContent = '重启服务';
           const ok = window.confirm((data.message || '当前有后台任务正在运行。') + '\\n确认仍要热重启 MCP 服务吗？');
           if (ok) return restartServer(true);
           return;
@@ -1692,10 +2475,9 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         if (!res.ok || !data.ok) {
           alert(data.message || data.error || '热重启失败');
           btn.disabled = false;
-          btn.textContent = '重启服务';
+          if (lbl) lbl.textContent = '重启服务';
           return;
         }
-        // Poll /health until the exec-replaced Python server returns a NEW boot_id (tunnel stays untouched)
         const prevBootId = data.previous_boot_id || '';
         const deadline = Date.now() + 15000;
         await new Promise(r => setTimeout(r, 600));
@@ -1705,10 +2487,10 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
             if (h.ok) {
               const hd = await h.json().catch(() => ({}));
               if (!prevBootId || (hd.boot_id && hd.boot_id !== prevBootId)) {
-                btn.textContent = '已热重启 ✓';
+                if (lbl) lbl.textContent = '已热重启';
                 setTimeout(() => {
                   btn.disabled = false;
-                  btn.textContent = '重启服务';
+                  if (lbl) lbl.textContent = '重启服务';
                 }, 2000);
                 return;
               }
@@ -1718,10 +2500,10 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         }
         alert('热重启超时或未检测到新实例启动，请检查本地终端日志。');
         btn.disabled = false;
-        btn.textContent = '重启服务';
+        if (lbl) lbl.textContent = '重启服务';
       } catch (e) {
         btn.disabled = false;
-        btn.textContent = '重启服务';
+        if (lbl) lbl.textContent = '重启服务';
       }
     }
 
@@ -1748,6 +2530,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       if (ev.status !== 'ok') return 'badge err';
       if (ev.action === 'edit_file') return 'badge edit';
       if (ev.action === 'write_file') return 'badge write';
+      if (ev.action === 'rollback_file') return 'badge rollback';
       if (ev.action === 'run_command' || ev.action === 'start_background_command' || ev.action === 'stop_background_job' || ev.action === 'run_admin_command') return 'badge cmd';
       return 'badge';
     }
@@ -1766,13 +2549,13 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
 
       const labelEl = document.createElement('span');
       labelEl.className = 'session-bar-label';
-      labelEl.textContent = '按项目筛选：';
+      labelEl.textContent = '项目';
       bar.appendChild(labelEl);
 
       const total = sessions.reduce((acc, s) => acc + s.count, 0);
       const allBtn = document.createElement('button');
-      if (selectedSession === 'all') allBtn.className = 'active';
-      allBtn.textContent = `全部 (${total})`;
+      allBtn.className = 'session-all-btn' + (selectedSession === 'all' ? ' active' : '');
+      allBtn.textContent = `全部 ${total}`;
       allBtn.addEventListener('click', () => setSession('all'));
       bar.appendChild(allBtn);
 
@@ -1784,15 +2567,15 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         pill.className = 'session-pill';
         const dot = document.createElement('span');
         dot.className = 'session-dot';
-        dot.style.background = s.session_color || '#58a6ff';
+        dot.style.background = s.session_color || '#5b46e8';
         pill.appendChild(dot);
-        pill.appendChild(document.createTextNode(`${s.session_label} (${s.count})`));
+        pill.appendChild(document.createTextNode(`${s.session_label} ${s.count}`));
         pill.addEventListener('click', () => setSession(s.session_id));
 
         const ren = document.createElement('button');
         ren.className = 'rename-btn';
-        ren.title = '自定义标签名';
-        ren.textContent = '✎';
+        ren.title = '自定义项目名';
+        ren.innerHTML = ICON_PENCIL;
         ren.addEventListener('click', () => renameSessionPrompt(s.session_id, s.custom_name || ''));
 
         grp.appendChild(pill);
@@ -1812,7 +2595,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
 
       if (searchQuery) {
         events = events.filter(ev => {
-          const hay = `${ev.target || ''} ${ev.summary || ''} ${ev.label || ''} ${ev.session_label || ''} ${ev.detail || ''}`.toLowerCase();
+          const hay = `${ev.target || ''} ${ev.summary || ''} ${ev.label || ''} ${ev.action || ''} ${ev.session_label || ''} ${ev.detail || ''}`.toLowerCase();
           return hay.includes(searchQuery);
         });
       }
@@ -1837,8 +2620,9 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         q: searchQuery,
         s: selectedSession,
         e: Array.from(expandedIds).sort(),
+        rb: Array.from(rollingBackIds).sort(),
         sc: sessions.map(x => [x.session_id, x.session_label, x.count]),
-        ev: collapsedEvents.map(x => [x.id, x.session_label, x.status, x._pollCount || 1])
+        ev: collapsedEvents.map(x => [x.id, x.session_label, x.status, x._pollCount || 1, !!x.can_rollback, !!x.rolled_back, x.duration_ms ?? null])
       });
       if (sig === lastRenderSig) return;
       lastRenderSig = sig;
@@ -1846,25 +2630,41 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       renderSessions(sessions);
       const list = document.getElementById('list');
       if (collapsedEvents.length === 0) {
-        list.innerHTML = '<div class="empty">没有匹配的记录。</div>';
+        list.innerHTML = '<div class="empty">当前筛选范围内暂无记录。</div>';
         return;
       }
       list.innerHTML = collapsedEvents.map(ev => {
         const isOpen = expandedIds.has(ev.id);
         const hasDetail = Boolean(ev.detail && ev.detail.trim());
-        const sColor = escapeHtml(ev.session_color || '#58a6ff');
+        const sColor = escapeHtml(ev.session_color || '#5b46e8');
         const sLabel = escapeHtml(ev.session_label || '其他操作');
-        const pollSuffix = ev._pollCount > 1 ? ` · 已查询 ${ev._pollCount} 次` : '';
+        const cleanLabel = escapeHtml(stripEmoji(ev.label));
+        const pollSuffix = ev._pollCount > 1 ? ` · 查询 ${ev._pollCount} 次` : '';
+        const durText = ev.duration_ms !== undefined && ev.duration_ms !== null ? formatDuration(ev.duration_ms) : '';
+        const durHtml = durText ? `<span class="dur-pill">${escapeHtml(durText)}</span>` : '';
+        let rbHtml = '';
+        if (ev.rolled_back) {
+          rbHtml = '<span class="rolled-pill">已撤销</span>';
+        } else if (ev.can_rollback) {
+          const busy = rollingBackIds.has(ev.id);
+          rbHtml = `<button type="button" class="rollback-btn" data-rb-id="${Number(ev.id)}" data-rb-target="${escapeHtml(ev.target || '')}" ${busy ? 'disabled' : ''}>${ICON_UNDO}<span>${busy ? '撤销中…' : '撤销改动'}</span></button>`;
+        }
+        const chevHtml = hasDetail ? ICON_CHEVRON.replace('class="ic chevron"', `class="ic chevron${isOpen ? ' open' : ''}"`) : '';
         return `
           <div class="card">
             <div class="card-head" data-ev-id="${Number(ev.id)}">
               <div class="card-left">
                 <span class="time">${escapeHtml(ev.time)}</span>
-                <span class="session-tag" style="color:${sColor}">${sLabel}</span>
-                <span class="${badgeClass(ev)}">${escapeHtml(ev.label)}</span>
+                <span class="session-tag"><span class="session-dot" style="background:${sColor}"></span>${sLabel}</span>
+                <span class="${badgeClass(ev)}">${cleanLabel}</span>
                 <span class="target">${escapeHtml(ev.target)}</span>
               </div>
-              <div class="summary">${escapeHtml((ev.summary || '') + pollSuffix)}${hasDetail ? (isOpen ? ' ▲' : ' ▼') : ''}</div>
+              <div class="card-right">
+                ${durHtml}
+                <span class="summary">${escapeHtml((ev.summary || '') + pollSuffix)}</span>
+                ${rbHtml}
+                ${chevHtml}
+              </div>
             </div>
             ${isOpen && hasDetail ? `<div class="detail">${renderDiff(ev.detail)}</div>` : ''}
           </div>
@@ -1872,6 +2672,12 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       }).join('');
       list.querySelectorAll('.card-head').forEach(el => {
         el.addEventListener('click', () => toggleExpand(Number(el.dataset.evId)));
+      });
+      list.querySelectorAll('.rollback-btn').forEach(btn => {
+        btn.addEventListener('click', (evt) => {
+          evt.stopPropagation();
+          rollbackEvent(Number(btn.dataset.rbId), btn.dataset.rbTarget || '');
+        });
       });
     }
 
@@ -1891,6 +2697,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         if (selectedSession !== 'all' && !sessions.some(s => s.session_id === selectedSession)) {
           selectedSession = 'all';
           lastStatsSig = '';
+          lastMetricsSig = '';
           lastArtSig = '';
           lastRenderSig = '';
           fetchEvents();
@@ -1901,6 +2708,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         lastStats = data.stats || null;
         renderBgJobs(runningJobs);
         renderStats(lastStats);
+        renderMetrics(lastStats);
         renderArtifacts(lastStats);
         renderView();
       } catch (e) {
