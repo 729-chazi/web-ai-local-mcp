@@ -2,6 +2,14 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.8.1] - 2026-12-08
+
+### Fixed
+- **修复品牌图标 `assets/icon.png` 缩放偏移与缓存未刷新问题**：改用 4× 超采样纯 RGBA 渲染生成满版 128×128 透明圆角 PNG，彻底消除旧版 Quick Look 缩略图导致的左上角缩印白底问题；监控页顶部品牌 Logo 改为内联高清矢量 SVG，并为 `/favicon.png` 链接增加版本参数打破浏览器旧缓存。
+
+### Improved
+- **深色模式视觉精修**：将监控页深色主题重构为中性曜石黑与哑光锌灰层级，加入顶部柔和靛紫环境光、卡片顶部极细高光、更克制的语义徽章与柔和翡翠/玫红 Diff 配色，并启用等宽数字对齐。
+
 ## [v1.8.0] - 2026-12-08
 
 ### Added

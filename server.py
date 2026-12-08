@@ -273,7 +273,7 @@ mcp = MCPServer(
     description="读写本地代码与文件、执行终端与后台任务、按需加载 Skills 与项目记忆。",
     website_url="https://github.com/729-chazi/web-ai-local-mcp",
     icons=_build_server_icons(),
-    version="1.8.0",
+    version="1.8.1",
     instructions=SERVER_INSTRUCTIONS,
 )
 

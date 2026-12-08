@@ -1032,9 +1032,10 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Web AI Local MCP · 实时监控</title>
-  <link rel="icon" type="image/png" href="/favicon.png" />
+  <link rel="icon" type="image/png" href="/favicon.png?v=1.8.1" />
   <style>
     :root, [data-theme="light"] {
+      color-scheme: light;
       --bg: #f6f5f1;
       --header-bg: rgba(246, 245, 241, 0.88);
       --surface: #ffffff;
@@ -1064,41 +1065,47 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       --code-norm: #3f4450;
     }
     [data-theme="dark"] {
-      --bg: #111216;
-      --header-bg: rgba(17, 18, 22, 0.88);
-      --surface: #181a20;
-      --surface-subtle: #13151a;
-      --surface-hover: #1f222a;
-      --code-bg: #121419;
-      --border: #252832;
-      --border-strong: #343947;
-      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25);
-      --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.28);
-      --text: #eceef4;
-      --text-secondary: #a1a7b5;
-      --muted: #6f7687;
-      --accent: #818cf8;
-      --accent-soft: rgba(129, 140, 248, 0.15);
-      --accent-border: rgba(129, 140, 248, 0.38);
-      --green: #4ade80;
-      --green-bg: rgba(74, 222, 128, 0.12);
-      --green-line: #22c55e;
-      --red: #f87171;
-      --red-bg: rgba(248, 113, 113, 0.13);
-      --red-line: #ef4444;
+      color-scheme: dark;
+      --bg: #09090b;
+      --bg-glow: radial-gradient(ellipse 75% 36% at 50% -10%, rgba(129, 140, 248, 0.12), transparent 70%);
+      --header-bg: rgba(9, 9, 11, 0.80);
+      --surface: #121215;
+      --surface-subtle: #18181c;
+      --surface-hover: #1e1e24;
+      --code-bg: #0c0c0f;
+      --border: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.15);
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.45);
+      --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 2px 8px rgba(0, 0, 0, 0.35);
+      --text: #f4f4f5;
+      --text-secondary: #a1a1aa;
+      --muted: #71717a;
+      --accent: #a5b4fc;
+      --accent-soft: rgba(129, 140, 248, 0.13);
+      --accent-border: rgba(165, 180, 252, 0.28);
+      --green: #34d399;
+      --green-bg: rgba(52, 211, 153, 0.09);
+      --green-line: #10b981;
+      --red: #fb7185;
+      --red-bg: rgba(251, 113, 133, 0.10);
+      --red-line: #f43f5e;
       --amber: #fbbf24;
-      --amber-bg: rgba(251, 191, 36, 0.13);
-      --blue: #60a5fa;
-      --blue-bg: rgba(96, 165, 250, 0.14);
-      --code-norm: #c9d1d9;
+      --amber-bg: rgba(251, 191, 36, 0.10);
+      --blue: #7dd3fc;
+      --blue-bg: rgba(56, 189, 248, 0.10);
+      --code-norm: #d4d4d8;
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
+      min-height: 100vh;
       font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", sans-serif;
-      background: var(--bg);
+      background-color: var(--bg);
+      background-image: var(--bg-glow, none);
+      background-repeat: no-repeat;
       color: var(--text);
       line-height: 1.5;
+      font-variant-numeric: tabular-nums;
       -webkit-font-smoothing: antialiased;
     }
     svg.ic {
@@ -1660,7 +1667,16 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       border-radius: 5px;
       background: var(--blue-bg);
       color: var(--blue);
+      box-shadow: inset 0 0 0 1px rgba(128, 128, 128, 0.12);
       white-space: nowrap;
+    }
+    [data-theme="dark"] .session-dot { filter: brightness(1.35) saturate(1.15); }
+    [data-theme="dark"] .card-head { padding: 11px 16px; }
+    [data-theme="dark"] .seg-group { background: rgba(255, 255, 255, 0.03); }
+    [data-theme="dark"] .seg-group button.active {
+      background: #232329;
+      color: #f4f4f5;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 1px 2px rgba(0, 0, 0, 0.4);
     }
     .badge.edit { background: var(--amber-bg); color: var(--amber); }
     .badge.write { background: var(--green-bg); color: var(--green); }
@@ -1742,7 +1758,22 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     <div class="header-inner">
       <div class="header-top">
         <div class="brand">
-          <img class="brand-logo" src="/favicon.png" alt="" />
+          <svg class="brand-logo" viewBox="0 0 128 128" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+            <defs>
+              <linearGradient id="mlBg" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#f6f5f1"/>
+                <stop offset="100%" stop-color="#e8e7e1"/>
+              </linearGradient>
+              <linearGradient id="mlStar" x1="0%" y1="100%" x2="100%" y2="0%">
+                <stop offset="0%" stop-color="#3b3fc2"/>
+                <stop offset="52%" stop-color="#623fe3"/>
+                <stop offset="100%" stop-color="#9333ea"/>
+              </linearGradient>
+            </defs>
+            <rect x="2" y="2" width="124" height="124" rx="28" fill="url(#mlBg)" stroke="#dcdad3" stroke-width="2"/>
+            <path d="M29 45 L48 64 L29 83" fill="none" stroke="#1f2229" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M83 40 Q85 62 107 64 Q85 66 83 88 Q81 66 59 64 Q81 62 83 40 Z" fill="url(#mlStar)"/>
+          </svg>
           <span class="brand-title">Web AI Local MCP</span>
           <span class="live-pill"><span id="statusDot" class="dot"></span><span id="statusText">本机实时监控</span></span>
         </div>
