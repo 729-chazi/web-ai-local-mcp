@@ -172,6 +172,10 @@ SERVER_INSTRUCTIONS = (
     "`list_skills(query=\"<keyword>\")` on demand for relevant skills, and call "
     "`list_project_memory(project_path, query=\"<keyword>\")` on demand to check accumulated "
     "cross-session/cross-agent pitfalls and decisions—never dump all skills or memories into context. "
+    "After resolving a non-trivial bug, hitting an environment or third-party tool quirk, or "
+    "finalizing an architecture/design decision, proactively call `save_project_memory` to record "
+    "a concise card (never routine logs or secrets); `.web-ai-memory/` is automatically excluded "
+    "from Git via `.git/info/exclude` so local notes are never pushed. "
     "For long-running commands (>30s, such as `xcodebuild`, `swift test`, or large builds), "
     "ALWAYS use `start_background_command` instead of polling with `run_command` `for`/`sleep` loops. "
     "After starting a background job, you may continue other independent file/code work immediately—"
@@ -262,7 +266,7 @@ mcp = MCPServer(
     description="读写本地代码与文件、执行终端与后台任务、按需加载 Skills 与项目记忆。",
     website_url="https://github.com/729-chazi/web-ai-local-mcp",
     icons=_build_server_icons(),
-    version="1.7.4",
+    version="1.7.5",
     instructions=SERVER_INSTRUCTIONS,
 )
 

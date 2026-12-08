@@ -17,6 +17,7 @@ __pycache__/
 logs/
 session_names.json
 group_names.json
+.web-ai-memory/
 
 # macOS junk
 .DS_Store

@@ -538,6 +538,117 @@ def _slugify_memory_id(raw: str) -> str:
     return slug
 
 
+def _read_small_text(path: Path, limit: int = 4096) -> str:
+    with path.open("r", encoding="utf-8", errors="replace") as f:
+        return f.read(limit)
+
+
+def _is_valid_git_dir(path: Path, *, require_objects: bool = False) -> bool:
+    if path.is_symlink() or not path.is_dir():
+        return False
+    head = path / "HEAD"
+    if head.is_symlink() or not head.is_file():
+        return False
+    if require_objects:
+        objects = path / "objects"
+        if objects.is_symlink() or not objects.is_dir():
+            return False
+    return True
+
+
+def _ensure_git_local_exclude(project_root: Path) -> None:
+    """Ensure `.web-ai-memory/` is listed in the repo's local `.git/info/exclude` without dirtying `.gitignore`."""
+    try:
+        root_dev = project_root.stat().st_dev
+        repo_root: Path | None = None
+        dot_git: Path | None = None
+        cur = project_root
+        while True:
+            if is_protected_write_path(cur):
+                break
+            try:
+                if cur.stat().st_dev != root_dev:
+                    break
+            except OSError:
+                break
+            candidate = cur / ".git"
+            if candidate.exists() or candidate.is_symlink():
+                repo_root = cur
+                dot_git = candidate
+                break
+            parent = cur.parent
+            if parent == cur:
+                break
+            cur = parent
+
+        if repo_root is None or dot_git is None or dot_git.is_symlink():
+            return
+
+        if dot_git.is_dir():
+            git_common_dir = dot_git.resolve()
+            if not _is_valid_git_dir(git_common_dir, require_objects=True):
+                return
+        elif dot_git.is_file():
+            lines = _read_small_text(dot_git, 4096).splitlines()
+            if not lines:
+                return
+            first_line = lines[0].strip()
+            if not first_line.lower().startswith("gitdir:"):
+                return
+            raw_gitdir = first_line.split(":", 1)[1].strip()
+            if not raw_gitdir or "\x00" in raw_gitdir:
+                return
+            raw_git_path = Path(raw_gitdir)
+            if not raw_git_path.is_absolute():
+                raw_git_path = repo_root / raw_git_path
+            if raw_git_path.is_symlink():
+                return
+            git_dir = raw_git_path.resolve()
+            if not _is_valid_git_dir(git_dir, require_objects=False):
+                return
+            commondir_file = git_dir / "commondir"
+            if commondir_file.is_file() and not commondir_file.is_symlink():
+                raw_common = _read_small_text(commondir_file, 1024).strip()
+                if not raw_common or "\x00" in raw_common:
+                    return
+                raw_common_path = Path(raw_common)
+                if not raw_common_path.is_absolute():
+                    raw_common_path = git_dir / raw_common_path
+                if raw_common_path.is_symlink():
+                    return
+                git_common_dir = raw_common_path.resolve()
+            else:
+                git_common_dir = git_dir
+            if not _is_valid_git_dir(git_common_dir, require_objects=True):
+                return
+        else:
+            return
+
+        if is_protected_write_path(git_common_dir):
+            return
+        info_dir = git_common_dir / "info"
+        if info_dir.is_symlink():
+            return
+        info_dir.mkdir(parents=True, exist_ok=True)
+        exclude_file = info_dir / "exclude"
+        if exclude_file.is_symlink() or is_protected_write_path(exclude_file):
+            return
+        existing = _read_small_text(exclude_file, 65536) if exclude_file.is_file() else ""
+        existing_lines = {ln.strip() for ln in existing.splitlines()}
+        accepted = (
+            {".web-ai-memory/", ".web-ai-memory", "/.web-ai-memory/", "/.web-ai-memory"}
+            if repo_root == project_root
+            else {".web-ai-memory/", ".web-ai-memory"}
+        )
+        if existing_lines & accepted:
+            return
+        prefix = "" if (not existing or existing.endswith("\n")) else "\n"
+        with exclude_file.open("a", encoding="utf-8") as f:
+            f.write(f"{prefix}.web-ai-memory/\n")
+    except (OSError, ValueError):
+        pass
+
+
 def save_memory_entry(
     project_path: Path,
     title: str,
@@ -593,6 +704,7 @@ def save_memory_entry(
         mem_dir = raw_mem_dir.resolve()
         if not mem_dir.is_relative_to(resolved_root) or is_protected_write_path(mem_dir):
             raise PermissionError(f"安全拦截：记忆目录越界或受保护：{mem_dir}")
+        _ensure_git_local_exclude(resolved_root)
 
         raw_target = mem_dir / f"{slug}.md"
         if raw_target.is_symlink():

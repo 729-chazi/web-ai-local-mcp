@@ -2,6 +2,11 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.7.5] - 2026-12-08
+
+### Improved
+- **主动沉淀项目记忆与本地 Git 自动隔离**：在 `SERVER_INSTRUCTIONS` 补充主动调用 `save_project_memory` 的触发时机（解决非平凡 Bug、踩到环境或第三方工具怪癖、敲定关键架构决策后记录精简卡片，不记流水账与密钥）；`save_memory_entry` 写入 `.web-ai-memory/` 时自动将其登记到仓库本地 `.git/info/exclude`（兼容常规仓库与 Git worktree），在不污染项目 `.gitignore` 的前提下防止本地踩坑笔记被误推送到公开仓库。
+
 ## [v1.7.4] - 2026-12-08
 
 ### Improved
