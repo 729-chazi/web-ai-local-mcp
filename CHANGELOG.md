@@ -2,6 +2,12 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.7.4] - 2026-12-08
+
+### Improved
+- **多行命令日志智能摘要增强**：`_summarize_command` 新增识别未闭合引号内联脚本（如 `bash -c '`、`swift -e '`、`python3 -c '`）、Shell 序言与变量赋值/`cd` 首行（如 `set -e`、`set -eo pipefail`、`PY=...`）、循环控制头（如 `for ...; do`）以及 heredoc 内孤立符号行（如 `{`），自动向下提取首条有效注释或核心命令并拼接 `\` 续行。
+- **MCP 图标优先级调整**：`_build_server_icons` 将公开 HTTPS PNG 图标置于首位、`data:image/png;base64` 作为次位兜底，提升不同 Web MCP 客户端的图标兼容性。
+
 ## [v1.7.3] - 2026-12-08
 
 ### Changed

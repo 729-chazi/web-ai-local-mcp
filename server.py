@@ -245,15 +245,14 @@ _SERVER_ICON_BYTES = _load_server_icon_bytes()
 
 
 def _build_server_icons() -> list[Icon]:
-    icons: list[Icon] = []
+    icons: list[Icon] = [
+        Icon(src=_ICON_PUBLIC_URL, mime_type="image/png", sizes=["128x128"]),
+    ]
     if _SERVER_ICON_BYTES:
         b64 = base64.b64encode(_SERVER_ICON_BYTES).decode("ascii")
         icons.append(
             Icon(src=f"data:image/png;base64,{b64}", mime_type="image/png", sizes=["128x128"])
         )
-    icons.append(
-        Icon(src=_ICON_PUBLIC_URL, mime_type="image/png", sizes=["128x128"]),
-    )
     return icons
 
 
@@ -263,7 +262,7 @@ mcp = MCPServer(
     description="读写本地代码与文件、执行终端与后台任务、按需加载 Skills 与项目记忆。",
     website_url="https://github.com/729-chazi/web-ai-local-mcp",
     icons=_build_server_icons(),
-    version="1.7.3",
+    version="1.7.4",
     instructions=SERVER_INSTRUCTIONS,
 )
 
@@ -1423,10 +1422,76 @@ async def edit_file(
 
 
 _HEREDOC_START_RE = re.compile(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?")
+_SHELL_PREAMBLE_RE = re.compile(
+    r"^(?:set\s+-[A-Za-z]+(?:\s+[A-Za-z0-9_-]+)*"
+    r"|export\s+[A-Za-z_][A-Za-z0-9_]*=[^;&|]*"
+    r"|[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"]*\"|'[^']*'|[^\s;&|]+)"
+    r"|cd\s+[^;&|]+|#!/.*)$"
+)
+_CONTROL_HEADER_RE = re.compile(
+    r"^(?:for\s+.+;\s*do|while\s+.+;\s*do|until\s+.+;\s*do|if\s+.+;\s*then)\s*$"
+)
+_BARE_SYMBOL_RE = re.compile(r"^[\s\{\}\[\]\(\),;'\"`]+$")
+_SKIP_BODY_PREFIXES = ("import ", "from ", "using ", "package ")
+
+
+def _has_unclosed_quote(line: str) -> bool:
+    quote = ""
+    escaped = False
+    for ch in line:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and quote != "'":
+            escaped = True
+            continue
+        if quote:
+            if ch == quote:
+                quote = ""
+        elif ch in ("'", '"'):
+            quote = ch
+    return bool(quote)
+
+
+def _join_continuation(lines: list[str], start_idx: int) -> str:
+    parts: list[str] = []
+    for ln in lines[start_idx:]:
+        s = ln.strip()
+        if not s:
+            continue
+        cont = s.endswith("\\")
+        parts.append(s[:-1].strip() if cont else s)
+        if not cont:
+            break
+    return " ".join(p for p in parts if p)
+
+
+def _pick_meaningful_body_line(body_lines: list[str], stop_delim: str = "") -> str:
+    hint = ""
+    fallback = ""
+    for idx, ln in enumerate(body_lines):
+        s = ln.strip()
+        if stop_delim and s == stop_delim:
+            break
+        if not s or _BARE_SYMBOL_RE.match(s):
+            continue
+        if not fallback:
+            fallback = _join_continuation(body_lines, idx) if s.endswith("\\") else s
+        if s.startswith("#") and not s.startswith("#!"):
+            comment_body = s.lstrip("#").strip()
+            if comment_body:
+                hint = f"# {comment_body}"
+                break
+            continue
+        if s.startswith(_SKIP_BODY_PREFIXES) or _SHELL_PREAMBLE_RE.match(s):
+            continue
+        hint = _join_continuation(body_lines, idx) if s.endswith("\\") else s
+        break
+    return hint or fallback
 
 
 def _summarize_command(command: str, max_len: int = 100) -> str:
-    """Build a readable single-line command summary (joins \\ continuations and extracts heredoc hints)."""
+    """Build a readable single-line command summary across continuations, heredocs, inline scripts, and preambles."""
     raw = str(command or "").strip()
     if not raw:
         return ""
@@ -1434,42 +1499,22 @@ def _summarize_command(command: str, max_len: int = 100) -> str:
     first = lines[0].strip()
 
     if first.endswith("\\") and len(lines) > 1:
-        parts: list[str] = []
-        for ln in lines:
-            s = ln.strip()
-            if not s:
-                continue
-            cont = s.endswith("\\")
-            parts.append(s[:-1].strip() if cont else s)
-            if not cont:
-                break
-        joined = " ".join(p for p in parts if p)
-        return redact_secrets(joined)[:max_len]
+        return redact_secrets(_join_continuation(lines, 0))[:max_len]
 
     m_hd = _HEREDOC_START_RE.search(first)
     if m_hd and len(lines) > 1:
-        delim = m_hd.group(1)
-        hint = ""
-        fallback = ""
-        for ln in lines[1:]:
-            s = ln.strip()
-            if s == delim:
-                break
-            if not s:
-                continue
-            if not fallback:
-                fallback = s
-            if s.startswith("#"):
-                comment_body = s.lstrip("#").strip()
-                if comment_body:
-                    hint = f"# {comment_body}"
-                    break
-                continue
-            if s.startswith(("import ", "from ")):
-                continue
-            hint = s
-            break
-        chosen = hint or fallback
+        chosen = _pick_meaningful_body_line(lines[1:], stop_delim=m_hd.group(1))
+        if chosen:
+            return redact_secrets(f"{first} · {chosen}")[:max_len]
+
+    if len(lines) > 1 and _has_unclosed_quote(first):
+        chosen = _pick_meaningful_body_line(lines[1:])
+        if chosen:
+            header = first[:-1].rstrip() if first.endswith(("'", '"')) else first
+            return redact_secrets(f"{header} · {chosen}")[:max_len]
+
+    if len(lines) > 1 and (_SHELL_PREAMBLE_RE.match(first) or _CONTROL_HEADER_RE.match(first)):
+        chosen = _pick_meaningful_body_line(lines[1:])
         if chosen:
             return redact_secrets(f"{first} · {chosen}")[:max_len]
 
