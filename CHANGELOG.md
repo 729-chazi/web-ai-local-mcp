@@ -2,6 +2,11 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.7.3] - 2026-12-08
+
+### Changed
+- **放宽 `read_image` 默认免压缩阈值**：默认 `max_dimension` 从 `1280` 提高到 `2560`（允许上限提升至 `4096`），文件体积不超过 `2 MB` 且长边不超过 `2560` 像素的图片直接原图返回不再缩放；macOS 下超过 `2 MB` 但长边未超限时仅执行阶梯质量 JPEG 压缩（82 → 65 → 50）而不放大像素尺寸。
+
 ## [v1.7.2] - 2026-12-07
 
 ### Fixed

@@ -263,7 +263,7 @@ mcp = MCPServer(
     description="读写本地代码与文件、执行终端与后台任务、按需加载 Skills 与项目记忆。",
     website_url="https://github.com/729-chazi/web-ai-local-mcp",
     icons=_build_server_icons(),
-    version="1.7.2",
+    version="1.7.3",
     instructions=SERVER_INSTRUCTIONS,
 )
 
@@ -944,7 +944,7 @@ def _run_local_vision_bridge(image_path: Path, question: str = "") -> tuple[bool
 
 def _read_image_sync(
     path: str,
-    max_dimension: int = 1280,
+    max_dimension: int = 2560,
     question: str = "",
     sid: str = "default",
     cname: str = "",
@@ -967,7 +967,7 @@ def _read_image_sync(
             )
         ]
 
-    max_dimension = max(256, min(max_dimension, 2048))
+    max_dimension = max(256, min(max_dimension, 4096))
     try:
         orig_size = target.stat().st_size
     except OSError as exc:
@@ -1000,22 +1000,32 @@ def _read_image_sync(
         except Exception:
             pass
 
-        need_resize = max(width, height) > max_dimension or orig_size > _MAX_IMAGE_BYTES
+        dim_unknown = width == 0 and height == 0
+        need_downscale = max(width, height) > max_dimension or (dim_unknown and orig_size > _MAX_IMAGE_BYTES)
+        need_resize = need_downscale or orig_size > _MAX_IMAGE_BYTES
         if need_resize:
-            # Preserve PNG if image has alpha; fall back to JPEG only if still > 2 MB
-            attempts = (
-                [("png", ".png", "image/png"), ("jpeg", ".jpg", "image/jpeg")]
-                if (suffix == ".png" and has_alpha)
-                else [("jpeg", ".jpg", "image/jpeg")]
+            # Preserve PNG if image has alpha and is being downscaled; otherwise fall back to stepped JPEG quality
+            attempts: list[tuple[str, str, str, int | None]] = []
+            if suffix == ".png" and has_alpha and need_downscale:
+                attempts.append(("png", ".png", "image/png", None))
+            attempts.extend(
+                [
+                    ("jpeg", ".jpg", "image/jpeg", 82),
+                    ("jpeg", ".jpg", "image/jpeg", 65),
+                    ("jpeg", ".jpg", "image/jpeg", 50),
+                ]
             )
-            for fmt, ext, fmt_mime in attempts:
+            for fmt, ext, fmt_mime, quality in attempts:
                 tmp_out = ""
                 try:
                     with tempfile.NamedTemporaryFile(prefix="web_ai_img_", suffix=ext, delete=False) as tf:
                         tmp_out = tf.name
-                    cmd = ["sips", "-Z", str(max_dimension), "-s", "format", fmt]
-                    if fmt == "jpeg":
-                        cmd.extend(["-s", "formatOptions", "82"])
+                    cmd = ["sips"]
+                    if need_downscale:
+                        cmd.extend(["-Z", str(max_dimension)])
+                    cmd.extend(["-s", "format", fmt])
+                    if fmt == "jpeg" and quality is not None:
+                        cmd.extend(["-s", "formatOptions", str(quality)])
                     cmd.extend([str(target), "--out", tmp_out])
                     proc = subprocess.run(cmd, capture_output=True, timeout=15)
                     if proc.returncode == 0 and Path(tmp_out).is_file():
@@ -1024,7 +1034,8 @@ def _read_image_sync(
                             data = resized
                             out_mime = fmt_mime
                             was_resized = True
-                            note = f"原图 {_human_size(orig_size)} -> 缩放 {_human_size(len(data))}"
+                            action_label = "缩放" if need_downscale else "压缩"
+                            note = f"原图 {_human_size(orig_size)} -> {action_label} {_human_size(len(data))}"
                             break
                 except Exception:
                     pass
@@ -1124,7 +1135,7 @@ def _read_image_sync(
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def read_image(
     path: str,
-    max_dimension: int = 1280,
+    max_dimension: int = 2560,
     question: str = "",
     ctx: Context | None = None,
 ) -> list[TextContent | ImageContent]:
