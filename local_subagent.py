@@ -25,7 +25,7 @@ from secrets_guard import is_protected_secret_file, redact_secrets
 DEFAULT_ACCOUNT_ID = "aistudio"
 DEFAULT_MODEL = "gemini-2.5-pro"
 DEFAULT_THINKING_LEVEL = "HIGH"
-DEFAULT_KEY_FILE = Path("/path/to/your/projects/其他文件/GoogleAIStudio-apikey.txt")
+DEFAULT_KEY_FILE = Path.home() / ".gemini-local-mcp" / "aistudio_api_key.txt"
 MAX_TASKS_PER_CALL = 5
 MAX_CONCURRENCY = 5
 DEFAULT_TIMEOUT_SECONDS = 180
