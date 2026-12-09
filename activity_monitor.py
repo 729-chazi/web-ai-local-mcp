@@ -7,6 +7,8 @@ import json
 import os
 import re
 import threading
+import time
+import zlib
 from collections import deque
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -149,13 +151,75 @@ def archive_old_logs_locked(today: date | None = None) -> int:
                 with os.fdopen(fd, "w", encoding="utf-8") as tf:
                     for ln in keep_lines:
                         tf.write(ln + "\n")
+                    tf.flush()
+                    try:
+                        os.fsync(tf.fileno())
+                    except OSError:
+                        pass
+
+                def _archive_line_key(raw_ln: str) -> tuple[Any, ...]:
+                    try:
+                        obj = json.loads(raw_ln)
+                        if isinstance(obj, dict):
+                            ev_id = obj.get("id")
+                            iso_t = obj.get("iso_time")
+                            if isinstance(ev_id, (str, int)) and not isinstance(ev_id, bool) and iso_t:
+                                return ("ev", str(ev_id), str(iso_t), str(obj.get("action") or ""))
+                    except Exception:
+                        pass
+                    return ("raw", raw_ln.rstrip("\r\n"))
+
                 for day_key, lines in sorted(to_archive.items()):
                     gz_path = ARCHIVE_DIR / f"{day_key}.jsonl.gz"
-                    gz_fd = os.open(gz_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-                    with os.fdopen(gz_fd, "ab") as raw_gz:
-                        with gzip.GzipFile(fileobj=raw_gz, mode="wb") as gz:
-                            gz.write(("\n".join(lines) + "\n").encode("utf-8"))
-                    archived_count += len(lines)
+                    merged_map: dict[tuple[Any, ...], str] = {}
+                    corrupt_existing = False
+                    if gz_path.is_file():
+                        try:
+                            with gzip.open(gz_path, "rt", encoding="utf-8", errors="replace") as existing_gz:
+                                for ex_ln in existing_gz:
+                                    ex_s = ex_ln.strip()
+                                    if not ex_s:
+                                        continue
+                                    merged_map[_archive_line_key(ex_s)] = ex_s
+                        except (OSError, EOFError, gzip.BadGzipFile, zlib.error):
+                            # 保留已成功解码的前半段行，并将损坏原归档备份后再重建
+                            corrupt_existing = True
+                            try:
+                                backup_path = ARCHIVE_DIR / f"{day_key}.jsonl.gz.corrupt.{int(time.time())}"
+                                os.replace(gz_path, backup_path)
+                            except OSError:
+                                pass
+
+                    added_for_day = 0
+                    updated_for_day = 0
+                    for ln in lines:
+                        k = _archive_line_key(ln)
+                        if k not in merged_map:
+                            added_for_day += 1
+                            merged_map[k] = ln
+                        elif merged_map[k] != ln:
+                            updated_for_day += 1
+                            merged_map[k] = ln
+
+                    if added_for_day > 0 or updated_for_day > 0 or corrupt_existing or not gz_path.is_file():
+                        gz_tmp = ARCHIVE_DIR / f"{day_key}.jsonl.gz.tmp"
+                        try:
+                            gz_fd = os.open(gz_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                            with os.fdopen(gz_fd, "wb") as raw_gz:
+                                with gzip.GzipFile(fileobj=raw_gz, mode="wb") as gz:
+                                    gz.write(("\n".join(merged_map.values()) + "\n").encode("utf-8"))
+                                raw_gz.flush()
+                                try:
+                                    os.fsync(raw_gz.fileno())
+                                except OSError:
+                                    pass
+                            os.replace(gz_tmp, gz_path)
+                        finally:
+                            try:
+                                gz_tmp.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                    archived_count += added_for_day
                 os.replace(tmp_path, ACTIVITY_JSONL_FILE)
         except OSError:
             succeeded = False
@@ -461,9 +525,13 @@ def record_activity(
         "get_background_job": "⏳ 查询进度",
         "list_background_jobs": "📋 后台列表",
         "stop_background_job": "🛑 停止任务",
+        "send_job_input": "⌨️ 后台输入",
         "run_admin_command": "🔐 管理员命令",
+        "high_risk_approval": "🛡️ 高危确认",
         "read_file": "📖 读取文件",
         "batch_read_files": "📚 批量读取",
+        "get_file_info": "📄 文件信息",
+        "get_file_outline": "🗂️ 代码大纲",
         "read_image": "🖼️  查看图片",
         "capture_simulator": "📱 模拟器截图",
         "list_files": "📂 查看目录",
@@ -636,10 +704,12 @@ _FILE_REVEALABLE_ACTIONS = {
     "write_file",
     "save_project_memory",
     "read_file",
+    "get_file_info",
+    "get_file_outline",
     "read_image",
     "capture_simulator",
 }
-_COMMAND_ACTIONS = {"run_command", "start_background_command", "run_admin_command", "worktree_manage"}
+_COMMAND_ACTIONS = {"run_command", "start_background_command", "send_job_input", "run_admin_command", "worktree_manage"}
 _ACTION_CLEAN_LABELS = {
     "edit_file": "修改文件",
     "batch_edit_files": "批量修改",
@@ -650,12 +720,16 @@ _ACTION_CLEAN_LABELS = {
     "get_background_job": "查询进度",
     "list_background_jobs": "后台列表",
     "stop_background_job": "停止任务",
+    "send_job_input": "后台输入",
     "run_admin_command": "管理员命令",
+    "high_risk_approval": "高危确认",
     "worktree_manage": "分支工作树",
     "swarm_board": "Swarm 协作板",
     "hot_restart": "服务热重启",
     "read_file": "读取文件",
     "batch_read_files": "批量读取",
+    "get_file_info": "文件信息",
+    "get_file_outline": "代码大纲",
     "read_image": "查看图片",
     "capture_simulator": "模拟器截图",
     "list_files": "查看目录",
@@ -1026,6 +1100,252 @@ def get_activity_snapshot(
             if len(_SNAPSHOT_CACHE) < 16:
                 _SNAPSHOT_CACHE[cache_key] = result
     return result
+
+
+_READ_RESEARCH_ACTIONS = {
+    "read_file",
+    "batch_read_files",
+    "get_file_info",
+    "get_file_outline",
+    "list_files",
+    "search_files",
+    "batch_search_files",
+    "inspect_project",
+    "list_skills",
+    "read_skill",
+    "list_project_memory",
+    "read_project_memory",
+    "get_recent_handoff",
+    "read_image",
+    "capture_simulator",
+}
+_BUILD_TEST_CMD_RE = re.compile(
+    r"\b(?:xcodebuild|swift\s+(?:build|test)|pytest|py_compile|unittest|npm\s+(?:test|run\s+build)|"
+    r"pnpm\s+(?:test|build)|yarn\s+(?:test|build)|cargo\s+(?:build|test)|go\s+(?:build|test)|node\s+--check)\b",
+    re.IGNORECASE,
+)
+
+
+def build_live_summary(
+    session_id: str = "all",
+    running_jobs: list[dict[str, Any]] | None = None,
+    pending_approvals: list[dict[str, Any]] | None = None,
+    swarm_snap: dict[str, Any] | None = None,
+    window_minutes: int = 10,
+) -> dict[str, Any]:
+    """零延迟、零模型费用的实时状态摘要：归纳当前阶段、涉及文件、改动量、命令与异常信号。"""
+    now = datetime.now()
+    cutoff = now - timedelta(minutes=max(1, window_minutes))
+    running = list(running_jobs or [])
+    approvals = list(pending_approvals or [])
+    swarm = swarm_snap if isinstance(swarm_snap, dict) else {}
+
+    with _LOCK:
+        all_items = [dict(e) for e in _EVENTS]
+        registry_copy = {k: dict(v) for k, v in _GROUP_REGISTRY.items()}
+
+    scope_label = "全局"
+    if session_id and session_id != "all":
+        scoped = [e for e in all_items if str(e.get("session_id") or "其他操作") == session_id]
+        running = [j for j in running if not j.get("session_id") or str(j.get("session_id")) == session_id]
+        approvals = [a for a in approvals if not a.get("session_id") or str(a.get("session_id")) == session_id]
+        info = registry_copy.get(session_id)
+        scope_label = str(info["group_label"]) if info else session_id
+    else:
+        scoped = all_items
+
+    recent: list[dict[str, Any]] = []
+    latest_dt: datetime | None = None
+    for ev in scoped:
+        raw_iso = ev.get("iso_time")
+        iso_raw = raw_iso.strip() if isinstance(raw_iso, str) else ""
+        ev_dt: datetime | None = None
+        if iso_raw:
+            try:
+                norm_iso = iso_raw[:-1] + "+00:00" if iso_raw.endswith("Z") else iso_raw
+                parsed_dt = datetime.fromisoformat(norm_iso)
+                if parsed_dt.tzinfo is not None:
+                    parsed_dt = parsed_dt.astimezone().replace(tzinfo=None)
+                ev_dt = parsed_dt
+            except (ValueError, TypeError):
+                ev_dt = None
+        if ev_dt is not None:
+            if latest_dt is None or ev_dt > latest_dt:
+                latest_dt = ev_dt
+            if ev_dt >= cutoff:
+                recent.append(ev)
+
+    # 统计近期窗口内的文件改动、命令执行与异常
+    touched_files: list[str] = []
+    seen_files: set[str] = set()
+    added_total = 0
+    removed_total = 0
+    edit_count = 0
+    read_count = 0
+    cmd_total = 0
+    cmd_failed = 0
+    build_cmd_count = 0
+    anomalies: list[dict[str, Any]] = []
+
+    for apr in approvals:
+        anomalies.append(
+            {
+                "kind": "approval",
+                "label": f"待审批：{apr.get('reason') or apr.get('command', '')}",
+                "approval_id": str(apr.get("id") or ""),
+            }
+        )
+
+    stalled_jobs = [j for j in running if j.get("stalled")]
+    for sj in stalled_jobs:
+        anomalies.append(
+            {
+                "kind": "stalled_job",
+                "label": f"后台卡住：{sj.get('job_id')}（{sj.get('idle_seconds', 0)}s 无输出）",
+                "job_id": str(sj.get("job_id") or ""),
+            }
+        )
+
+    for ev in reversed(recent):
+        action = str(ev.get("action") or "")
+        status = str(ev.get("status") or "ok")
+        target = str(ev.get("target") or "")
+        if status in ("error", "blocked") and len(anomalies) < 6:
+            clean_lbl = _ACTION_CLEAN_LABELS.get(action, action)
+            prefix = "已拦截" if status == "blocked" else "报错"
+            anomalies.append(
+                {
+                    "kind": status,
+                    "label": f"{prefix}：{clean_lbl} · {target[:36]}",
+                    "event_id": int(ev.get("id") or 0),
+                }
+            )
+
+    for ev in recent:
+        action = str(ev.get("action") or "")
+        status = str(ev.get("status") or "ok")
+        target = str(ev.get("target") or "")
+        if action in _FILE_MUTATION_ACTIONS:
+            edit_count += 1
+            add_n, rem_n = _extract_diff_line_counts(ev)
+            added_total += add_n
+            removed_total += rem_n
+            fname = Path(target).name if target else ""
+            if fname and fname not in seen_files:
+                seen_files.add(fname)
+                touched_files.append(fname)
+        elif action in _COMMAND_ACTIONS:
+            cmd_total += 1
+            if status not in ("ok", "pending"):
+                cmd_failed += 1
+            hay = f"{target} {ev.get('summary') or ''} {str(ev.get('detail') or '')[:200]}"
+            if _BUILD_TEST_CMD_RE.search(hay):
+                build_cmd_count += 1
+        elif action in _READ_RESEARCH_ACTIONS:
+            read_count += 1
+            fname = Path(target).name if target and "." in Path(target).name else ""
+            if fname and fname not in seen_files and len(touched_files) < 8:
+                seen_files.add(fname)
+                touched_files.append(fname)
+
+    # 判定当前所处阶段
+    recent_err_count = sum(1 for ev in recent if ev.get("status") in ("error", "blocked"))
+    if approvals:
+        phase = "等待审批"
+        phase_tone = "warn"
+    elif recent_err_count > 0 or stalled_jobs:
+        # 若最近 3 条内有报错或后台卡住，归为报错排查
+        tail3_has_err = any(ev.get("status") in ("error", "blocked") for ev in recent[-3:])
+        if tail3_has_err or stalled_jobs:
+            phase = "报错排查"
+            phase_tone = "err"
+        elif running or build_cmd_count > 0:
+            phase = "构建测试"
+            phase_tone = "cmd"
+        elif edit_count > 0:
+            phase = "批量改代码"
+            phase_tone = "edit"
+        else:
+            phase = "代码调研"
+            phase_tone = "read"
+    elif running or (build_cmd_count > 0 and recent and str(recent[-1].get("action") or "") in _COMMAND_ACTIONS):
+        phase = "构建测试"
+        phase_tone = "cmd"
+    elif edit_count > 0:
+        phase = "批量改代码"
+        phase_tone = "edit"
+    elif read_count > 0 or cmd_total > 0:
+        phase = "代码调研"
+        phase_tone = "read"
+    else:
+        phase = "空闲"
+        phase_tone = "idle"
+
+    # 生成 1~2 句人话概览
+    swarm_active = bool(swarm.get("active"))
+    swarm_tasks = swarm.get("tasks") or []
+    swarm_done = sum(1 for t in swarm_tasks if t.get("status") == "done")
+    swarm_progress = f"{swarm_done}/{len(swarm_tasks)}" if swarm_active and swarm_tasks else ""
+
+    if phase == "等待审批":
+        first_apr = approvals[0]
+        headline = f"有 {len(approvals)} 条高危命令等待人工确认：{first_apr.get('reason') or first_apr.get('command', '')}。"
+    elif phase == "空闲":
+        if latest_dt is not None:
+            idle_mins = max(1, int((now - latest_dt).total_seconds() // 60))
+            headline = f"{scope_label}近 {window_minutes} 分钟无新操作，最近一次活跃在 {idle_mins} 分钟前。"
+        else:
+            headline = f"{scope_label}当前空闲，暂无工具调用记录。"
+    elif phase == "报错排查":
+        if stalled_jobs:
+            headline = f"检测到 {len(stalled_jobs)} 个后台任务长时间无输出，可能已卡住或等待输入。"
+        else:
+            headline = f"近 {window_minutes} 分钟出现 {recent_err_count} 次报错或拦截，当前正处于排查状态。"
+    elif phase == "构建测试":
+        if running:
+            headline = f"当前有 {len(running)} 个后台任务运行中（{running[0].get('job_id')} · {running[0].get('command', '')[:42]}）。"
+        else:
+            headline = f"近 {window_minutes} 分钟执行了 {cmd_total} 次命令，正在进行构建或测试校验。"
+    elif phase == "批量改代码":
+        file_preview = "、".join(touched_files[:3]) + (f" 等 {len(touched_files)} 个文件" if len(touched_files) > 3 else "")
+        headline = f"正在修改 {file_preview or '项目文件'}，近 {window_minutes} 分钟累计 +{added_total} / -{removed_total} 行。"
+    else:
+        file_preview = "、".join(touched_files[:3]) + (f" 等 {len(touched_files)} 个文件" if len(touched_files) > 3 else "")
+        headline = f"正在调研代码与项目结构（已查 {read_count} 次" + (f"，涉及 {file_preview}" if file_preview else "") + "）。"
+
+    parts: list[str] = []
+    if edit_count > 0:
+        parts.append(f"改动 {edit_count} 次（+{added_total}/-{removed_total} 行）")
+    if cmd_total > 0:
+        parts.append(f"命令 {cmd_total} 次" + (f"（{cmd_failed} 次失败）" if cmd_failed else "（全部成功）"))
+    if running:
+        parts.append(f"后台运行 {len(running)} 个" + (f"（{len(stalled_jobs)} 个疑似卡住）" if stalled_jobs else ""))
+    if swarm_progress:
+        parts.append(f"Swarm 进度 {swarm_progress}")
+    detail_sentence = "；".join(parts) if parts else f"窗口内共记录 {len(recent)} 条活动。"
+
+    return {
+        "phase": phase,
+        "phase_tone": phase_tone,
+        "scope_label": scope_label,
+        "headline": headline,
+        "detail_sentence": detail_sentence,
+        "anomalies": anomalies,
+        "breakdown": {
+            "window_minutes": window_minutes,
+            "window_events": len(recent),
+            "touched_files": touched_files[:8],
+            "edit_count": edit_count,
+            "added_lines": added_total,
+            "removed_lines": removed_total,
+            "cmd_total": cmd_total,
+            "cmd_failed": cmd_failed,
+            "running_jobs_count": len(running),
+            "stalled_jobs_count": len(stalled_jobs),
+            "pending_approvals_count": len(approvals),
+            "swarm_progress": swarm_progress,
+        },
+    }
 
 
 _SWARM_LOCK = threading.Lock()
@@ -1476,46 +1796,57 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       background: var(--surface-hover);
     }
     :where(button:disabled) { opacity: 0.45; cursor: default; }
-    .btn-icon { padding: 5px 7px; }
+    .btn-icon {
+      padding: 5px 8px;
+      min-width: 30px;
+      justify-content: center;
+    }
     .btn-ghost {
-      background: transparent;
-      border-color: transparent;
-      color: var(--text-secondary);
+      background: var(--surface-subtle);
+      border-color: var(--border);
+      color: var(--text);
     }
     .btn-ghost:hover:not(:disabled) {
-      background: var(--surface);
-      border-color: var(--border);
+      background: var(--surface-hover);
+      border-color: var(--border-strong);
       color: var(--text);
     }
     .toolbar {
       margin-top: 10px;
       display: flex;
-      gap: 8px;
+      gap: 10px;
       align-items: center;
       flex-wrap: wrap;
     }
     .seg-group {
       display: inline-flex;
-      padding: 2px;
-      border: 1px solid var(--border);
-      border-radius: 9px;
-      background: var(--surface-subtle);
+      gap: 2px;
+      padding: 0;
+      border: none;
+      border-bottom: 1px solid var(--border);
+      border-radius: 0;
+      background: transparent;
       flex-shrink: 0;
     }
     .seg-group button {
       border: none;
-      border-radius: 7px;
+      border-bottom: 2px solid transparent;
+      border-radius: 0;
       background: transparent;
       color: var(--text-secondary);
-      padding: 4px 11px;
-      font-size: 12px;
+      padding: 5px 10px;
+      margin-bottom: -1px;
+      font-size: 12.5px;
+      font-weight: 500;
       white-space: nowrap;
     }
     .seg-group button:hover { color: var(--text); background: transparent; }
     .seg-group button.active {
-      background: var(--surface);
-      color: var(--text);
-      box-shadow: var(--shadow-sm);
+      background: transparent;
+      color: var(--accent);
+      border-bottom-color: var(--accent);
+      font-weight: 600;
+      box-shadow: none;
     }
     .search-wrap {
       position: relative;
@@ -1962,11 +2293,12 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     }
     [data-theme="dark"] .session-dot { filter: brightness(1.35) saturate(1.15); }
     [data-theme="dark"] .card-head { padding: 11px 16px; }
-    [data-theme="dark"] .seg-group { background: #1a1c24; }
+    [data-theme="dark"] .seg-group { background: transparent; }
     [data-theme="dark"] .seg-group button.active {
-      background: #2c3040;
-      color: #ffffff;
-      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(0, 0, 0, 0.5);
+      background: transparent;
+      color: var(--accent);
+      border-bottom-color: var(--accent);
+      box-shadow: none;
     }
     .badge.edit { background: var(--amber-bg); color: var(--amber); }
     .badge.write { background: var(--green-bg); color: var(--green); }
@@ -1979,29 +2311,46 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       display: inline-flex;
       align-items: center;
       padding: 2px;
-      border: 1px solid var(--border);
-      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      border-radius: 9px;
       background: var(--surface-subtle);
       flex-shrink: 0;
+      gap: 2px;
+    }
+    .perm-prefix {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 0 6px 0 7px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+      white-space: nowrap;
+      user-select: none;
     }
     .perm-group button {
       border: none;
       border-radius: 6px;
       background: transparent;
       color: var(--text-secondary);
-      padding: 3px 9px;
+      padding: 4px 9px;
       font-size: 11.5px;
+      font-weight: 500;
       white-space: nowrap;
     }
     .perm-group button:hover:not(:disabled) { color: var(--text); background: transparent; }
-    .perm-group button.active-full { background: var(--surface); color: var(--text); box-shadow: var(--shadow-sm); }
-    .perm-group button.active-edit { background: var(--amber-bg); color: var(--amber); }
-    .perm-group button.active-readonly { background: var(--red-bg); color: var(--red); }
-    [data-theme="dark"] .perm-group { background: #1a1c24; }
+    .perm-group button.active-full { background: var(--green-bg); color: var(--green); font-weight: 600; }
+    .perm-group button.active-confirm { background: var(--blue-bg); color: var(--blue); font-weight: 600; }
+    .perm-group button.active-edit { background: var(--amber-bg); color: var(--amber); font-weight: 600; }
+    .perm-group button.active-readonly { background: var(--red-bg); color: var(--red); font-weight: 600; }
+    [data-theme="dark"] .perm-group { background: #161820; border-color: rgba(255, 255, 255, 0.20); }
     [data-theme="dark"] .perm-group button.active-full {
-      background: #2c3040;
-      color: #ffffff;
-      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(0, 0, 0, 0.5);
+      background: rgba(74, 222, 128, 0.20);
+      color: #4ade80;
+    }
+    [data-theme="dark"] .perm-group button.active-confirm {
+      background: rgba(96, 165, 250, 0.22);
+      color: #93c5fd;
     }
     .target {
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -2208,33 +2557,34 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     .ver-pill.visible { display: inline-flex; align-items: center; }
     .toast {
       position: fixed;
-      right: 18px;
-      bottom: 18px;
+      top: 16px;
+      left: 50%;
       z-index: 999;
-      max-width: min(380px, calc(100vw - 36px));
-      padding: 10px 14px;
-      border-radius: 10px;
+      max-width: min(440px, calc(100vw - 28px));
+      padding: 11px 16px;
+      border-radius: 11px;
       background: var(--surface);
       color: var(--text);
-      border: 1px solid var(--border-strong);
-      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.18);
-      font-size: 12.5px;
+      border: 1.5px solid var(--border-strong);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.24);
+      font-size: 13px;
+      font-weight: 600;
       line-height: 1.45;
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 9px;
       opacity: 0;
-      transform: translateY(10px);
+      transform: translate(-50%, -12px);
       pointer-events: none;
-      transition: opacity 0.18s ease, transform 0.18s ease;
+      transition: opacity 0.2s ease, transform 0.2s ease;
     }
-    .toast.visible { opacity: 1; transform: translateY(0); pointer-events: auto; }
-    .toast.ok { border-color: var(--green-line); background: var(--surface); }
-    .toast.err { border-color: var(--red-line); background: var(--surface); }
-    .toast.info { border-color: var(--accent); background: var(--surface); }
-    .toast-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: var(--accent); }
-    .toast.ok .toast-dot { background: var(--green); }
-    .toast.err .toast-dot { background: var(--red); }
+    .toast.visible { opacity: 1; transform: translate(-50%, 0); pointer-events: none; }
+    .toast.ok { border-color: var(--green-line); background: var(--surface); color: var(--green); }
+    .toast.err { border-color: var(--red-line); background: var(--surface); color: var(--red); }
+    .toast.info { border-color: var(--accent); background: var(--surface); color: var(--text); }
+    .toast-dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; background: var(--accent); }
+    .toast.ok .toast-dot { background: var(--green); box-shadow: 0 0 0 3px var(--green-bg); }
+    .toast.err .toast-dot { background: var(--red); box-shadow: 0 0 0 3px var(--red-bg); }
     .toast-close {
       margin-left: auto;
       border: none;
@@ -2244,6 +2594,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       font-size: 14px;
       line-height: 1;
       cursor: pointer;
+      pointer-events: auto;
     }
     .toast-close:hover { color: var(--text); background: transparent; }
     .btn-menu-toggle {
@@ -2272,6 +2623,20 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       display: none;
     }
     .btn-menu-toggle.has-active:not(.open) .menu-active-dot { display: block; }
+    .action-btn-row {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .menu-section-label {
+      display: none;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+      letter-spacing: 0.02em;
+      margin-bottom: 4px;
+    }
     @media (max-width: 720px) {
       .header-inner { padding: 8px 12px; }
       .header-top { gap: 8px; }
@@ -2280,20 +2645,73 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       .btn-menu-toggle { display: inline-flex; }
       header:not(.menu-open) .header-actions,
       header:not(.menu-open) .header-controls { display: none; }
+      header.menu-open .menu-section-label { display: block; }
       header.menu-open .header-actions {
         display: flex;
+        flex-direction: column;
+        align-items: stretch;
+        gap: 10px;
         width: 100%;
-        padding-top: 8px;
-        margin-top: 2px;
+        padding: 10px 0 6px;
+        margin-top: 6px;
         border-top: 1px solid var(--border);
+      }
+      header.menu-open .perm-group {
+        width: 100%;
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+      }
+      header.menu-open .perm-prefix { display: none; }
+      header.menu-open .perm-group button {
+        text-align: center;
+        padding: 6px 4px;
+      }
+      header.menu-open .action-btn-row {
+        display: grid;
+        grid-template-columns: auto 1fr 1fr 1fr;
+        gap: 6px;
+        width: 100%;
+      }
+      header.menu-open .action-btn-row .btn-ghost {
+        justify-content: center;
+        padding: 6px 8px;
       }
       header.menu-open .header-controls {
         display: block;
-        max-height: 60vh;
+        max-height: 62vh;
         overflow-y: auto;
-        padding-bottom: 2px;
+        padding-top: 8px;
+        margin-top: 4px;
+        border-top: 1px solid var(--border);
+        padding-bottom: 4px;
       }
-      .search-wrap { min-width: 140px; max-width: none; }
+      header.menu-open .toolbar {
+        margin-top: 0;
+        flex-direction: column;
+        align-items: stretch;
+        gap: 10px;
+      }
+      header.menu-open .seg-group {
+        width: 100%;
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+      }
+      header.menu-open .seg-group button { text-align: center; }
+      header.menu-open .panel-toggles {
+        display: grid;
+        grid-template-columns: repeat(2, 1fr);
+        gap: 6px;
+        width: 100%;
+      }
+      header.menu-open .panel-toggles .btn-panel {
+        justify-content: center;
+        width: 100%;
+      }
+      header.menu-open .session-bar {
+        padding-top: 8px;
+        border-top: 1px solid var(--border);
+      }
+      .search-wrap { min-width: 140px; max-width: none; width: 100%; }
     }
     @media (max-width: 460px) {
       .live-pill { padding: 4px 6px; gap: 0; }
@@ -2301,6 +2719,239 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     }
     @media (max-width: 340px) {
       .ver-pill { display: none !important; }
+    }
+    /* Top high-risk approval queue */
+    .approval-bar {
+      display: none;
+      margin-bottom: 12px;
+      border: 1px solid var(--red-line);
+      border-left: 4px solid var(--red-line);
+      border-radius: 12px;
+      background: var(--surface);
+      box-shadow: var(--shadow-card);
+      overflow: hidden;
+    }
+    .approval-bar.visible { display: block; }
+    .approval-item {
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .approval-item + .approval-item {
+      border-top: 1px solid var(--border);
+    }
+    .approval-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .approval-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--red);
+    }
+    .approval-meta {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+    .approval-countdown {
+      font-variant-numeric: tabular-nums;
+      font-weight: 600;
+      color: var(--amber);
+      background: var(--amber-bg);
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+    }
+    .approval-cmd {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+      line-height: 1.45;
+      color: var(--text);
+      background: var(--code-bg);
+      padding: 8px 10px;
+      border-radius: 8px;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+    .approval-actions {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+    .btn-reject, .btn-approve {
+      border-radius: 8px;
+      padding: 5px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.12s ease, opacity 0.12s ease;
+    }
+    .btn-reject {
+      border: 1px solid var(--border-strong);
+      background: var(--surface-subtle);
+      color: var(--text);
+    }
+    .btn-reject:hover:not(:disabled) { background: var(--surface-hover); }
+    .btn-approve {
+      border: 1px solid var(--red-line);
+      background: var(--red-bg);
+      color: var(--red);
+    }
+    .btn-approve:hover:not(:disabled) { opacity: 0.88; }
+    .btn-reject:disabled, .btn-approve:disabled { opacity: 0.5; cursor: not-allowed; }
+    /* Top live summary card */
+    .live-summary-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 14px;
+      margin-bottom: 12px;
+      box-shadow: var(--shadow-card);
+    }
+    .live-sum-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .live-sum-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+    .live-sum-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-secondary);
+    }
+    .phase-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .phase-pill.warn { background: var(--amber-bg); color: var(--amber); }
+    .phase-pill.err { background: var(--red-bg); color: var(--red); }
+    .phase-pill.cmd { background: var(--blue-bg); color: var(--blue); }
+    .phase-pill.edit { background: var(--green-bg); color: var(--green); }
+    .phase-pill.read { background: var(--accent-soft); color: var(--accent); }
+    .phase-pill.idle { background: var(--surface-subtle); color: var(--text-secondary); }
+    .live-sum-headline {
+      margin-top: 6px;
+      font-size: 13.5px;
+      font-weight: 500;
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .live-sum-anomalies {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 8px;
+    }
+    .anomaly-chip {
+      border: 1px solid var(--red-line);
+      background: var(--red-bg);
+      color: var(--red);
+      border-radius: 999px;
+      padding: 3px 10px;
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .anomaly-chip.warn {
+      border-color: var(--amber);
+      background: var(--amber-bg);
+      color: var(--amber);
+    }
+    .anomaly-chip:hover { opacity: 0.85; }
+    .live-sum-body {
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      font-size: 12.5px;
+      color: var(--text-secondary);
+    }
+    .live-sum-files {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+    .live-sum-file-pill {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11.5px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: var(--surface-subtle);
+      color: var(--text);
+      border: none;
+      cursor: pointer;
+    }
+    .live-sum-file-pill:hover { background: var(--surface-hover); }
+    /* Unified section fold controls */
+    .panel-head-right {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-left: auto;
+    }
+    .section-fold-btn {
+      border: 1px solid var(--border);
+      background: var(--surface-subtle);
+      color: var(--text-secondary);
+      border-radius: 7px;
+      padding: 3px 9px;
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .section-fold-btn:hover {
+      background: var(--surface-hover);
+      color: var(--text);
+    }
+    .feed-fold-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 8px;
+      padding: 0 2px;
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+    @keyframes jumpFlash {
+      0% { box-shadow: 0 0 0 2px var(--accent); }
+      100% { box-shadow: var(--shadow-card); }
+    }
+    .jump-highlight {
+      animation: jumpFlash 1.6s ease-out;
     }
   </style>
 </head>
@@ -2334,28 +2985,39 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
           <span id="headerMenuDot" class="menu-active-dot" aria-hidden="true"></span>
         </button>
         <div id="headerActions" class="header-actions">
-          <div class="perm-group" title="实时切换 AI 操作权限，无需重启服务">
-            <button id="permFull" class="active-full" onclick="setPermissionMode('full')">全权限</button>
-            <button id="permEdit" onclick="setPermissionMode('edit')">仅改代码</button>
-            <button id="permReadonly" onclick="setPermissionMode('readonly')">只读锁</button>
+          <div class="menu-section-block">
+            <div class="menu-section-label">权限控制</div>
+            <div class="perm-group" title="实时切换 AI 操作权限，无需重启服务">
+              <span class="perm-prefix"><svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>权限</span>
+              <button id="permFull" class="active-full" title="全自动放行读写与全部命令（含高危命令）" onclick="setPermissionMode('full')">全权限</button>
+              <button id="permConfirm" title="读写与常规命令自动放行，仅高危命令弹出确认" onclick="setPermissionMode('confirm')">高危确认</button>
+              <button id="permEdit" title="允许读写代码，禁止执行终端命令" onclick="setPermissionMode('edit')">仅改代码</button>
+              <button id="permReadonly" title="仅允许读取，拦截一切修改与命令" onclick="setPermissionMode('readonly')">只读锁</button>
+            </div>
           </div>
-          <button id="btnTheme" class="btn-ghost btn-icon" title="切换浅色 / 深色主题" onclick="toggleTheme()"></button>
-          <button id="btnRestart" class="btn-ghost" onclick="restartServer()">
-            <svg class="ic" viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
-            <span id="restartLabel">重启服务</span>
-          </button>
-          <button id="btnCollapse" class="btn-ghost" onclick="collapseAll()">
-            <svg class="ic" viewBox="0 0 24 24"><path d="m17 11-5-5-5 5"/><path d="m17 18-5-5-5 5"/></svg>
-            <span>全部收起</span>
-          </button>
-          <button id="btnPause" class="btn-ghost" onclick="togglePause()">
-            <svg class="ic" id="pauseIcon" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
-            <span id="pauseLabel">暂停刷新</span>
-          </button>
+          <div class="menu-section-block">
+            <div class="menu-section-label">快捷操作</div>
+            <div class="action-btn-row">
+              <button id="btnTheme" class="btn-ghost btn-icon" title="切换浅色 / 深色主题" aria-label="切换浅色或深色主题" onclick="toggleTheme()"></button>
+              <button id="btnRestart" class="btn-ghost" onclick="restartServer()">
+                <svg class="ic" viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+                <span id="restartLabel">重启服务</span>
+              </button>
+              <button id="btnCollapse" class="btn-ghost" onclick="collapseAll()">
+                <svg class="ic" viewBox="0 0 24 24"><path d="m17 11-5-5-5 5"/><path d="m17 18-5-5-5 5"/></svg>
+                <span>全部收起</span>
+              </button>
+              <button id="btnPause" class="btn-ghost" onclick="togglePause()">
+                <svg class="ic" id="pauseIcon" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
+                <span id="pauseLabel">暂停刷新</span>
+              </button>
+            </div>
+          </div>
         </div>
       </div>
       <div id="headerControls" class="header-controls">
         <div class="toolbar">
+          <div class="menu-section-label">筛选与搜索</div>
           <div class="seg-group" role="tablist">
             <button id="btnAll" class="active" onclick="setMode('all')">全部</button>
             <button id="btnMutations" onclick="setMode('mutations')">改动 &amp; 命令</button>
@@ -2365,6 +3027,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
             <svg class="ic" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
             <input id="searchInput" class="search-input" type="search" placeholder="搜索文件名、工具或关键词..." oninput="onSearchInput(this.value)" />
           </div>
+          <div class="menu-section-label">数据面板</div>
           <div class="panel-toggles">
             <button id="btnStats" class="btn-panel" onclick="toggleStats()">
               <svg class="ic" viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>
@@ -2391,10 +3054,13 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     </div>
   </header>
   <main>
+    <div id="approvalBar" class="approval-bar" role="region" aria-label="高危命令确认队列"></div>
+    <section id="liveSummaryCard" class="live-summary-card" aria-label="现在在做什么"></section>
     <div id="statsPanel" class="panel-card"></div>
     <div id="metricsPanel" class="panel-card"></div>
     <div id="artifactsPanel" class="panel-card"></div>
     <div id="swarmPanel" class="panel-card"></div>
+    <div id="feedFoldBar" class="feed-fold-bar"></div>
     <div id="list"></div>
   </main>
   <div id="toast" class="toast" role="status" aria-live="polite">
@@ -2452,6 +3118,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     let searchQuery = '';
     let selectedSession = 'all';
     let paused = false;
+    let permEpoch = 0;
     let reqSeq = 0;
     let lastRenderSig = '';
     let lastStatsSig = '';
@@ -2467,9 +3134,354 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     let lastSessions = [];
     let lastStats = null;
     let lastSwarm = null;
+    let lastLiveSummary = null;
+    let lastLiveSummarySig = '';
+    let lastPendingApprovals = [];
+    let lastApprovalSig = '';
+    let lastApprovalFetchedAt = 0;
+    const resolvingApprovalIds = new Set();
     let currentBootId = '';
     let currentVersion = '';
     let toastTimer = null;
+
+    const SECTION_LIMITS = {
+      list: 5,
+      stats: 4,
+      metricsTools: 4,
+      metricsSlow: 3,
+      artifacts: 4,
+      swarmTasks: 4,
+      swarmPosts: 4
+    };
+    const SECTION_STORAGE_KEY = 'mcp_section_expanded_v1';
+    function loadSectionExpanded() {
+      const defaults = { summary: false, list: false, stats: false, metrics: false, artifacts: false, swarm: false };
+      try {
+        const raw = localStorage.getItem(SECTION_STORAGE_KEY);
+        if (!raw) return defaults;
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          for (const k of Object.keys(defaults)) {
+            if (typeof parsed[k] === 'boolean') defaults[k] = parsed[k];
+          }
+        }
+      } catch (e) {}
+      return defaults;
+    }
+    let sectionExpanded = loadSectionExpanded();
+    function saveSectionExpanded() {
+      try { localStorage.setItem(SECTION_STORAGE_KEY, JSON.stringify(sectionExpanded)); } catch (e) {}
+    }
+    function toggleSectionExpanded(key) {
+      sectionExpanded[key] = !sectionExpanded[key];
+      saveSectionExpanded();
+      if (key === 'summary') { lastLiveSummarySig = ''; renderLiveSummary(lastLiveSummary); }
+      else if (key === 'list') { lastRenderSig = ''; renderView(); }
+      else if (key === 'stats') { lastStatsSig = ''; renderStats(lastStats); }
+      else if (key === 'metrics') { lastMetricsSig = ''; renderMetrics(lastStats); }
+      else if (key === 'artifacts') { lastArtSig = ''; renderArtifacts(lastStats); }
+      else if (key === 'swarm') { lastSwarmSig = ''; renderSwarm(lastSwarm); }
+    }
+
+    function renderApprovals(approvals) {
+      const bar = document.getElementById('approvalBar');
+      if (!bar) return;
+      const list = Array.isArray(approvals) ? approvals : [];
+      lastPendingApprovals = list;
+      lastApprovalFetchedAt = Date.now();
+      if (list.length === 0) {
+        bar.classList.remove('visible');
+        if (lastApprovalSig !== '') {
+          lastApprovalSig = '';
+          bar.innerHTML = '';
+        }
+        return;
+      }
+      bar.classList.add('visible');
+      const sig = JSON.stringify(list.map(a => [a.id, a.command, a.reason, resolvingApprovalIds.has(a.id)]));
+      if (sig === lastApprovalSig) {
+        tickApprovalCountdowns();
+        return;
+      }
+      lastApprovalSig = sig;
+      bar.innerHTML = '';
+      for (const a of list) {
+        const item = document.createElement('div');
+        item.className = 'approval-item';
+        item.dataset.approvalId = String(a.id || '');
+
+        const head = document.createElement('div');
+        head.className = 'approval-head';
+
+        const title = document.createElement('span');
+        title.className = 'approval-title';
+        title.textContent = `待确认高危命令 · ${a.reason || '高危操作'}`;
+        head.appendChild(title);
+
+        const meta = document.createElement('span');
+        meta.className = 'approval-meta';
+        if (a.session_label) {
+          const sl = document.createElement('span');
+          sl.textContent = a.session_label;
+          meta.appendChild(sl);
+        }
+        if (a.cwd) {
+          const cw = document.createElement('span');
+          cw.textContent = a.cwd;
+          meta.appendChild(cw);
+        }
+        const cd = document.createElement('span');
+        cd.className = 'approval-countdown';
+        cd.dataset.approvalCd = String(a.id || '');
+        const rem = Math.max(0, Math.round(Number(a.remaining_seconds || 0)));
+        cd.textContent = `剩余 ${rem}s`;
+        meta.appendChild(cd);
+        head.appendChild(meta);
+        item.appendChild(head);
+
+        const cmd = document.createElement('div');
+        cmd.className = 'approval-cmd';
+        cmd.textContent = String(a.command || '');
+        item.appendChild(cmd);
+
+        const actions = document.createElement('div');
+        actions.className = 'approval-actions';
+        const busy = resolvingApprovalIds.has(a.id);
+
+        const btnReject = document.createElement('button');
+        btnReject.type = 'button';
+        btnReject.className = 'btn-reject';
+        btnReject.disabled = busy;
+        btnReject.textContent = busy ? '处理中…' : '拒绝';
+        btnReject.addEventListener('click', () => resolveApproval(a.id, 'reject'));
+
+        const btnApprove = document.createElement('button');
+        btnApprove.type = 'button';
+        btnApprove.className = 'btn-approve';
+        btnApprove.disabled = busy;
+        btnApprove.textContent = '批准执行';
+        btnApprove.addEventListener('click', () => resolveApproval(a.id, 'approve'));
+
+        actions.appendChild(btnReject);
+        actions.appendChild(btnApprove);
+        item.appendChild(actions);
+        bar.appendChild(item);
+      }
+    }
+
+    function tickApprovalCountdowns() {
+      if (!lastPendingApprovals || lastPendingApprovals.length === 0) return;
+      const elapsedSec = Math.floor((Date.now() - lastApprovalFetchedAt) / 1000);
+      for (const a of lastPendingApprovals) {
+        const aid = String(a.id || a.approval_id || '');
+        if (!aid) continue;
+        const el = document.querySelector(`[data-approval-cd="${CSS.escape(aid)}"]`);
+        if (el) {
+          const rem = Math.max(0, Math.round(Number(a.remaining_seconds || 0)) - elapsedSec);
+          el.textContent = `剩余 ${rem}s`;
+        }
+      }
+    }
+
+    async function resolveApproval(approvalId, decision) {
+      if (!approvalId || resolvingApprovalIds.has(approvalId)) return;
+      resolvingApprovalIds.add(approvalId);
+      lastApprovalSig = '';
+      renderApprovals(lastPendingApprovals);
+      try {
+        const res = await fetch('/activity/approval', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: approvalId, approval_id: approvalId, decision })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          showToast(data.error || '审批操作失败', 'err', 4000);
+        } else {
+          showToast(decision === 'approve' ? '已批准该高危命令执行' : '已拒绝该高危命令', 'ok', 3500);
+        }
+      } catch (e) {
+        showToast('审批请求失败：' + e.message, 'err', 4000);
+      } finally {
+        resolvingApprovalIds.delete(approvalId);
+        lastApprovalSig = '';
+        fetchEvents();
+      }
+    }
+
+    function jumpToAnomaly(anomaly) {
+      if (!anomaly) return;
+      if (anomaly.kind === 'approval') {
+        const bar = document.getElementById('approvalBar');
+        if (bar) {
+          bar.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          bar.classList.remove('jump-highlight');
+          void bar.offsetWidth;
+          bar.classList.add('jump-highlight');
+        }
+        return;
+      }
+      if (anomaly.kind === 'stalled_job') {
+        const bg = document.getElementById('bgBar');
+        if (bg) {
+          bg.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          bg.classList.remove('jump-highlight');
+          void bg.offsetWidth;
+          bg.classList.add('jump-highlight');
+        }
+        return;
+      }
+      const evId = Number(anomaly.event_id || 0);
+      if (evId > 0) {
+        const focusCard = () => {
+          const safeId = CSS.escape(String(evId));
+          const head = document.querySelector(`.card-head[data-ev-id="${safeId}"]`);
+          const card = head ? head.closest('.card') : null;
+          if (card) {
+            card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            card.classList.remove('jump-highlight');
+            void card.offsetWidth;
+            card.classList.add('jump-highlight');
+          }
+        };
+        if (!sectionExpanded.list) {
+          sectionExpanded.list = true;
+          saveSectionExpanded();
+        }
+        expandedIds.add(evId);
+        let needRefetch = false;
+        if (searchQuery) {
+          searchQuery = '';
+          const si = document.getElementById('searchInput');
+          if (si) si.value = '';
+        }
+        const existsInCurrent = Array.isArray(lastRawEvents) && lastRawEvents.some(e => Number(e.id) === evId);
+        if (!existsInCurrent) {
+          if (filterMode !== 'all') {
+            filterMode = 'all';
+            const fAll = document.getElementById('filterAll');
+            const fMut = document.getElementById('filterMut');
+            const fErr = document.getElementById('filterErr');
+            if (fAll) fAll.className = 'active';
+            if (fMut) fMut.className = '';
+            if (fErr) fErr.className = '';
+          }
+          needRefetch = true;
+        }
+        lastRenderSig = '';
+        if (needRefetch) {
+          fetchEvents().then(() => setTimeout(focusCard, 40));
+        } else {
+          renderView();
+          setTimeout(focusCard, 40);
+        }
+      }
+    }
+
+    function renderLiveSummary(summary) {
+      const card = document.getElementById('liveSummaryCard');
+      if (!card) return;
+      if (!summary) {
+        card.style.display = 'none';
+        return;
+      }
+      card.style.display = '';
+      const isExp = Boolean(sectionExpanded.summary);
+      const sig = JSON.stringify({
+        exp: isExp,
+        p: summary.phase,
+        pt: summary.phase_tone,
+        sc: summary.scope_label,
+        h: summary.headline,
+        d: summary.detail_sentence,
+        an: summary.anomalies || [],
+        bd: summary.breakdown || {}
+      });
+      if (sig === lastLiveSummarySig) return;
+      lastLiveSummarySig = sig;
+
+      card.innerHTML = '';
+      const top = document.createElement('div');
+      top.className = 'live-sum-top';
+
+      const left = document.createElement('div');
+      left.className = 'live-sum-left';
+      const ttl = document.createElement('span');
+      ttl.className = 'live-sum-title';
+      ttl.textContent = '现在在做什么';
+      left.appendChild(ttl);
+
+      const pill = document.createElement('span');
+      pill.className = 'phase-pill ' + (summary.phase_tone || 'idle');
+      pill.textContent = summary.phase || '空闲';
+      left.appendChild(pill);
+
+      if (summary.scope_label) {
+        const sc = document.createElement('span');
+        sc.className = 'session-bar-label';
+        sc.textContent = summary.scope_label;
+        left.appendChild(sc);
+      }
+      top.appendChild(left);
+
+      const foldBtn = document.createElement('button');
+      foldBtn.type = 'button';
+      foldBtn.className = 'section-fold-btn';
+      foldBtn.textContent = isExp ? '收起详情' : '展开详情';
+      foldBtn.addEventListener('click', () => toggleSectionExpanded('summary'));
+      top.appendChild(foldBtn);
+      card.appendChild(top);
+
+      const hl = document.createElement('div');
+      hl.className = 'live-sum-headline';
+      hl.textContent = summary.headline || '当前暂无活跃操作。';
+      card.appendChild(hl);
+
+      const anomalies = Array.isArray(summary.anomalies) ? summary.anomalies : [];
+      if (anomalies.length > 0) {
+        const anRow = document.createElement('div');
+        anRow.className = 'live-sum-anomalies';
+        for (const a of anomalies) {
+          const chip = document.createElement('button');
+          chip.type = 'button';
+          chip.className = 'anomaly-chip' + (a.kind === 'approval' || a.kind === 'stalled_job' ? ' warn' : '');
+          chip.textContent = a.label || '异常记录';
+          chip.title = '点击跳转到对应记录';
+          chip.addEventListener('click', () => jumpToAnomaly(a));
+          anRow.appendChild(chip);
+        }
+        card.appendChild(anRow);
+      }
+
+      if (isExp) {
+        const body = document.createElement('div');
+        body.className = 'live-sum-body';
+        const bd = summary.breakdown || {};
+        const det = document.createElement('div');
+        det.textContent = summary.detail_sentence || '';
+        body.appendChild(det);
+
+        const files = Array.isArray(bd.touched_files) ? bd.touched_files : [];
+        if (files.length > 0) {
+          const fRow = document.createElement('div');
+          fRow.className = 'live-sum-files';
+          const flbl = document.createElement('span');
+          flbl.textContent = '近期涉及文件：';
+          fRow.appendChild(flbl);
+          for (const fname of files) {
+            const fp = document.createElement('button');
+            fp.type = 'button';
+            fp.className = 'live-sum-file-pill';
+            fp.textContent = fname;
+            fp.title = '点击筛选 ' + fname;
+            fp.addEventListener('click', () => filterByHotFile(fname));
+            fRow.appendChild(fp);
+          }
+          body.appendChild(fRow);
+        }
+        card.appendChild(body);
+      }
+    }
 
     function showToast(msg, kind = 'info', durationMs = 5000) {
       const el = document.getElementById('toast');
@@ -2501,9 +3513,9 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         if (!raw) return;
         sessionStorage.removeItem('mcp_restart_toast');
         const info = JSON.parse(raw);
-        if (info && info.ok && Date.now() - Number(info.ts || 0) < 20000) {
+        if (info && info.ok && Date.now() - Number(info.ts || 0) < 25000) {
           const ver = info.version ? ` · v${info.version}` : '';
-          showToast(`服务已热重启成功${ver}`, 'ok', 6000);
+          showToast(`服务已热重启成功${ver}`, 'ok', 8000);
         }
       } catch (_) {}
     }
@@ -2712,7 +3724,9 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       }
       panel.classList.add('visible');
 
+      const isSwarmExp = Boolean(sectionExpanded.swarm);
       const sig = JSON.stringify({
+        exp: isSwarmExp,
         a: isActive,
         g: swarm ? swarm.goal : '',
         u: swarm ? swarm.updated_at : '',
@@ -2731,6 +3745,8 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       header.appendChild(title);
 
       if (isActive) {
+        const rightWrap = document.createElement('div');
+        rightWrap.className = 'panel-head-right';
         const kpis = document.createElement('div');
         kpis.className = 'stats-kpis';
         const activeCnt = tasks.filter(t => t.status === 'in_progress' || t.status === 'review').length;
@@ -2748,7 +3764,16 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
           sp.appendChild(document.createTextNode(it.label));
           kpis.appendChild(sp);
         }
-        header.appendChild(kpis);
+        rightWrap.appendChild(kpis);
+        if (tasks.length > SECTION_LIMITS.swarmTasks || posts.length > SECTION_LIMITS.swarmPosts) {
+          const foldBtn = document.createElement('button');
+          foldBtn.type = 'button';
+          foldBtn.className = 'section-fold-btn';
+          foldBtn.textContent = isSwarmExp ? '收起' : `展开全部 (${tasks.length} 任务 / ${posts.length} 消息)`;
+          foldBtn.addEventListener('click', () => toggleSectionExpanded('swarm'));
+          rightWrap.appendChild(foldBtn);
+        }
+        header.appendChild(rightWrap);
       }
       panel.appendChild(header);
 
@@ -2777,7 +3802,8 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         em.textContent = '暂无子任务。';
         tList.appendChild(em);
       } else {
-        for (const t of tasks) {
+        const visibleTasks = isSwarmExp ? tasks : tasks.slice(-SECTION_LIMITS.swarmTasks);
+        for (const t of visibleTasks) {
           const card = document.createElement('div');
           card.className = 'swarm-task';
 
@@ -2843,7 +3869,9 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         em.textContent = '暂无协作消息。';
         feed.appendChild(em);
       } else {
-        for (const p of posts.slice().reverse()) {
+        const reversedPosts = posts.slice().reverse();
+        const visiblePosts = isSwarmExp ? reversedPosts : reversedPosts.slice(0, SECTION_LIMITS.swarmPosts);
+        for (const p of visiblePosts) {
           const item = document.createElement('div');
           item.className = 'swarm-post';
 
@@ -2921,7 +3949,9 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       const totalRemoved = Number(stats.total_removed || 0);
       const uniqueFiles = Number(stats.unique_files || 0);
       const totalErrors = Number(stats.total_errors || 0);
+      const isStatsExp = Boolean(sectionExpanded.stats);
       const statsSig = JSON.stringify({
+        exp: isStatsExp,
         q: searchQuery,
         ta: totalAdded,
         trm: totalRemoved,
@@ -2940,6 +3970,8 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       title.textContent = '变更统计 · 近 300 条';
       header.appendChild(title);
 
+      const rightWrap = document.createElement('div');
+      rightWrap.className = 'panel-head-right';
       const kpis = document.createElement('div');
       kpis.className = 'stats-kpis';
       const kpiItems = [
@@ -2957,7 +3989,16 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         span.appendChild(document.createTextNode(item.label));
         kpis.appendChild(span);
       }
-      header.appendChild(kpis);
+      rightWrap.appendChild(kpis);
+      if (hot.length > SECTION_LIMITS.stats) {
+        const foldBtn = document.createElement('button');
+        foldBtn.type = 'button';
+        foldBtn.className = 'section-fold-btn';
+        foldBtn.textContent = isStatsExp ? '收起' : `展开全部 (${hot.length})`;
+        foldBtn.addEventListener('click', () => toggleSectionExpanded('stats'));
+        rightWrap.appendChild(foldBtn);
+      }
+      header.appendChild(rightWrap);
       panel.appendChild(header);
 
       const grid = document.createElement('div');
@@ -2968,7 +4009,8 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         empty.textContent = '当前筛选范围内暂无文件代码行变更。';
         grid.appendChild(empty);
       } else {
-        for (const f of hot) {
+        const visibleHot = isStatsExp ? hot : hot.slice(0, SECTION_LIMITS.stats);
+        for (const f of visibleHot) {
           const chip = buildFileChip(f, true);
           if (chip) grid.appendChild(chip);
         }
@@ -2988,7 +4030,9 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       const tm = stats.tool_metrics || { total_duration_ms: 0, timed_events: 0, by_tool: [], slowest: [] };
       const byTool = tm.by_tool || [];
       const slowest = tm.slowest || [];
+      const isMetricsExp = Boolean(sectionExpanded.metrics);
       const sig = JSON.stringify({
+        exp: isMetricsExp,
         q: searchQuery,
         td: tm.total_duration_ms,
         te: tm.timed_events,
@@ -3006,6 +4050,8 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       title.textContent = '耗时与高频工具';
       header.appendChild(title);
 
+      const rightWrap = document.createElement('div');
+      rightWrap.className = 'panel-head-right';
       const kpis = document.createElement('div');
       kpis.className = 'stats-kpis';
       const maxDur = slowest.length > 0 ? formatDuration(slowest[0].duration_ms) : '—';
@@ -3023,7 +4069,16 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         span.appendChild(document.createTextNode(item.label));
         kpis.appendChild(span);
       }
-      header.appendChild(kpis);
+      rightWrap.appendChild(kpis);
+      if (byTool.length > SECTION_LIMITS.metricsTools || slowest.length > SECTION_LIMITS.metricsSlow) {
+        const foldBtn = document.createElement('button');
+        foldBtn.type = 'button';
+        foldBtn.className = 'section-fold-btn';
+        foldBtn.textContent = isMetricsExp ? '收起' : '展开完整榜单';
+        foldBtn.addEventListener('click', () => toggleSectionExpanded('metrics'));
+        rightWrap.appendChild(foldBtn);
+      }
+      header.appendChild(rightWrap);
       panel.appendChild(header);
 
       const grid = document.createElement('div');
@@ -3042,7 +4097,8 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         colLeft.appendChild(empty);
       } else {
         const maxCnt = Math.max(1, ...byTool.map(t => Number(t.count || 0)));
-        for (const t of byTool.slice(0, 8)) {
+        const toolSlice = isMetricsExp ? byTool.slice(0, 12) : byTool.slice(0, SECTION_LIMITS.metricsTools);
+        for (const t of toolSlice) {
           const row = document.createElement('div');
           row.className = 'metric-row';
           row.title = `点击筛选 ${t.label}`;
@@ -3089,7 +4145,8 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         empty.textContent = '新执行的工具调用会自动记录耗时。';
         colRight.appendChild(empty);
       } else {
-        for (const s of slowest) {
+        const slowSlice = isMetricsExp ? slowest : slowest.slice(0, SECTION_LIMITS.metricsSlow);
+        for (const s of slowSlice) {
           const row = document.createElement('div');
           row.className = 'slow-row';
           row.title = `${s.label} · ${s.target}`;
@@ -3130,7 +4187,9 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       panel.classList.add('visible');
 
       const artifacts = stats.artifacts || [];
+      const isArtExp = Boolean(sectionExpanded.artifacts);
       const artSig = JSON.stringify({
+        exp: isArtExp,
         q: searchQuery,
         ar: artifacts.map(f => [f.full_target, f.last_id])
       });
@@ -3145,10 +4204,21 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       title.textContent = '输出产物';
       header.appendChild(title);
 
+      const rightWrap = document.createElement('div');
+      rightWrap.className = 'panel-head-right';
       const meta = document.createElement('span');
       meta.className = 'session-bar-label';
       meta.textContent = `共 ${artifacts.length} 个`;
-      header.appendChild(meta);
+      rightWrap.appendChild(meta);
+      if (artifacts.length > SECTION_LIMITS.artifacts) {
+        const foldBtn = document.createElement('button');
+        foldBtn.type = 'button';
+        foldBtn.className = 'section-fold-btn';
+        foldBtn.textContent = isArtExp ? '收起' : `展开全部 (${artifacts.length})`;
+        foldBtn.addEventListener('click', () => toggleSectionExpanded('artifacts'));
+        rightWrap.appendChild(foldBtn);
+      }
+      header.appendChild(rightWrap);
       panel.appendChild(header);
 
       const grid = document.createElement('div');
@@ -3159,7 +4229,8 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         empty.textContent = '当前筛选范围内暂无输出产物。';
         grid.appendChild(empty);
       } else {
-        for (const f of artifacts) {
+        const visibleArt = isArtExp ? artifacts : artifacts.slice(0, SECTION_LIMITS.artifacts);
+        for (const f of visibleArt) {
           const chip = buildFileChip(f, false);
           if (chip) grid.appendChild(chip);
         }
@@ -3453,12 +4524,14 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     let switchingPerm = false;
 
     function renderPermissionMode(mode) {
-      const m = (mode === 'edit' || mode === 'readonly') ? mode : 'full';
+      const m = (mode === 'confirm' || mode === 'edit' || mode === 'readonly') ? mode : 'full';
       permissionMode = m;
       const bFull = document.getElementById('permFull');
+      const bConf = document.getElementById('permConfirm');
       const bEdit = document.getElementById('permEdit');
       const bRo = document.getElementById('permReadonly');
       if (bFull) bFull.className = m === 'full' ? 'active-full' : '';
+      if (bConf) bConf.className = m === 'confirm' ? 'active-confirm' : '';
       if (bEdit) bEdit.className = m === 'edit' ? 'active-edit' : '';
       if (bRo) bRo.className = m === 'readonly' ? 'active-readonly' : '';
       updateHeaderMenuIndicator();
@@ -3467,6 +4540,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     async function setPermissionMode(mode) {
       if (switchingPerm || mode === permissionMode) return;
       switchingPerm = true;
+      permEpoch += 1;
       try {
         const res = await fetch('/activity/permission', {
           method: 'POST',
@@ -3493,8 +4567,8 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       if (ev.status !== 'ok') return 'badge err';
       if (ev.action === 'edit_file' || ev.action === 'batch_edit_files') return 'badge edit';
       if (ev.action === 'write_file') return 'badge write';
-      if (ev.action === 'rollback_file' || ev.action === 'permission_change' || ev.action === 'swarm_board') return 'badge rollback';
-      if (ev.action === 'run_command' || ev.action === 'start_background_command' || ev.action === 'stop_background_job' || ev.action === 'run_admin_command' || ev.action === 'worktree_manage') return 'badge cmd';
+      if (ev.action === 'rollback_file' || ev.action === 'permission_change' || ev.action === 'swarm_board' || ev.action === 'high_risk_approval') return 'badge rollback';
+      if (ev.action === 'run_command' || ev.action === 'start_background_command' || ev.action === 'stop_background_job' || ev.action === 'send_job_input' || ev.action === 'run_admin_command' || ev.action === 'worktree_manage') return 'badge cmd';
       return 'badge';
     }
 
@@ -3579,7 +4653,9 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
           collapsedEvents.push(ev);
         }
       }
+      const isListExp = Boolean(sectionExpanded.list);
       const sig = JSON.stringify({
+        exp: isListExp,
         m: filterMode,
         q: searchQuery,
         s: selectedSession,
@@ -3592,12 +4668,34 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       lastRenderSig = sig;
 
       renderSessions(sessions);
+      const foldBar = document.getElementById('feedFoldBar');
       const list = document.getElementById('list');
       if (collapsedEvents.length === 0) {
+        if (foldBar) foldBar.innerHTML = '';
         list.innerHTML = '<div class="empty">当前筛选范围内暂无记录。</div>';
         return;
       }
-      list.innerHTML = collapsedEvents.map(ev => {
+      const totalEvCount = collapsedEvents.length;
+      const visibleEvents = (isListExp || totalEvCount <= SECTION_LIMITS.list)
+        ? collapsedEvents
+        : collapsedEvents.slice(0, SECTION_LIMITS.list);
+      if (foldBar) {
+        foldBar.innerHTML = '';
+        const info = document.createElement('span');
+        info.textContent = (isListExp || totalEvCount <= SECTION_LIMITS.list)
+          ? `活动记录 · 共 ${totalEvCount} 条`
+          : `活动记录 · 默认展示最新 ${visibleEvents.length} / ${totalEvCount} 条`;
+        foldBar.appendChild(info);
+        if (totalEvCount > SECTION_LIMITS.list) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'section-fold-btn';
+          btn.textContent = isListExp ? `收起，仅看最新 ${SECTION_LIMITS.list} 条` : `展开全部 ${totalEvCount} 条`;
+          btn.addEventListener('click', () => toggleSectionExpanded('list'));
+          foldBar.appendChild(btn);
+        }
+      }
+      list.innerHTML = visibleEvents.map(ev => {
         const isOpen = expandedIds.has(ev.id);
         const hasDetail = Boolean(ev.detail && ev.detail.trim());
         const sColor = escapeHtml(ev.session_color || '#5b46e8');
@@ -3648,6 +4746,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
 
     async function fetchEvents() {
       const mySeq = ++reqSeq;
+      const myPermEpoch = permEpoch;
       try {
         const qs = new URLSearchParams({
           only_mutations: filterMode === 'mutations' ? '1' : '0',
@@ -3659,9 +4758,12 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         const data = await res.json();
         const sessions = data.sessions || [];
         const runningJobs = data.running_jobs || [];
-        if (data.permission_mode) {
+        if (data.permission_mode && !switchingPerm && myPermEpoch === permEpoch) {
           renderPermissionMode(data.permission_mode);
         }
+        renderApprovals(data.pending_approvals || []);
+        lastLiveSummary = data.live_summary || null;
+        renderLiveSummary(lastLiveSummary);
         if (data.boot_id) currentBootId = String(data.boot_id);
         if (data.version && data.version !== currentVersion) {
           currentVersion = String(data.version);
@@ -3699,7 +4801,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     checkPendingRestartToast();
     fetchEvents();
     setInterval(() => { if (!paused) fetchEvents(); }, 2000);
-    setInterval(tickBgJobClocks, 1000);
+    setInterval(() => { tickBgJobClocks(); tickApprovalCountdowns(); }, 1000);
   </script>
 </body>
 </html>

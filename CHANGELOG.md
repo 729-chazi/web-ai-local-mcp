@@ -2,6 +2,36 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.11.0] - 2026-12-09
+
+### Added
+- **Agent 读改提效三件套**：
+  - `read_file` 支持负数 `start_line` 倒序读取文件末尾行，例如 `start_line=-80` 直接读取最后 80 行。
+  - 新增只读工具 `get_file_info`，返回文件体积、修改时间、总行数、换行符风格、编码及二进制判定。
+  - 新增零依赖只读工具 `get_file_outline` 及 `code_outline.py` 模块，Python 采用标准库 `ast`，Swift、TypeScript、JavaScript、Go、Rust、Markdown 采用轻量解析提取符号与起止行号，支持 `max_symbols` 截断。
+  - `edit_file` 与 `batch_edit_files` 新增可选参数 `expected_replacements`、`start_line`、`end_line`，支持行号范围限定并在命中数不符时直接拒绝。
+- **命令执行增强**：
+  - `run_command` 新增 `auto_background` 参数，超时不强杀子进程并无缝转为后台任务返回 `job_id`。
+  - `run_command` 新增 `output_mode="digest"` 摘要模式，针对 `xcodebuild`、`swift test`、`pytest`、`npm test` 折叠编译噪音，只保留错误、警告与失败摘要。
+  - `start_background_command` 新增 `interactive=True` 保留标准输入管道，配套新增 `send_job_input` 向交互式后台任务写入输入。
+- **`/activity` 实时智能摘要、高危命令确认与全板块默认收起**：
+  - 顶部新增实时「现在在做什么」智能摘要卡，基于最近 10 分钟活跃日志零延迟判定当前阶段、改动文件、增删行数、后台任务与 Swarm 进度，并优先高亮可点击跳转的异常信号。
+  - 权限锁升级为四档并整合高危确认模式：「全权限」全自动放行读写与全部命令，「高危确认」仅对 `git push`、`git reset --hard`、`rm`、删分支等高危命令弹出顶部确认卡片并带超时自动拒绝，「仅改代码」禁止命令，「只读锁」仅允许读取。
+  - 优化 `/activity` 顶栏交互与窄屏层级：权限锁与视图筛选标签采用不同视觉形态避免误点，主题与快捷按钮增加边框底色，热重启成功 Toast 移至顶部居中醒目展示，窄屏展开菜单按「权限控制 / 快捷操作 / 筛选与搜索 / 数据面板 / 项目」分层排版。
+  - 主活动流、变更统计、耗时与高频工具、输出产物、Swarm 协作板及实时摘要卡统一支持默认收起与手动展开，状态持久化至 `localStorage`。
+
+### Fixed
+- **底座安全与稳定性加固**：
+  - 补全 `activity_restart_server` 热重启语法预检，覆盖 `server.py`、`activity_monitor.py`、`skills_scanner.py`、`safety.py`、`secrets_guard.py`、`project_memory.py` 与 `code_outline.py`。
+  - `_perform_rollback_sync` 新增祖先目录符号链接递归检查，并在快照中记录规范解析路径，防止通过父目录符号链接逃逸回滚。
+  - `run_command` 改用有界流式输出缓冲替代无上限 `proc.communicate()`，避免大输出触发内存尖峰。
+  - 修复 `_read_file_sync` 与 `_search_files_sync` 无条件记录 `status="ok"` 的问题，失败与拦截记录现可正确进入「仅报错」筛选。
+  - 修复 `_write_file_sync` 与 `_edit_file_sync` 在释放文件锁后才登记回滚快照的竞态问题，确保并发写入下 `after_sha256` 顺序一致。
+  - `get_background_job` 与 `list_background_jobs` 的磁盘日志读写与事件记录迁移至工作线程，避免阻塞 asyncio 事件循环。
+  - 修复 `archive_old_logs_locked` 异常重试可能产生重复归档行的问题，改为读取去重后原子替换。
+  - 为 `list_files`、`read_file`、`search_files`、`list_background_jobs` 及记忆工具补齐 `session_id`、`client_name` 透传与后台任务完成通知。
+  - `_edit_file_sync` 与 `_batch_edit_files_sync` 新增二进制文件与非 UTF-8 拦截，防止静默损坏二进制内容。
+
 ## [v1.10.2] - 2026-12-09
 
 ### Improved

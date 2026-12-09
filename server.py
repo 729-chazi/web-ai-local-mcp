@@ -6,8 +6,10 @@ import argparse
 import asyncio
 import atexit
 import base64
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from datetime import datetime
 import difflib
 import fnmatch
 import hashlib
@@ -36,6 +38,7 @@ from starlette.responses import HTMLResponse, JSONResponse, Response
 
 from activity_monitor import (
     MAX_ROLLBACK_BYTES,
+    build_live_summary,
     claim_rollback_snapshot,
     clear_swarm_board,
     commit_rollback_snapshot,
@@ -53,12 +56,13 @@ from activity_monitor import (
     render_activity_html,
     update_swarm_task,
 )
+from code_outline import SUPPORTED_EXTENSIONS, detect_language, extract_outline
 from project_memory import (
     discover_project_memories,
     read_memory_content,
     save_memory_entry,
 )
-from safety import DEFAULT_WORKSPACE, is_protected_write_path, validate_command
+from safety import DEFAULT_WORKSPACE, is_protected_write_path, match_high_risk_command, validate_command
 from secrets_guard import get_secret_env, is_protected_secret_file, redact_secrets
 from skills_scanner import (
     SKIP_DIR_NAMES,
@@ -177,16 +181,23 @@ def _is_gui_sudo_enabled() -> bool:
 REQUIRE_CHANGE_SUMMARY = _is_change_summary_enabled()
 ALLOW_GUI_SUDO = _is_gui_sudo_enabled()
 
-_VALID_PERMISSION_MODES = ("full", "edit", "readonly")
+_VALID_PERMISSION_MODES = ("full", "confirm", "edit", "readonly")
 _PERMISSION_MODE_LABELS = {
     "full": "全权限",
+    "confirm": "高危确认",
     "edit": "仅改代码",
     "readonly": "只读锁",
 }
 _PERMISSION_LOCK = threading.Lock()
 _raw_init_perm = os.environ.get("LOCAL_MCP_PERMISSION_MODE", "").strip().lower()
+_raw_init_confirm = os.environ.get("LOCAL_MCP_CONFIRM_HIGH_RISK", "0").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
 if not _raw_init_perm:
-    _PERMISSION_MODE = "full"
+    _PERMISSION_MODE = "confirm" if _raw_init_confirm else "full"
 elif _raw_init_perm in _VALID_PERMISSION_MODES:
     _PERMISSION_MODE = _raw_init_perm
 else:
@@ -223,14 +234,14 @@ def _check_permission(
     detail: str = "",
     project_hint: str = "",
 ) -> str | None:
-    """Enforce live permission profile ('full' | 'edit' | 'readonly') and log blocked attempts."""
+    """Enforce live permission profile ('full' | 'confirm' | 'edit' | 'readonly') and log blocked attempts."""
     mode = get_permission_mode()
-    if mode == "full":
+    if mode in ("full", "confirm"):
         return None
     if required == "edit" and mode == "edit":
         return None
     mode_label = _PERMISSION_MODE_LABELS.get(mode, mode)
-    need_label = "仅改代码或全权限" if required == "edit" else "全权限"
+    need_label = "仅改代码、高危确认或全权限" if required == "edit" else "高危确认或全权限"
     record_activity(
         action,
         target,
@@ -352,7 +363,7 @@ def _build_server_icons() -> list[Icon]:
     return icons
 
 
-SERVER_VERSION = "1.10.2"
+SERVER_VERSION = "1.11.0"
 
 mcp = MCPServer(
     name="web-ai-local-mcp",
@@ -545,19 +556,201 @@ async def activity_page(request: Request) -> HTMLResponse:
     return HTMLResponse(render_activity_html())
 
 
+_HIGH_RISK_LOCK = threading.Lock()
+try:
+    _HIGH_RISK_APPROVAL_TIMEOUT = max(15, min(int(os.environ.get("MCP_APPROVAL_TIMEOUT_SECONDS", "90")), 300))
+except ValueError:
+    _HIGH_RISK_APPROVAL_TIMEOUT = 90
+_PENDING_APPROVALS: dict[str, dict[str, Any]] = {}
+
+
+def get_high_risk_confirm() -> bool:
+    return get_permission_mode() == "confirm"
+
+
+def set_high_risk_confirm(enabled: bool) -> bool:
+    if enabled:
+        set_permission_mode("confirm")
+        return True
+    if get_permission_mode() == "confirm":
+        set_permission_mode("full")
+    return False
+
+
+def _get_pending_approvals_summary() -> list[dict[str, Any]]:
+    now = time.time()
+    out: list[dict[str, Any]] = []
+    with _HIGH_RISK_LOCK:
+        for aid, item in _PENDING_APPROVALS.items():
+            if item.get("status") != "pending":
+                continue
+            rem = max(0, int(float(item.get("expires_at") or now) - now))
+            out.append(
+                {
+                    "id": aid,
+                    "tool": item.get("tool", "run_command"),
+                    "command": item.get("command_preview", ""),
+                    "cwd": item.get("cwd", ""),
+                    "reason": item.get("reason", ""),
+                    "session_id": item.get("session_id", ""),
+                    "remaining_seconds": rem,
+                    "created_at": item.get("created_at", now),
+                }
+            )
+    out.sort(key=lambda x: x["created_at"])
+    return out
+
+
+def _resolve_pending_approval(approval_id: str, decision: str) -> tuple[bool, str]:
+    cleaned_id = str(approval_id or "").strip()
+    dec = str(decision or "").strip().lower()
+    if dec not in {"approve", "reject"}:
+        return False, "无效的审批决定（仅支持 approve 或 reject）。"
+    with _HIGH_RISK_LOCK:
+        item = _PENDING_APPROVALS.get(cleaned_id)
+        if not item:
+            return False, "未找到对应的待审批请求（可能已超时或处理完成）。"
+        if item.get("status") != "pending":
+            return False, f"该请求已处理（当前状态：{item.get('status')}）。"
+        item["status"] = "approved" if dec == "approve" else "rejected"
+        loop = item.get("loop")
+        ev = item.get("event")
+    if loop is not None and ev is not None:
+        try:
+            loop.call_soon_threadsafe(ev.set)
+        except RuntimeError:
+            pass
+    return True, ("已批准执行该高危命令" if dec == "approve" else "已拒绝执行该高危命令")
+
+
+async def _wait_high_risk_approval_if_needed(
+    tool_name: str,
+    command: str,
+    workdir: Path,
+    sid: str,
+    cname: str,
+) -> str | None:
+    """高危确认开关开启且命令命中高危规则时，挂起等待 /activity 人工批准，超时自动拒绝。"""
+    if not get_high_risk_confirm():
+        return None
+    reason = match_high_risk_command(command)
+    if not reason:
+        return None
+
+    aid = "apr-" + secrets.token_hex(4)
+    now = time.time()
+    ev = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    cmd_preview = _summarize_command(command, 160)
+    with _HIGH_RISK_LOCK:
+        _PENDING_APPROVALS[aid] = {
+            "id": aid,
+            "tool": tool_name,
+            "command_preview": cmd_preview,
+            "cwd": str(workdir),
+            "reason": reason,
+            "session_id": sid,
+            "created_at": now,
+            "expires_at": now + _HIGH_RISK_APPROVAL_TIMEOUT,
+            "status": "pending",
+            "event": ev,
+            "loop": loop,
+        }
+
+    await asyncio.to_thread(
+        record_activity,
+        "high_risk_approval",
+        cmd_preview,
+        f"等待确认：{reason}（超时 {_HIGH_RISK_APPROVAL_TIMEOUT}s）",
+        category="mutation",
+        detail=f"$ {command}\n(cwd: {workdir})\napproval_id: {aid}",
+        status="pending",
+        session_id=sid,
+        client_name=cname,
+        project_hint=str(workdir),
+    )
+
+    try:
+        try:
+            await asyncio.wait_for(ev.wait(), timeout=_HIGH_RISK_APPROVAL_TIMEOUT)
+        except asyncio.TimeoutError:
+            with _HIGH_RISK_LOCK:
+                item = _PENDING_APPROVALS.get(aid)
+                if item and item.get("status") == "pending":
+                    item["status"] = "timeout"
+
+        with _HIGH_RISK_LOCK:
+            item = _PENDING_APPROVALS.get(aid)
+            final_status = str(item.get("status") if item else "timeout")
+    finally:
+        with _HIGH_RISK_LOCK:
+            _PENDING_APPROVALS.pop(aid, None)
+
+    if final_status == "approved":
+        await asyncio.to_thread(
+            record_activity,
+            "high_risk_approval",
+            cmd_preview,
+            f"已人工批准：{reason}",
+            category="mutation",
+            session_id=sid,
+            client_name=cname,
+            project_hint=str(workdir),
+        )
+        return None
+
+    if final_status == "rejected":
+        msg = f"安全拦截：用户已在 /activity 监控页拒绝执行该高危命令（原因：{reason}）。"
+        await asyncio.to_thread(
+            record_activity,
+            "high_risk_approval",
+            cmd_preview,
+            f"人工拒绝：{reason}",
+            category="mutation",
+            detail=f"$ {command}\n(cwd: {workdir})",
+            status="blocked",
+            session_id=sid,
+            client_name=cname,
+            project_hint=str(workdir),
+        )
+        return msg
+
+    msg = f"安全拦截：高危命令等待人工确认超时（{_HIGH_RISK_APPROVAL_TIMEOUT}s），已自动拒绝执行（原因：{reason}）。"
+    await asyncio.to_thread(
+        record_activity,
+        "high_risk_approval",
+        cmd_preview,
+        f"确认超时自动拒绝：{reason}",
+        category="mutation",
+        detail=f"$ {command}\n(cwd: {workdir})",
+        status="blocked",
+        session_id=sid,
+        client_name=cname,
+        project_hint=str(workdir),
+    )
+    return msg
+
+
 def _get_running_bg_jobs_summary() -> list[dict[str, Any]]:
     now = time.time()
+    now_mono = time.monotonic()
     out: list[dict[str, Any]] = []
     for jid, job in reversed(list(_BG_JOBS.items())):
         if job.get("finished_at") is None:
             raw_cmd = str(job.get("command") or "").strip()
             first_line = (raw_cmd.splitlines()[0] if raw_cmd else "")[:60]
             started = float(job.get("started_at") or now)
+            idle_secs = int(_refresh_bg_job_output_activity(job, now_mono))
+            stall_limit = int(job.get("stall_seconds") or _BG_STALL_SECONDS)
             out.append(
                 {
                     "job_id": jid,
                     "elapsed": max(0, int(now - started)),
+                    "idle_seconds": idle_secs,
+                    "stalled": idle_secs >= stall_limit,
+                    "interactive": bool(job.get("interactive", False)),
                     "command": first_line,
+                    "cwd": str(job.get("cwd") or ""),
                 }
             )
     return out
@@ -574,18 +767,69 @@ async def activity_events(request: Request) -> JSONResponse:
     events, sessions, stats = await asyncio.to_thread(
         get_activity_snapshot, only_mut, session_id, only_err
     )
+    running_jobs = _get_running_bg_jobs_summary()
+    pending_approvals = _get_pending_approvals_summary()
+    swarm_snap = get_swarm_snapshot()
+    live_summary = await asyncio.to_thread(
+        build_live_summary,
+        session_id,
+        running_jobs,
+        pending_approvals,
+        swarm_snap,
+    )
     return JSONResponse(
         {
             "events": events,
             "sessions": sessions,
             "stats": stats,
-            "running_jobs": _get_running_bg_jobs_summary(),
+            "running_jobs": running_jobs,
+            "pending_approvals": pending_approvals,
+            "high_risk_confirm": get_high_risk_confirm(),
+            "live_summary": live_summary,
             "permission_mode": get_permission_mode(),
             "version": SERVER_VERSION,
             "boot_id": _SERVER_BOOT_ID,
-            "swarm": get_swarm_snapshot(),
+            "swarm": swarm_snap,
         }
     )
+
+
+@mcp.custom_route("/activity/confirm-mode", methods=["POST"])
+async def activity_set_confirm_mode(request: Request) -> JSONResponse:
+    if not is_local_only_request(request, require_same_origin_post=True):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    if not isinstance(payload, dict) or not isinstance(payload.get("enabled"), bool):
+        return JSONResponse({"ok": False, "error": "invalid_enabled"}, status_code=400)
+    enabled = set_high_risk_confirm(bool(payload["enabled"]))
+    await asyncio.to_thread(
+        record_activity,
+        "permission_change",
+        "高危命令确认开关",
+        "已开启高危命令交互确认" if enabled else "已关闭高危命令交互确认",
+        category="mutation",
+        print_to_terminal=True,
+    )
+    return JSONResponse({"ok": True, "enabled": enabled})
+
+
+@mcp.custom_route("/activity/approval", methods=["POST"])
+async def activity_decide_approval(request: Request) -> JSONResponse:
+    if not is_local_only_request(request, require_same_origin_post=True):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    aid = str(payload.get("approval_id") or payload.get("id") or "").strip()
+    decision = str(payload.get("decision") or "").strip().lower()
+    ok, msg = _resolve_pending_approval(aid, decision)
+    return JSONResponse({"ok": ok, "message": msg}, status_code=200 if ok else 409)
 
 
 @mcp.custom_route("/activity/permission", methods=["POST"])
@@ -677,6 +921,20 @@ def _atomic_write_bytes(target: Path, data: bytes) -> None:
         raise
 
 
+def _find_symlink_in_path(path: Path) -> Path | None:
+    """检查目标路径及全部祖先目录是否存在符号链接（忽略 macOS 系统顶层别名 /tmp、/var、/etc）。"""
+    if path.is_symlink():
+        return path
+    for parent in path.parents:
+        if parent == Path("/"):
+            break
+        if parent.is_symlink():
+            if sys.platform == "darwin" and parent in (Path("/tmp"), Path("/var"), Path("/etc")):
+                continue
+            return parent
+    return None
+
+
 def _perform_rollback_sync(event_id: int, force: bool = False) -> tuple[int, dict[str, Any]]:
     t0 = time.monotonic()
     claim_state, snap = claim_rollback_snapshot(event_id)
@@ -695,8 +953,13 @@ def _perform_rollback_sync(event_id: int, force: bool = False) -> tuple[int, dic
         expected_sha = str(snap.get("after_sha256") or "")
 
         with _get_file_lock(raw_target):
-            if raw_target.is_symlink():
-                return 409, {"ok": False, "error": "symlink_blocked", "message": "目标路径已被替换为符号链接，已拒绝回滚以防误改链接目标。"}
+            bad_link = _find_symlink_in_path(raw_target)
+            if bad_link is not None:
+                return 409, {
+                    "ok": False,
+                    "error": "symlink_blocked",
+                    "message": f"目标路径或祖先目录包含符号链接（{bad_link}），已拒绝回滚以防误改链接目标。",
+                }
             if raw_target.exists() and raw_target.is_dir():
                 return 409, {"ok": False, "error": "is_directory", "message": "目标路径当前是目录而非文件，无法回滚。"}
 
@@ -842,6 +1105,10 @@ async def activity_restart_server(request: Request) -> JSONResponse:
             _START_SCRIPT,
             str(BASE_DIR / "activity_monitor.py"),
             str(BASE_DIR / "skills_scanner.py"),
+            str(BASE_DIR / "safety.py"),
+            str(BASE_DIR / "secrets_guard.py"),
+            str(BASE_DIR / "project_memory.py"),
+            str(BASE_DIR / "code_outline.py"),
         ):
             if Path(mod_path).is_file():
                 py_compile.compile(mod_path, doraise=True)
@@ -955,6 +1222,8 @@ def _list_files_sync(
     max_depth: int = 3,
     include_hidden: bool = False,
     max_entries: int = 300,
+    sid: str = "",
+    cname: str = "",
 ) -> str:
     target = _resolve_path(path)
     record_activity(
@@ -963,6 +1232,8 @@ def _list_files_sync(
         "递归列出" if recursive else "查看目录",
         category="read",
         print_to_terminal=False,
+        session_id=sid,
+        client_name=cname,
     )
     if not target.exists():
         return f"错误：路径不存在：{target}"
@@ -1063,9 +1334,19 @@ async def list_files(
     ctx: Context | None = None,
 ) -> str:
     """List files and folders. Defaults to the configured workspace (LOCAL_MCP_WORKSPACE); supports cross-drive paths."""
-    sid, _ = _extract_session_info(ctx)
-    res = await asyncio.to_thread(_list_files_sync, path, recursive, max_depth, include_hidden, max_entries)
+    sid, cname = _extract_session_info(ctx)
+    res = await asyncio.to_thread(_list_files_sync, path, recursive, max_depth, include_hidden, max_entries, sid, cname)
     return res + _collect_bg_job_notifications(sid)
+
+
+def _classify_result_status(result_text: str) -> str:
+    """根据返回文本前缀判定活动日志状态，避免失败与拦截被误记为正常。"""
+    s = (result_text or "").lstrip()
+    if s.startswith(("安全拦截", "⛔")):
+        return "blocked"
+    if s.startswith(("错误", "❌")):
+        return "error"
+    return "ok"
 
 
 def _read_file_sync(
@@ -1073,19 +1354,38 @@ def _read_file_sync(
     start_line: int = 1,
     end_line: int | None = None,
     max_bytes: int = MAX_READ_BYTES,
+    sid: str = "",
+    cname: str = "",
 ) -> str:
     t0 = time.monotonic()
     target = _resolve_path(path)
-    line_hint = f"第 {start_line}–{end_line} 行" if end_line else (f"从第 {start_line} 行起" if start_line > 1 else "全文")
+    if start_line < 0:
+        line_hint = f"末尾 {abs(start_line)} 行"
+    elif end_line:
+        line_hint = f"第 {start_line}–{end_line} 行"
+    elif start_line > 1:
+        line_hint = f"从第 {start_line} 行起"
+    else:
+        line_hint = "全文"
+    status = "error"
+    detail = ""
     try:
-        return _read_file_body(target, start_line, end_line, max_bytes)
+        res = _read_file_body(target, start_line, end_line, max_bytes)
+        status = _classify_result_status(res)
+        if status != "ok":
+            detail = res[:500]
+        return res
     finally:
         record_activity(
             "read_file",
             str(target),
             line_hint,
             category="read",
+            detail=detail,
+            status=status,
             print_to_terminal=False,
+            session_id=sid,
+            client_name=cname,
             duration_ms=max(0, int((time.monotonic() - t0) * 1000)),
         )
 
@@ -1103,7 +1403,6 @@ def _read_file_body(
     if is_protected_secret_file(target):
         return f"安全拦截：禁止直接读取隔离密钥文件：{target}"
 
-    start_line = max(1, start_line)
     max_bytes = max(1024, min(max_bytes, 262144))
 
     try:
@@ -1115,12 +1414,6 @@ def _read_file_body(
     except OSError as exc:
         return f"错误：读取文件失败 {target}：{exc}"
 
-    out_lines: list[str] = []
-    used_bytes = 0
-    last_shown = start_line - 1
-    truncated = False
-    has_more = False
-    line_count = 0
     max_line_chars = max(4096, max_bytes)
 
     def _read_bounded_line(fh) -> tuple[str, bool, bool]:
@@ -1140,6 +1433,68 @@ def _read_file_body(
             if extra.endswith("\n") or extra.endswith("\r"):
                 break
         return chunk.rstrip("\r\n"), False, line_cut
+
+    # 负数 start_line：倒序读取末尾 N 行（使用有界 deque 避免大文件内存尖峰）
+    if start_line < 0:
+        tail_count = min(abs(start_line), 20000)
+        tail_buf: deque[tuple[int, str]] = deque(maxlen=tail_count)
+        line_count = 0
+        try:
+            with target.open("r", encoding="utf-8", errors="replace") as f:
+                while True:
+                    line_text, eof, line_cut = _read_bounded_line(f)
+                    if eof:
+                        break
+                    line_count += 1
+                    if line_cut:
+                        line_text = line_text + " ... [单行过长已截断]"
+                    tail_buf.append((line_count, line_text))
+        except OSError as exc:
+            return f"错误：读取文件失败 {target}：{exc}"
+
+        if line_count == 0:
+            return f"文件：{target} (空文件，0 行)"
+
+        # 从末尾向前装填，确保在 max_bytes 内优先保留最靠后的行
+        kept_rev: list[tuple[int, str]] = []
+        used_bytes = 0
+        truncated_tail = False
+        for ln_no, ln_text in reversed(tail_buf):
+            formatted = f"{ln_no:5d} | {ln_text}"
+            encoded = formatted.encode("utf-8")
+            encoded_len = len(encoded) + 1
+            if used_bytes + encoded_len > max_bytes:
+                if kept_rev:
+                    truncated_tail = True
+                    break
+                budget = max(256, max_bytes - 48)
+                trimmed = encoded[:budget].decode("utf-8", errors="ignore") + " ... [单行过长已截断]"
+                kept_rev.append((ln_no, trimmed))
+                used_bytes += len(trimmed.encode("utf-8")) + 1
+                truncated_tail = True
+                break
+            kept_rev.append((ln_no, formatted))
+            used_bytes += encoded_len
+
+        kept = list(reversed(kept_rev))
+        first_shown = kept[0][0]
+        last_shown = kept[-1][0]
+        header = f"文件：{target} (末尾倒序：显示第 {first_shown}-{last_shown} 行，共 {line_count} 行)"
+        result_lines = [header] + [item[1] for item in kept]
+        if truncated_tail:
+            result_lines.append(
+                f"\n[已按字节上限截断：仅保留末尾第 {first_shown}-{last_shown} 行；"
+                f"如需向前查看请传 start_line={max(1, first_shown - 80)}, end_line={max(1, first_shown - 1)}]"
+            )
+        return redact_secrets("\n".join(result_lines)) + _build_rule_reminder_if_needed(target)
+
+    start_line = max(1, start_line)
+    out_lines: list[str] = []
+    used_bytes = 0
+    last_shown = start_line - 1
+    truncated = False
+    has_more = False
+    line_count = 0
 
     try:
         with target.open("r", encoding="utf-8", errors="replace") as f:
@@ -1208,9 +1563,240 @@ async def read_file(
     max_bytes: int = MAX_READ_BYTES,
     ctx: Context | None = None,
 ) -> str:
-    """Read a text file with line numbers. Supports cross-drive paths (e.g. Xcode logs in ~/Library)."""
-    sid, _ = _extract_session_info(ctx)
-    res = await asyncio.to_thread(_read_file_sync, path, start_line, end_line, max_bytes)
+    """Read a text file with line numbers. Supports negative start_line (e.g. -80 reads the last 80 lines) and cross-drive paths."""
+    sid, cname = _extract_session_info(ctx)
+    res = await asyncio.to_thread(_read_file_sync, path, start_line, end_line, max_bytes, sid, cname)
+    return res + _collect_bg_job_notifications(sid)
+
+
+_MAX_INFO_SCAN_BYTES = 16 * 1024 * 1024
+_MAX_OUTLINE_BYTES = 2 * 1024 * 1024
+
+
+def _detect_encoding_label(sample: bytes, is_binary: bool) -> str:
+    if sample.startswith(b"\xef\xbb\xbf"):
+        return "UTF-8-SIG (BOM)"
+    if sample.startswith(b"\xff\xfe"):
+        return "UTF-16-LE"
+    if sample.startswith(b"\xfe\xff"):
+        return "UTF-16-BE"
+    if is_binary:
+        return "Binary"
+    try:
+        sample.decode("ascii")
+        return "ASCII / UTF-8"
+    except UnicodeDecodeError:
+        pass
+    try:
+        sample.decode("utf-8")
+        return "UTF-8"
+    except UnicodeDecodeError:
+        return "非 UTF-8 文本"
+
+
+def _get_file_info_sync(path: str, sid: str = "", cname: str = "") -> str:
+    t0 = time.monotonic()
+    target = _resolve_path(path)
+    status = "error"
+    detail = ""
+    try:
+        if not target.exists() and not target.is_symlink():
+            res = f"错误：路径不存在：{target}"
+            detail = res
+            return res
+        if is_protected_secret_file(target):
+            res = f"安全拦截：禁止读取隔离密钥文件信息：{target}"
+            status = "blocked"
+            detail = res
+            return res
+        is_link = target.is_symlink()
+        st = target.stat()
+        mtime_str = datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds")
+        if target.is_dir():
+            status = "ok"
+            return (
+                f"路径：{target}\n"
+                f"类型：目录{'（符号链接）' if is_link else ''}\n"
+                f"修改时间：{mtime_str}"
+            )
+        size = st.st_size
+        with target.open("rb") as fb:
+            sample = fb.read(8192)
+        is_binary = _is_binary_bytes(sample)
+        encoding_label = _detect_encoding_label(sample, is_binary)
+        line_count_str = "不适用（二进制文件）"
+        newline_style = "不适用（二进制文件）"
+        if not is_binary:
+            if size == 0:
+                line_count_str = "0"
+                newline_style = "无（空文件）"
+            elif size > _MAX_INFO_SCAN_BYTES:
+                line_count_str = f"未统计（文件超过 {_human_size(_MAX_INFO_SCAN_BYTES)} 上限）"
+                crlf = sample.count(b"\r\n")
+                lf = sample.count(b"\n") - crlf
+                cr = sample.count(b"\r") - crlf
+                styles = [lbl for lbl, cnt in (("CRLF", crlf), ("LF", lf), ("CR", cr)) if cnt > 0]
+                newline_style = ("/".join(styles) + "（按前 8KB 采样）") if styles else "无换行（采样）"
+            else:
+                crlf_cnt = 0
+                lf_cnt = 0
+                cr_cnt = 0
+                prev_cr = False
+                last_byte = b""
+                with target.open("rb") as fb:
+                    while True:
+                        chunk = fb.read(65536)
+                        if not chunk:
+                            break
+                        last_byte = chunk[-1:]
+                        if prev_cr:
+                            if chunk.startswith(b"\n"):
+                                crlf_cnt += 1
+                                chunk = chunk[1:]
+                            else:
+                                cr_cnt += 1
+                            prev_cr = False
+                        if chunk.endswith(b"\r"):
+                            prev_cr = True
+                            chunk = chunk[:-1]
+                        c_crlf = chunk.count(b"\r\n")
+                        crlf_cnt += c_crlf
+                        lf_cnt += chunk.count(b"\n") - c_crlf
+                        cr_cnt += chunk.count(b"\r") - c_crlf
+                if prev_cr:
+                    cr_cnt += 1
+                total_breaks = crlf_cnt + lf_cnt + cr_cnt
+                total_lines = total_breaks + (0 if last_byte in (b"\n", b"\r") else 1)
+                line_count_str = str(total_lines)
+                styles = [lbl for lbl, cnt in (("CRLF", crlf_cnt), ("LF", lf_cnt), ("CR", cr_cnt)) if cnt > 0]
+                if not styles:
+                    newline_style = "无换行（单行）"
+                elif len(styles) == 1:
+                    newline_style = styles[0]
+                else:
+                    newline_style = f"混合 ({', '.join(styles)})"
+        status = "ok"
+        return (
+            f"文件：{target}\n"
+            f"类型：{'二进制文件' if is_binary else '文本文件'}{'（符号链接）' if is_link else ''}\n"
+            f"体积：{_human_size(size)} ({size} bytes)\n"
+            f"修改时间：{mtime_str}\n"
+            f"总行数：{line_count_str}\n"
+            f"换行符风格：{newline_style}\n"
+            f"编码判定：{encoding_label}\n"
+            f"二进制判定：{'是' if is_binary else '否'}"
+        )
+    except OSError as exc:
+        res = f"错误：读取文件信息失败 {target}：{exc}"
+        detail = res
+        return res
+    finally:
+        record_activity(
+            "get_file_info",
+            str(target),
+            "读取文件元信息",
+            category="read",
+            detail=detail,
+            status=status,
+            print_to_terminal=False,
+            session_id=sid,
+            client_name=cname,
+            duration_ms=max(0, int((time.monotonic() - t0) * 1000)),
+        )
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def get_file_info(path: str, ctx: Context | None = None) -> str:
+    """Return file metadata: size, mtime, total line count, newline style (LF/CRLF/Mixed), encoding, and binary detection."""
+    sid, cname = _extract_session_info(ctx)
+    res = await asyncio.to_thread(_get_file_info_sync, path, sid, cname)
+    return res + _collect_bg_job_notifications(sid)
+
+
+def _get_file_outline_sync(path: str, max_symbols: int = 120, sid: str = "", cname: str = "") -> str:
+    t0 = time.monotonic()
+    target = _resolve_path(path)
+    status = "error"
+    detail = ""
+    try:
+        if not target.exists():
+            res = f"错误：文件不存在：{target}"
+            detail = res
+            return res
+        if not target.is_file():
+            res = f"错误：路径不是文件：{target}"
+            detail = res
+            return res
+        if is_protected_secret_file(target):
+            res = f"安全拦截：禁止读取隔离密钥文件大纲：{target}"
+            status = "blocked"
+            detail = res
+            return res
+        lang = detect_language(target)
+        if not lang:
+            supported = ", ".join(sorted(SUPPORTED_EXTENSIONS.keys()))
+            res = f"错误：暂不支持该文件扩展名（{target.suffix or '无后缀'}）的大纲提取。当前支持：{supported}"
+            detail = res
+            return res
+        fsize = target.stat().st_size
+        if fsize > _MAX_OUTLINE_BYTES:
+            res = f"错误：文件过大（{_human_size(fsize)} > {_human_size(_MAX_OUTLINE_BYTES)}），请先用 search_files 定位后再分段 read_file。"
+            detail = res
+            return res
+        raw_b = target.read_bytes()
+        if _is_binary_bytes(raw_b[:4096]):
+            res = f"错误：检测到二进制文件，无法提取代码大纲：{target}"
+            detail = res
+            return res
+        source = raw_b.decode("utf-8", errors="replace")
+        try:
+            lang, symbols, total = extract_outline(target, source, max_symbols=max_symbols)
+        except SyntaxError as exc:
+            res = f"错误：Python 语法解析失败（第 {exc.lineno or '?'} 行）：{exc.msg}"
+            detail = res
+            return res
+        status = "ok"
+        total_lines = len(source.splitlines())
+        header = f"文件大纲：{target}（语言：{lang}，共 {total_lines} 行，识别 {total} 个符号）"
+        if not symbols:
+            return header + "\n（未提取到顶层类/函数/标题符号）"
+        out_lines = [header]
+        for sym in symbols:
+            indent = "  " * sym.depth
+            rng = f"L{sym.start_line}" if sym.start_line == sym.end_line else f"L{sym.start_line}-L{sym.end_line}"
+            sig = f" {sym.signature}" if sym.signature else ""
+            out_lines.append(f"{indent}- [{sym.kind}] {sym.name}{sig} ({rng})")
+        if total > len(symbols):
+            out_lines.append(f"\n[已截断：显示前 {len(symbols)} / {total} 个符号，可调大 max_symbols 查看更多]")
+        return redact_secrets("\n".join(out_lines))
+    except OSError as exc:
+        res = f"错误：读取文件失败 {target}：{exc}"
+        detail = res
+        return res
+    finally:
+        record_activity(
+            "get_file_outline",
+            str(target),
+            f"提取大纲 (max={max_symbols})",
+            category="read",
+            detail=detail,
+            status=status,
+            print_to_terminal=False,
+            session_id=sid,
+            client_name=cname,
+            duration_ms=max(0, int((time.monotonic() - t0) * 1000)),
+        )
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def get_file_outline(
+    path: str,
+    max_symbols: int = 120,
+    ctx: Context | None = None,
+) -> str:
+    """Extract zero-dependency symbol/heading outline with line ranges for Python (AST), Swift, TS/JS, Go, Rust, and Markdown."""
+    sid, cname = _extract_session_info(ctx)
+    res = await asyncio.to_thread(_get_file_outline_sync, path, max_symbols, sid, cname)
     return res + _collect_bg_job_notifications(sid)
 
 
@@ -1677,21 +2263,46 @@ def _search_files_sync(
     case_sensitive: bool = False,
     file_glob: str = "",
     max_results: int = 100,
+    sid: str = "",
+    cname: str = "",
 ) -> str:
-    if not query:
-        return "错误：query 不能为空。"
-
     t0 = time.monotonic()
     target = _resolve_path(path)
+    if not query:
+        err = "错误：query 不能为空。"
+        record_activity(
+            "search_files",
+            str(target),
+            "关键词为空",
+            category="read",
+            detail=err,
+            status="error",
+            print_to_terminal=False,
+            session_id=sid,
+            client_name=cname,
+            duration_ms=max(0, int((time.monotonic() - t0) * 1000)),
+        )
+        return err
+
+    status = "error"
+    detail = ""
     try:
-        return _search_files_body(query, target, is_regex, case_sensitive, file_glob, max_results)
+        res = _search_files_body(query, target, is_regex, case_sensitive, file_glob, max_results)
+        status = _classify_result_status(res)
+        if status != "ok":
+            detail = res[:500]
+        return res
     finally:
         record_activity(
             "search_files",
             str(target),
             f"关键词：{query[:60]}",
             category="read",
+            detail=detail,
+            status=status,
             print_to_terminal=False,
+            session_id=sid,
+            client_name=cname,
             duration_ms=max(0, int((time.monotonic() - t0) * 1000)),
         )
 
@@ -1799,8 +2410,8 @@ async def search_files(
     ctx: Context | None = None,
 ) -> str:
     """Search text or regex across files. Defaults to the configured workspace (LOCAL_MCP_WORKSPACE); supports cross-drive paths."""
-    sid, _ = _extract_session_info(ctx)
-    res = await asyncio.to_thread(_search_files_sync, query, path, is_regex, case_sensitive, file_glob, max_results)
+    sid, cname = _extract_session_info(ctx)
+    res = await asyncio.to_thread(_search_files_sync, query, path, is_regex, case_sensitive, file_glob, max_results, sid, cname)
     return res + _collect_bg_job_notifications(sid)
 
 
@@ -2234,54 +2845,58 @@ def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: 
         except OSError as exc:
             return f"错误：写入文件失败 {target}：{exc}"
 
-    line_count = len(content.splitlines())
-    content_bytes = content.encode("utf-8")
-    byte_count = len(content_bytes)
-    if existed:
-        diff_lines = list(
-            difflib.unified_diff(
-                old_content.splitlines(),
-                content.splitlines(),
-                fromfile=f"a/{target.name}",
-                tofile=f"b/{target.name}",
-                lineterm="",
-                n=3,
+        line_count = len(content.splitlines())
+        content_bytes = content.encode("utf-8")
+        byte_count = len(content_bytes)
+        if existed:
+            diff_lines = list(
+                difflib.unified_diff(
+                    old_content.splitlines(),
+                    content.splitlines(),
+                    fromfile=f"a/{target.name}",
+                    tofile=f"b/{target.name}",
+                    lineterm="",
+                    n=3,
+                )
             )
-        )
-        added_cnt, removed_cnt = count_unified_diff_lines(diff_lines)
-        detail = "\n".join(diff_lines[:200])
-        if len(diff_lines) > 200:
-            detail += "\n... (diff 已截断)"
-        summary = f"覆盖写入，共 {line_count} 行（+{added_cnt} / -{removed_cnt}）"
-    else:
-        preview_lines = content.splitlines()[:120]
-        detail = "\n".join(f"+{ln}" for ln in preview_lines)
-        if line_count > 120:
-            detail += "\n... (新文件内容预览已截断)"
-        summary = f"新建文件，共 {line_count} 行"
+            added_cnt, removed_cnt = count_unified_diff_lines(diff_lines)
+            detail = "\n".join(diff_lines[:200])
+            if len(diff_lines) > 200:
+                detail += "\n... (diff 已截断)"
+            summary = f"覆盖写入，共 {line_count} 行（+{added_cnt} / -{removed_cnt}）"
+        else:
+            preview_lines = content.splitlines()[:120]
+            detail = "\n".join(f"+{ln}" for ln in preview_lines)
+            if line_count > 120:
+                detail += "\n... (新文件内容预览已截断)"
+            summary = f"新建文件，共 {line_count} 行"
 
-    rollback_snap = (
-        {
-            "target_path": str(target),
-            "before_existed": existed,
-            "before_bytes": old_raw_bytes if existed else None,
-            "after_sha256": hashlib.sha256(content_bytes).hexdigest(),
-        }
-        if can_snapshot
-        else None
-    )
-    dur_ms = max(0, int((time.monotonic() - t0) * 1000))
-    record_activity(
-        "write_file",
-        str(target),
-        summary,
-        category="mutation",
-        detail=detail,
-        session_id=sid,
-        client_name=cname,
-        duration_ms=dur_ms,
-        rollback_snapshot=rollback_snap,
-    )
+        try:
+            snap_target = str(target.resolve())
+        except OSError:
+            snap_target = str(target)
+        rollback_snap = (
+            {
+                "target_path": snap_target,
+                "before_existed": existed,
+                "before_bytes": old_raw_bytes if existed else None,
+                "after_sha256": hashlib.sha256(content_bytes).hexdigest(),
+            }
+            if can_snapshot
+            else None
+        )
+        dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+        record_activity(
+            "write_file",
+            str(target),
+            summary,
+            category="mutation",
+            detail=detail,
+            session_id=sid,
+            client_name=cname,
+            duration_ms=dur_ms,
+            rollback_snapshot=rollback_snap,
+        )
     return f"已写入文件：{target}（{line_count} 行，{_human_size(byte_count)}）"
 
 
@@ -2327,6 +2942,98 @@ def _find_closest_match_hint(content: str, old_text: str) -> str:
     return f"\n最接近位置（第 {best_idx + 1} 行附近）：\n{redact_secrets(snippet)}"
 
 
+def _parse_optional_pos_int(raw: Any, field_name: str, item_prefix: str = "") -> tuple[int | None, str]:
+    if raw is None:
+        return None, ""
+    if isinstance(raw, bool):
+        return None, f"错误：{item_prefix}{field_name} 必须是正整数。"
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None, f"错误：{item_prefix}{field_name} 必须是正整数。"
+    if val < 1:
+        return None, f"错误：{item_prefix}{field_name} 必须 >= 1（当前为 {val}）。"
+    return val, ""
+
+
+def _apply_targeted_edit(
+    original: str,
+    old_text: str,
+    new_text: str,
+    *,
+    replace_all: bool = False,
+    expected_replacements: int | None = None,
+    start_line: int | None = None,
+    end_line: int | None = None,
+    target_label: str = "",
+    batch_prefix: str = "",
+) -> tuple[str | None, int, str]:
+    """在全文件或指定行号范围内执行精确替换，并在命中数与预期不符时直接拒绝。"""
+    if start_line is not None and start_line < 1:
+        return None, 0, f"错误：{batch_prefix}start_line 必须 >= 1（当前为 {start_line}）。"
+    if end_line is not None and end_line < 1:
+        return None, 0, f"错误：{batch_prefix}end_line 必须 >= 1（当前为 {end_line}）。"
+    if start_line is not None and end_line is not None and end_line < start_line:
+        return None, 0, f"错误：{batch_prefix}end_line（{end_line}）不能小于 start_line（{start_line}）。"
+    if expected_replacements is not None and expected_replacements < 1:
+        return None, 0, f"错误：{batch_prefix}expected_replacements 必须 >= 1（当前为 {expected_replacements}）。"
+
+    prefix = ""
+    suffix = ""
+    scope_desc = f"在 {target_label} 中"
+    if start_line is not None or end_line is not None:
+        raw_lines = original.splitlines(keepends=True)
+        total_lines = len(raw_lines)
+        lo_line = start_line or 1
+        hi_line = end_line if end_line is not None else total_lines
+        if total_lines == 0 or lo_line > total_lines:
+            return (
+                None,
+                0,
+                f"错误：{batch_prefix}{target_label} 共 {total_lines} 行，指定的起始行 {lo_line} 超出范围。",
+            )
+        lo_idx = lo_line - 1
+        hi_idx = min(total_lines, hi_line)
+        prefix = "".join(raw_lines[:lo_idx])
+        region = "".join(raw_lines[lo_idx:hi_idx])
+        suffix = "".join(raw_lines[hi_idx:])
+        scope_desc = f"在 {target_label} 第 {lo_line}-{hi_idx} 行范围内"
+    else:
+        region = original
+
+    occurrences = region.count(old_text)
+    if expected_replacements is not None:
+        if occurrences != expected_replacements:
+            hint = _find_closest_match_hint(region, old_text) if occurrences == 0 else ""
+            return (
+                None,
+                0,
+                f"错误：{batch_prefix}{scope_desc}找到 {occurrences} 处匹配，"
+                f"与 expected_replacements={expected_replacements} 不符，已拒绝修改。{hint}",
+            )
+        updated_region = region.replace(old_text, new_text)
+        return prefix + updated_region + suffix, occurrences, ""
+
+    if occurrences == 0:
+        hint = _find_closest_match_hint(region, old_text)
+        return (
+            None,
+            0,
+            f"错误：{batch_prefix}{scope_desc}未找到完全匹配的 old_text。请先用 read_file 确认精确内容和缩进。{hint}",
+        )
+    if occurrences > 1 and not replace_all:
+        return (
+            None,
+            0,
+            f"错误：{batch_prefix}{scope_desc}找到 {occurrences} 处匹配。"
+            "请提供更多上下文使 old_text 唯一，或设置 replace_all=True / expected_replacements / 行号范围。",
+        )
+
+    updated_region = region.replace(old_text, new_text) if replace_all else region.replace(old_text, new_text, 1)
+    replaced_count = occurrences if replace_all else 1
+    return prefix + updated_region + suffix, replaced_count, ""
+
+
 def _edit_file_sync(
     path: str,
     old_text: str,
@@ -2334,6 +3041,9 @@ def _edit_file_sync(
     replace_all: bool,
     sid: str,
     cname: str,
+    expected_replacements: int | None = None,
+    start_line: int | None = None,
+    end_line: int | None = None,
 ) -> str:
     t0 = time.monotonic()
     target = _resolve_path(path)
@@ -2352,68 +3062,78 @@ def _edit_file_sync(
             return f"错误：文件不存在：{target}"
         try:
             raw_b = target.read_bytes()
+            if b"\x00" in raw_b or _is_binary_bytes(raw_b[:4096]):
+                return f"错误：检测到二进制文件，禁止使用 edit_file 修改：{target}"
             if len(raw_b) <= MAX_ROLLBACK_BYTES:
                 orig_raw_bytes = raw_b
-            original = raw_b.decode("utf-8", errors="replace")
+            try:
+                original = raw_b.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                return f"错误：文件 {target} 不是有效的 UTF-8 编码，已拒绝修改以防损坏文件：{exc}"
         except OSError as exc:
             return f"错误：读取文件失败 {target}：{exc}"
 
-        occurrences = original.count(old_text)
-        if occurrences == 0:
-            hint = _find_closest_match_hint(original, old_text)
-            return f"错误：在 {target} 中未找到完全匹配的 old_text。请先用 read_file 确认精确内容和缩进。{hint}"
-        if occurrences > 1 and not replace_all:
-            return (
-                f"错误：在 {target} 中找到 {occurrences} 处匹配。"
-                "请提供更多上下文使 old_text 唯一，或设置 replace_all=True。"
-            )
+        updated, replaced_count, edit_err = _apply_targeted_edit(
+            original,
+            old_text,
+            new_text,
+            replace_all=replace_all,
+            expected_replacements=expected_replacements,
+            start_line=start_line,
+            end_line=end_line,
+            target_label=str(target),
+        )
+        if edit_err or updated is None:
+            return edit_err
 
-        updated = original.replace(old_text, new_text) if replace_all else original.replace(old_text, new_text, 1)
         try:
             _atomic_write_text(target, updated, exclusive=False)
         except OSError as exc:
             return f"错误：保存修改失败 {target}：{exc}"
 
-    diff_lines = list(
-        difflib.unified_diff(
-            original.splitlines(),
-            updated.splitlines(),
-            fromfile=f"a/{target.name}",
-            tofile=f"b/{target.name}",
-            lineterm="",
-            n=3,
+        diff_lines = list(
+            difflib.unified_diff(
+                original.splitlines(),
+                updated.splitlines(),
+                fromfile=f"a/{target.name}",
+                tofile=f"b/{target.name}",
+                lineterm="",
+                n=3,
+            )
         )
-    )
-    diff_text = "\n".join(diff_lines[:80])
-    if len(diff_lines) > 80:
-        diff_text += "\n... (diff 已截断)"
-    replaced_count = occurrences if replace_all else 1
-    added_cnt, removed_cnt = count_unified_diff_lines(diff_lines)
-    full_diff = "\n".join(diff_lines[:200])
-    if len(diff_lines) > 200:
-        full_diff += "\n... (diff 已截断)"
-    rollback_snap = (
-        {
-            "target_path": str(target),
-            "before_existed": True,
-            "before_bytes": orig_raw_bytes,
-            "after_sha256": hashlib.sha256(updated.encode("utf-8")).hexdigest(),
-        }
-        if orig_raw_bytes is not None
-        else None
-    )
-    dur_ms = max(0, int((time.monotonic() - t0) * 1000))
-    record_activity(
-        "edit_file",
-        str(target),
-        f"替换 {replaced_count} 处，+{added_cnt} / -{removed_cnt} 行",
-        category="mutation",
-        detail=full_diff,
-        session_id=sid,
-        client_name=cname,
-        duration_ms=dur_ms,
-        rollback_snapshot=rollback_snap,
-    )
+        diff_text = "\n".join(diff_lines[:80])
+        if len(diff_lines) > 80:
+            diff_text += "\n... (diff 已截断)"
+        added_cnt, removed_cnt = count_unified_diff_lines(diff_lines)
+        full_diff = "\n".join(diff_lines[:200])
+        if len(diff_lines) > 200:
+            full_diff += "\n... (diff 已截断)"
+        try:
+            snap_target = str(target.resolve())
+        except OSError:
+            snap_target = str(target)
+        rollback_snap = (
+            {
+                "target_path": snap_target,
+                "before_existed": True,
+                "before_bytes": orig_raw_bytes,
+                "after_sha256": hashlib.sha256(updated.encode("utf-8")).hexdigest(),
+            }
+            if orig_raw_bytes is not None
+            else None
+        )
+        dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+        record_activity(
+            "edit_file",
+            str(target),
+            f"替换 {replaced_count} 处，+{added_cnt} / -{removed_cnt} 行",
+            category="mutation",
+            detail=full_diff,
+            session_id=sid,
+            client_name=cname,
+            duration_ms=dur_ms,
+            rollback_snapshot=rollback_snap,
+        )
     return f"已修改文件：{target}（替换 {replaced_count} 处）\n```diff\n{redact_secrets(diff_text)}\n```"
 
 
@@ -2423,11 +3143,25 @@ async def edit_file(
     old_text: str,
     new_text: str,
     replace_all: bool = False,
+    expected_replacements: int | None = None,
+    start_line: int | None = None,
+    end_line: int | None = None,
     ctx: Context | None = None,
 ) -> str:
-    """Modify an existing file by replacing exact old_text with new_text."""
+    """Modify an existing file by replacing exact old_text with new_text. Optionally enforce expected_replacements count and restrict matching to [start_line, end_line]."""
     sid, cname = _extract_session_info(ctx)
-    res = await asyncio.to_thread(_edit_file_sync, path, old_text, new_text, replace_all, sid, cname)
+    res = await asyncio.to_thread(
+        _edit_file_sync,
+        path,
+        old_text,
+        new_text,
+        replace_all,
+        sid,
+        cname,
+        expected_replacements,
+        start_line,
+        end_line,
+    )
     return res + _collect_bg_job_notifications(sid)
 
 
@@ -2443,11 +3177,11 @@ def _batch_edit_files_sync(
 ) -> str:
     t0 = time.monotonic()
     if not isinstance(edits, list) or not edits:
-        return "错误：edits 必须是非空数组，每项包含 path、old_text、new_text（可选 replace_all）。"
+        return "错误：edits 必须是非空数组，每项包含 path、old_text、new_text（可选 replace_all、expected_replacements、start_line、end_line）。"
     if len(edits) > _MAX_BATCH_EDITS:
         return f"错误：单次 batch_edit_files 最多支持 {_MAX_BATCH_EDITS} 条修改，当前传入 {len(edits)} 条。"
 
-    parsed: list[tuple[int, Path, Path, str, str, str, bool]] = []
+    parsed: list[tuple[int, Path, Path, str, str, str, bool, int | None, int | None, int | None]] = []
     for idx, item in enumerate(edits, start=1):
         if not isinstance(item, dict):
             return f"错误：第 {idx} 项不是对象。"
@@ -2461,16 +3195,28 @@ def _batch_edit_files_sync(
         if not isinstance(new_text, str):
             return f"错误：第 {idx} 项（{raw_path}）的 new_text 必须是字符串。"
         replace_all = bool(item.get("replace_all", False))
+        item_prefix = f"第 {idx} 项（{raw_path}）的 "
+        exp_rep, err = _parse_optional_pos_int(item.get("expected_replacements"), "expected_replacements", item_prefix)
+        if err:
+            return err
+        s_line, err = _parse_optional_pos_int(item.get("start_line"), "start_line", item_prefix)
+        if err:
+            return err
+        e_line, err = _parse_optional_pos_int(item.get("end_line"), "end_line", item_prefix)
+        if err:
+            return err
+        if s_line is not None and e_line is not None and e_line < s_line:
+            return f"错误：{item_prefix}end_line（{e_line}）不能小于 start_line（{s_line}）。"
         target = _resolve_path(raw_path)
         try:
             resolved = target.resolve()
         except OSError:
             resolved = target
         canon = os.path.normcase(str(resolved))
-        parsed.append((idx, target, resolved, canon, old_text, new_text, replace_all))
+        parsed.append((idx, target, resolved, canon, old_text, new_text, replace_all, exp_rep, s_line, e_line))
 
     unique_targets: dict[str, tuple[Path, Path]] = {}
-    for _idx, target, resolved, canon, _old, _new, _ra in parsed:
+    for _idx, target, resolved, canon, _old, _new, _ra, _exp, _sl, _el in parsed:
         unique_targets.setdefault(canon, (target, resolved))
     sorted_keys = sorted(unique_targets.keys())
 
@@ -2481,7 +3227,7 @@ def _batch_edit_files_sync(
         return perm_err
 
     # Pre-lock security validation on both raw and resolved paths
-    for idx, target, resolved, _canon, _old, _new, _ra in parsed:
+    for idx, target, resolved, _canon, _old, _new, _ra, _exp, _sl, _el in parsed:
         if is_protected_write_path(target) or is_protected_write_path(resolved):
             return f"安全拦截：第 {idx} 项禁止修改系统目录：{target}"
         if is_protected_secret_file(target) or is_protected_secret_file(resolved):
@@ -2523,6 +3269,8 @@ def _batch_edit_files_sync(
             except OSError as exc:
                 return f"错误：读取文件失败 {raw_target}，已取消整批修改：{exc}"
             orig_bytes_map[key] = raw_b
+            if b"\x00" in raw_b or _is_binary_bytes(raw_b[:4096]):
+                return f"错误：检测到二进制文件，已取消整批修改：{raw_target}"
             try:
                 decoded = raw_b.decode("utf-8")
             except UnicodeDecodeError as exc:
@@ -2530,22 +3278,23 @@ def _batch_edit_files_sync(
             orig_text_map[key] = decoded
             cur_text_map[key] = decoded
 
-        for idx, target, _resolved, canon, old_text, new_text, replace_all in parsed:
+        for idx, target, _resolved, canon, old_text, new_text, replace_all, exp_rep, s_line, e_line in parsed:
             buf = cur_text_map[canon]
-            occ = buf.count(old_text)
-            if occ == 0:
-                hint = _find_closest_match_hint(buf, old_text)
-                return (
-                    f"错误：第 {idx} 项在 {target} 中未找到完全匹配的 old_text，"
-                    f"已取消整批修改（未写入任何文件）。{hint}"
-                )
-            if occ > 1 and not replace_all:
-                return (
-                    f"错误：第 {idx} 项在 {target} 中找到 {occ} 处匹配且 replace_all=False，"
-                    "已取消整批修改（未写入任何文件）。"
-                )
-            cur_text_map[canon] = buf.replace(old_text, new_text) if replace_all else buf.replace(old_text, new_text, 1)
-            replace_counts[canon] += occ if replace_all else 1
+            updated_buf, rep_cnt, edit_err = _apply_targeted_edit(
+                buf,
+                old_text,
+                new_text,
+                replace_all=replace_all,
+                expected_replacements=exp_rep,
+                start_line=s_line,
+                end_line=e_line,
+                target_label=str(target),
+                batch_prefix=f"第 {idx} 项",
+            )
+            if edit_err or updated_buf is None:
+                return f"{edit_err} 已取消整批修改（未写入任何文件）。"
+            cur_text_map[canon] = updated_buf
+            replace_counts[canon] += rep_cnt
 
         modified_keys = [k for k in sorted_keys if cur_text_map[k] != orig_text_map[k]]
         for key in modified_keys:
@@ -3260,14 +4009,196 @@ def _summarize_command(command: str, max_len: int = 100) -> str:
     return redact_secrets(first)[:max_len]
 
 
+_MAX_CMD_STREAM_BYTES = 1024 * 1024  # 每个输出流内存上限 1 MB，防止大输出触发内存尖峰
+
+_DIGEST_IMPORTANT_RE = re.compile(
+    r"(?:^|\s)(?:error|fatal error|warning|failed|failure|assertionerror|traceback|exception|panic:|"
+    r"build failed|build succeeded|test suite|executed \d+ test|passed|skipped|\d+ failed|\d+ passed|"
+    r"FAIL\b|ERROR\b|FAILED\b|SUMMARY\b|short test summary|===+)",
+    re.IGNORECASE,
+)
+_DIGEST_NOISE_RE = re.compile(
+    r"^\s*(?:Compile(?:Swift|C|Storyboard|AssetCatalog)|SwiftCompile|SwiftDriver|Ld |PhaseScriptExecution|"
+    r"CopySwiftLibs|ProcessInfoPlistFile|CodeSign|RegisterExecutionPolicyException|Validate |Touch |"
+    r"WriteAuxiliaryFile|CreateBuildDirectory|MkDir|note: Using new build system|Building for debugging|"
+    r"Compiling |Linking |Fetching |Computing version|\[\d+/\d+\] Compiling)",
+)
+
+
+def _digest_command_output(raw_text: str, command: str) -> str:
+    """折叠构建与测试噪音（xcodebuild/swift test/pytest/npm test 等），仅保留错误、警告、失败与汇总。"""
+    lines = raw_text.splitlines()
+    total = len(lines)
+    if total <= 30:
+        return raw_text
+
+    important_indices: set[int] = set()
+    for idx, ln in enumerate(lines):
+        if _DIGEST_NOISE_RE.match(ln):
+            continue
+        if _DIGEST_IMPORTANT_RE.search(ln):
+            important_indices.add(idx)
+            # 顺带保留错误/失败行后 2 行上下文（如文件名、行号、断言详情）
+            if re.search(r"error|failed|failure|traceback|exception|panic", ln, re.IGNORECASE):
+                for nxt in range(idx + 1, min(total, idx + 3)):
+                    if not _DIGEST_NOISE_RE.match(lines[nxt]):
+                        important_indices.add(nxt)
+
+    # 始终保留末尾 15 行（通常是最终汇总或退出原因）
+    tail_start = max(0, total - 15)
+    for idx in range(tail_start, total):
+        if not _DIGEST_NOISE_RE.match(lines[idx]):
+            important_indices.add(idx)
+
+    ordered = sorted(important_indices)
+    if len(ordered) > 220:
+        ordered = ordered[:100] + ordered[-120:]
+
+    digest_lines: list[str] = [f"[digest 模式：已从 {total} 行原始输出中折叠编译噪音，保留 {len(ordered)} 行关键信息]"]
+    prev_idx = -1
+    for idx in ordered:
+        if prev_idx >= 0 and idx > prev_idx + 1:
+            skipped = idx - prev_idx - 1
+            if skipped >= 3:
+                digest_lines.append(f"... （已折叠 {skipped} 行噪音输出） ...")
+        digest_lines.append(lines[idx])
+        prev_idx = idx
+    return "\n".join(digest_lines)
+
+
+_MAX_PROMOTED_BG_LOG_BYTES = 50 * 1024 * 1024
+
+
+class _BoundedStreamSink:
+    """支持前台有界内存缓冲并在超时转后台时无缝切换为有上限的日志文件直写。"""
+
+    def __init__(
+        self,
+        max_bytes: int = _MAX_CMD_STREAM_BYTES,
+        max_log_bytes: int = _MAX_PROMOTED_BG_LOG_BYTES,
+    ) -> None:
+        self.max_bytes = max_bytes
+        self.max_log_bytes = max_log_bytes
+        self.chunks: list[bytes] = []
+        self.kept_bytes = 0
+        self.total_bytes = 0
+        self.truncated = False
+        self.log_fp: Any = None
+        self.log_lock: threading.Lock | None = None
+        self.log_written_bytes = 0
+        self.log_capped = False
+
+    def snapshot_bytes(self) -> bytes:
+        data = b"".join(self.chunks)
+        if len(data) > self.max_bytes:
+            data = data[-self.max_bytes:]
+            self.truncated = True
+        return data
+
+    def attach_log_file(self, fp: Any, lock: threading.Lock, initial_bytes: int = 0) -> None:
+        self.log_fp = fp
+        self.log_lock = lock
+        self.log_written_bytes = max(0, initial_bytes)
+        self.chunks.clear()
+        self.kept_bytes = 0
+
+    def append(self, chunk: bytes) -> None:
+        self.total_bytes += len(chunk)
+        if self.log_fp is not None:
+            if self.log_capped:
+                return
+            remaining = self.max_log_bytes - self.log_written_bytes
+            to_write = chunk
+            hit_cap = False
+            if remaining <= 0:
+                self.log_capped = True
+                return
+            if len(chunk) > remaining:
+                to_write = chunk[:remaining]
+                hit_cap = True
+            cap_notice = "\n[后台日志已达 50MB 上限，后续输出已停止写入]\n".encode("utf-8")
+            lock = self.log_lock
+            try:
+                if lock is not None:
+                    with lock:
+                        self.log_fp.write(to_write)
+                        if hit_cap:
+                            self.log_fp.write(cap_notice)
+                            self.log_capped = True
+                        self.log_fp.flush()
+                else:
+                    self.log_fp.write(to_write)
+                    if hit_cap:
+                        self.log_fp.write(cap_notice)
+                        self.log_capped = True
+                    self.log_fp.flush()
+                self.log_written_bytes += len(to_write)
+            except OSError:
+                pass
+            return
+        self.chunks.append(chunk)
+        self.kept_bytes += len(chunk)
+        if self.kept_bytes > self.max_bytes:
+            self.truncated = True
+            while len(self.chunks) > 1 and self.kept_bytes - len(self.chunks[0]) >= self.max_bytes:
+                dropped = self.chunks.pop(0)
+                self.kept_bytes -= len(dropped)
+            if self.kept_bytes > self.max_bytes and len(self.chunks) == 1:
+                self.chunks[0] = self.chunks[0][-self.max_bytes:]
+                self.kept_bytes = len(self.chunks[0])
+
+
+async def _drain_stream_to_sink(
+    stream: asyncio.StreamReader | None,
+    sink: _BoundedStreamSink,
+) -> None:
+    if stream is None:
+        return
+    while True:
+        chunk = await stream.read(16384)
+        if not chunk:
+            break
+        sink.append(chunk)
+
+
+async def _watch_promoted_bg_job(
+    job_id: str,
+    stdout_task: asyncio.Task[Any],
+    stderr_task: asyncio.Task[Any],
+    log_fp: Any,
+) -> None:
+    job = _BG_JOBS.get(job_id)
+    if not job:
+        try:
+            log_fp.close()
+        except OSError:
+            pass
+        return
+    proc = job["proc"]
+    try:
+        await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+        rc = await proc.wait()
+        job["returncode"] = rc
+    finally:
+        try:
+            log_fp.close()
+        except OSError:
+            pass
+        job["finished_at"] = time.time()
+        job["finished_mono"] = time.monotonic()
+        job["done_event"].set()
+
+
 @mcp.tool(annotations=COMMAND_ANNOTATIONS)
 async def run_command(
     command: str,
     cwd: str = "",
     timeout_seconds: int = 120,
+    auto_background: bool = False,
+    output_mode: str = "raw",
     ctx: Context | None = None,
 ) -> str:
-    """Run a local terminal command (xcodebuild, xcrun simctl, git, swift, etc.) with safety checks."""
+    """Run a local terminal command (xcodebuild, xcrun simctl, git, swift, etc.) with safety checks. Set auto_background=True to promote timed-out commands into background jobs instead of killing them; set output_mode='digest' to fold build/test noise."""
     workdir = _resolve_path(cwd)
     sid, cname = _extract_session_info(ctx)
     perm_err = _check_permission(
@@ -3288,6 +4219,14 @@ async def run_command(
     if blocked_reason:
         return blocked_reason
 
+    mode_clean = str(output_mode or "raw").strip().lower()
+    if mode_clean not in {"raw", "digest"}:
+        return f"错误：不支持的 output_mode='{output_mode}'，仅支持 'raw' 或 'digest'。"
+
+    approval_err = await _wait_high_risk_approval_if_needed("run_command", command, workdir, sid, cname)
+    if approval_err:
+        return approval_err
+
     timeout_seconds = max(1, min(timeout_seconds, 600))
     env = _build_dev_env()
     t0 = time.monotonic()
@@ -3304,17 +4243,120 @@ async def run_command(
     except OSError as exc:
         return f"错误：执行命令失败：{exc}"
 
-    try:
-        stdout_bytes, stderr_bytes = await asyncio.wait_for(
-            proc.communicate(),
-            timeout=timeout_seconds,
-        )
-    except asyncio.TimeoutError:
+    out_sink = _BoundedStreamSink()
+    err_sink = _BoundedStreamSink()
+    stdout_task = asyncio.create_task(_drain_stream_to_sink(proc.stdout, out_sink))
+    stderr_task = asyncio.create_task(_drain_stream_to_sink(proc.stderr, err_sink))
+    wait_task = asyncio.create_task(proc.wait())
+
+    _done_tasks, pending_tasks = await asyncio.wait(
+        {stdout_task, stderr_task, wait_task},
+        timeout=timeout_seconds,
+        return_when=asyncio.ALL_COMPLETED,
+    )
+    if pending_tasks:
+        if not wait_task.done():
+            wait_task.cancel()
+            try:
+                await wait_task
+            except asyncio.CancelledError:
+                pass
+        # 超时且开启 auto_background：无缝转为后台任务，不强杀子进程（stdout_task/stderr_task 保持存活）
+        if auto_background:
+            promoted_job_id = ""
+            async with _get_bg_start_lock():
+                running_count = sum(1 for j in _BG_JOBS.values() if j.get("finished_at") is None)
+                if running_count < _MAX_RUNNING_BG_JOBS:
+                    _prune_old_bg_jobs()
+                    promoted_job_id = "bg-" + secrets.token_hex(4)
+                    log_fp = tempfile.NamedTemporaryFile(
+                        mode="wb",
+                        prefix=f"web_ai_{promoted_job_id}_",
+                        suffix=".log",
+                        delete=False,
+                    )
+                    log_path = log_fp.name
+                    init_out = out_sink.snapshot_bytes()
+                    init_err = err_sink.snapshot_bytes()
+                    if init_out:
+                        log_fp.write(init_out)
+                    if init_err:
+                        if init_out and not init_out.endswith(b"\n"):
+                            log_fp.write(b"\n")
+                        log_fp.write(init_err)
+                    log_fp.flush()
+                    file_lock = threading.Lock()
+                    init_total = len(init_out) + len(init_err)
+                    out_sink.attach_log_file(log_fp, file_lock, initial_bytes=init_total)
+                    err_sink.attach_log_file(log_fp, file_lock, initial_bytes=init_total)
+
+                    now_wall = time.time()
+                    now_mono = time.monotonic()
+                    done_event = asyncio.Event()
+                    job_profile = _classify_bg_job_profile(command)
+                    _BG_JOBS[promoted_job_id] = {
+                        "job_id": promoted_job_id,
+                        "session_id": sid,
+                        "command": command,
+                        "cwd": str(workdir),
+                        "pid": proc.pid,
+                        "proc": proc,
+                        "log_path": log_path,
+                        "interactive": False,
+                        "started_at": now_wall - max(0.0, now_mono - t0),
+                        "started_mono": t0,
+                        "last_output_size": len(init_out) + len(init_err),
+                        "last_output_mono": now_mono,
+                        "last_stall_warn_mono": 0.0,
+                        "notified_finished": False,
+                        "finished_at": None,
+                        "finished_mono": 0.0,
+                        "returncode": None,
+                        "done_event": done_event,
+                        **job_profile,
+                    }
+                    watch_task = asyncio.create_task(
+                        _watch_promoted_bg_job(promoted_job_id, stdout_task, stderr_task, log_fp)
+                    )
+                    _BG_TASKS.add(watch_task)
+                    watch_task.add_done_callback(_BG_TASKS.discard)
+
+            if promoted_job_id:
+                short_cmd = _summarize_command(command, 100)
+                dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+                await asyncio.to_thread(
+                    record_activity,
+                    "run_command",
+                    short_cmd,
+                    f"超时自动转后台 ({promoted_job_id}, PID {proc.pid})",
+                    category="mutation",
+                    detail=f"$ {command}\n(cwd: {workdir})\njob_id: {promoted_job_id}, pid: {proc.pid}",
+                    status="ok",
+                    session_id=sid,
+                    client_name=cname,
+                    project_hint=str(workdir),
+                    duration_ms=dur_ms,
+                )
+                return (
+                    f"命令运行超过 {timeout_seconds} 秒，已无缝转为后台任务：{promoted_job_id}（PID {proc.pid}，未终止进程）。\n"
+                    f"工作目录：{workdir}\n"
+                    f"可先处理其他独立工作，或调用 get_background_job(job_id=\"{promoted_job_id}\") 查看实时日志与结果。"
+                    + _collect_bg_job_notifications(sid)
+                )
+
         await asyncio.to_thread(_kill_process_tree, proc.pid, proc, force=True)
         try:
-            stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=5)
+            await asyncio.wait_for(
+                asyncio.gather(stdout_task, stderr_task, return_exceptions=True),
+                timeout=5,
+            )
         except Exception:
-            stdout_bytes, stderr_bytes = b"", b""
+            for t in (stdout_task, stderr_task):
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+        stdout_bytes = out_sink.snapshot_bytes()
+        stderr_bytes = err_sink.snapshot_bytes()
         partial_out = redact_secrets(
             stdout_bytes.decode("utf-8", errors="replace")
             + ("\n" + stderr_bytes.decode("utf-8", errors="replace") if stderr_bytes else "")
@@ -3322,9 +4364,9 @@ async def run_command(
         if len(partial_out) > 4000:
             partial_out = partial_out[-4000:]
         short_cmd = _summarize_command(command, 100)
-        sid, cname = _extract_session_info(ctx)
         dur_ms = max(0, int((time.monotonic() - t0) * 1000))
-        record_activity(
+        await asyncio.to_thread(
+            record_activity,
             "run_command",
             short_cmd,
             f"超时（>{timeout_seconds}s）",
@@ -3342,8 +4384,14 @@ async def run_command(
             f"最后输出：\n{partial_out}"
         )
 
+    stdout_bytes = out_sink.snapshot_bytes()
+    stderr_bytes = err_sink.snapshot_bytes()
     stdout_text = stdout_bytes.decode("utf-8", errors="replace")
     stderr_text = stderr_bytes.decode("utf-8", errors="replace")
+    if out_sink.truncated:
+        stdout_text = f"[stdout 总计 {_human_size(out_sink.total_bytes)}，内存缓冲仅保留末尾 {_human_size(len(stdout_bytes))}]\n" + stdout_text
+    if err_sink.truncated:
+        stderr_text = f"[stderr 总计 {_human_size(err_sink.total_bytes)}，内存缓冲仅保留末尾 {_human_size(len(stderr_bytes))}]\n" + stderr_text
 
     combined = ""
     if stdout_text:
@@ -3353,6 +4401,8 @@ async def run_command(
             combined += "\n"
         combined += f"[stderr]\n{stderr_text}"
     combined = redact_secrets(combined)
+    if mode_clean == "digest" and combined:
+        combined = _digest_command_output(combined, command)
 
     total_len = len(combined)
     if total_len > MAX_COMMAND_OUTPUT_CHARS:
@@ -3362,12 +4412,12 @@ async def run_command(
         )
 
     short_cmd = _summarize_command(command, 100)
-    sid, cname = _extract_session_info(ctx)
     dur_ms = max(0, int((time.monotonic() - t0) * 1000))
-    record_activity(
+    await asyncio.to_thread(
+        record_activity,
         "run_command",
         short_cmd,
-        f"退出码 {proc.returncode}",
+        f"退出码 {proc.returncode}" + (" · digest" if mode_clean == "digest" else ""),
         category="mutation",
         detail=f"$ {command}\n(cwd: {workdir})\n\n{combined[:6000]}",
         status="ok" if proc.returncode == 0 else "error",
@@ -3674,9 +4724,10 @@ async def _watch_bg_job(job_id: str) -> None:
 async def start_background_command(
     command: str,
     cwd: str = "",
+    interactive: bool = False,
     ctx: Context | None = None,
 ) -> str:
-    """Start a long-running local command (e.g. xcodebuild, swift test) in the background and return a job_id immediately."""
+    """Start a long-running local command (e.g. xcodebuild, swift test) in the background and return a job_id immediately. Set interactive=True to keep stdin open for send_job_input."""
     workdir = _resolve_path(cwd)
     sid, cname = _extract_session_info(ctx)
     perm_err = _check_permission(
@@ -3696,6 +4747,10 @@ async def start_background_command(
     blocked_reason = validate_command(command, workdir)
     if blocked_reason:
         return blocked_reason
+
+    approval_err = await _wait_high_risk_approval_if_needed("start_background_command", command, workdir, sid, cname)
+    if approval_err:
+        return approval_err
 
     async with _get_bg_start_lock():
         running_count = sum(1 for j in _BG_JOBS.values() if j.get("finished_at") is None)
@@ -3721,6 +4776,7 @@ async def start_background_command(
                 *_shell_argv(command),
                 cwd=str(workdir),
                 env=_build_dev_env(),
+                stdin=asyncio.subprocess.PIPE if interactive else None,
                 stdout=log_fp,
                 stderr=asyncio.subprocess.STDOUT,
                 **_subprocess_group_kwargs(),
@@ -3744,7 +4800,6 @@ async def start_background_command(
                 except OSError:
                     pass
 
-        sid, cname = _extract_session_info(ctx)
         now_wall = time.time()
         now_mono = time.monotonic()
         done_event = asyncio.Event()
@@ -3757,6 +4812,7 @@ async def start_background_command(
             "pid": proc.pid,
             "proc": proc,
             "log_path": log_path,
+            "interactive": bool(interactive),
             "started_at": now_wall,
             "started_mono": now_mono,
             "last_output_size": 0,
@@ -3774,23 +4830,115 @@ async def start_background_command(
         task.add_done_callback(_BG_TASKS.discard)
 
     short_cmd = _summarize_command(command, 100)
-    record_activity(
+    await asyncio.to_thread(
+        record_activity,
         "start_background_command",
         short_cmd,
-        f"已启动 ({job_id}, PID {proc.pid})",
+        f"已启动 ({job_id}, PID {proc.pid}" + (", 可交互" if interactive else "") + ")",
         category="mutation",
-        detail=f"$ {command}\n(cwd: {workdir})\njob_id: {job_id}, pid: {proc.pid}, profile: {job_profile['profile']}",
+        detail=f"$ {command}\n(cwd: {workdir})\njob_id: {job_id}, pid: {proc.pid}, profile: {job_profile['profile']}, interactive: {interactive}",
         session_id=sid,
         client_name=cname,
         project_hint=str(workdir),
     )
     rec_wait = job_profile["recommended_wait"]
+    interactive_hint = f"\n交互输入已开启，可随时调用 send_job_input(job_id=\"{job_id}\", text=\"...\") 发送标准输入。" if interactive else ""
     return (
         f"已启动后台任务：{job_id}（PID {proc.pid}，类型：{job_profile['profile_label']}）\n"
         f"工作目录：{workdir}\n"
         f"可先并行处理其他独立读写任务，无需原地空等；任务结束或连续无新日志输出卡住时，后续任意工具返回末尾会自动附带通知。"
         f"需要主动查看日志时调用 get_background_job(job_id=\"{job_id}\", wait_seconds={rec_wait})。"
+        + interactive_hint
     )
+
+
+@mcp.tool(annotations=COMMAND_ANNOTATIONS)
+async def send_job_input(
+    job_id: str,
+    text: str,
+    append_newline: bool = True,
+    ctx: Context | None = None,
+) -> str:
+    """Send text to stdin of an interactive running background job started with start_background_command(interactive=True)."""
+    key = job_id.strip()
+    sid, cname = _extract_session_info(ctx)
+    perm_err = _check_permission(
+        "send_job_input",
+        key,
+        required="command",
+        sid=sid,
+        cname=cname,
+    )
+    if perm_err:
+        return perm_err
+    job = _BG_JOBS.get(key)
+    if not job:
+        return f"错误：未找到后台任务 '{key}'。"
+    if job.get("finished_at") is not None:
+        return f"错误：后台任务 {key} 已结束（退出码：{job['returncode']}），无法再发送输入。"
+    if not job.get("interactive"):
+        return f"错误：后台任务 {key} 未开启交互模式（需在 start_background_command 时传入 interactive=True）。"
+    proc = job.get("proc")
+    stdin = getattr(proc, "stdin", None) if proc is not None else None
+    if stdin is None or stdin.is_closing():
+        return f"错误：后台任务 {key} 的标准输入管道已关闭。"
+
+    job_cwd = Path(job.get("cwd") or str(WORKSPACE_DIR))
+    payload = text
+    if append_newline and not payload.endswith("\n"):
+        payload += "\n"
+    stdin_lock = job.setdefault("stdin_lock", asyncio.Lock())
+    try:
+        async with stdin_lock:
+            if job.get("finished_at") is not None or stdin.is_closing():
+                return f"错误：后台任务 {key} 的标准输入管道已关闭。"
+            if get_high_risk_confirm() and any(ch in payload for ch in ("\x08", "\x7f", "\x1b")):
+                return f"安全拦截：高危确认模式下禁止通过 send_job_input 发送退格或终端控制字符。"
+            prev_buf = str(job.get("stdin_line_buffer") or "")
+            combined_stream = prev_buf + payload
+            # 将续行符 (\\\n) 折叠并按行检查，防止分片拼装绕过安全校验与高危确认
+            logical_stream = combined_stream.replace("\\\r\n", "").replace("\\\n", "")
+            check_lines = [ln for ln in re.split(r"[\r\n]+", logical_stream) if ln.strip()]
+            for candidate_line in check_lines:
+                blocked_reason = validate_command(candidate_line, job_cwd)
+                if blocked_reason:
+                    return blocked_reason
+                approval_err = await _wait_high_risk_approval_if_needed(
+                    "send_job_input", candidate_line, job_cwd, sid, cname
+                )
+                if approval_err:
+                    return approval_err
+            if job.get("finished_at") is not None or stdin.is_closing():
+                return f"错误：后台任务 {key} 的标准输入管道已关闭。"
+            stdin.write(payload.encode("utf-8"))
+            await asyncio.wait_for(stdin.drain(), timeout=5.0)
+            # 更新未换行或续行残留缓冲（上限 4KB）
+            if combined_stream.endswith("\\\n") or combined_stream.endswith("\\\r\n"):
+                tail_buf = logical_stream.rsplit("\n", 1)[-1]
+            elif combined_stream.endswith("\n") or combined_stream.endswith("\r"):
+                tail_buf = ""
+            else:
+                tail_buf = combined_stream.rsplit("\n", 1)[-1]
+            job["stdin_line_buffer"] = tail_buf[-4096:]
+    except asyncio.TimeoutError:
+        return f"错误：向后台任务 {key} 写入标准输入超时（5s），子进程可能未在读取 stdin。"
+    except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+        return f"错误：向后台任务 {key} 写入输入失败：{exc}"
+
+    job["last_output_mono"] = time.monotonic()
+    preview = redact_secrets(text.strip())[:80] or "(空行)"
+    await asyncio.to_thread(
+        record_activity,
+        "send_job_input",
+        key,
+        f"发送输入：{preview}",
+        category="mutation",
+        detail=redact_secrets(payload[:1000]),
+        session_id=sid,
+        client_name=cname,
+        project_hint=str(job.get("cwd") or ""),
+    )
+    return f"已向后台任务 {key} 发送输入（{len(payload.encode('utf-8'))} bytes）。可调用 get_background_job(job_id=\"{key}\", wait_seconds=5) 查看最新输出。" + _collect_bg_job_notifications(sid, exclude_job_id=key)
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
@@ -3830,36 +4978,39 @@ async def get_background_job(
     else:
         eff_tail = max(10, min(tail_lines, 300))
 
-    log_tail = ""
-    try:
-        max_seek_bytes = 256 * 1024
-        with Path(job["log_path"]).open("rb") as lf:
-            lf.seek(0, 2)
-            size = lf.tell()
-            if size > max_seek_bytes:
-                lf.seek(size - max_seek_bytes)
-                lf.readline()
-            else:
-                lf.seek(0)
-            raw = lf.read().decode("utf-8", errors="replace")
-        lines = raw.splitlines()
-        log_tail = redact_secrets("\n".join(lines[-eff_tail:]))
-        if len(log_tail) > MAX_COMMAND_OUTPUT_CHARS:
-            log_tail = log_tail[-MAX_COMMAND_OUTPUT_CHARS:]
-    except OSError:
-        log_tail = "(暂无日志输出)"
+    def _read_bg_log_tail_and_record() -> str:
+        tail = ""
+        try:
+            max_seek_bytes = 256 * 1024
+            with Path(job["log_path"]).open("rb") as lf:
+                lf.seek(0, 2)
+                size = lf.tell()
+                if size > max_seek_bytes:
+                    lf.seek(size - max_seek_bytes)
+                    lf.readline()
+                else:
+                    lf.seek(0)
+                raw = lf.read().decode("utf-8", errors="replace")
+            lines = raw.splitlines()
+            tail = redact_secrets("\n".join(lines[-eff_tail:]))
+            if len(tail) > MAX_COMMAND_OUTPUT_CHARS:
+                tail = tail[-MAX_COMMAND_OUTPUT_CHARS:]
+        except OSError:
+            tail = "(暂无日志输出)"
+        record_activity(
+            "get_background_job",
+            key,
+            f"{status_str}（已运行 {elapsed}s" + (f", 退出码 {job['returncode']}" if status_str == "finished" else "") + "）",
+            category="read",
+            print_to_terminal=False,
+            session_id=sid,
+            client_name=cname,
+            project_hint=job["cwd"],
+        )
+        return tail
 
     sid, cname = _extract_session_info(ctx)
-    record_activity(
-        "get_background_job",
-        key,
-        f"{status_str}（已运行 {elapsed}s" + (f", 退出码 {job['returncode']}" if status_str == "finished" else "") + "）",
-        category="read",
-        print_to_terminal=False,
-        session_id=sid,
-        client_name=cname,
-        project_hint=job["cwd"],
-    )
+    log_tail = await asyncio.to_thread(_read_bg_log_tail_and_record)
 
     profile_label = str(job.get("profile_label") or "常规后台任务")
     stall_limit = int(job.get("stall_seconds") or _BG_STALL_SECONDS)
@@ -3887,10 +5038,21 @@ async def get_background_job(
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
-async def list_background_jobs() -> str:
+async def list_background_jobs(ctx: Context | None = None) -> str:
     """List all tracked background jobs (running and recently finished)."""
+    sid, cname = _extract_session_info(ctx)
     if not _BG_JOBS:
-        return "当前没有后台任务记录。"
+        await asyncio.to_thread(
+            record_activity,
+            "list_background_jobs",
+            "background-jobs",
+            "共 0 个任务",
+            category="read",
+            print_to_terminal=False,
+            session_id=sid,
+            client_name=cname,
+        )
+        return "当前没有后台任务记录。" + _collect_bg_job_notifications(sid)
     lines: list[str] = [f"共 {len(_BG_JOBS)} 个后台任务："]
     now = time.time()
     for jid, job in reversed(list(_BG_JOBS.items())):
@@ -3899,14 +5061,17 @@ async def list_background_jobs() -> str:
         rc_part = f", 退出码 {job['returncode']}" if status_str == "finished" else ""
         short_cmd = _summarize_command(str(job.get("command") or ""), 80)
         lines.append(f"- {jid} [{status_str}, {elapsed}s{rc_part}] ({job['cwd']}): {short_cmd}")
-    record_activity(
+    await asyncio.to_thread(
+        record_activity,
         "list_background_jobs",
         "background-jobs",
         f"共 {len(_BG_JOBS)} 个任务",
         category="read",
         print_to_terminal=False,
+        session_id=sid,
+        client_name=cname,
     )
-    return "\n".join(lines)
+    return "\n".join(lines) + _collect_bg_job_notifications(sid)
 
 
 async def _stop_background_job_impl(job_id: str, ctx: Context | None = None) -> str:
@@ -4429,6 +5594,8 @@ def _list_project_memory_sync(
     tag: str = "",
     limit: int = 25,
     include_antigravity: bool = True,
+    sid: str = "",
+    cname: str = "",
 ) -> str:
     try:
         target = _resolve_path(project_path)
@@ -4443,6 +5610,8 @@ def _list_project_memory_sync(
         f"共 {len(entries)} 条" + (f" · 搜索 {query[:30]}" if query.strip() else ""),
         category="read",
         print_to_terminal=False,
+        session_id=sid,
+        client_name=cname,
         project_hint=str(project_root),
     )
     if not entries:
@@ -4493,12 +5662,15 @@ async def list_project_memory(
     tag: str = "",
     limit: int = 25,
     include_antigravity: bool = True,
+    ctx: Context | None = None,
 ) -> str:
     """List or search cross-session, multi-agent project memories (Claude Code, Antigravity, Cursor, Trae, Qoder, ZCode, Cline, memory-bank, MEMORY.md, .web-ai-memory) on demand. Returns a compact index only—never dumps full bodies."""
-    return await asyncio.to_thread(_list_project_memory_sync, project_path, query, tag, limit, include_antigravity)
+    sid, cname = _extract_session_info(ctx)
+    res = await asyncio.to_thread(_list_project_memory_sync, project_path, query, tag, limit, include_antigravity, sid, cname)
+    return res + _collect_bg_job_notifications(sid)
 
 
-def _read_project_memory_sync(memory_id: str, project_path: str = "") -> str:
+def _read_project_memory_sync(memory_id: str, project_path: str = "", sid: str = "", cname: str = "") -> str:
     cleaned_id = memory_id.strip()
     if not cleaned_id:
         return "错误：memory_id 不能为空。"
@@ -4550,6 +5722,8 @@ def _read_project_memory_sync(memory_id: str, project_path: str = "") -> str:
         f"{entry.memory_id} [{entry.source}]",
         category="read",
         print_to_terminal=False,
+        session_id=sid,
+        client_name=cname,
         project_hint=str(project_root),
     )
     return redact_secrets(
@@ -4562,9 +5736,11 @@ def _read_project_memory_sync(memory_id: str, project_path: str = "") -> str:
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
-async def read_project_memory(memory_id: str, project_path: str = "") -> str:
+async def read_project_memory(memory_id: str, project_path: str = "", ctx: Context | None = None) -> str:
     """Read the full content of a single project memory entry returned by list_project_memory."""
-    return await asyncio.to_thread(_read_project_memory_sync, memory_id, project_path)
+    sid, cname = _extract_session_info(ctx)
+    res = await asyncio.to_thread(_read_project_memory_sync, memory_id, project_path, sid, cname)
+    return res + _collect_bg_job_notifications(sid)
 
 
 def _save_project_memory_sync(
@@ -4574,6 +5750,8 @@ def _save_project_memory_sync(
     category: str = "pitfall",
     tags: str = "",
     memory_id: str = "",
+    sid: str = "",
+    cname: str = "",
 ) -> str:
     if not title.strip() or not content.strip():
         return "错误：title 和 content 不能为空。"
@@ -4605,6 +5783,8 @@ def _save_project_memory_sync(
         f"{saved_id} · {title.strip()[:50]}",
         category="mutation",
         detail=f"# {title.strip()}\n\n{content.strip()[:2000]}",
+        session_id=sid,
+        client_name=cname,
         project_hint=str(saved_path.parent.parent),
     )
     return f"已保存项目记忆：{saved_id}\n路径：{saved_path}\n（换新会话、换账号或换其他网页 AI 后，可通过 list_project_memory 按需检索此记忆）"
@@ -4633,7 +5813,8 @@ async def save_project_memory(
     )
     if perm_err:
         return perm_err
-    return await asyncio.to_thread(_save_project_memory_sync, title, content, project_path, category, tags, memory_id)
+    res = await asyncio.to_thread(_save_project_memory_sync, title, content, project_path, category, tags, memory_id, sid, cname)
+    return res + _collect_bg_job_notifications(sid)
 
 
 def _format_guide_or_skill_file(main_file: Path, include_supporting_files: bool) -> str:

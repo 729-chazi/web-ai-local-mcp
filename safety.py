@@ -433,3 +433,350 @@ def is_protected_write_path(target: Path) -> bool:
             for p in forbidden_prefixes
         )
     return any(resolved == p or resolved.startswith(p + "/") for p in forbidden_prefixes)
+
+
+def _split_shell_segments_quote_aware(command: str) -> list[tuple[list[str], bool]]:
+    """按未加引号的 Shell 分隔符（; && || & | 换行）拆分为 (tokens, after_pipe) 列表，避免引号内分号误报。"""
+    segments: list[tuple[list[str], bool]] = []
+    cur: list[str] = []
+    cur_after_pipe = False
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|")
+        lexer.whitespace_split = False
+        lexer.whitespace = " \t\r"
+        for tok in lexer:
+            if tok == "\n" or tok in {";", "&&", "||", "&", "|"}:
+                if cur:
+                    segments.append((cur, cur_after_pipe))
+                    cur = []
+                cur_after_pipe = (tok == "|")
+                continue
+            if tok in {"(", ")", "{", "}", "!"}:
+                if tok in {"(", ")", "{", "}"} and cur:
+                    segments.append((cur, cur_after_pipe))
+                    cur = []
+                    cur_after_pipe = False
+                continue
+            cur.append(tok)
+        if cur:
+            segments.append((cur, cur_after_pipe))
+        return segments
+    except ValueError:
+        pass
+    # 引号不配对时退化为正则拆分
+    parts = re.split(r"(&&|\|\||[;\n|&])", command)
+    next_pipe = False
+    for part in parts:
+        if part in {"&&", "||", ";", "\n", "|", "&"}:
+            next_pipe = (part == "|")
+            continue
+        seg = part.strip().lstrip("({!$ ").rstrip(")} ")
+        if not seg:
+            continue
+        try:
+            toks = shlex.split(seg)
+        except ValueError:
+            toks = seg.split()
+        if toks:
+            segments.append((toks, next_pipe))
+        next_pipe = False
+    return segments
+
+
+def _extract_nested_substitutions(command: str) -> list[str]:
+    """提取命令中的 $(...)、`...`、<( ... )、>( ... ) 嵌套子命令（忽略单引号内字面量，深入 $((...)) 内部）。"""
+    nested: list[str] = []
+    n = len(command)
+    i = 0
+    in_single = False
+    while i < n:
+        ch = command[i]
+        if ch == "\\" and not in_single and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'":
+            in_single = not in_single
+            i += 1
+            continue
+        if in_single:
+            i += 1
+            continue
+        if ch == "$" and i + 1 < n and command[i + 1] == "(":
+            # $((...)) 算术展开本身不是命令替换，但内部仍可嵌套 $(...)，仅跳过外层 $(( 继续向内扫描
+            if i + 2 < n and command[i + 2] == "(":
+                i += 3
+                continue
+            depth = 1
+            start = i + 2
+            j = start
+            while j < n and depth > 0:
+                c = command[j]
+                if c == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if c == "(":
+                    depth += 1
+                elif c == ")":
+                    depth -= 1
+                j += 1
+            inner = command[start : j - 1 if depth == 0 else j].strip()
+            if inner:
+                nested.append(inner)
+            i = j
+            continue
+        if ch in {"<", ">"} and i + 1 < n and command[i + 1] == "(":
+            depth = 1
+            start = i + 2
+            j = start
+            while j < n and depth > 0:
+                c = command[j]
+                if c == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if c == "(":
+                    depth += 1
+                elif c == ")":
+                    depth -= 1
+                j += 1
+            inner = command[start : j - 1 if depth == 0 else j].strip()
+            if inner:
+                nested.append(inner)
+            i = j
+            continue
+        if ch == "`":
+            start = i + 1
+            j = start
+            while j < n:
+                if command[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if command[j] == "`":
+                    break
+                j += 1
+            inner = command[start:j].strip()
+            if inner:
+                nested.append(inner)
+            i = j + 1
+            continue
+        i += 1
+    return nested
+
+
+def _has_ansi_c_quoting(command: str) -> bool:
+    """检测未在普通单引号内的 $'...' ANSI-C 转义引号（可绕过 shlex 词法分析）。"""
+    n = len(command)
+    i = 0
+    in_single = False
+    while i < n:
+        ch = command[i]
+        if ch == "\\" and not in_single and i + 1 < n:
+            i += 2
+            continue
+        if ch == "$" and not in_single and i + 1 < n and command[i + 1] == "'":
+            return True
+        if ch == "'":
+            in_single = not in_single
+        i += 1
+    return False
+
+
+def match_high_risk_command(command: str, _depth: int = 0) -> str | None:
+    """检测需人工确认的高危命令（如 git push、git reset --hard、rm、删分支等），命中时返回中文原因。"""
+    stripped = str(command or "").strip()
+    if not stripped:
+        return None
+    if _depth > 3:
+        return "命令嵌套层级过深，需人工确认"
+    if _has_ansi_c_quoting(stripped):
+        return "包含 ANSI-C 转义引号 ($'...')，需人工确认"
+
+    # 递归检查 $(...)、`...`、<( ... )、>( ... ) 嵌套子命令
+    for sub in _extract_nested_substitutions(stripped):
+        hit = match_high_risk_command(sub, _depth + 1)
+        if hit:
+            return hit
+
+    _DELETE_CMDS = {"rm", "srm", "unlink", "rmdir"}
+    _SHELL_WRAPPERS = {"sh", "bash", "zsh", "dash", "ksh"}
+    _GIT_GLOBAL_VALUE_FLAGS = {
+        "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env",
+    }
+
+    for tokens, after_pipe in _split_shell_segments_quote_aware(stripped):
+        idx = 0
+        # 剥离环境变量赋值及常见命令包装器（含其自身选项）
+        while idx < len(tokens):
+            tok = tokens[idx]
+            low = Path(tok.lstrip("\\")).name.lower()
+            if tok in {"!", "{", "("}:
+                idx += 1
+                continue
+            if "=" in tok and not tok.startswith("-") and not tok.startswith("/"):
+                idx += 1
+                continue
+            if low in {"nohup", "exec", "command", "time"}:
+                idx += 1
+                while idx < len(tokens) and tokens[idx].startswith("-"):
+                    f = tokens[idx]
+                    idx += 2 if (low == "exec" and f == "-a") else 1
+                    if f == "--":
+                        break
+                continue
+            if low == "env":
+                idx += 1
+                while idx < len(tokens):
+                    t = tokens[idx]
+                    if t == "--":
+                        idx += 1
+                        break
+                    if t in {"-u", "-C", "-S"}:
+                        idx += 2
+                        continue
+                    if t.startswith("-") or ("=" in t and not t.startswith("/")):
+                        idx += 1
+                        continue
+                    break
+                continue
+            if low == "sudo":
+                idx += 1
+                while idx < len(tokens) and tokens[idx].startswith("-"):
+                    f = tokens[idx]
+                    idx += 2 if f in {"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-T"} else 1
+                    if f == "--":
+                        break
+                continue
+            if low == "nice":
+                idx += 1
+                while idx < len(tokens) and tokens[idx].startswith("-"):
+                    f = tokens[idx]
+                    idx += 2 if f == "-n" else 1
+                    if f == "--":
+                        break
+                continue
+            if low == "timeout":
+                idx += 1
+                while idx < len(tokens) and tokens[idx].startswith("-"):
+                    f = tokens[idx]
+                    idx += 2 if f in {"-k", "-s", "--kill-after", "--signal"} else 1
+                    if f == "--":
+                        break
+                # 跳过时长参数（如 10 / 30s）
+                if idx < len(tokens) and re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", tokens[idx]):
+                    idx += 1
+                continue
+            break
+
+        if idx >= len(tokens):
+            continue
+
+        cmd_name = Path(tokens[idx].lstrip("\\")).name.lower()
+        args = tokens[idx + 1 :]
+
+        if cmd_name in _DELETE_CMDS:
+            return f"删除本地文件或目录 ({cmd_name})"
+
+        # sh/bash/zsh -c "<script>" 递归检测内层脚本，并拦截管道/Here-String 喂给解释器
+        if cmd_name in _SHELL_WRAPPERS:
+            found_c = False
+            a_i = 0
+            while a_i < len(args):
+                a = args[a_i]
+                if a == "--":
+                    break
+                if a == "-o" or a == "+o":
+                    a_i += 2
+                    continue
+                if a == "-c" or (a.startswith("-") and not a.startswith("--") and "c" in a[1:]):
+                    found_c = True
+                    if a_i + 1 < len(args):
+                        hit = match_high_risk_command(args[a_i + 1], _depth + 1)
+                        if hit:
+                            return hit
+                    break
+                if a.startswith("-") or a.startswith("+"):
+                    a_i += 1
+                    continue
+                break
+            if not found_c and (after_pipe or any(a.startswith("<") for a in args)):
+                return f"通过管道或重定向向 Shell 解释器输入命令 ({cmd_name})"
+
+        # eval 递归检测，若含动态变量展开则保守触发确认
+        if cmd_name == "eval" and args:
+            joined = " ".join(args)
+            hit = match_high_risk_command(joined, _depth + 1)
+            if hit:
+                return hit
+            if "$" in joined:
+                return "动态执行 Shell 脚本 (eval)"
+
+        # find ... -delete / -exec / -execdir / -ok / -okdir 递归检测目标命令
+        if cmd_name == "find" and args:
+            if any(a == "-delete" for a in args):
+                return "批量删除匹配文件 (find -delete)"
+            for a_i, a in enumerate(args):
+                if a in {"-exec", "-execdir", "-ok", "-okdir"} and a_i + 1 < len(args):
+                    inner_toks: list[str] = []
+                    for t in args[a_i + 1 :]:
+                        if t in {";", "+", r"\;"}:
+                            break
+                        inner_toks.append(t)
+                    if inner_toks:
+                        hit = match_high_risk_command(shlex.join(inner_toks), _depth + 1)
+                        if hit:
+                            return f"通过 find {a} 执行高危命令：{hit}"
+
+        # xargs 跳过自身选项后递归检测目标命令
+        if cmd_name == "xargs" and args:
+            x_i = 0
+            while x_i < len(args) and args[x_i].startswith("-"):
+                xf = args[x_i]
+                x_i += 2 if xf in {"-I", "-L", "-n", "-P", "-s", "-d", "-E", "-J"} else 1
+                if xf == "--":
+                    break
+            if x_i < len(args):
+                hit = match_high_risk_command(shlex.join(args[x_i:]), _depth + 1)
+                if hit:
+                    return f"通过 xargs 执行高危命令：{hit}"
+
+        if cmd_name == "git" and args:
+            # 跳过 git 全局选项（如 -C <dir>、-c key=val、--namespace foo）定位子命令
+            sub_idx = 0
+            while sub_idx < len(args) and args[sub_idx].startswith("-"):
+                flag = args[sub_idx]
+                sub_idx += 2 if flag in _GIT_GLOBAL_VALUE_FLAGS else 1
+            if sub_idx >= len(args):
+                continue
+            subcmd = args[sub_idx].lower()
+            sub_args = args[sub_idx + 1 :]
+
+            if subcmd == "push":
+                if any(a in {"-f", "--force", "--force-with-lease", "--delete", "-d"} or a.startswith(":") for a in sub_args):
+                    return "强制推送或删除远程分支 (git push)"
+                return "推送代码到远程仓库 (git push)"
+            if subcmd == "reset" and any(a == "--hard" for a in sub_args):
+                return "强制重置工作区并丢弃未提交改动 (git reset --hard)"
+            if subcmd == "clean" and any(
+                (a == "--force") or (a.startswith("-") and not a.startswith("--") and "f" in a[1:])
+                for a in sub_args
+            ):
+                return "清理未追踪文件 (git clean -f)"
+            if subcmd == "branch" and any(
+                (a == "--delete") or (a.startswith("-") and not a.startswith("--") and ("d" in a[1:] or "D" in a[1:]))
+                for a in sub_args
+            ):
+                return "删除本地 Git 分支 (git branch -d/-D)"
+            if subcmd == "tag" and any(
+                (a == "--delete") or (a.startswith("-") and not a.startswith("--") and "d" in a[1:])
+                for a in sub_args
+            ):
+                return "删除 Git 标签 (git tag -d)"
+            if subcmd == "checkout" and ("." in sub_args or "--" in sub_args):
+                return "丢弃工作区改动 (git checkout)"
+            if subcmd == "restore":
+                has_staged = any(a in {"--staged", "-S"} for a in sub_args)
+                has_worktree = any(a in {"--worktree", "-W"} for a in sub_args)
+                if has_worktree or not has_staged:
+                    return "丢弃工作区改动 (git restore)"
+            if subcmd == "rebase":
+                return "改写提交历史 (git rebase)"
+    return None
