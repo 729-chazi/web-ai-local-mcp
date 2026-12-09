@@ -337,7 +337,93 @@ def trigger_headless_resume(
     return res
 
 
+_ACCOUNTS_CACHE: tuple[float, list[dict[str, str]]] = (0.0, [])
+_ACCOUNTS_CACHE_TTL = 60.0
+
+
+def _extract_profile_email(profile_dir: Path) -> str:
+    """Read primary signed-in Google email from a local Chrome profile without touching cookies."""
+    # 1. Local State -> profile.info_cache.Default.user_name (primary profile account)
+    local_state = profile_dir / "Local State"
+    if local_state.is_file():
+        try:
+            obj = json.loads(local_state.read_text(encoding="utf-8", errors="ignore"))
+            info_cache = (obj.get("profile") or {}).get("info_cache") or {}
+            default_info = info_cache.get("Default")
+            if isinstance(default_info, dict):
+                uname = str(default_info.get("user_name") or "").strip()
+                if "@" in uname:
+                    return uname
+            for pval in info_cache.values():
+                if isinstance(pval, dict):
+                    uname = str(pval.get("user_name") or "").strip()
+                    if "@" in uname:
+                        return uname
+        except Exception:
+            pass
+    # 2. Fallback: Default/Preferences -> account_info[0].email
+    prefs = profile_dir / "Default" / "Preferences"
+    if prefs.is_file():
+        try:
+            obj = json.loads(prefs.read_text(encoding="utf-8", errors="ignore"))
+            for item in obj.get("account_info") or []:
+                if isinstance(item, dict):
+                    email = str(item.get("email") or "").strip()
+                    if "@" in email:
+                        return email
+        except Exception:
+            pass
+    return ""
+
+
+def list_watcher_accounts() -> list[dict[str, str]]:
+    """Dynamically discover external-ai-cli accounts and their local Chrome emails (60s cache)."""
+    global _ACCOUNTS_CACHE
+    now = time.monotonic()
+    cached_ts, cached_list = _ACCOUNTS_CACHE
+    if cached_list and (now - cached_ts) < _ACCOUNTS_CACHE_TTL:
+        return [dict(item) for item in cached_list]
+
+    base = Path.home() / ".external-ai-cli"
+    acc_file = base / "accounts.json"
+    items: list[dict[str, str]] = []
+    if acc_file.is_file():
+        try:
+            data = json.loads(acc_file.read_text(encoding="utf-8", errors="ignore"))
+            raw_accounts = data.get("accounts") or []
+            if isinstance(raw_accounts, dict):
+                raw_accounts = [{"id": k, **(v if isinstance(v, dict) else {})} for k, v in raw_accounts.items()]
+            for entry in raw_accounts:
+                if not isinstance(entry, dict):
+                    continue
+                acct_id = str(entry.get("id") or "").strip()
+                if not acct_id or not _ACCOUNT_ID_RE.match(acct_id):
+                    continue
+                pdir = Path(str(entry.get("profileDir") or (base / "profiles" / acct_id)))
+                email = _extract_profile_email(pdir)
+                label = str(entry.get("label") or "").strip()
+                items.append(
+                    {
+                        "id": acct_id,
+                        "email": email,
+                        "display_name": email or label or acct_id,
+                    }
+                )
+        except Exception:
+            pass
+
+    if not items:
+        for aid in ("acct-1", "acct-2", "acct-3"):
+            items.append({"id": aid, "email": "", "display_name": aid})
+    else:
+        items.sort(key=lambda x: x["id"])
+
+    _ACCOUNTS_CACHE = (now, items)
+    return [dict(item) for item in items]
+
+
 def get_watcher_snapshot() -> dict[str, Any]:
+    accounts = list_watcher_accounts()
     with _LOCK:
         running = _WORKER_PROC is not None and _WORKER_PROC.poll() is None
         sessions = []
@@ -351,6 +437,7 @@ def get_watcher_snapshot() -> dict[str, Any]:
             "enabled": _ENABLED,
             "running": running,
             "default_account_id": _DEFAULT_ACCOUNT_ID,
+            "accounts": accounts,
             "total_resumed": _TOTAL_RESUMED,
             "last_error": _LAST_ERROR,
             "sessions": sessions,

@@ -5131,10 +5131,18 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       };
       lastWatcherState = state;
       const sessions = Array.isArray(state.sessions) ? state.sessions : [];
+      const rawAccounts = Array.isArray(state.accounts) && state.accounts.length > 0
+        ? state.accounts
+        : [
+            { id: 'acct-1', email: '', display_name: 'acct-1' },
+            { id: 'acct-2', email: '', display_name: 'acct-2' },
+            { id: 'acct-3', email: '', display_name: 'acct-3' }
+          ];
       const sig = JSON.stringify({
         en: Boolean(state.enabled),
         run: Boolean(state.running),
         acct: String(state.default_account_id || 'acct-1'),
+        accts: rawAccounts.map(a => [a.id, a.display_name || a.email || a.id]),
         tot: Number(state.total_resumed || 0),
         cnt: sessions.length,
         err: String(state.last_error || ''),
@@ -5182,14 +5190,19 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       sel.className = 'watcher-select';
       sel.disabled = togglingWatcher;
       sel.title = '选择复用哪个 external-ai-cli 账号登录态（独立隔离目录，不锁生图）';
-      const acctOptions = ['acct-1', 'acct-2', 'acct-3'];
       const curAcct = String(state.default_account_id || 'acct-1');
-      if (!acctOptions.includes(curAcct)) acctOptions.unshift(curAcct);
+      const acctOptions = rawAccounts.map(a => ({
+        id: String(a.id || ''),
+        label: String(a.email || a.display_name || a.id || '')
+      })).filter(a => a.id);
+      if (!acctOptions.some(a => a.id === curAcct)) {
+        acctOptions.unshift({ id: curAcct, label: curAcct });
+      }
       for (const a of acctOptions) {
         const opt = document.createElement('option');
-        opt.value = a;
-        opt.textContent = `账号 ${a}`;
-        if (a === curAcct) opt.selected = true;
+        opt.value = a.id;
+        opt.textContent = a.label;
+        if (a.id === curAcct) opt.selected = true;
         sel.appendChild(opt);
       }
       sel.addEventListener('change', () => {
@@ -5210,6 +5223,13 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       right.appendChild(btn);
 
       bar.appendChild(right);
+    }
+
+    function _watcherAccountLabel(accountId, watcherState) {
+      const id = String(accountId || 'acct-1');
+      const list = watcherState && Array.isArray(watcherState.accounts) ? watcherState.accounts : [];
+      const hit = list.find(a => a && String(a.id) === id);
+      return hit ? String(hit.email || hit.display_name || id) : id;
     }
 
     async function toggleWatcherState(nextEnabled, accountId) {
@@ -5235,10 +5255,11 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
             lastWatcherSig = '';
             renderWatcher(w);
           }
+          const acctLabel = _watcherAccountLabel(accountId, w || lastWatcherState);
           showToast(
             nextEnabled
-              ? `已开启无头后台续接（账号 ${accountId || 'acct-1'}）`
-              : '已关闭无头后台续接',
+              ? `已开启无头后台续接 · ${acctLabel}`
+              : `已关闭无头后台续接 · 默认账号 ${acctLabel}`,
             'ok',
             3200
           );
