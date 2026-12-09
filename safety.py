@@ -194,8 +194,157 @@ def _normalize_target_token(token: str, cwd: Path) -> str:
     return ""
 
 
+def _split_top_level_segments(command: str) -> list[str]:
+    """Split shell command on &&, ||, ;, |, newline outside quotes, also extracting $(...) / `...`."""
+    segments: list[str] = []
+    buf: list[str] = []
+    in_sq = False
+    in_dq = False
+    i = 0
+    n = len(command)
+
+    def _flush() -> None:
+        if buf:
+            seg = "".join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf.clear()
+
+    def _scan_cmd_sub(start_idx: int) -> tuple[str, int]:
+        """Scan $(...) starting at '$', tracking single/double quotes and escapes inside."""
+        depth = 1
+        j = start_idx + 2
+        sub_sq = False
+        sub_dq = False
+        while j < n and depth > 0:
+            c = command[j]
+            if sub_sq:
+                if c == "'":
+                    sub_sq = False
+                j += 1
+                continue
+            if c == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if sub_dq:
+                if c == '"':
+                    sub_dq = False
+                elif c == "$" and j + 1 < n and command[j + 1] == "(":
+                    _, next_j = _scan_cmd_sub(j)
+                    j = next_j
+                    continue
+                j += 1
+                continue
+            if c == "'":
+                sub_sq = True
+                j += 1
+                continue
+            if c == '"':
+                sub_dq = True
+                j += 1
+                continue
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+            j += 1
+        inner = command[start_idx + 2 : j - 1] if depth == 0 else command[start_idx + 2 :]
+        return inner, j
+
+    while i < n:
+        ch = command[i]
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            buf.append(ch)
+            buf.append(command[i + 1])
+            i += 2
+            continue
+        if in_dq:
+            if ch == '"':
+                in_dq = False
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == "$" and i + 1 < n and command[i + 1] == "(":
+                inner, j = _scan_cmd_sub(i)
+                segments.extend(_split_top_level_segments(inner))
+                buf.append(command[i:j])
+                i = j
+                continue
+            if ch == "`":
+                j = i + 1
+                while j < n and command[j] != "`":
+                    if command[j] == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    j += 1
+                inner = command[i + 1 : j]
+                segments.extend(_split_top_level_segments(inner))
+                end_j = j + 1 if j < n else j
+                buf.append(command[i:end_j])
+                i = end_j
+                continue
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "$" and i + 1 < n and command[i + 1] == "(":
+            inner, j = _scan_cmd_sub(i)
+            segments.extend(_split_top_level_segments(inner))
+            buf.append(command[i:j])
+            i = j
+            continue
+        if ch == "`":
+            j = i + 1
+            while j < n and command[j] != "`":
+                if command[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                j += 1
+            inner = command[i + 1 : j]
+            segments.extend(_split_top_level_segments(inner))
+            end_j = j + 1 if j < n else j
+            buf.append(command[i:end_j])
+            i = end_j
+            continue
+        if ch in {";", "\n"}:
+            _flush()
+            i += 1
+            continue
+        if ch == "|" and i + 1 < n and command[i + 1] == "|":
+            _flush()
+            i += 2
+            continue
+        if ch == "&" and i + 1 < n and command[i + 1] == "&":
+            _flush()
+            i += 2
+            continue
+        if ch == "|":
+            _flush()
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    _flush()
+    return segments
+
+
 def _check_rm_segments(command: str, cwd: Path) -> str | None:
-    segments = re.split(r"(?:&&|\|\||[;\n|])", command)
+    segments = _split_top_level_segments(command)
     for seg in segments:
         seg = seg.strip().lstrip("($` ").rstrip(")` ")
         if not seg:
@@ -345,7 +494,7 @@ def _is_windows_protected_delete_target(raw: str) -> bool:
 
 def _check_windows_delete_segments(command: str) -> str | None:
     """Order-independent check for Windows recursive delete commands (PowerShell & cmd)."""
-    segments = re.split(r"(?:&&|\|\||[;|\n])", command)
+    segments = _split_top_level_segments(command)
     for seg in segments:
         seg = seg.strip()
         if not seg:
@@ -3821,5 +3970,6 @@ def match_high_risk_command(command: str, _depth: int = 0) -> str | None:
                 if has_worktree or not has_staged:
                     return "丢弃工作区改动 (git restore)"
             if subcmd == "rebase":
-                return "改写提交历史 (git rebase)"
+                if not any(a in {"--abort", "--continue", "--quit", "--show-current-patch"} for a in sub_args):
+                    return "改写提交历史 (git rebase)"
     return None

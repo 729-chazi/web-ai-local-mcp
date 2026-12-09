@@ -2,6 +2,22 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.13.0] - 2026-12-09
+
+### Added
+- **本地监控页交互式提问工具 (`ask_user_question`)**：
+  - 新增 `interactive_handoff.py` 与 MCP 工具 `ask_user_question`，支持通过 `/activity` 实时监控页向用户发起单选、多选或自由输入的交互式提问，并附带 macOS `osascript` 桌面通知与精确倒计时。
+  - 在 `server.py` 新增 `POST /activity/question-answer` 路由并在 `/activity/events` 中推送 `pending_questions` 队列；`activity_monitor.py` 采用按卡片增量 DOM 更新与中文输入法 `isComposing` 保护，多条提问并存时互不打断输入。
+- **跨账号 / 跨窗口会话接力工具 (`session_handoff`)**：
+  - 新增 MCP 工具 `session_handoff`（支持 `save`、`load`、`list`、`clear`），将任务目标、已完成/待办项、修改文件列表、Swarm 看板进度与安全采集的 Git 状态持久化至 `~/.gemini-local-mcp/session_handoff.json`，并可选同步导出项目根目录 `ACTIVE_SESSIONS.md`。
+
+### Fixed & Hardened
+- **多轮自动审查与安全收敛**：
+  - `safety.py`：完善引号感知 `_split_top_level_segments` 与 `_scan_cmd_sub`，拦截嵌套命令替换中的高危操作并放行引号内管道及 `git rebase --abort/--continue`。
+  - `local_subagent.py`：改用唯一临时文件路径、独立进程组 `os.killpg` 清理、初始化超时关闭客户端、`account_status != AVAILABLE` 判定及非空 `TimeoutError` 错误信息。
+  - `scripts/gemini-mcp-auto-resume.user.js` 升级至 `v1.1.0`：仅匹配回复末行独立 `[NEED_MCP_RESUME]` 标记，增加 2 轮去抖、草稿保护、SPA 延迟渲染追踪，以及 Mac `Command + H` 隐藏 Chrome 窗口与后台标签页下的 `MutationObserver` + `visibilitychange` 兼容。
+  - `interactive_handoff.py` & `server.py`：补齐 `session_handoff` 写/清权限锁校验、全路径符号链接与受保护文件拦截、跨进程 `fcntl.flock` 文件锁、`git -c` 安全只读参数及入参类型归一化。
+
 ## [v1.12.0] - 2026-12-09
 
 ### Added

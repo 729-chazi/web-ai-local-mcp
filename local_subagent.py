@@ -10,9 +10,11 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import signal
 import socket
 import subprocess
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -82,12 +84,21 @@ def _write_cookie_cache(account_id: str, cookies: list[dict[str, Any]]) -> None:
         "cookies": cookies,
         "updated_at": int(time.time()),
     }
-    tmp_path = COOKIE_CACHE_FILE.with_suffix(".tmp")
+    tmp_path = COOKIE_CACHE_FILE.with_name(
+        f".web_fallback_cookies.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    )
     fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-    os.replace(tmp_path, COOKIE_CACHE_FILE)
-    os.chmod(COOKIE_CACHE_FILE, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, COOKIE_CACHE_FILE)
+        os.chmod(COOKIE_CACHE_FILE, 0o600)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
 
 
 def _read_cookie_cache(account_id: str) -> list[dict[str, Any]] | None:
@@ -241,6 +252,7 @@ def _extract_cookies_via_cdp_sync(account_id: str = DEFAULT_ACCOUNT_ID) -> list[
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             text=True,
+            start_new_session=True,
         )
         res = subprocess.run(
             ["node", "-e", _CDP_EXTRACT_NODE_SCRIPT, str(free_port), "4000", "15000"],
@@ -278,13 +290,16 @@ def _extract_cookies_via_cdp_sync(account_id: str = DEFAULT_ACCOUNT_ID) -> list[
     finally:
         if proc is not None and proc.poll() is None:
             try:
-                proc.terminate()
+                os.killpg(proc.pid, signal.SIGTERM)
                 proc.wait(timeout=4)
             except Exception:
                 try:
-                    proc.kill()
+                    os.killpg(proc.pid, signal.SIGKILL)
                 except Exception:
-                    pass
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
 
 
 def _resolve_model_and_thinking(model_name: str) -> tuple[Any, bool]:
@@ -326,23 +341,35 @@ async def _init_gemini_client(account_id: str, force_refresh: bool = False) -> t
             cookies = cached
 
     async def _try_init(cookie_list: list[dict[str, Any]]) -> Any:
+        _clear_upstream_cookie_cache(cookie_list)
         client = GeminiClient()
-        for c in cookie_list:
-            name = str(c.get("name") or "").strip()
-            value = str(c.get("value") or "")
-            domain = str(c.get("domain") or ".google.com")
-            secure = bool(c.get("secure", True))
-            if name and value:
-                client._cookies.set(name, value, domain=domain, secure=secure)
-        await asyncio.wait_for(
-            client.init(
-                timeout=120,
-                auto_close=False,
-                auto_refresh=False,
-                verbose=False,
-            ),
-            timeout=35,
-        )
+        try:
+            for c in cookie_list:
+                name = str(c.get("name") or "").strip()
+                value = str(c.get("value") or "")
+                domain = str(c.get("domain") or ".google.com")
+                secure = bool(c.get("secure", True))
+                if name and value:
+                    client._cookies.set(name, value, domain=domain, secure=secure)
+            await asyncio.wait_for(
+                client.init(
+                    timeout=120,
+                    auto_close=False,
+                    auto_refresh=False,
+                    verbose=False,
+                ),
+                timeout=35,
+            )
+            acct_status = getattr(client, "account_status", None)
+            status_name = getattr(acct_status, "name", "")
+            if status_name and status_name != "AVAILABLE":
+                raise RuntimeError(f"Gemini Web 账号状态不可用：{status_name}")
+        except BaseException:
+            try:
+                await client.close()
+            except Exception:
+                pass
+            raise
         # 持久化初始化时可能刷新的 Cookie
         merged = {
             (str(c.get("domain") or ".google.com"), str(c.get("name") or "")): dict(c)
@@ -363,7 +390,8 @@ async def _init_gemini_client(account_id: str, force_refresh: bool = False) -> t
             pass
         updated_list = list(merged.values())
         if updated_list:
-            _write_cookie_cache(account_id, updated_list)
+            async with _COOKIE_LOCK:
+                _write_cookie_cache(account_id, updated_list)
         return client
 
     try:
@@ -468,7 +496,8 @@ async def run_parallel_web_subagents(
             }
         except Exception as exc:
             elapsed = round(time.monotonic() - t0, 2)
-            err_msg = redact_secrets(str(exc))
+            raw_err = str(exc).strip() or type(exc).__name__
+            err_msg = redact_secrets(raw_err)
             if callable(on_task_update):
                 try:
                     on_task_update(tid, role, "blocked", f"失败：{err_msg[:120]}")

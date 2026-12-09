@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini Web MCP 自动续接 (Web AI Local MCP Auto-Resume)
 // @namespace    https://github.com/729-chazi/web-ai-local-mcp
-// @version      1.0.0
-// @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号，自动触发 @Web AI Local MCP 继续，解决子代理唤醒回合丢失本地 MCP 通道的问题。
+// @version      1.1.0
+// @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号，自动触发 @Web AI Local MCP 继续，解决子代理唤醒回合丢失本地 MCP 通道的问题（支持后台与隐藏窗口）。
 // @author       web-ai-local-mcp
 // @match        https://gemini.google.com/*
 // @grant        none
@@ -26,16 +26,24 @@
   let consecutiveCount = 0;
   let lastTriggerAt = 0;
   let lastHandledFingerprint = '';
+  let lastPathname = location.pathname;
+  let awaitingPostSwitchSnapshot = false;
+  let pendingStableFingerprint = '';
+  let pendingStableTicks = 0;
   let isTriggering = false;
+  let mutationTimer = null;
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
   function isVisible(el) {
-    if (!el || el.nodeType !== 1) return false;
-    const rect = el.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return false;
+    if (!el || el.nodeType !== 1 || !el.isConnected) return false;
     const style = getComputedStyle(el);
-    return style.display !== 'none' && style.visibility !== 'hidden' && parseFloat(style.opacity || '1') > 0;
+    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') <= 0) {
+      return false;
+    }
+    if (document.hidden) return true;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
   }
 
   function isGenerating() {
@@ -135,7 +143,19 @@
     }
     const ok = document.execCommand('insertText', false, text);
     if (!ok) {
-      composer.textContent = (composer.textContent || '') + text;
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount > 0 && composer.contains(sel.anchorNode)) {
+        const range = sel.getRangeAt(0);
+        range.deleteContents();
+        const node = document.createTextNode(text);
+        range.insertNode(node);
+        range.setStartAfter(node);
+        range.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      } else {
+        composer.appendChild(document.createTextNode(text));
+      }
       composer.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
     }
   }
@@ -153,17 +173,38 @@
       range.selectNodeContents(composer);
       sel.removeAllRanges();
       sel.addRange(range);
-      document.execCommand('delete', false);
+      const deleted = document.execCommand('delete', false);
+      if (!deleted && (composer.innerText || '').trim()) {
+        range.deleteContents();
+        composer.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+      }
     }
-    if ((composer.innerText || '').trim()) {
-      composer.textContent = '';
-      composer.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+
+  function hasStandaloneSentinel(text) {
+    if (!text) return false;
+    const lines = text
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    if (lines.length === 0) return false;
+    return lines[lines.length - 1] === CONFIG.sentinel;
+  }
+
+  function getComposerText(composer) {
+    if (!composer) return '';
+    if (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') {
+      return String(composer.value || '').trim();
     }
+    return String(composer.innerText || composer.textContent || '').trim();
   }
 
   async function triggerAutoResume() {
     const composer = findComposer();
-    if (!composer) return false;
+    if (!composer) return { ok: false, reason: 'no_composer' };
+    if (getComposerText(composer).length > 0) {
+      return { ok: false, reason: 'draft_present' };
+    }
 
     clearComposer(composer);
     await sleep(120);
@@ -190,14 +231,14 @@
     const sendBtn = findSendButton();
     if (sendBtn) {
       sendBtn.click();
-      return true;
+      return { ok: true, reason: 'sent' };
     }
 
     // 兜底模拟 Enter 发送
     composer.dispatchEvent(
       new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true })
     );
-    return true;
+    return { ok: true, reason: 'sent' };
   }
 
   function createStatusPill() {
@@ -261,33 +302,84 @@
 
   async function pollLoop() {
     createStatusPill();
+    if (location.pathname !== lastPathname) {
+      lastPathname = location.pathname;
+      consecutiveCount = 0;
+      pendingStableFingerprint = '';
+      pendingStableTicks = 0;
+      const switchedResp = getLatestModelResponse();
+      if (switchedResp && switchedResp.text) {
+        awaitingPostSwitchSnapshot = false;
+        if (hasStandaloneSentinel(switchedResp.text)) {
+          lastHandledFingerprint = `${location.pathname}::${switchedResp.count}::${switchedResp.text.slice(-260)}`;
+        } else {
+          lastHandledFingerprint = '';
+        }
+      } else {
+        // 新会话历史消息尚未渲染完成，等待首条可见消息落定后再标记为已读，防止误触发旧暗号
+        awaitingPostSwitchSnapshot = true;
+        lastHandledFingerprint = '';
+      }
+      updatePill();
+      return;
+    }
+    if (awaitingPostSwitchSnapshot) {
+      const switchedResp = getLatestModelResponse();
+      if (!switchedResp || !switchedResp.text) return;
+      awaitingPostSwitchSnapshot = false;
+      if (hasStandaloneSentinel(switchedResp.text)) {
+        lastHandledFingerprint = `${location.pathname}::${switchedResp.count}::${switchedResp.text.slice(-260)}`;
+      }
+      return;
+    }
     if (!enabled || isTriggering) return;
     if (consecutiveCount >= CONFIG.maxConsecutive) {
       updatePill();
       return;
     }
     if (Date.now() - lastTriggerAt < CONFIG.cooldownMs) return;
-    if (isGenerating()) return;
+    if (isGenerating()) {
+      pendingStableFingerprint = '';
+      pendingStableTicks = 0;
+      return;
+    }
 
     const latest = getLatestModelResponse();
     if (!latest || !latest.text) return;
 
-    // 仅检测回复末尾 260 字符内是否包含暗号，避免误触发前文引用
-    const tail = latest.text.slice(-260);
-    if (!tail.includes(CONFIG.sentinel)) return;
+    // 仅当最后一条非空行精确为 [NEED_MCP_RESUME] 时触发，避免正文提及误触发
+    if (!hasStandaloneSentinel(latest.text)) {
+      pendingStableFingerprint = '';
+      pendingStableTicks = 0;
+      return;
+    }
 
+    const tail = latest.text.slice(-260);
     const fingerprint = `${location.pathname}::${latest.count}::${tail}`;
     if (fingerprint === lastHandledFingerprint) return;
 
+    // 连续两次检查均未在生成中且末尾指纹一致，避免流式间隙提前触发
+    if (fingerprint !== pendingStableFingerprint) {
+      pendingStableFingerprint = fingerprint;
+      pendingStableTicks = 1;
+      return;
+    }
+    pendingStableTicks += 1;
+    if (pendingStableTicks < 2) return;
+
     isTriggering = true;
     lastHandledFingerprint = fingerprint;
+    pendingStableFingerprint = '';
+    pendingStableTicks = 0;
     updatePill('正在续接...');
     try {
-      const ok = await triggerAutoResume();
-      if (ok) {
+      const outcome = await triggerAutoResume();
+      if (outcome.ok) {
         consecutiveCount += 1;
         lastTriggerAt = Date.now();
         updatePill(`已续接 (${consecutiveCount})`);
+      } else if (outcome.reason === 'draft_present') {
+        updatePill('有草稿已跳过');
       } else {
         updatePill('未找到输入框');
       }
@@ -300,13 +392,30 @@
     }
   }
 
+  function scheduleMutationCheck() {
+    if (mutationTimer !== null) return;
+    mutationTimer = setTimeout(() => {
+      mutationTimer = null;
+      pollLoop();
+    }, 900);
+  }
+
   // 启动时先把当前页面已有的最新一条标记为已读，避免刷新页面时误触发旧暗号
   setTimeout(() => {
     const initResp = getLatestModelResponse();
-    if (initResp && initResp.text && initResp.text.slice(-260).includes(CONFIG.sentinel)) {
+    if (initResp && hasStandaloneSentinel(initResp.text)) {
       lastHandledFingerprint = `${location.pathname}::${initResp.count}::${initResp.text.slice(-260)}`;
     }
     createStatusPill();
     setInterval(pollLoop, CONFIG.pollIntervalMs);
+    if (document.body) {
+      const observer = new MutationObserver(() => {
+        if (enabled && !isTriggering) scheduleMutationCheck();
+      });
+      observer.observe(document.body, { childList: true, subtree: true });
+    }
+    document.addEventListener('visibilitychange', () => {
+      if (enabled && !isTriggering) scheduleMutationCheck();
+    });
   }, 1500);
 })();

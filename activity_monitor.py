@@ -542,6 +542,8 @@ def record_activity(
         "worktree_manage": "🌿 隔离分支",
         "swarm_board": "🐝 Swarm 协作板",
         "run_local_subagents": "🤖 本地子代理",
+        "ask_user_question": "💬 本地提问",
+        "session_handoff": "🔄 跨号接力",
         "hot_restart": "🔄 服务热重启",
         "list_skills": "📚 查看 Skills",
         "read_skill": "📘 读取 Skill",
@@ -727,6 +729,8 @@ _ACTION_CLEAN_LABELS = {
     "worktree_manage": "分支工作树",
     "swarm_board": "Swarm 协作板",
     "run_local_subagents": "本地子代理",
+    "ask_user_question": "本地提问",
+    "session_handoff": "跨号接力",
     "hot_restart": "服务热重启",
     "read_file": "读取文件",
     "batch_read_files": "批量读取",
@@ -3077,6 +3081,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     </div>
   </header>
   <main>
+    <div id="questionBar" class="approval-bar" role="region" aria-label="本地代理提问队列"></div>
     <div id="approvalBar" class="approval-bar" role="region" aria-label="高危命令确认队列"></div>
     <section id="liveSummaryCard" class="live-summary-card" aria-label="现在在做什么"></section>
     <div id="statsPanel" class="panel-card"></div>
@@ -3328,6 +3333,257 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       } finally {
         resolvingApprovalIds.delete(approvalId);
         lastApprovalSig = '';
+        fetchEvents();
+      }
+    }
+
+    let lastPendingQuestions = [];
+    const submittingQuestionIds = new Set();
+    const questionDrafts = new Map();
+    const questionDeadlines = new Map();
+
+    function _setQuestionCardBusy(card, busy) {
+      if (!card) return;
+      for (const el of card.querySelectorAll('button, input')) {
+        el.disabled = Boolean(busy);
+      }
+    }
+
+    function _buildQuestionCard(q) {
+      const qid = String(q.id || '');
+      const busy = submittingQuestionIds.has(qid);
+      if (!questionDrafts.has(qid)) {
+        questionDrafts.set(qid, { selected: new Set(), freeText: '' });
+      }
+      const draft = questionDrafts.get(qid);
+      const opts = Array.isArray(q.options) ? q.options : [];
+      const optSet = new Set(opts);
+      for (const s of Array.from(draft.selected)) {
+        if (!optSet.has(s)) draft.selected.delete(s);
+      }
+      if (!q.multi_select && draft.selected.size > 1) {
+        const first = Array.from(draft.selected)[0];
+        draft.selected.clear();
+        if (first) draft.selected.add(first);
+      }
+
+      const item = document.createElement('div');
+      item.className = 'approval-item';
+      item.setAttribute('data-question-id', qid);
+      item.style.borderColor = 'rgba(59,130,246,0.45)';
+
+      const main = document.createElement('div');
+      main.className = 'approval-main';
+      main.style.flex = '1';
+
+      const titleRow = document.createElement('div');
+      titleRow.className = 'approval-title';
+      const badge = document.createElement('span');
+      badge.className = 'approval-badge';
+      badge.style.background = 'rgba(59,130,246,0.16)';
+      badge.style.color = 'var(--accent, #2563eb)';
+      badge.textContent = q.multi_select ? '本地代理提问 · 可多选' : '本地代理提问';
+      const cd = document.createElement('span');
+      cd.className = 'approval-cd';
+      cd.setAttribute('data-question-cd', qid);
+      const dl = questionDeadlines.get(qid) || (Date.now() + Number(q.remaining_seconds || 0) * 1000);
+      cd.textContent = `剩余 ${Math.max(0, Math.round((dl - Date.now()) / 1000))}s`;
+      titleRow.appendChild(badge);
+      titleRow.appendChild(cd);
+      main.appendChild(titleRow);
+
+      const qText = document.createElement('div');
+      qText.style.cssText = 'font-size:14px;font-weight:600;margin:6px 0 4px;line-height:1.45;';
+      qText.textContent = String(q.question || '');
+      main.appendChild(qText);
+
+      if (q.context) {
+        const ctxEl = document.createElement('div');
+        ctxEl.style.cssText = 'font-size:12px;opacity:0.82;margin-bottom:8px;white-space:pre-wrap;line-height:1.45;';
+        ctxEl.textContent = String(q.context);
+        main.appendChild(ctxEl);
+      }
+
+      if (opts.length > 0) {
+        const optWrap = document.createElement('div');
+        optWrap.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;margin:8px 0;';
+        const buttons = [];
+        const syncBtnStyles = () => {
+          for (const pair of buttons) {
+            const active = draft.selected.has(pair.opt);
+            pair.btn.style.background = active ? 'rgba(59,130,246,0.22)' : 'transparent';
+            pair.btn.style.borderColor = active ? 'rgba(59,130,246,0.85)' : 'rgba(148,163,184,0.45)';
+            pair.btn.style.fontWeight = active ? '600' : '400';
+          }
+        };
+        for (const opt of opts) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.disabled = busy;
+          btn.style.cssText = 'padding:5px 11px;border-radius:8px;border:1px solid rgba(148,163,184,0.45);background:transparent;color:inherit;font-size:12.5px;cursor:pointer;';
+          btn.textContent = opt;
+          btn.addEventListener('click', () => {
+            if (q.multi_select) {
+              if (draft.selected.has(opt)) draft.selected.delete(opt);
+              else draft.selected.add(opt);
+            } else {
+              draft.selected.clear();
+              draft.selected.add(opt);
+            }
+            syncBtnStyles();
+          });
+          buttons.push({ opt, btn });
+          optWrap.appendChild(btn);
+        }
+        syncBtnStyles();
+        main.appendChild(optWrap);
+      }
+
+      if (q.allow_free_text !== false) {
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.disabled = busy;
+        input.value = draft.freeText || '';
+        input.placeholder = opts.length > 0 ? '可选：输入补充说明或自定义回答...' : '请输入你的回答...';
+        input.style.cssText = 'width:100%;max-width:540px;padding:6px 10px;border-radius:8px;border:1px solid rgba(148,163,184,0.45);background:transparent;color:inherit;font-size:12.5px;margin-top:4px;';
+        input.addEventListener('input', () => {
+          draft.freeText = input.value;
+        });
+        input.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Enter' && !ev.isComposing) {
+            ev.preventDefault();
+            submitQuestionAnswer(qid, false);
+          }
+        });
+        main.appendChild(input);
+      }
+
+      item.appendChild(main);
+
+      const actions = document.createElement('div');
+      actions.className = 'approval-actions';
+
+      const btnCancel = document.createElement('button');
+      btnCancel.type = 'button';
+      btnCancel.className = 'btn-reject';
+      btnCancel.disabled = busy;
+      btnCancel.textContent = '取消';
+      btnCancel.addEventListener('click', () => submitQuestionAnswer(qid, true));
+
+      const btnSubmit = document.createElement('button');
+      btnSubmit.type = 'button';
+      btnSubmit.className = 'btn-approve';
+      btnSubmit.disabled = busy;
+      btnSubmit.textContent = '提交回复';
+      btnSubmit.addEventListener('click', () => submitQuestionAnswer(qid, false));
+
+      actions.appendChild(btnCancel);
+      actions.appendChild(btnSubmit);
+      item.appendChild(actions);
+      return item;
+    }
+
+    function renderQuestions(questions) {
+      const bar = document.getElementById('questionBar');
+      if (!bar) return;
+      const list = Array.isArray(questions) ? questions : [];
+      lastPendingQuestions = list;
+      const activeIds = new Set(list.map(q => String(q.id || '')));
+
+      for (const q of list) {
+        const qid = String(q.id || '');
+        if (!qid) continue;
+        const expMs = Number(q.expires_at) > 0
+          ? Number(q.expires_at) * 1000
+          : Date.now() + Number(q.remaining_seconds || 0) * 1000;
+        questionDeadlines.set(qid, expMs);
+      }
+      for (const k of Array.from(questionDrafts.keys())) {
+        if (!activeIds.has(k)) {
+          questionDrafts.delete(k);
+          questionDeadlines.delete(k);
+        }
+      }
+
+      if (list.length === 0) {
+        bar.classList.remove('visible');
+        bar.textContent = '';
+        return;
+      }
+
+      bar.classList.add('visible');
+      // 增量移除已结束卡片，保留正在输入中的其他提问卡片（避免打断中文 IME）
+      for (const node of Array.from(bar.querySelectorAll('[data-question-id]'))) {
+        const nid = node.getAttribute('data-question-id') || '';
+        if (!activeIds.has(nid)) node.remove();
+      }
+
+      for (const q of list) {
+        const qid = String(q.id || '');
+        if (!qid) continue;
+        const existing = bar.querySelector(`[data-question-id="${CSS.escape(qid)}"]`);
+        if (existing) {
+          _setQuestionCardBusy(existing, submittingQuestionIds.has(qid));
+        } else {
+          bar.appendChild(_buildQuestionCard(q));
+        }
+      }
+      tickQuestionCountdowns();
+    }
+
+    function tickQuestionCountdowns() {
+      if (!lastPendingQuestions || lastPendingQuestions.length === 0) return;
+      const now = Date.now();
+      for (const q of lastPendingQuestions) {
+        const qid = String(q.id || '');
+        if (!qid) continue;
+        const el = document.querySelector(`[data-question-cd="${CSS.escape(qid)}"]`);
+        if (el) {
+          const dl = questionDeadlines.get(qid) || now;
+          const rem = Math.max(0, Math.round((dl - now) / 1000));
+          el.textContent = `剩余 ${rem}s`;
+        }
+      }
+    }
+
+    async function submitQuestionAnswer(questionId, cancelled) {
+      if (!questionId || submittingQuestionIds.has(questionId)) return;
+      const draft = questionDrafts.get(questionId) || { selected: new Set(), freeText: '' };
+      const selected = Array.from(draft.selected);
+      const freeText = String(draft.freeText || '').trim();
+      if (!cancelled && selected.length === 0 && !freeText) {
+        showToast('请先选择一个选项或输入回复内容', 'err', 3000);
+        return;
+      }
+      submittingQuestionIds.add(questionId);
+      const card = document.querySelector(`[data-question-id="${CSS.escape(questionId)}"]`);
+      _setQuestionCardBusy(card, true);
+      try {
+        const res = await fetch('/activity/question-answer', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            id: questionId,
+            question_id: questionId,
+            selected,
+            free_text: freeText,
+            cancelled: Boolean(cancelled)
+          })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          showToast(data.message || data.error || '提交回复失败', 'err', 4000);
+        } else {
+          questionDrafts.delete(questionId);
+          questionDeadlines.delete(questionId);
+          showToast(cancelled ? '已取消本次提问' : '回复已发送给本地代理', 'ok', 3500);
+        }
+      } catch (e) {
+        showToast('提交回复失败：' + e.message, 'err', 4000);
+      } finally {
+        submittingQuestionIds.delete(questionId);
+        const curCard = document.querySelector(`[data-question-id="${CSS.escape(questionId)}"]`);
+        _setQuestionCardBusy(curCard, false);
         fetchEvents();
       }
     }
@@ -4792,6 +5048,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
           renderPermissionMode(data.permission_mode);
         }
         renderApprovals(data.pending_approvals || []);
+        renderQuestions(data.pending_questions || []);
         lastLiveSummary = data.live_summary || null;
         renderLiveSummary(lastLiveSummary);
         if (data.boot_id) currentBootId = String(data.boot_id);
@@ -4831,7 +5088,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     checkPendingRestartToast();
     fetchEvents();
     setInterval(() => { if (!paused) fetchEvents(); }, 2000);
-    setInterval(() => { tickBgJobClocks(); tickApprovalCountdowns(); }, 1000);
+    setInterval(() => { tickBgJobClocks(); tickApprovalCountdowns(); tickQuestionCountdowns(); }, 1000);
   </script>
 </body>
 </html>
