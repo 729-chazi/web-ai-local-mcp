@@ -35,7 +35,7 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import Icon, ImageContent, TextContent, ToolAnnotations
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from activity_monitor import (
     MAX_ROLLBACK_BYTES,
@@ -63,6 +63,17 @@ from headless_resume import (
     register_watched_session,
     toggle_watcher,
     trigger_headless_resume,
+)
+from remote_view import (
+    MOBILE_COOKIE_NAME,
+    get_mobile_access_info,
+    get_or_create_mobile_token,
+    is_authorized_readonly_viewer,
+    is_https_request,
+    is_rate_limited,
+    make_session_cookie_value,
+    record_auth_failure,
+    verify_mobile_token,
 )
 from interactive_handoff import (
     clear_session_handoff,
@@ -586,11 +597,52 @@ async def favicon_route(_request: Request) -> Response:
     )
 
 
+_SERVER_BIND_HOST = "127.0.0.1"
+_SERVER_BIND_PORT = 8765
+
+
+@mcp.custom_route("/m/{token}", methods=["GET"])
+async def mobile_readonly_login(request: Request) -> Response:
+    if is_rate_limited(request):
+        return HTMLResponse("429 Too Many Requests: 请稍后再试", status_code=429)
+    token = str(request.path_params.get("token") or "").strip()
+    if not verify_mobile_token(token):
+        record_auth_failure(request)
+        return HTMLResponse("403 Forbidden: 手机监控密钥无效或已重置", status_code=403)
+    resp = RedirectResponse(
+        url="/activity",
+        status_code=302,
+        headers={
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+        },
+    )
+    resp.set_cookie(
+        key=MOBILE_COOKIE_NAME,
+        value=make_session_cookie_value(),
+        max_age=30 * 86400,
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=is_https_request(request),
+    )
+    return resp
+
+
 @mcp.custom_route("/activity", methods=["GET"])
 async def activity_page(request: Request) -> HTMLResponse:
-    if not is_local_only_request(request):
-        return HTMLResponse("403 Forbidden: 监控页仅限本机访问 (127.0.0.1)", status_code=403)
-    return HTMLResponse(render_activity_html())
+    if not is_local_only_request(request) and not is_authorized_readonly_viewer(request):
+        return HTMLResponse(
+            "403 Forbidden: 监控页仅限本机访问，或使用电脑端生成的手机只读监控链接登录",
+            status_code=403,
+        )
+    return HTMLResponse(
+        render_activity_html(),
+        headers={
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+        },
+    )
 
 
 @mcp.custom_route("/scripts/gemini-mcp-auto-resume.user.js", methods=["GET"])
@@ -812,7 +864,8 @@ def _get_running_bg_jobs_summary() -> list[dict[str, Any]]:
 
 @mcp.custom_route("/activity/events", methods=["GET"])
 async def activity_events(request: Request) -> JSONResponse:
-    if not is_local_only_request(request):
+    is_local = is_local_only_request(request)
+    if not is_local and not is_authorized_readonly_viewer(request):
         return JSONResponse({"error": "forbidden"}, status_code=403)
     only_mut = request.query_params.get("only_mutations", "1") == "1"
     only_err = request.query_params.get("only_errors", "0") == "1"
@@ -821,6 +874,8 @@ async def activity_events(request: Request) -> JSONResponse:
     events, sessions, stats = await asyncio.to_thread(
         get_activity_snapshot, only_mut, session_id, only_err
     )
+    if not is_local:
+        events = [dict(ev, can_rollback=False) for ev in events]
     running_jobs = _get_running_bg_jobs_summary()
     pending_approvals = _get_pending_approvals_summary()
     swarm_snap = get_swarm_snapshot()
@@ -833,6 +888,7 @@ async def activity_events(request: Request) -> JSONResponse:
     )
     return JSONResponse(
         {
+            "read_only_view": not is_local,
             "events": events,
             "sessions": sessions,
             "stats": stats,
@@ -846,8 +902,34 @@ async def activity_events(request: Request) -> JSONResponse:
             "version": SERVER_VERSION,
             "boot_id": _SERVER_BOOT_ID,
             "swarm": swarm_snap,
-        }
+        },
+        headers={"Cache-Control": "no-store"},
     )
+
+
+@mcp.custom_route("/activity/mobile-access", methods=["GET"])
+async def activity_mobile_access(request: Request) -> JSONResponse:
+    if not is_local_only_request(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    info = await asyncio.to_thread(
+        get_mobile_access_info,
+        port=_SERVER_BIND_PORT,
+        lan_bound=_SERVER_BIND_HOST in ("0.0.0.0", "::"),
+    )
+    return JSONResponse({"ok": True, **info}, headers={"Cache-Control": "no-store"})
+
+
+@mcp.custom_route("/activity/mobile-access/rotate", methods=["POST"])
+async def activity_mobile_access_rotate(request: Request) -> JSONResponse:
+    if not is_local_only_request(request, require_same_origin_post=True):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    await asyncio.to_thread(get_or_create_mobile_token, True)
+    info = await asyncio.to_thread(
+        get_mobile_access_info,
+        port=_SERVER_BIND_PORT,
+        lan_bound=_SERVER_BIND_HOST in ("0.0.0.0", "::"),
+    )
+    return JSONResponse({"ok": True, **info}, headers={"Cache-Control": "no-store"})
 
 
 def _is_allowed_watcher_bridge_request(request: Request) -> bool:
@@ -1286,6 +1368,8 @@ async def activity_restart_server(request: Request) -> JSONResponse:
             str(BASE_DIR / "code_outline.py"),
             str(BASE_DIR / "local_subagent.py"),
             str(BASE_DIR / "interactive_handoff.py"),
+            str(BASE_DIR / "headless_resume.py"),
+            str(BASE_DIR / "remote_view.py"),
         ):
             if Path(mod_path).is_file():
                 py_compile.compile(mod_path, doraise=True)
@@ -6488,6 +6572,10 @@ def main() -> None:
     if args.print_secret:
         print(secret)
         return
+
+    global _SERVER_BIND_HOST, _SERVER_BIND_PORT
+    _SERVER_BIND_HOST = str(args.host or "127.0.0.1").strip() or "127.0.0.1"
+    _SERVER_BIND_PORT = int(args.port or 8765)
 
     mcp_path = f"/mcp/{secret}"
     masked_secret = f"{secret[:4]}****{secret[-4:]}" if len(secret) >= 8 else "****"

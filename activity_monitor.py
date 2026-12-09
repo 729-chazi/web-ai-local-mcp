@@ -3062,6 +3062,62 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       color: var(--green);
     }
     .watcher-toggle-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    body.readonly-view .perm-group,
+    body.readonly-view #btnRestart,
+    body.readonly-view #btnMobileAccess,
+    body.readonly-view #mobileAccessPanel,
+    body.readonly-view #watcherBar .watcher-right,
+    body.readonly-view .approval-actions,
+    body.readonly-view .bg-stop-btn,
+    body.readonly-view .rollback-btn,
+    body.readonly-view .rename-btn,
+    body.readonly-view .reveal-btn {
+      display: none !important;
+    }
+    .mobile-qr-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 14px;
+      margin-top: 10px;
+    }
+    .mobile-qr-box {
+      padding: 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface-subtle);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      text-align: center;
+    }
+    .mobile-qr-box svg {
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #ffffff;
+    }
+    .mobile-qr-label {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .mobile-qr-sub {
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      line-height: 1.4;
+    }
+    .mobile-qr-url {
+      width: 100%;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      color: var(--text-secondary);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 8px;
+      word-break: break-all;
+      user-select: all;
+    }
   </style>
 </head>
 <body>
@@ -3108,6 +3164,10 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
             <div class="menu-section-label">快捷操作</div>
             <div class="action-btn-row">
               <button id="btnTheme" class="btn-ghost btn-icon" title="切换浅色 / 深色主题" aria-label="切换浅色或深色主题" onclick="toggleTheme()"></button>
+              <button id="btnMobileAccess" class="btn-ghost" title="生成手机只读监控二维码与链接" onclick="toggleMobileAccess()">
+                <svg class="ic" viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
+                <span>手机监控</span>
+              </button>
               <button id="btnRestart" class="btn-ghost" onclick="restartServer()">
                 <svg class="ic" viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
                 <span id="restartLabel">重启服务</span>
@@ -3165,6 +3225,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
   <main>
     <div id="questionBar" class="approval-bar" role="region" aria-label="本地代理提问队列"></div>
     <div id="approvalBar" class="approval-bar" role="region" aria-label="高危命令确认队列"></div>
+    <section id="mobileAccessPanel" class="panel-card" aria-label="手机只读监控入口"></section>
     <section id="liveSummaryCard" class="live-summary-card" aria-label="现在在做什么"></section>
     <section id="watcherBar" class="watcher-bar" aria-label="无头后台续接控制"></section>
     <div id="statsPanel" class="panel-card"></div>
@@ -5273,6 +5334,170 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       }
     }
 
+    let readOnlyView = false;
+    let mobileAccessOpen = false;
+    let mobileAccessBusy = false;
+
+    function applyReadOnlyView(isRo) {
+      const next = Boolean(isRo);
+      if (next === readOnlyView) return;
+      readOnlyView = next;
+      document.body.classList.toggle('readonly-view', next);
+      const st = document.getElementById('statusText');
+      if (st) st.textContent = next ? '手机只读监控' : '本机实时监控';
+    }
+
+    function _renderMobileQrBox(title, sub, url, svgMarkup) {
+      const box = document.createElement('div');
+      box.className = 'mobile-qr-box';
+      const lbl = document.createElement('div');
+      lbl.className = 'mobile-qr-label';
+      lbl.textContent = title;
+      box.appendChild(lbl);
+      const desc = document.createElement('div');
+      desc.className = 'mobile-qr-sub';
+      desc.textContent = sub;
+      box.appendChild(desc);
+
+      if (url && svgMarkup) {
+        const qrWrap = document.createElement('div');
+        qrWrap.innerHTML = svgMarkup;
+        box.appendChild(qrWrap);
+        const urlEl = document.createElement('div');
+        urlEl.className = 'mobile-qr-url';
+        urlEl.textContent = url;
+        box.appendChild(urlEl);
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'btn-ghost';
+        copyBtn.textContent = '复制链接';
+        copyBtn.addEventListener('click', async () => {
+          try {
+            await navigator.clipboard.writeText(url);
+            showToast('已复制手机只读监控链接', 'ok', 2500);
+          } catch {
+            showToast('请手动全选上方链接复制', 'info', 2500);
+          }
+        });
+        box.appendChild(copyBtn);
+      } else {
+        const empty = document.createElement('div');
+        empty.className = 'mobile-qr-sub';
+        empty.textContent = '当前未检测到可用地址';
+        box.appendChild(empty);
+      }
+      return box;
+    }
+
+    function _renderMobileAccessPanel(info) {
+      const panel = document.getElementById('mobileAccessPanel');
+      if (!panel) return;
+      if (!mobileAccessOpen || readOnlyView) {
+        panel.classList.remove('visible');
+        return;
+      }
+      panel.classList.add('visible');
+      panel.textContent = '';
+
+      const head = document.createElement('div');
+      head.className = 'panel-header';
+      const title = document.createElement('span');
+      title.className = 'panel-title';
+      title.textContent = '手机只读监控入口（扫码后 30 天免重复登录，纯只读不可改权限）';
+      head.appendChild(title);
+
+      const right = document.createElement('div');
+      right.className = 'panel-head-right';
+      const rotBtn = document.createElement('button');
+      rotBtn.type = 'button';
+      rotBtn.className = 'btn-ghost';
+      rotBtn.disabled = mobileAccessBusy;
+      rotBtn.textContent = mobileAccessBusy ? '重置中…' : '重置密钥（踢出已登录手机）';
+      rotBtn.addEventListener('click', rotateMobileAccessToken);
+      right.appendChild(rotBtn);
+
+      const closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = 'btn-ghost';
+      closeBtn.textContent = '收起';
+      closeBtn.addEventListener('click', () => {
+        mobileAccessOpen = false;
+        panel.classList.remove('visible');
+      });
+      right.appendChild(closeBtn);
+      head.appendChild(right);
+      panel.appendChild(head);
+
+      const grid = document.createElement('div');
+      grid.className = 'mobile-qr-grid';
+      grid.appendChild(
+        _renderMobileQrBox(
+          '外网隧道访问（4G / 5G 随时看）',
+          '走 Cloudflare HTTPS 隧道，出门在外也能随时看',
+          info.tunnel_url || '',
+          info.tunnel_qr_svg || ''
+        )
+      );
+      const lanSub = info.lan_bound
+        ? '家里同一 Wi-Fi 直连电脑，延迟更低'
+        : '当前服务仅监听 127.0.0.1，请用 0.0.0.0 启动以启用局域网直连';
+      grid.appendChild(
+        _renderMobileQrBox(
+          '家里 Wi-Fi 局域网直连',
+          lanSub,
+          info.lan_url || '',
+          info.lan_qr_svg || ''
+        )
+      );
+      panel.appendChild(grid);
+    }
+
+    async function toggleMobileAccess() {
+      if (readOnlyView) return;
+      mobileAccessOpen = !mobileAccessOpen;
+      const panel = document.getElementById('mobileAccessPanel');
+      if (!mobileAccessOpen) {
+        if (panel) panel.classList.remove('visible');
+        return;
+      }
+      try {
+        const res = await fetch('/activity/mobile-access');
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          showToast(data.error || '获取手机监控入口失败', 'err', 3500);
+          mobileAccessOpen = false;
+          return;
+        }
+        _renderMobileAccessPanel(data);
+      } catch (e) {
+        showToast('获取手机监控入口失败：' + e.message, 'err', 3500);
+        mobileAccessOpen = false;
+      }
+    }
+
+    async function rotateMobileAccessToken() {
+      if (mobileAccessBusy || readOnlyView) return;
+      mobileAccessBusy = true;
+      try {
+        const res = await fetch('/activity/mobile-access/rotate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({})
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          showToast(data.error || '重置手机监控密钥失败', 'err', 3500);
+        } else {
+          _renderMobileAccessPanel(data);
+          showToast('已重置手机只读密钥，旧手机会话已全部失效', 'ok', 3500);
+        }
+      } catch (e) {
+        showToast('重置密钥失败：' + e.message, 'err', 3500);
+      } finally {
+        mobileAccessBusy = false;
+      }
+    }
+
     async function fetchEvents() {
       const mySeq = ++reqSeq;
       const myPermEpoch = permEpoch;
@@ -5285,6 +5510,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         const res = await fetch('/activity/events?' + qs.toString());
         if (mySeq !== reqSeq) return;
         const data = await res.json();
+        applyReadOnlyView(Boolean(data.read_only_view));
         const sessions = data.sessions || [];
         const runningJobs = data.running_jobs || [];
         if (data.permission_mode && switchingPermCount === 0 && myPermEpoch === permEpoch) {
