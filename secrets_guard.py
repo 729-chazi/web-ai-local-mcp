@@ -75,17 +75,23 @@ def _norm_compare_path(p: Path) -> str:
 
 
 def is_protected_secret_file(target: Path) -> bool:
-    """Block direct reads/searches/writes of `.env.secrets` and `.mcp_secret` (incl. case variants & hard links)."""
-    if target.name.lower() in {".env.secrets", ".mcp_secret"}:
+    """Block direct reads/searches/writes of `.env.secrets`, `.mcp_secret`, and `web_fallback_cookies.json` (incl. case variants & hard links)."""
+    _PROTECTED_NAMES = {".env.secrets", ".mcp_secret", "web_fallback_cookies.json"}
+    if target.name.lower() in _PROTECTED_NAMES:
         return True
     try:
         resolved = target.resolve()
     except OSError:
         resolved = target
-    if resolved.name.lower() in {".env.secrets", ".mcp_secret"}:
+    if resolved.name.lower() in _PROTECTED_NAMES:
         return True
 
-    protected_paths = [_MCP_SECRET_FILE, _DEFAULT_SECRETS_FILE, get_secrets_file_path()]
+    protected_paths = [
+        _MCP_SECRET_FILE,
+        _DEFAULT_SECRETS_FILE,
+        get_secrets_file_path(),
+        Path.home() / ".gemini-local-mcp" / "web_fallback_cookies.json",
+    ]
     target_norm = _norm_compare_path(resolved)
     for p in protected_paths:
         try:

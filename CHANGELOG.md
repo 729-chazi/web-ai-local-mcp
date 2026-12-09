@@ -2,6 +2,14 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.12.0] - 2026-12-09
+
+### Added
+- **三层组合方案解决子代理唤醒回合丢失本地 MCP 通道**：
+  - **第一层前端自动续接脚本 (`scripts/gemini-mcp-auto-resume.user.js`)**：监听 `gemini.google.com` 回复末尾的 `[NEED_MCP_RESUME]` 握手标记，自动触发 `@Web AI Local MCP` 应用选择、填入 `继续` 并发送，内置右下角开关状态胶囊、指纹去重、冷却期与连续触发上限；同步在 `server.py` 新增仅限本机访问的一键安装路由 `GET /scripts/gemini-mcp-auto-resume.user.js`。
+  - **第二层协议级指令增强 (`server.py`)**：强化 `SERVER_INSTRUCTIONS`，引导跨轮保持 `Web AI Local MCP` 活跃、丢失通道时输出 `[NEED_MCP_RESUME]`，并优先调用 `run_local_subagents` 进行同回合并发子代理调度。
+  - **第三层本地并发子代理通道 (`local_subagent.py` + `run_local_subagents`)**：新增只读工具 `run_local_subagents`，通过 CDP 从 `external-ai-cli` 无头 Chrome 账号 2 (`acct-2`) 提取完整 `.google.com` / `gemini.google.com` Cookie 并基于 `gemini-webapi` 并发调度最多 5 个临时子代理，纯消耗账号 2 网页订阅额度，不调用 API Key，也不混入 `external-cli` 流程；自动同步状态到 `/activity` Swarm 看板并在 `secrets_guard.py` 保护 `~/.gemini-local-mcp/web_fallback_cookies.json`。
+
 ## [v1.11.1] - 2026-12-09
 
 ### Fixed

@@ -57,6 +57,8 @@ from activity_monitor import (
     update_swarm_task,
 )
 from code_outline import SUPPORTED_EXTENSIONS, detect_language, extract_outline
+from local_subagent import DEFAULT_ACCOUNT_ID as DEFAULT_SUBAGENT_ACCOUNT_ID
+from local_subagent import run_parallel_web_subagents
 from project_memory import (
     discover_project_memories,
     read_memory_content,
@@ -290,7 +292,15 @@ SERVER_INSTRUCTIONS = (
     "ALWAYS use `start_background_command` instead of polling with `run_command` `for`/`sleep` loops. "
     "After starting a background job, you may continue other independent file/code work immediately—"
     "when any background job finishes, exits with an error, or stalls without log output, a notice "
-    "is automatically appended to your subsequent tool results."
+    "is automatically appended to your subsequent tool results. "
+    "Keep `Web AI Local MCP` active across follow-up turns for local development tasks. "
+    "If an automated subagent wakeup turn (`<Automated subagent execution update>`) arrives without "
+    "local MCP tools attached, read the completed subagents, summarize key findings concisely, and "
+    "end your reply with `[NEED_MCP_RESUME]` on its own line so the user's browser auto-resume "
+    "script immediately reconnects `@Web AI Local MCP`. "
+    "Alternatively, to run up to 5 concurrent subagent reviews/analyses WITHOUT leaving the current "
+    "`@Web AI Local MCP` turn, call `run_local_subagents` directly (powered by the configured "
+    "secondary Gemini Web subscription profile, e.g. `acct-2`)."
     + (
         " Visual inspection is enabled via `read_image(path, question=...)` and "
         "`capture_simulator(question=..., device='booted')`: after iOS UI changes, "
@@ -371,7 +381,7 @@ def _build_server_icons() -> list[Icon]:
     return icons
 
 
-SERVER_VERSION = "1.11.1"
+SERVER_VERSION = "1.12.0"
 
 mcp = MCPServer(
     name="web-ai-local-mcp",
@@ -562,6 +572,23 @@ async def activity_page(request: Request) -> HTMLResponse:
     if not is_local_only_request(request):
         return HTMLResponse("403 Forbidden: 监控页仅限本机访问 (127.0.0.1)", status_code=403)
     return HTMLResponse(render_activity_html())
+
+
+@mcp.custom_route("/scripts/gemini-mcp-auto-resume.user.js", methods=["GET"])
+async def userscript_route(request: Request) -> Response:
+    if not is_local_only_request(request):
+        return Response("403 Forbidden: 脚本仅限本机访问 (127.0.0.1)", status_code=403)
+    script_path = BASE_DIR / "scripts" / "gemini-mcp-auto-resume.user.js"
+    if not script_path.is_file():
+        return Response("404 Not Found: 未找到 gemini-mcp-auto-resume.user.js", status_code=404)
+    return Response(
+        content=script_path.read_text(encoding="utf-8"),
+        media_type="application/javascript; charset=utf-8",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 _HIGH_RISK_LOCK = threading.Lock()
@@ -1117,6 +1144,7 @@ async def activity_restart_server(request: Request) -> JSONResponse:
             str(BASE_DIR / "secrets_guard.py"),
             str(BASE_DIR / "project_memory.py"),
             str(BASE_DIR / "code_outline.py"),
+            str(BASE_DIR / "local_subagent.py"),
         ):
             if Path(mod_path).is_file():
                 py_compile.compile(mod_path, doraise=True)
@@ -5954,6 +5982,101 @@ async def resource_project_memory_index(project_name: str) -> str:
         return _list_project_memory_sync(project_path=str(candidate), limit=25, include_antigravity=False)
 
     return await asyncio.to_thread(_build)
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def run_local_subagents(
+    tasks: list[dict[str, Any]],
+    account_id: str = DEFAULT_SUBAGENT_ACCOUNT_ID,
+    model: str = "unspecified",
+    max_concurrency: int = 3,
+    timeout_seconds: int = 180,
+    force_refresh_cookies: bool = False,
+    sync_swarm_board: bool = True,
+    goal: str = "",
+    ctx: Context | None = None,
+) -> str:
+    """Dispatch up to 5 concurrent local subagent prompts via secondary Gemini Web subscription (external-ai-cli acct-2 Chrome cookies + gemini-webapi) without leaving the current @Web AI Local MCP turn. Each task item requires {prompt, id?, role?, files?}."""
+    sid, cname = _extract_session_info(ctx)
+    t0 = time.monotonic()
+    task_count = len(tasks) if isinstance(tasks, list) else 0
+    target_label = f"{account_id} · {task_count} 路 ({model})"
+    perm_err = _check_permission("run_local_subagents", target_label, required="read", sid=sid, cname=cname)
+    if perm_err:
+        return perm_err
+
+    if sync_swarm_board and isinstance(tasks, list) and tasks:
+        board_tasks = []
+        for idx, item in enumerate(tasks, 1):
+            if isinstance(item, dict):
+                tid = str(item.get("id") or f"sub-{idx}").strip()
+                role = str(item.get("role") or f"本地子代理 {idx}").strip()
+                board_tasks.append({"id": tid, "title": role, "owner": f"{account_id}:{tid}", "status": "todo"})
+        if board_tasks:
+            init_swarm_board(goal.strip() or f"本地并行子代理 ({account_id}, {len(board_tasks)} 路)", board_tasks)
+
+    def _on_update(tid: str, role: str, status: str, note: str) -> None:
+        if not sync_swarm_board:
+            return
+        try:
+            update_swarm_task(tid, status=status, owner=f"{account_id}:{tid}", note=note)
+        except Exception:
+            pass
+
+    try:
+        report = await run_parallel_web_subagents(
+            tasks,
+            account_id=account_id,
+            model=model,
+            max_concurrency=max_concurrency,
+            timeout_seconds=timeout_seconds,
+            force_refresh_cookies=force_refresh_cookies,
+            temporary=True,
+            on_task_update=_on_update if sync_swarm_board else None,
+        )
+    except Exception as exc:
+        dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+        err_text = redact_secrets(str(exc))
+        record_activity(
+            "run_local_subagents",
+            target_label,
+            f"本地子代理调度失败：{err_text[:120]}",
+            status="error",
+            category="read",
+            detail=err_text,
+            session_id=sid,
+            client_name=cname,
+            duration_ms=dur_ms,
+        )
+        return f"错误：{err_text}" + _collect_bg_job_notifications(sid)
+
+    dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+    status_str = "ok" if report["failed"] == 0 else ("error" if report["succeeded"] == 0 else "ok")
+    summary = (
+        f"完成 {report['succeeded']}/{report['total']} 路（耗时 {report['elapsed_seconds']}s"
+        + ("，已刷新 Cookie" if report["cookies_refreshed"] else "")
+        + "）"
+    )
+    record_activity(
+        "run_local_subagents",
+        target_label,
+        summary,
+        status=status_str,
+        category="read",
+        session_id=sid,
+        client_name=cname,
+        duration_ms=dur_ms,
+    )
+
+    lines = [
+        f"## 本地并行子代理执行结果（账号：{report['account_id']}，模型：{report['model']}，成功 {report['succeeded']}/{report['total']}，总耗时 {report['elapsed_seconds']}s）",
+    ]
+    for r in report["results"]:
+        if r["status"] == "ok":
+            lines.append(f"\n### [{r['id']}] {r['role']}（成功，{r['elapsed_seconds']}s）\n{r['text']}")
+        else:
+            lines.append(f"\n### [{r['id']}] {r['role']}（失败，{r['elapsed_seconds']}s）\n错误：{r['error']}")
+    return "\n".join(lines) + _collect_bg_job_notifications(sid)
 
 
 def main() -> None:
