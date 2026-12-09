@@ -172,6 +172,7 @@ def _readline_with_timeout(proc: subprocess.Popen[str], timeout_s: float) -> str
 
 
 def _cleanup_on_exit() -> None:
+    _POLLER_STOP.set()
     with _LOCK:
         proc = _detach_worker_locked()
     _terminate_worker_proc(proc)
@@ -182,6 +183,13 @@ atexit.register(_cleanup_on_exit)
 
 _WATCHER_CONFIG_DIR = Path.home() / ".gemini-local-mcp"
 _WATCHER_CONFIG_FILE = _WATCHER_CONFIG_DIR / "headless_watcher_config.json"
+_POLL_INTERVAL_SECONDS = 20.0
+_POLL_SESSION_MAX_AGE_SECONDS = 12 * 3600
+_POLL_MAX_SESSIONS_PER_TICK = 3
+_POLL_DRAFT_BACKOFF_SECONDS = 120.0
+_POLL_ERROR_BACKOFF_SECONDS = 300.0
+_POLLER_THREAD: threading.Thread | None = None
+_POLLER_STOP = threading.Event()
 
 
 def _save_watcher_config_locked() -> None:
@@ -191,10 +199,28 @@ def _save_watcher_config_locked() -> None:
             os.chmod(_WATCHER_CONFIG_DIR, 0o700)
         except OSError:
             pass
+        sorted_sessions = sorted(
+            _WATCHED_SESSIONS.values(),
+            key=lambda x: int(x.get("last_seen") or 0),
+            reverse=True,
+        )[:10]
+        persisted_sessions = [
+            {
+                "url": str(s.get("url") or ""),
+                "title": str(s.get("title") or "")[:120],
+                "account_id": str(s.get("account_id") or ""),
+                "last_seen": int(s.get("last_seen") or 0),
+                "last_fingerprint": str(s.get("last_fingerprint") or "")[:320],
+                "resume_count": int(s.get("resume_count") or 0),
+            }
+            for s in sorted_sessions
+            if s.get("url")
+        ]
         payload = json.dumps(
             {
                 "enabled": bool(_ENABLED),
                 "default_account_id": str(_DEFAULT_ACCOUNT_ID),
+                "sessions": persisted_sessions,
                 "updated_at": int(time.time()),
             },
             ensure_ascii=False,
@@ -216,8 +242,49 @@ def _save_watcher_config_locked() -> None:
         pass
 
 
+def _watcher_poll_loop() -> None:
+    """Proactively poll active Gemini session URLs in headless Chrome even when desktop Chrome is hidden."""
+    while not _POLLER_STOP.wait(_POLL_INTERVAL_SECONDS):
+        now = time.time()
+        with _LOCK:
+            if not _ENABLED:
+                continue
+            candidates = [
+                (
+                    int(s.get("last_checked_at") or 0),
+                    -int(s.get("last_seen") or 0),
+                    str(s.get("url") or ""),
+                )
+                for s in _WATCHED_SESSIONS.values()
+                if s.get("url")
+                and (now - float(s.get("last_seen") or 0)) <= _POLL_SESSION_MAX_AGE_SECONDS
+                and now >= float(s.get("next_poll_at") or 0.0)
+            ]
+        candidates.sort()
+        for _, _, url in candidates[:_POLL_MAX_SESSIONS_PER_TICK]:
+            if _POLLER_STOP.is_set():
+                break
+            with _LOCK:
+                if not _ENABLED:
+                    break
+            try:
+                trigger_headless_resume(url, source="poll")
+            except Exception:
+                pass
+
+
+def _ensure_poller_thread_locked() -> None:
+    global _POLLER_THREAD
+    if _POLLER_THREAD is not None and _POLLER_THREAD.is_alive():
+        return
+    _POLLER_STOP.clear()
+    t = threading.Thread(target=_watcher_poll_loop, name="headless-watcher-poller", daemon=True)
+    t.start()
+    _POLLER_THREAD = t
+
+
 def restore_watcher_config() -> None:
-    """Restore persisted watcher enabled state & default account on server startup / hot-restart."""
+    """Restore persisted watcher enabled state, default account & watched sessions on startup / hot-restart."""
     global _ENABLED, _DEFAULT_ACCOUNT_ID, _LAST_ERROR
     if not _WATCHER_CONFIG_FILE.is_file():
         return
@@ -226,14 +293,43 @@ def restore_watcher_config() -> None:
         saved_enabled = bool(data.get("enabled", False))
         raw_acct = str(data.get("default_account_id") or "").strip()
         acct = _validate_account_id(raw_acct) if raw_acct else _DEFAULT_ACCOUNT_ID
+        raw_sessions = data.get("sessions") or []
     except Exception:
         return
     with _LOCK:
         _DEFAULT_ACCOUNT_ID = acct
         _ENABLED = saved_enabled
+        if isinstance(raw_sessions, list):
+            for item in raw_sessions[:10]:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    u = _validate_gemini_url(str(item.get("url") or ""))
+                except Exception:
+                    continue
+                raw_s_acct = str(item.get("account_id") or "").strip()
+                s_acct = ""
+                if raw_s_acct:
+                    try:
+                        s_acct = _validate_account_id(raw_s_acct)
+                    except Exception:
+                        s_acct = ""
+                _WATCHED_SESSIONS[u] = {
+                    "url": u,
+                    "title": str(item.get("title") or "").strip()[:120] or u.rsplit("/", 1)[-1],
+                    "account_id": s_acct,
+                    "last_seen": int(item.get("last_seen") or int(time.time())),
+                    "last_resumed_at": 0,
+                    "last_checked_at": 0,
+                    "last_fingerprint": str(item.get("last_fingerprint") or "")[:320],
+                    "last_status": "watching",
+                    "resuming_started_at": 0.0,
+                    "resume_count": int(item.get("resume_count") or 0),
+                }
         if _ENABLED:
             try:
                 _ensure_worker_locked()
+                _ensure_poller_thread_locked()
                 _record_event("start", "", f"服务重启后已自动恢复无头后台续接守护（默认账号：{_DEFAULT_ACCOUNT_ID}）", _DEFAULT_ACCOUNT_ID)
             except Exception as exc:
                 _LAST_ERROR = redact_secrets(str(exc))
@@ -250,7 +346,8 @@ def toggle_watcher(enabled: bool, default_account_id: str | None = None) -> dict
         _LAST_ERROR = ""
         if _ENABLED:
             _ensure_worker_locked()
-            _record_event("start", "", f"已开启无头 Chrome 后台续接守护（默认账号：{_DEFAULT_ACCOUNT_ID}）", _DEFAULT_ACCOUNT_ID)
+            _ensure_poller_thread_locked()
+            _record_event("start", "", f"已开启无头 Chrome 后台主动巡检续接（默认账号：{_DEFAULT_ACCOUNT_ID}）", _DEFAULT_ACCOUNT_ID)
         else:
             proc_to_stop = _detach_worker_locked()
             _record_event("stop", "", "已停止无头 Chrome 后台续接守护")
@@ -266,13 +363,18 @@ def register_watched_session(url: str, title: str = "", account_id: str = "") ->
     now = time.time()
     with _LOCK:
         existing = _WATCHED_SESSIONS.get(norm_url)
+        changed = False
         if existing:
             existing["last_seen"] = int(now)
-            if title:
+            existing["next_poll_at"] = 0.0
+            if title and title.strip()[:120] != existing.get("title"):
                 existing["title"] = str(title).strip()[:120]
-            if acct:
+                changed = True
+            if acct and acct != existing.get("account_id"):
                 existing["account_id"] = acct
+                changed = True
         else:
+            changed = True
             if len(_WATCHED_SESSIONS) >= _MAX_WATCHED_SESSIONS:
                 oldest_key = min(_WATCHED_SESSIONS.keys(), key=lambda k: _WATCHED_SESSIONS[k].get("last_seen", 0))
                 _WATCHED_SESSIONS.pop(oldest_key, None)
@@ -282,11 +384,14 @@ def register_watched_session(url: str, title: str = "", account_id: str = "") ->
                 "account_id": acct,  # 留空表示动态跟随 _DEFAULT_ACCOUNT_ID
                 "last_seen": int(now),
                 "last_resumed_at": 0,
+                "last_checked_at": 0,
                 "last_fingerprint": "",
                 "last_status": "watching",
                 "resuming_started_at": 0.0,
                 "resume_count": 0,
             }
+        if changed:
+            _save_watcher_config_locked()
         snap = dict(_WATCHED_SESSIONS[norm_url])
         if not snap.get("account_id"):
             snap["account_id"] = _DEFAULT_ACCOUNT_ID
@@ -299,10 +404,12 @@ def trigger_headless_resume(
     title: str = "",
     account_id: str = "",
     fingerprint: str = "",
+    source: str = "trigger",
 ) -> dict[str, Any]:
     global _LAST_ERROR, _TOTAL_RESUMED
     norm_url = _validate_gemini_url(url)
     fp = str(fingerprint or "").strip()[:320]
+    is_poll = source == "poll"
 
     with _LOCK:
         if not _ENABLED:
@@ -319,6 +426,7 @@ def trigger_headless_resume(
                 "account_id": _validate_account_id(account_id) if account_id else "",
                 "last_seen": int(now),
                 "last_resumed_at": 0,
+                "last_checked_at": 0,
                 "last_fingerprint": "",
                 "last_status": "watching",
                 "resuming_started_at": 0.0,
@@ -326,22 +434,25 @@ def trigger_headless_resume(
             }
             _WATCHED_SESSIONS[norm_url] = sess
         else:
-            sess["last_seen"] = int(now)
-            if title:
-                sess["title"] = str(title).strip()[:120]
-            if account_id:
-                sess["account_id"] = _validate_account_id(account_id)
+            if not is_poll:
+                sess["last_seen"] = int(now)
+                sess["next_poll_at"] = 0.0
+                if title:
+                    sess["title"] = str(title).strip()[:120]
+                if account_id:
+                    sess["account_id"] = _validate_account_id(account_id)
 
         target_account = sess.get("account_id") or _DEFAULT_ACCOUNT_ID
-        if fp and sess.get("last_fingerprint") == fp:
+        last_fp = str(sess.get("last_fingerprint") or "")
+        if fp and last_fp == fp:
             return {"ok": True, "reason": "already_resumed", "account_id": target_account}
-        if sess.get("last_status") == "resuming" and (now - float(sess.get("resuming_started_at") or 0.0) < _IN_FLIGHT_STALE_SECONDS):
+        if sess.get("last_status") in ("resuming", "checking") and (now - float(sess.get("resuming_started_at") or 0.0) < _IN_FLIGHT_STALE_SECONDS):
             return {"ok": False, "reason": "in_progress", "account_id": target_account}
         if now - float(sess.get("last_resumed_at") or 0) < _COOLDOWN_SECONDS:
             return {"ok": False, "reason": "cooldown", "account_id": target_account}
 
         proc = _ensure_worker_locked()
-        sess["last_status"] = "resuming"
+        sess["last_status"] = "checking" if is_poll else "resuming"
         sess["resuming_started_at"] = now
 
     req_id = uuid.uuid4().hex[:10]
@@ -350,6 +461,8 @@ def trigger_headless_resume(
         "cmd": "resume",
         "url": norm_url,
         "account_id": target_account,
+        "last_fingerprint": last_fp,
+        "poll_mode": is_poll,
     }
 
     with _WORKER_IO_LOCK:
@@ -376,23 +489,47 @@ def trigger_headless_resume(
 
     with _LOCK:
         sess = _WATCHED_SESSIONS.get(norm_url)
-        if res.get("ok"):
+        reason_code = str(res.get("reason") or "")
+        worker_fp = str(res.get("fingerprint") or "").strip()[:320]
+        if sess is not None:
+            sess["last_checked_at"] = int(time.time())
+            sess["resuming_started_at"] = 0.0
+
+        if res.get("ok") and reason_code == "resumed":
             _TOTAL_RESUMED += 1
             _LAST_ERROR = ""
             if sess is not None:
                 sess["last_resumed_at"] = int(time.time())
-                if fp:
-                    sess["last_fingerprint"] = fp
+                sess["next_poll_at"] = 0.0
+                final_fp = worker_fp or fp
+                if final_fp:
+                    sess["last_fingerprint"] = final_fp
                 sess["last_status"] = "resumed"
-                sess["resuming_started_at"] = 0.0
                 sess["resume_count"] = int(sess.get("resume_count") or 0) + 1
-            _record_event("resumed", norm_url, f"无头后台已自动续接（账号 {target_account}）", target_account)
+            _save_watcher_config_locked()
+            mode_txt = "后台主动巡检并已自动续接" if is_poll else "无头后台已自动续接"
+            _record_event("resumed", norm_url, f"{mode_txt}（账号 {target_account}）", target_account)
+        elif reason_code == "already_resumed" or (is_poll and reason_code in ("idle", "still_generating", "draft_present")):
+            if sess is not None:
+                if reason_code == "still_generating":
+                    sess["last_status"] = "generating"
+                    sess["next_poll_at"] = 0.0
+                elif reason_code == "already_resumed":
+                    sess["last_status"] = "already_resumed"
+                    sess["next_poll_at"] = 0.0
+                elif reason_code == "draft_present":
+                    sess["last_status"] = "draft_present"
+                    sess["next_poll_at"] = time.time() + _POLL_DRAFT_BACKOFF_SECONDS
+                else:
+                    sess["last_status"] = "watching"
+                    sess["next_poll_at"] = 0.0
         else:
-            reason = str(res.get("error") or res.get("reason") or "failed")
+            reason = str(res.get("error") or reason_code or "failed")
             _LAST_ERROR = redact_secrets(reason)
             if sess is not None:
-                sess["last_status"] = str(res.get("reason") or "failed")
-                sess["resuming_started_at"] = 0.0
+                sess["last_status"] = reason_code or "failed"
+                if is_poll:
+                    sess["next_poll_at"] = time.time() + _POLL_ERROR_BACKOFF_SECONDS
             _record_event("skip", norm_url, f"未续接：{reason}", target_account)
 
     return res
@@ -497,6 +634,7 @@ def get_watcher_snapshot() -> dict[str, Any]:
         return {
             "enabled": _ENABLED,
             "running": running,
+            "poll_interval_seconds": int(_POLL_INTERVAL_SECONDS),
             "default_account_id": _DEFAULT_ACCOUNT_ID,
             "accounts": accounts,
             "total_resumed": _TOTAL_RESUMED,
