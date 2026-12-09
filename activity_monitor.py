@@ -2980,6 +2980,88 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     .jump-highlight {
       animation: jumpFlash 1.6s ease-out;
     }
+    .watcher-bar {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px 14px;
+      margin-bottom: 12px;
+      box-shadow: var(--shadow-card);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .watcher-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+    .watcher-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--muted);
+      flex-shrink: 0;
+    }
+    .watcher-dot.on { background: var(--green); box-shadow: 0 0 0 3px var(--green-bg); }
+    .watcher-dot.wait { background: var(--amber); box-shadow: 0 0 0 3px var(--amber-bg); }
+    .watcher-title {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text);
+      white-space: nowrap;
+    }
+    .watcher-meta {
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+    .watcher-err {
+      font-size: 11.5px;
+      color: var(--red);
+      background: var(--red-bg);
+      padding: 2px 8px;
+      border-radius: 999px;
+      max-width: 340px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .watcher-right {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .watcher-select {
+      font-size: 12px;
+      padding: 4px 8px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface-subtle);
+      color: var(--text);
+      cursor: pointer;
+    }
+    .watcher-toggle-btn {
+      font-size: 12px;
+      font-weight: 600;
+      padding: 4px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface-subtle);
+      color: var(--text);
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .watcher-toggle-btn.active {
+      border-color: var(--green-line);
+      background: var(--green-bg);
+      color: var(--green);
+    }
+    .watcher-toggle-btn:disabled { opacity: 0.55; cursor: not-allowed; }
   </style>
 </head>
 <body>
@@ -3084,6 +3166,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     <div id="questionBar" class="approval-bar" role="region" aria-label="本地代理提问队列"></div>
     <div id="approvalBar" class="approval-bar" role="region" aria-label="高危命令确认队列"></div>
     <section id="liveSummaryCard" class="live-summary-card" aria-label="现在在做什么"></section>
+    <section id="watcherBar" class="watcher-bar" aria-label="无头后台续接控制"></section>
     <div id="statsPanel" class="panel-card"></div>
     <div id="metricsPanel" class="panel-card"></div>
     <div id="artifactsPanel" class="panel-card"></div>
@@ -5030,6 +5113,145 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       });
     }
 
+    let lastWatcherState = null;
+    let lastWatcherSig = '';
+    let togglingWatcher = false;
+
+    function renderWatcher(w) {
+      const bar = document.getElementById('watcherBar');
+      if (!bar) return;
+      const state = w && typeof w === 'object' ? w : {
+        enabled: false,
+        running: false,
+        default_account_id: 'acct-1',
+        total_resumed: 0,
+        last_error: '',
+        sessions: [],
+        recent_events: []
+      };
+      lastWatcherState = state;
+      const sessions = Array.isArray(state.sessions) ? state.sessions : [];
+      const sig = JSON.stringify({
+        en: Boolean(state.enabled),
+        run: Boolean(state.running),
+        acct: String(state.default_account_id || 'acct-1'),
+        tot: Number(state.total_resumed || 0),
+        cnt: sessions.length,
+        err: String(state.last_error || ''),
+        busy: togglingWatcher
+      });
+      if (sig === lastWatcherSig) return;
+      lastWatcherSig = sig;
+
+      bar.textContent = '';
+
+      const left = document.createElement('div');
+      left.className = 'watcher-left';
+
+      const dot = document.createElement('span');
+      dot.className = 'watcher-dot' + (state.enabled ? (state.running ? ' on' : ' wait') : '');
+      left.appendChild(dot);
+
+      const title = document.createElement('span');
+      title.className = 'watcher-title';
+      title.textContent = '无头后台续接';
+      left.appendChild(title);
+
+      const meta = document.createElement('span');
+      meta.className = 'watcher-meta';
+      const statusText = !state.enabled
+        ? '已关闭'
+        : (state.running ? '运行中 · 不抢焦点' : '已开启 · 待命中');
+      meta.textContent = `${statusText} · 监听 ${sessions.length} 个标签 · 已续接 ${Number(state.total_resumed || 0)} 次`;
+      left.appendChild(meta);
+
+      if (state.last_error) {
+        const err = document.createElement('span');
+        err.className = 'watcher-err';
+        err.title = String(state.last_error);
+        err.textContent = String(state.last_error);
+        left.appendChild(err);
+      }
+
+      bar.appendChild(left);
+
+      const right = document.createElement('div');
+      right.className = 'watcher-right';
+
+      const sel = document.createElement('select');
+      sel.className = 'watcher-select';
+      sel.disabled = togglingWatcher;
+      sel.title = '选择复用哪个 external-ai-cli 账号登录态（独立隔离目录，不锁生图）';
+      const acctOptions = ['acct-1', 'acct-2', 'acct-3'];
+      const curAcct = String(state.default_account_id || 'acct-1');
+      if (!acctOptions.includes(curAcct)) acctOptions.unshift(curAcct);
+      for (const a of acctOptions) {
+        const opt = document.createElement('option');
+        opt.value = a;
+        opt.textContent = `账号 ${a}`;
+        if (a === curAcct) opt.selected = true;
+        sel.appendChild(opt);
+      }
+      sel.addEventListener('change', () => {
+        toggleWatcherState(Boolean(lastWatcherState && lastWatcherState.enabled), sel.value);
+      });
+      right.appendChild(sel);
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'watcher-toggle-btn' + (state.enabled ? ' active' : '');
+      btn.disabled = togglingWatcher;
+      btn.textContent = togglingWatcher
+        ? '切换中…'
+        : (state.enabled ? '已开启 · 点击关闭' : '开启无头续接');
+      btn.addEventListener('click', () => {
+        toggleWatcherState(!(lastWatcherState && lastWatcherState.enabled), sel.value);
+      });
+      right.appendChild(btn);
+
+      bar.appendChild(right);
+    }
+
+    async function toggleWatcherState(nextEnabled, accountId) {
+      if (togglingWatcher) return;
+      togglingWatcher = true;
+      lastWatcherSig = '';
+      renderWatcher(lastWatcherState);
+      try {
+        const res = await fetch('/activity/watcher/toggle', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            enabled: Boolean(nextEnabled),
+            default_account_id: String(accountId || 'acct-1')
+          })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          showToast(data.error || '切换无头后台续接失败', 'err', 4000);
+        } else {
+          const w = data.watcher || null;
+          if (w) {
+            lastWatcherSig = '';
+            renderWatcher(w);
+          }
+          showToast(
+            nextEnabled
+              ? `已开启无头后台续接（账号 ${accountId || 'acct-1'}）`
+              : '已关闭无头后台续接',
+            'ok',
+            3200
+          );
+        }
+      } catch (e) {
+        showToast('无头后台续接请求失败：' + e.message, 'err', 4000);
+      } finally {
+        togglingWatcher = false;
+        lastWatcherSig = '';
+        fetchEvents();
+      }
+    }
+
     async function fetchEvents() {
       const mySeq = ++reqSeq;
       const myPermEpoch = permEpoch;
@@ -5049,6 +5271,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         }
         renderApprovals(data.pending_approvals || []);
         renderQuestions(data.pending_questions || []);
+        renderWatcher(data.watcher || null);
         lastLiveSummary = data.live_summary || null;
         renderLiveSummary(lastLiveSummary);
         if (data.boot_id) currentBootId = String(data.boot_id);

@@ -1,11 +1,13 @@
 // ==UserScript==
 // @name         Gemini Web MCP 自动续接 (Web AI Local MCP Auto-Resume)
 // @namespace    https://github.com/729-chazi/web-ai-local-mcp
-// @version      1.2.0
-// @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号自动续接，并支持发送前自动附带 @Web AI Local MCP 蓝标（支持后台、隐藏窗口与独立开关）。
+// @version      1.3.0
+// @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号自动续接，支持发送前自动附带 @Web AI Local MCP 蓝标，并支持后台标签页交由本机无头 Chrome 守护自动续接。
 // @author       web-ai-local-mcp
 // @match        https://gemini.google.com/*
-// @grant        none
+// @grant        GM_xmlhttpRequest
+// @connect      127.0.0.1
+// @connect      localhost
 // @run-at       document-idle
 // ==/UserScript==
 
@@ -16,6 +18,7 @@
     sentinel: '[NEED_MCP_RESUME]',
     appMentionName: 'Web AI Local MCP',
     resumeSuffix: '继续',
+    localBridgeOrigin: 'http://127.0.0.1:8765',
     pollIntervalMs: 1500,
     cooldownMs: 10000,
     maxConsecutive: 30,
@@ -38,6 +41,44 @@
   let autoMentionInterceptorsInstalled = false;
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  function localBridgePost(path, payload, timeoutMs = 8000) {
+    return new Promise((resolve) => {
+      if (typeof GM_xmlhttpRequest !== 'function') {
+        resolve({ ok: false, reason: 'no_gm_xhr' });
+        return;
+      }
+      try {
+        GM_xmlhttpRequest({
+          method: 'POST',
+          url: `${CONFIG.localBridgeOrigin}${path}`,
+          headers: { 'Content-Type': 'application/json' },
+          data: JSON.stringify(payload),
+          timeout: timeoutMs,
+          onload: (resp) => {
+            try {
+              resolve(JSON.parse(resp.responseText || '{}'));
+            } catch {
+              resolve({ ok: false, reason: 'bad_json' });
+            }
+          },
+          onerror: () => resolve({ ok: false, reason: 'network_error' }),
+          ontimeout: () => resolve({ ok: false, reason: 'timeout' }),
+        });
+      } catch {
+        resolve({ ok: false, reason: 'gm_error' });
+      }
+    });
+  }
+
+  function reportCurrentSession() {
+    if (!/^\/(?:u\/\d+\/)?app\/[A-Za-z0-9_-]+/.test(location.pathname)) return;
+    localBridgePost(
+      '/activity/watcher/register',
+      { url: location.href, title: document.title || '' },
+      3500
+    );
+  }
 
   function isVisible(el) {
     if (!el || el.nodeType !== 1 || !el.isConnected) return false;
@@ -549,6 +590,7 @@
         lastHandledFingerprint = '';
       }
       updatePill();
+      reportCurrentSession();
       return;
     }
     if (awaitingPostSwitchSnapshot) {
@@ -598,8 +640,35 @@
     isTriggering = true;
     pendingStableFingerprint = '';
     pendingStableTicks = 0;
-    updatePill('正在续接...');
+    updatePill(document.hidden ? '后台移交无头续接...' : '正在续接...');
     try {
+      // 当标签页处于后台时，Chrome 会冻结焦点与 Angular 浮层渲染；
+      // 优先通知本机 MCP 无头 Chrome 守护进程代发 @Web AI Local MCP 继续，不抢占桌面焦点。
+      if (document.hidden) {
+        const remote = await localBridgePost(
+          '/activity/watcher/trigger',
+          {
+            url: location.href,
+            title: document.title || '',
+            fingerprint,
+          },
+          50000
+        );
+        if (remote && remote.ok) {
+          lastHandledFingerprint = fingerprint;
+          consecutiveCount += 1;
+          lastTriggerAt = Date.now();
+          updatePill(`无头已续接 (${consecutiveCount})`);
+          return;
+        }
+        if (remote && (remote.reason === 'in_progress' || remote.reason === 'timeout' || remote.reason === 'cooldown')) {
+          // 无头端已在处理或冷却中，避免回退到页面内造成双重发送
+          updatePill(remote.reason === 'timeout' ? '无头处理超时' : '无头处理中...');
+          return;
+        }
+        // 若无头守护未开启或本机桥不可达，回退到页面内发送逻辑（或等切回前台自动重试）
+      }
+
       const outcome = await triggerAutoResume();
       if (outcome.ok) {
         lastHandledFingerprint = fingerprint;
@@ -652,6 +721,8 @@
     createStatusPill();
     installAutoMentionInterceptors();
     startBackgroundHeartbeat();
+    reportCurrentSession();
+    setInterval(reportCurrentSession, 60000);
     if (document.body) {
       const observer = new MutationObserver(() => {
         if (enabled && !isTriggering && !isAutoMentionSending) scheduleMutationCheck();

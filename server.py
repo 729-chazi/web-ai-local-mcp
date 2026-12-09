@@ -29,6 +29,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
@@ -57,6 +58,12 @@ from activity_monitor import (
     update_swarm_task,
 )
 from code_outline import SUPPORTED_EXTENSIONS, detect_language, extract_outline
+from headless_resume import (
+    get_watcher_snapshot,
+    register_watched_session,
+    toggle_watcher,
+    trigger_headless_resume,
+)
 from interactive_handoff import (
     clear_session_handoff,
     create_pending_question,
@@ -832,6 +839,7 @@ async def activity_events(request: Request) -> JSONResponse:
             "running_jobs": running_jobs,
             "pending_approvals": pending_approvals,
             "pending_questions": list_pending_questions(),
+            "watcher": get_watcher_snapshot(),
             "high_risk_confirm": get_high_risk_confirm(),
             "live_summary": live_summary,
             "permission_mode": get_permission_mode(),
@@ -840,6 +848,99 @@ async def activity_events(request: Request) -> JSONResponse:
             "swarm": swarm_snap,
         }
     )
+
+
+def _is_allowed_watcher_bridge_request(request: Request) -> bool:
+    if not is_local_only_request(request):
+        return False
+    ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    if ctype != "application/json":
+        return False
+    origin = (request.headers.get("origin") or "").strip()
+    if origin:
+        try:
+            parsed = urlparse(origin)
+        except Exception:
+            return False
+        if parsed.username or parsed.password or parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+            return False
+        scheme = (parsed.scheme or "").lower()
+        host = (parsed.hostname or "").lower()
+        allowed = (
+            (scheme == "http" and host in ("127.0.0.1", "localhost"))
+            or (scheme == "https" and host == "gemini.google.com" and parsed.port in (None, 443))
+        )
+        if not allowed:
+            return False
+    return True
+
+
+@mcp.custom_route("/activity/watcher/toggle", methods=["POST"])
+async def activity_watcher_toggle(request: Request) -> JSONResponse:
+    if not is_local_only_request(request, require_same_origin_post=True):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    if not isinstance(payload, dict) or not isinstance(payload.get("enabled"), bool):
+        return JSONResponse({"ok": False, "error": "invalid_enabled"}, status_code=400)
+    acct = payload.get("default_account_id")
+    if not isinstance(acct, str) or not acct.strip():
+        acct = payload.get("account_id")
+    acct_str = acct.strip() if isinstance(acct, str) and acct.strip() else None
+    try:
+        snap = await asyncio.to_thread(toggle_watcher, bool(payload["enabled"]), acct_str)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": redact_secrets(str(exc))}, status_code=400)
+    return JSONResponse({"ok": True, "watcher": snap})
+
+
+@mcp.custom_route("/activity/watcher/register", methods=["POST"])
+async def activity_watcher_register(request: Request) -> JSONResponse:
+    if not _is_allowed_watcher_bridge_request(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    url = payload.get("url") if isinstance(payload.get("url"), str) else ""
+    title = payload.get("title") if isinstance(payload.get("title"), str) else ""
+    acct = payload.get("account_id") if isinstance(payload.get("account_id"), str) else ""
+    try:
+        sess = await asyncio.to_thread(register_watched_session, url, title, acct)
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+    return JSONResponse({"ok": True, "session": sess, "watcher_enabled": get_watcher_snapshot()["enabled"]})
+
+
+@mcp.custom_route("/activity/watcher/trigger", methods=["POST"])
+async def activity_watcher_trigger(request: Request) -> JSONResponse:
+    if not _is_allowed_watcher_bridge_request(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    url = payload.get("url") if isinstance(payload.get("url"), str) else ""
+    title = payload.get("title") if isinstance(payload.get("title"), str) else ""
+    acct = payload.get("account_id") if isinstance(payload.get("account_id"), str) else ""
+    fp = payload.get("fingerprint") if isinstance(payload.get("fingerprint"), str) else ""
+    try:
+        res = await asyncio.to_thread(
+            trigger_headless_resume,
+            url,
+            title=title,
+            account_id=acct,
+            fingerprint=fp,
+        )
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+    return JSONResponse(res)
 
 
 @mcp.custom_route("/activity/question-answer", methods=["POST"])
