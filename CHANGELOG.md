@@ -2,6 +2,18 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.11.1] - 2026-12-09
+
+### Fixed
+- **Shell 高危命令与安全解析深度加固 (`safety.py`)**：
+  - 完整重构引号感知分词器、嵌套命令替换、算术展开 `$((...))` / 独立 `((...))`、参数展开 `${...}`、Heredoc、POSIX 续行折叠与交互式 stdin 上下文状态机。
+  - 修复 `case`、`[[ ... ]]`、`for`/`select`、`time`、`coproc`/`function`/`repeat`、extglob `!(...)`、显式 `0<` 重定向、`sh -c -` 选项终止符、`env -S` 拆分转义及 GNU `getopt_long` 长选项前缀在边界组合下的高危命令绕过问题，同时保持常见安全算术与常规开发命令零误报。
+- **`/activity` 窄屏排版与权限锁并发状态修复 (`activity_monitor.py`)**：
+  - 优化 `<= 760px` 窄屏下面板标题栏换行与间距布局，消除按钮挤压与文字截断。
+  - 为 `setPermissionMode` 与 `fetchEvents` 引入切换计数与版本号同步状态机，防止权限模式切换瞬间被旧轮询响应回滚。
+- **交互式后台任务与审批流稳定性修复 (`server.py`)**：
+  - 加固 `send_job_input` 跨行缓冲、管道写入与高危确认超时处理，修复流式输出和文件操作边界异常。
+
 ## [v1.11.0] - 2026-12-09
 
 ### Added

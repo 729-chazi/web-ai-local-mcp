@@ -2921,6 +2921,27 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       flex-wrap: wrap;
       margin-left: auto;
     }
+    @media (max-width: 760px) {
+      .panel-header {
+        row-gap: 8px;
+      }
+      .panel-header > .panel-title {
+        order: 0;
+      }
+      .panel-header > .panel-head-right {
+        display: contents;
+      }
+      .panel-header .section-fold-btn {
+        order: 1;
+        margin-left: auto;
+      }
+      .panel-header .stats-kpis,
+      .panel-header .session-bar-label {
+        order: 2;
+        flex-basis: 100%;
+        width: 100%;
+      }
+    }
     .section-fold-btn {
       border: 1px solid var(--border);
       background: var(--surface-subtle);
@@ -4521,7 +4542,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     }
 
     let permissionMode = 'full';
-    let switchingPerm = false;
+    let switchingPermCount = 0;
 
     function renderPermissionMode(mode) {
       const m = (mode === 'confirm' || mode === 'edit' || mode === 'readonly') ? mode : 'full';
@@ -4538,9 +4559,10 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     }
 
     async function setPermissionMode(mode) {
-      if (switchingPerm || mode === permissionMode) return;
-      switchingPerm = true;
-      permEpoch += 1;
+      if (switchingPermCount > 0 || mode === permissionMode) return;
+      switchingPermCount += 1;
+      const myEpoch = ++permEpoch;
+      let switched = false;
       try {
         const res = await fetch('/activity/permission', {
           method: 'POST',
@@ -4552,13 +4574,19 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
           window.alert('切换权限失败：' + (data.message || data.error || ('HTTP ' + res.status)));
           return;
         }
-        renderPermissionMode(data.mode || mode);
+        if (myEpoch === permEpoch) {
+          renderPermissionMode(data.mode || mode);
+        }
         lastRenderSig = '';
-        await fetchEvents();
+        switched = true;
       } catch (e) {
         window.alert('切换权限请求失败：' + e);
       } finally {
-        switchingPerm = false;
+        permEpoch += 1;
+        switchingPermCount = Math.max(0, switchingPermCount - 1);
+      }
+      if (switched) {
+        await fetchEvents();
       }
     }
 
@@ -4758,7 +4786,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         const data = await res.json();
         const sessions = data.sessions || [];
         const runningJobs = data.running_jobs || [];
-        if (data.permission_mode && !switchingPerm && myPermEpoch === permEpoch) {
+        if (data.permission_mode && switchingPermCount === 0 && myPermEpoch === permEpoch) {
           renderPermissionMode(data.permission_mode);
         }
         renderApprovals(data.pending_approvals || []);

@@ -256,6 +256,9 @@ def validate_command(command: str, cwd: Path, *, allow_sudo: bool = False) -> st
         return "命令不能为空。"
     if "\x00" in stripped:
         return "安全拦截：命令包含非法空字符。"
+    stripped, _ = fold_shell_line_continuations(stripped)
+    if not stripped.strip():
+        return "命令不能为空。"
 
     for pattern, reason in BLOCKED_REGEXES:
         if allow_sudo and "sudo / doas" in reason:
@@ -435,113 +438,1815 @@ def is_protected_write_path(target: Path) -> bool:
     return any(resolved == p or resolved.startswith(p + "/") for p in forbidden_prefixes)
 
 
+def _skip_line_cont(command: str, idx: int) -> int:
+    """跳过任意连续的 POSIX 续行符 (\\\n)，返回下一个有效字符偏移。"""
+    n = len(command)
+    while idx + 1 < n and command[idx] == "\\" and command[idx + 1] == "\n":
+        idx += 2
+    return idx
+
+
+def _parse_heredoc_op(command: str, start: int) -> tuple[tuple[str, bool, bool] | None, int]:
+    """解析引号外 '<<' / '<<-' heredoc 定界符（排除 '<<<' here-string，支持续行、空引号、$'...' 与 $"..." 定界符），返回 ((delim, strip_tabs, quoted), next_idx)。"""
+    n = len(command)
+    if start >= n or command[start] != "<":
+        return None, start
+    nxt1 = _skip_line_cont(command, start + 1)
+    if nxt1 >= n or command[nxt1] != "<":
+        return None, start
+    nxt2 = _skip_line_cont(command, nxt1 + 1)
+    if nxt2 < n and command[nxt2] == "<":
+        return None, nxt2 + 1
+    j = nxt2
+    strip_tabs = False
+    if j < n and command[j] == "-":
+        strip_tabs = True
+        j = _skip_line_cont(command, j + 1)
+    while j < n and command[j] in " \t":
+        j = _skip_line_cont(command, j + 1)
+    delim_chars: list[str] = []
+    has_delim_token = False
+    quoted = False
+    in_sq = False
+    in_ansi_sq = False
+    in_dq = False
+    while j < n:
+        ch = command[j]
+        if in_ansi_sq:
+            if ch == "\\" and j + 1 < n:
+                esc = command[j + 1]
+                delim_chars.append({"n": "\n", "t": "\t", "r": "\r"}.get(esc, esc))
+                j += 2
+                continue
+            if ch == "'":
+                in_ansi_sq = False
+            else:
+                delim_chars.append(ch)
+            j += 1
+            continue
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            else:
+                delim_chars.append(ch)
+            j += 1
+            continue
+        if in_dq:
+            if ch == "\\" and j + 1 < n:
+                if command[j + 1] == "\n":
+                    j += 2
+                    continue
+                if command[j + 1] in '"\\$`':
+                    delim_chars.append(command[j + 1])
+                else:
+                    delim_chars.append("\\")
+                    delim_chars.append(command[j + 1])
+                j += 2
+                continue
+            if ch == '"':
+                in_dq = False
+            else:
+                delim_chars.append(ch)
+            j += 1
+            continue
+        if ch == "\\" and j + 1 < n:
+            if command[j + 1] == "\n":
+                j += 2
+                continue
+            has_delim_token = True
+            quoted = True
+            delim_chars.append(command[j + 1])
+            j += 2
+            continue
+        if ch in " \t\n;|&()<>":
+            break
+        if ch == "$":
+            nxt_q = _skip_line_cont(command, j + 1)
+            if nxt_q < n and command[nxt_q] == "'":
+                has_delim_token = True
+                quoted = True
+                in_ansi_sq = True
+                j = nxt_q + 1
+                continue
+            if nxt_q < n and command[nxt_q] == '"':
+                has_delim_token = True
+                quoted = True
+                in_dq = True
+                j = nxt_q + 1
+                continue
+        if ch == "'":
+            has_delim_token = True
+            quoted = True
+            in_sq = True
+            j += 1
+            continue
+        if ch == '"':
+            has_delim_token = True
+            quoted = True
+            in_dq = True
+            j += 1
+            continue
+        has_delim_token = True
+        delim_chars.append(ch)
+        j += 1
+    if not has_delim_token:
+        return None, j
+    return ("".join(delim_chars), strip_tabs, quoted), j
+
+
+def _extract_unquoted_heredoc_subs(
+    body: str,
+    *,
+    ansi_c_flag: list[bool] | None = None,
+) -> list[str]:
+    """从无引号定界符的 heredoc 正文中提取 $(...)、`...`、${...} 内部命令替换（忽略单双引号与分号，跳过续行）。"""
+    subs: list[str] = []
+    n = len(body)
+    i = 0
+    while i < n:
+        ch = body[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "$":
+            nxt1 = _skip_line_cont(body, i + 1)
+            if nxt1 < n and body[nxt1] == "(":
+                nxt2 = _skip_line_cont(body, nxt1 + 1)
+                if nxt2 < n and body[nxt2] == "(":
+                    _, a_nxt, _, is_a = _scan_arith_paren(
+                        body, nxt2 + 1, out_nested=subs, ansi_c_flag=ansi_c_flag
+                    )
+                    if is_a:
+                        i = a_nxt
+                        continue
+                inner, nxt, _ = _scan_balanced_paren_sub(body, nxt1 + 1)
+                if inner:
+                    subs.append(inner)
+                i = nxt
+                continue
+            if nxt1 < n and body[nxt1] == "{":
+                nxt, _ = _scan_param_expansion(
+                    body, nxt1 + 1, in_double=True, out_nested=subs, ansi_c_flag=ansi_c_flag
+                )
+                i = nxt
+                continue
+        if ch == "`":
+            bt_start = i + 1
+            j = bt_start
+            while j < n:
+                if body[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if body[j] == "`":
+                    break
+                j += 1
+            raw_inner = body[bt_start:j].strip()
+            if raw_inner:
+                subs.append(re.sub(r"\\([$`\\])", r"\1", raw_inner))
+            i = j + 1 if j < n else j
+            continue
+        i += 1
+    return subs
+
+
+def _consume_heredocs(
+    command: str,
+    start: int,
+    pending: list[tuple[str, bool, bool]],
+    *,
+    out_nested: list[str] | None = None,
+    check_ansi_c: bool = False,
+    require_trailing_nl: bool = False,
+) -> tuple[int, bool, bool]:
+    """在换行符之后按 FIFO 顺序消费所有待读取的 heredoc 正文，返回 (下一索引, 是否全部闭合, 是否检出 ANSI-C 引号)。"""
+    n = len(command)
+    idx = start
+    all_closed = True
+    found_ansi_c = False
+    queue = list(pending)
+    pending.clear()
+    for delim, strip_tabs, quoted in queue:
+        body_lines: list[str] = []
+        matched = False
+        while idx < n:
+            nl = command.find("\n", idx)
+            if nl == -1:
+                line = command[idx:]
+                idx = n
+                has_nl = False
+            else:
+                line = command[idx:nl]
+                idx = nl + 1
+                has_nl = True
+            cmp_line = line.lstrip("\t") if strip_tabs else line
+            if cmp_line == delim and (has_nl or not require_trailing_nl):
+                matched = True
+                break
+            body_lines.append(line)
+        if not matched:
+            all_closed = False
+        if not quoted and body_lines and (out_nested is not None or check_ansi_c):
+            hd_ansi = [False] if check_ansi_c else None
+            body_subs = _extract_unquoted_heredoc_subs("\n".join(body_lines), ansi_c_flag=hd_ansi)
+            if out_nested is not None:
+                out_nested.extend(body_subs)
+            if check_ansi_c and ((hd_ansi and hd_ansi[0]) or any(_has_ansi_c_quoting(sub) for sub in body_subs)):
+                found_ansi_c = True
+    return idx, all_closed, found_ansi_c
+
+
+def _heredoc_op_has_unquoted_dollar_quote(raw_op: str) -> bool:
+    """检测 heredoc 操作符及定界符片段中是否存在引号外的 $' 或 $"（避免误报 <<"$\'" 等字面定界符）。"""
+    n = len(raw_op)
+    i = 0
+    in_sq = False
+    in_dq = False
+    while i < n:
+        ch = raw_op[i]
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_dq = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and raw_op[i + 1] in {"'", '"'}:
+            return True
+        if ch == "'":
+            in_sq = True
+        elif ch == '"':
+            in_dq = True
+        i += 1
+    return False
+
+
+def _scan_arith_paren(
+    command: str,
+    start: int,
+    *,
+    out_nested: list[str] | None = None,
+    ansi_c_flag: list[bool] | None = None,
+) -> tuple[str, int, bool, bool]:
+    """从 '$((' 或 '((' 之后扫描算术表达式至配对的 '))'（跟踪单双引号边界防止 a['))'] / a['('] 提前闭合或失衡，同时继续提取引号内展开并兼容 dash 引号内 '))' 提前闭合）。
+    返回 (原始内层文本, 下一索引, 是否闭合, 是否为算术形式)。若在 inner_depth==0 时遇到非 '))' 的单 ')'，返回 is_arith=False 供调用方退回普通括号扫描。"""
+    n = len(command)
+    j = start
+    inner_depth = 0
+    raw_depth = 0
+    in_single = False
+    in_ansi_single = False
+    in_double = False
+    quoted_close_pos: int | None = None
+    while j < n:
+        c = command[j]
+        if in_ansi_single:
+            if c == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if c == "'":
+                in_ansi_single = False
+            j += 1
+            continue
+        if c == "\\" and not in_single and j + 1 < n:
+            j += 2
+            continue
+        if c == "$":
+            nxt1 = _skip_line_cont(command, j + 1)
+            if nxt1 < n and command[nxt1] == "'" and not in_single and not in_double:
+                if ansi_c_flag is not None:
+                    ansi_c_flag[0] = True
+                in_ansi_single = True
+                j = nxt1 + 1
+                continue
+            if nxt1 < n and command[nxt1] == "(":
+                nxt2 = _skip_line_cont(command, nxt1 + 1)
+                if nxt2 < n and command[nxt2] == "(":
+                    _, a_nxt, _, is_a = _scan_arith_paren(
+                        command, nxt2 + 1, out_nested=out_nested, ansi_c_flag=ansi_c_flag
+                    )
+                    if is_a:
+                        j = a_nxt
+                        continue
+                inner, j, _ = _scan_balanced_paren_sub(command, nxt1 + 1)
+                if out_nested is not None and inner:
+                    out_nested.append(inner)
+                continue
+            if nxt1 < n and command[nxt1] == "{":
+                j, _ = _scan_param_expansion(
+                    command, nxt1 + 1, in_double=True, out_nested=out_nested, ansi_c_flag=ansi_c_flag
+                )
+                continue
+        if c == "`":
+            bt_start = j + 1
+            k = bt_start
+            while k < n:
+                if command[k] == "\\" and k + 1 < n:
+                    k += 2
+                    continue
+                if command[k] == "`":
+                    break
+                k += 1
+            if out_nested is not None:
+                raw_inner = command[bt_start:k].strip()
+                if raw_inner:
+                    out_nested.append(re.sub(r'\\([$`\\"])', r"\1", raw_inner))
+            j = k + 1 if k < n else k
+            continue
+        if in_single:
+            if c == "'":
+                in_single = False
+                j += 1
+                continue
+            if c == "(":
+                raw_depth += 1
+            elif c == ")":
+                if raw_depth > 0:
+                    raw_depth -= 1
+                elif quoted_close_pos is None:
+                    nxt_close = _skip_line_cont(command, j + 1)
+                    if nxt_close < n and command[nxt_close] == ")":
+                        quoted_close_pos = nxt_close + 1
+            j += 1
+            continue
+        if in_double:
+            if c == '"':
+                in_double = False
+                j += 1
+                continue
+            if c == "(":
+                raw_depth += 1
+            elif c == ")":
+                if raw_depth > 0:
+                    raw_depth -= 1
+                elif quoted_close_pos is None:
+                    nxt_close = _skip_line_cont(command, j + 1)
+                    if nxt_close < n and command[nxt_close] == ")":
+                        quoted_close_pos = nxt_close + 1
+            j += 1
+            continue
+        if c == "'":
+            in_single = True
+            j += 1
+            continue
+        if c == '"':
+            in_double = True
+            j += 1
+            continue
+        if c == "(":
+            inner_depth += 1
+            raw_depth += 1
+            j += 1
+            continue
+        if c == ")":
+            if raw_depth > 0:
+                raw_depth -= 1
+            if inner_depth > 0:
+                inner_depth -= 1
+                j += 1
+                continue
+            nxt_close = _skip_line_cont(command, j + 1)
+            if nxt_close < n and command[nxt_close] == ")":
+                if out_nested is not None and quoted_close_pos is not None and quoted_close_pos < j:
+                    tail = command[quoted_close_pos:j].strip()
+                    if tail:
+                        out_nested.append(tail)
+                return command[start:j], nxt_close + 1, True, True
+            return "", j, False, False
+        j += 1
+    if out_nested is not None and quoted_close_pos is not None and quoted_close_pos < n:
+        tail = command[quoted_close_pos:n].strip()
+        if tail:
+            out_nested.append(tail)
+    return command[start:n], n, False, False
+
+
+def _scan_param_expansion(
+    command: str,
+    start: int,
+    *,
+    in_double: bool = False,
+    out_nested: list[str] | None = None,
+    ansi_c_flag: list[bool] | None = None,
+) -> tuple[int, bool]:
+    """从 '${' 之后扫描到配对的 '}'（仅嵌套 '${' 递增深度，区分外层双引号上下文，支持续行前瞻，并可选收集内部嵌套命令替换与 ANSI-C 引号），返回 (下一索引, 是否闭合)。"""
+    n = len(command)
+    i = start
+    p_depth = 1
+    p_single = False
+    p_ansi_single = False
+    p_double = False
+    while i < n and p_depth > 0:
+        pc = command[i]
+        if p_ansi_single:
+            if pc == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if pc == "'":
+                p_ansi_single = False
+            i += 1
+            continue
+        if p_single:
+            if pc == "'":
+                p_single = False
+            i += 1
+            continue
+        if p_double:
+            if pc == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if pc == "$":
+                nxt1 = _skip_line_cont(command, i + 1)
+                if nxt1 < n and command[nxt1] == "(":
+                    nxt2 = _skip_line_cont(command, nxt1 + 1)
+                    if nxt2 < n and command[nxt2] == "(":
+                        _, a_nxt, _, is_a = _scan_arith_paren(
+                            command, nxt2 + 1, out_nested=out_nested, ansi_c_flag=ansi_c_flag
+                        )
+                        if is_a:
+                            i = a_nxt
+                            continue
+                    inner, i, _ = _scan_balanced_paren_sub(command, nxt1 + 1)
+                    if out_nested is not None and inner:
+                        out_nested.append(inner)
+                    continue
+                if nxt1 < n and command[nxt1] == "{":
+                    i, _ = _scan_param_expansion(
+                        command, nxt1 + 1, in_double=True, out_nested=out_nested, ansi_c_flag=ansi_c_flag
+                    )
+                    continue
+            if pc == "`":
+                bt_start = i + 1
+                j = bt_start
+                while j < n:
+                    if command[j] == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if command[j] == "`":
+                        break
+                    j += 1
+                if out_nested is not None:
+                    raw_inner = command[bt_start:j].strip()
+                    if raw_inner:
+                        out_nested.append(re.sub(r'\\([$`\\"])', r"\1", raw_inner))
+                i = j + 1 if j < n else j
+                continue
+            if pc == '"':
+                p_double = False
+            i += 1
+            continue
+        if pc == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if pc == "$":
+            nxt1 = _skip_line_cont(command, i + 1)
+            if nxt1 < n and command[nxt1] == "'":
+                if ansi_c_flag is not None:
+                    ansi_c_flag[0] = True
+                if not in_double:
+                    p_ansi_single = True
+                    i = nxt1 + 1
+                    continue
+            if nxt1 < n and command[nxt1] == "(":
+                nxt2 = _skip_line_cont(command, nxt1 + 1)
+                if nxt2 < n and command[nxt2] == "(":
+                    _, a_nxt, _, is_a = _scan_arith_paren(
+                        command, nxt2 + 1, out_nested=out_nested, ansi_c_flag=ansi_c_flag
+                    )
+                    if is_a:
+                        i = a_nxt
+                        continue
+                inner, i, _ = _scan_balanced_paren_sub(command, nxt1 + 1)
+                if out_nested is not None and inner:
+                    out_nested.append(inner)
+                continue
+            if nxt1 < n and command[nxt1] == "{":
+                p_depth += 1
+                i = nxt1 + 1
+                continue
+        if pc == "`":
+            bt_start = i + 1
+            j = bt_start
+            while j < n:
+                if command[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if command[j] == "`":
+                    break
+                j += 1
+            if out_nested is not None:
+                raw_inner = command[bt_start:j].strip()
+                if raw_inner:
+                    if in_double:
+                        out_nested.append(re.sub(r'\\([$`\\"])', r"\1", raw_inner))
+                    else:
+                        out_nested.append(re.sub(r"\\([$`\\])", r"\1", raw_inner))
+            i = j + 1 if j < n else j
+            continue
+        if not in_double and pc == "'":
+            p_single = True
+            i += 1
+            continue
+        if pc == '"':
+            p_double = True
+            i += 1
+            continue
+        if pc == "}":
+            p_depth -= 1
+        i += 1
+    return i, p_depth == 0
+
+
 def _split_shell_segments_quote_aware(command: str) -> list[tuple[list[str], bool]]:
-    """按未加引号的 Shell 分隔符（; && || & | 换行）拆分为 (tokens, after_pipe) 列表，避免引号内分号误报。"""
+    """纯引号感知扫描器与直出分词器：引号外剥离 POSIX 词首 # 注释、消费 heredoc 正文、直接按未加引号运算符切段并输出原子 token，避免 shlex.split 破坏 $'\\'' 或拆开 $((...))。"""
     segments: list[tuple[list[str], bool]] = []
-    cur: list[str] = []
+    cur_seg: list[str] = []
+    cur_seg_quoted: list[bool] = []
+    cur_tok: list[str] = []
+    has_tok = False
+    tok_had_quote = False
     cur_after_pipe = False
-    try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|")
-        lexer.whitespace_split = False
-        lexer.whitespace = " \t\r"
-        for tok in lexer:
-            if tok == "\n" or tok in {";", "&&", "||", "&", "|"}:
-                if cur:
-                    segments.append((cur, cur_after_pipe))
-                    cur = []
-                cur_after_pipe = (tok == "|")
+    # pipe_stack 元素为 [kind, after_pipe, stage]，其中 case 的 stage ∈ {"expect_in", "pat_start", "pat_more", "body"}，loop 的 stage ∈ {"need_do", "body"}
+    pipe_stack: list[list[Any]] = []
+    in_double_bracket = False
+    case_pushed_in_seg = False
+    _CMD_POS_KWS = {"!", "if", "then", "elif", "else", "while", "until", "do", "coproc"}
+    n = len(command)
+    i = 0
+    in_single = False
+    in_ansi_single = False
+    in_double = False
+    at_word_start = True
+    pending_heredocs: list[tuple[str, bool, bool]] = []
+
+    def _at_cmd_pos(*, for_close_brace: bool = False) -> bool:
+        if has_tok or cur_tok:
+            return False
+        if not cur_seg:
+            return True
+        allowed = _CMD_POS_KWS | ({"fi", "done", "esac"} if for_close_brace else set())
+        if all((not q) and (t in allowed) for t, q in zip(cur_seg, cur_seg_quoted)):
+            return True
+        if (
+            len(cur_seg) >= 2
+            and not cur_seg_quoted[-2]
+            and cur_seg[-2] == "coproc"
+            and all((not q) and (t in _CMD_POS_KWS) for t, q in zip(cur_seg[:-1], cur_seg_quoted[:-1]))
+        ):
+            return True
+        return False
+
+    def _in_case_pat() -> bool:
+        return bool(pipe_stack and pipe_stack[-1][0] == "case" and pipe_stack[-1][2] in {"pat_start", "pat_more"})
+
+    def _end_tok() -> None:
+        nonlocal has_tok, tok_had_quote, in_double_bracket, case_pushed_in_seg
+        if has_tok or cur_tok:
+            tok = "".join(cur_tok)
+            was_quoted = tok_had_quote
+            cur_seg.append(tok)
+            cur_seg_quoted.append(was_quoted)
+            cur_tok.clear()
+            has_tok = False
+            tok_had_quote = False
+            if not was_quoted:
+                if not in_double_bracket and tok == "[[" and all(
+                    (not q) and (t in _CMD_POS_KWS) for t, q in zip(cur_seg[:-1], cur_seg_quoted[:-1])
+                ):
+                    in_double_bracket = True
+                elif in_double_bracket and tok == "]]":
+                    in_double_bracket = False
+                if pipe_stack and pipe_stack[-1][0] == "case":
+                    stage = pipe_stack[-1][2]
+                    if stage == "expect_in" and len(cur_seg) == 1 and tok == "in":
+                        pipe_stack[-1][2] = "pat_start"
+                    elif stage == "pat_start":
+                        if tok == "esac":
+                            pipe_stack.pop()
+                        else:
+                            pipe_stack[-1][2] = "pat_more"
+                if not case_pushed_in_seg:
+                    k = 0
+                    while k < len(cur_seg) and not cur_seg_quoted[k] and cur_seg[k] in _CMD_POS_KWS:
+                        k += 1
+                    if (
+                        len(cur_seg) == k + 3
+                        and not cur_seg_quoted[k]
+                        and cur_seg[k] == "case"
+                        and not cur_seg_quoted[k + 2]
+                        and cur_seg[k + 2] == "in"
+                    ):
+                        pipe_stack.append(["case", cur_after_pipe, "pat_start"])
+                        case_pushed_in_seg = True
+
+    def _flush(is_pipe: bool, *, skip_case_esac_pop: bool = False) -> None:
+        nonlocal cur_after_pipe, in_double_bracket, case_pushed_in_seg
+        _end_tok()
+        if cur_seg:
+            segments.append((list(cur_seg), cur_after_pipe))
+            k_idx = 0
+            while k_idx < len(cur_seg):
+                if cur_seg_quoted[k_idx]:
+                    break
+                kw = cur_seg[k_idx]
+                if kw == "do":
+                    if pipe_stack and pipe_stack[-1][0] == "loop" and pipe_stack[-1][2] == "need_do":
+                        pipe_stack[-1][2] = "body"
+                    k_idx += 1
+                    continue
+                if kw in {"!", "then", "elif", "else", "coproc"}:
+                    k_idx += 1
+                    continue
+                if kw == "if":
+                    pipe_stack.append(["if", cur_after_pipe, ""])
+                    k_idx += 1
+                    continue
+                if kw in {"while", "until"}:
+                    pipe_stack.append(["loop", cur_after_pipe, "need_do"])
+                    k_idx += 1
+                    continue
+                if kw in {"for", "select"}:
+                    pipe_stack.append(["loop", cur_after_pipe, "need_do"])
+                    break
+                if kw == "case":
+                    if not case_pushed_in_seg:
+                        pipe_stack.append(["case", cur_after_pipe, "expect_in"])
+                    break
+                if kw == "fi" and pipe_stack and pipe_stack[-1][0] == "if":
+                    pipe_stack.pop()
+                    k_idx += 1
+                    continue
+                if kw == "done" and pipe_stack and pipe_stack[-1][0] == "loop":
+                    pipe_stack.pop()
+                    k_idx += 1
+                    continue
+                if kw == "esac" and not skip_case_esac_pop and pipe_stack and pipe_stack[-1][0] == "case":
+                    pipe_stack.pop()
+                    k_idx += 1
+                    continue
+                break
+            cur_seg.clear()
+            cur_seg_quoted.clear()
+            cur_after_pipe = True if is_pipe else (pipe_stack[-1][1] if pipe_stack else False)
+        elif is_pipe:
+            cur_after_pipe = True
+        in_double_bracket = False
+        case_pushed_in_seg = False
+
+    while i < n:
+        ch = command[i]
+        if in_ansi_single:
+            if ch == "\\" and i + 1 < n:
+                cur_tok.append(ch)
+                cur_tok.append(command[i + 1])
+                has_tok = True
+                i += 2
                 continue
-            if tok in {"(", ")", "{", "}", "!"}:
-                if tok in {"(", ")", "{", "}"} and cur:
-                    segments.append((cur, cur_after_pipe))
-                    cur = []
-                    cur_after_pipe = False
+            cur_tok.append(ch)
+            has_tok = True
+            if ch == "'":
+                in_ansi_single = False
+            i += 1
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+                has_tok = True
+                i += 1
                 continue
-            cur.append(tok)
-        if cur:
-            segments.append((cur, cur_after_pipe))
-        return segments
-    except ValueError:
-        pass
-    # 引号不配对时退化为正则拆分
-    parts = re.split(r"(&&|\|\||[;\n|&])", command)
-    next_pipe = False
-    for part in parts:
-        if part in {"&&", "||", ";", "\n", "|", "&"}:
-            next_pipe = (part == "|")
+            cur_tok.append(ch)
+            has_tok = True
+            i += 1
             continue
-        seg = part.strip().lstrip("({!$ ").rstrip(")} ")
-        if not seg:
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                # POSIX 双引号内反斜杠加换行属于续行符，直接删除
+                if command[i + 1] == "\n":
+                    i += 2
+                    continue
+                if command[i + 1] in {'"', "\\", "$", "`"}:
+                    cur_tok.append(command[i + 1])
+                else:
+                    cur_tok.append(ch)
+                    cur_tok.append(command[i + 1])
+                has_tok = True
+                i += 2
+                continue
+            # 双引号内的 $(...)、$((...))、${...}、`...` 拥有独立词法上下文，整段作为原子片段保留
+            if ch == "$":
+                nxt1 = _skip_line_cont(command, i + 1)
+                if nxt1 < n and command[nxt1] == "(":
+                    nxt2 = _skip_line_cont(command, nxt1 + 1)
+                    if nxt2 < n and command[nxt2] == "(":
+                        _, a_nxt, _, is_a = _scan_arith_paren(command, nxt2 + 1)
+                        if is_a:
+                            cur_tok.append(command[i:a_nxt])
+                            has_tok = True
+                            i = a_nxt
+                            continue
+                    _, nxt, _ = _scan_balanced_paren_sub(command, nxt1 + 1)
+                    cur_tok.append(command[i:nxt])
+                    has_tok = True
+                    i = nxt
+                    continue
+                if nxt1 < n and command[nxt1] == "{":
+                    nxt, _ = _scan_param_expansion(command, nxt1 + 1, in_double=True)
+                    cur_tok.append(command[i:nxt])
+                    has_tok = True
+                    i = nxt
+                    continue
+            if ch == "`":
+                j = i + 1
+                while j < n:
+                    if command[j] == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if command[j] == "`":
+                        j += 1
+                        break
+                    j += 1
+                cur_tok.append(command[i:j])
+                has_tok = True
+                i = j
+                continue
+            if ch == '"':
+                in_double = False
+                has_tok = True
+                i += 1
+                continue
+            cur_tok.append(ch)
+            has_tok = True
+            i += 1
             continue
-        try:
-            toks = shlex.split(seg)
-        except ValueError:
-            toks = seg.split()
-        if toks:
-            segments.append((toks, next_pipe))
-        next_pipe = False
+        # 引号外
+        if ch == "\\" and i + 1 < n:
+            # POSIX 引号外反斜杠加换行属于续行符，直接删除以还原被拆开的动词/参数
+            if command[i + 1] == "\n":
+                i += 2
+                continue
+            cur_tok.append(command[i + 1])
+            has_tok = True
+            tok_had_quote = True
+            at_word_start = False
+            i += 2
+            continue
+        # Heredoc 重定向 << / <<- / <<< 及进程替换 <( ... )
+        if ch == "<":
+            nxt1 = _skip_line_cont(command, i + 1)
+            if nxt1 < n and command[nxt1] == "<":
+                hd, nxt = _parse_heredoc_op(command, i)
+                _end_tok()
+                cur_seg.append(command[i:nxt].replace("\\\n", ""))
+                cur_seg_quoted.append(False)
+                if hd is not None:
+                    pending_heredocs.append(hd)
+                at_word_start = False
+                i = nxt
+                continue
+            if nxt1 < n and command[nxt1] == "(":
+                _, nxt, _ = _scan_balanced_paren_sub(command, nxt1 + 1)
+                _end_tok()
+                cur_seg.append(command[i:nxt])
+                cur_seg_quoted.append(False)
+                at_word_start = False
+                i = nxt
+                continue
+        if ch == ">":
+            nxt1 = _skip_line_cont(command, i + 1)
+            if nxt1 < n and command[nxt1] == "(":
+                _, nxt, _ = _scan_balanced_paren_sub(command, nxt1 + 1)
+                _end_tok()
+                cur_seg.append(command[i:nxt])
+                cur_seg_quoted.append(False)
+                at_word_start = False
+                i = nxt
+                continue
+        if ch == "=" and at_word_start:
+            nxt1 = _skip_line_cont(command, i + 1)
+            if nxt1 < n and command[nxt1] == "(":
+                _, nxt, _ = _scan_balanced_paren_sub(command, nxt1 + 1)
+                _end_tok()
+                cur_seg.append(command[i:nxt])
+                cur_seg_quoted.append(False)
+                at_word_start = False
+                i = nxt
+                continue
+        # ANSI-C 引号 $'...'、本地化双引号 $"..."、算术展开 $((...))、命令替换 $(...)、参数展开 ${...}
+        if ch == "$":
+            nxt1 = _skip_line_cont(command, i + 1)
+            if nxt1 < n and command[nxt1] == "'":
+                in_ansi_single = True
+                cur_tok.append("$'")
+                has_tok = True
+                tok_had_quote = True
+                at_word_start = False
+                i = nxt1 + 1
+                continue
+            if nxt1 < n and command[nxt1] == '"':
+                in_double = True
+                has_tok = True
+                tok_had_quote = True
+                at_word_start = False
+                i = nxt1 + 1
+                continue
+            if nxt1 < n and command[nxt1] == "(":
+                nxt2 = _skip_line_cont(command, nxt1 + 1)
+                if nxt2 < n and command[nxt2] == "(":
+                    _, a_nxt, _, is_a = _scan_arith_paren(command, nxt2 + 1)
+                    if is_a:
+                        cur_tok.append(command[i:a_nxt])
+                        has_tok = True
+                        at_word_start = False
+                        i = a_nxt
+                        continue
+                _, nxt, _ = _scan_balanced_paren_sub(command, nxt1 + 1)
+                cur_tok.append(command[i:nxt])
+                has_tok = True
+                at_word_start = False
+                i = nxt
+                continue
+            if nxt1 < n and command[nxt1] == "{":
+                nxt, _ = _scan_param_expansion(command, nxt1 + 1, in_double=False)
+                cur_tok.append(command[i:nxt])
+                has_tok = True
+                at_word_start = False
+                i = nxt
+                continue
+        if ch == "`":
+            j = i + 1
+            while j < n:
+                if command[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if command[j] == "`":
+                    j += 1
+                    break
+                j += 1
+            cur_tok.append(command[i:j])
+            has_tok = True
+            at_word_start = False
+            i = j
+            continue
+        if ch == "'":
+            in_single = True
+            has_tok = True
+            tok_had_quote = True
+            at_word_start = False
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            has_tok = True
+            tok_had_quote = True
+            at_word_start = False
+            i += 1
+            continue
+        # POSIX 词首 # 注释：忽略至行尾，防止注释中孤立引号破坏后续分词
+        if ch == "#" and at_word_start:
+            while i < n and command[i] != "\n":
+                i += 1
+            continue
+        if ch in " \t":
+            was_in_db = in_double_bracket
+            _end_tok()
+            if was_in_db and not in_double_bracket and cur_seg and not cur_seg_quoted[0] and cur_seg[0] in {"if", "elif", "while", "until"}:
+                _flush(False)
+            at_word_start = True
+            i += 1
+            continue
+        if ch == "\n":
+            _flush(False)
+            at_word_start = True
+            i += 1
+            if pending_heredocs:
+                i, _, _ = _consume_heredocs(command, i, pending_heredocs)
+            continue
+        if in_double_bracket and ch in "()|&":
+            if cur_tok == ["]", "]"] and not tok_had_quote:
+                _end_tok()
+            elif ch in "()":
+                _end_tok()
+                cur_seg.append(ch)
+                cur_seg_quoted.append(False)
+                at_word_start = True
+                i += 1
+                continue
+            else:
+                cur_tok.append(ch)
+                has_tok = True
+                at_word_start = False
+                i += 1
+                continue
+        # 重定向运算符（含 zsh 变体与续行符前瞻）：独立成 token，不按 & 或 | 切段
+        if ch in {"<", ">", "&"}:
+            nxt1 = _skip_line_cont(command, i + 1)
+            if ch == "&" and nxt1 < n and command[nxt1] == ">":
+                nxt2 = _skip_line_cont(command, nxt1 + 1)
+                if nxt2 < n and command[nxt2] == ">":
+                    nxt3 = _skip_line_cont(command, nxt2 + 1)
+                    if nxt3 < n and command[nxt3] in {"!", "|"}:
+                        _end_tok()
+                        cur_seg.append("&>>" + command[nxt3])
+                        cur_seg_quoted.append(False)
+                        at_word_start = False
+                        i = nxt3 + 1
+                        continue
+                    _end_tok()
+                    cur_seg.append("&>>")
+                    cur_seg_quoted.append(False)
+                    at_word_start = False
+                    i = nxt2 + 1
+                    continue
+                if nxt2 < n and command[nxt2] in {"!", "|"}:
+                    _end_tok()
+                    cur_seg.append("&>" + command[nxt2])
+                    cur_seg_quoted.append(False)
+                    at_word_start = False
+                    i = nxt2 + 1
+                    continue
+                _end_tok()
+                cur_seg.append("&>")
+                cur_seg_quoted.append(False)
+                at_word_start = False
+                i = nxt1 + 1
+                continue
+            if ch == ">":
+                if nxt1 < n and command[nxt1] in {">", "&"}:
+                    c1 = command[nxt1]
+                    nxt2 = _skip_line_cont(command, nxt1 + 1)
+                    if nxt2 < n and command[nxt2] in {"!", "|"}:
+                        _end_tok()
+                        cur_seg.append(">" + c1 + command[nxt2])
+                        cur_seg_quoted.append(False)
+                        at_word_start = False
+                        i = nxt2 + 1
+                        continue
+                    _end_tok()
+                    cur_seg.append(">" + c1)
+                    cur_seg_quoted.append(False)
+                    at_word_start = False
+                    i = nxt1 + 1
+                    continue
+                if nxt1 < n and command[nxt1] in {"|", "!"}:
+                    _end_tok()
+                    cur_seg.append(">" + command[nxt1])
+                    cur_seg_quoted.append(False)
+                    at_word_start = False
+                    i = nxt1 + 1
+                    continue
+                _end_tok()
+                cur_seg.append(">")
+                cur_seg_quoted.append(False)
+                at_word_start = False
+                i += 1
+                continue
+            if ch == "<":
+                if nxt1 < n and command[nxt1] in {"&", ">"}:
+                    _end_tok()
+                    cur_seg.append("<" + command[nxt1])
+                    cur_seg_quoted.append(False)
+                    at_word_start = False
+                    i = nxt1 + 1
+                    continue
+                _end_tok()
+                cur_seg.append("<")
+                cur_seg_quoted.append(False)
+                at_word_start = False
+                i += 1
+                continue
+        # 双字符运算符：&& || |& ;; ;& ;|
+        if ch in {"&", "|", ";"}:
+            nxt1 = _skip_line_cont(command, i + 1)
+            if nxt1 < n and (ch + command[nxt1]) in {"&&", "||", "|&", ";;", ";&", ";|"}:
+                op2 = ch + command[nxt1]
+                _flush(op2 == "|&")
+                if op2 in {";;", ";&", ";|"} and pipe_stack and pipe_stack[-1][0] == "case":
+                    pipe_stack[-1][2] = "pat_start"
+                at_word_start = True
+                i = nxt1 + 1
+                continue
+            if ch == "|":
+                _end_tok()
+                if _in_case_pat():
+                    pipe_stack[-1][2] = "pat_more"
+                    at_word_start = True
+                    i += 1
+                    continue
+            _flush(ch == "|")
+            at_word_start = True
+            i += 1
+            continue
+        # 算术命令 ((...))（含 if/for/while/! 等关键字后）与子 shell 分组界定符 ( )
+        if ch == "(":
+            if not has_tok and not cur_tok and (
+                not cur_seg or (not cur_seg_quoted[-1] and cur_seg[-1] in {"if", "elif", "while", "until", "for", "!", "then", "do", "else"})
+            ):
+                nxt1 = _skip_line_cont(command, i + 1)
+                if nxt1 < n and command[nxt1] == "(":
+                    _, a_nxt, _, is_a = _scan_arith_paren(command, nxt1 + 1)
+                    if is_a:
+                        cur_seg.append(command[i:a_nxt])
+                        cur_seg_quoted.append(False)
+                        if cur_seg and not cur_seg_quoted[0] and cur_seg[0] in {"if", "elif", "while", "until", "for"}:
+                            _flush(False)
+                        at_word_start = True
+                        i = a_nxt
+                        continue
+            _end_tok()
+            if _in_case_pat() and pipe_stack[-1][2] == "pat_start":
+                pipe_stack[-1][2] = "pat_more"
+                at_word_start = True
+                i += 1
+                continue
+            _flush(False)
+            pipe_stack.append(["paren", cur_after_pipe, ""])
+            at_word_start = True
+            i += 1
+            continue
+        if ch == ")":
+            _end_tok()
+            if _in_case_pat():
+                _flush(False, skip_case_esac_pop=True)
+                pipe_stack[-1][2] = "body"
+                cur_after_pipe = pipe_stack[-1][1]
+                at_word_start = True
+                i += 1
+                continue
+            _flush(False)
+            if pipe_stack and pipe_stack[-1][0] == "paren":
+                pipe_stack.pop()
+            cur_after_pipe = pipe_stack[-1][1] if pipe_stack else False
+            at_word_start = True
+            i += 1
+            continue
+        # 命令组保留字 { 与 }：仅在命令位置且独立成词时切段，保留花括号展开如 -{r,f}、参数位置 { / } 与命名 FD 如 {fd}>
+        nxt_b = _skip_line_cont(command, i + 1)
+        if ch == "{" and at_word_start and _at_cmd_pos() and (nxt_b == n or command[nxt_b] in " \t\n;|&()<>"):
+            _flush(False)
+            if pipe_stack and pipe_stack[-1][0] == "loop" and pipe_stack[-1][2] == "need_do":
+                pipe_stack[-1][0] = "brace"
+                pipe_stack[-1][2] = ""
+            else:
+                pipe_stack.append(["brace", cur_after_pipe, ""])
+            at_word_start = True
+            i += 1
+            continue
+        if ch == "}" and at_word_start and _at_cmd_pos(for_close_brace=True) and (nxt_b == n or command[nxt_b] in " \t\n;|&()<>"):
+            _flush(False)
+            if pipe_stack and pipe_stack[-1][0] == "brace":
+                pipe_stack.pop()
+            cur_after_pipe = pipe_stack[-1][1] if pipe_stack else False
+            at_word_start = True
+            i += 1
+            continue
+        cur_tok.append(ch)
+        has_tok = True
+        at_word_start = False
+        i += 1
+
+    _flush(False)
     return segments
 
 
+def _scan_balanced_paren_sub(command: str, start: int) -> tuple[str, int, bool]:
+    """从 '(' 之后扫描到配对的 ')'（忽略引号、$'...'、${...}、$((...))、((...))、heredoc、词首 # 注释、函数定义头、[[ ... ]]、for/select ... do 与同层级 case ... ) 模式右括号），返回 (内层文本, 下一索引, 是否闭合)。"""
+    n = len(command)
+    depth = 1
+    # case_stack 元素为 [depth, stage, has_leading_paren]，stage ∈ {"expect_word", "expect_in", "pat_start", "pat_more", "body"}
+    case_stack: list[list[Any]] = []
+    pending_heredocs: list[tuple[str, bool, bool]] = []
+    j = start
+    sub_single = False
+    sub_ansi_single = False
+    sub_double = False
+    at_word_start = True
+    at_cmd_start = True
+    just_read_cmd_word = False
+    ident_prefix_kind = ""
+    time_opt_state = ""
+    just_read_for = False
+    in_for_header = 0
+    just_saw_assign_eq = False
+    in_double_bracket = False
+    no_cmd_paren_depth = 0
+    _CMD_PREFIX_KEYWORDS = {"if", "then", "elif", "else", "do", "while", "until"}
+    _IDENT_PREFIX_KEYWORDS = {"coproc", "function", "repeat"}
+
+    def _advance_case_word_or_pat() -> None:
+        if case_stack and case_stack[-1][0] == depth:
+            if case_stack[-1][1] == "expect_word":
+                case_stack[-1][1] = "expect_in"
+            elif case_stack[-1][1] == "pat_start":
+                case_stack[-1][1] = "pat_more"
+
+    def _reset_transient_flags() -> None:
+        nonlocal just_read_cmd_word, ident_prefix_kind, time_opt_state, just_read_for, just_saw_assign_eq
+        just_read_cmd_word = False
+        ident_prefix_kind = ""
+        time_opt_state = ""
+        just_read_for = False
+        just_saw_assign_eq = False
+
+    while j < n and depth > 0:
+        c = command[j]
+        if sub_ansi_single:
+            if c == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if c == "'":
+                sub_ansi_single = False
+            j += 1
+            continue
+        if sub_single:
+            if c == "'":
+                sub_single = False
+            j += 1
+            continue
+        if sub_double:
+            if c == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if c == "$":
+                nxt1 = _skip_line_cont(command, j + 1)
+                if nxt1 < n and command[nxt1] == "(":
+                    nxt2 = _skip_line_cont(command, nxt1 + 1)
+                    if nxt2 < n and command[nxt2] == "(":
+                        _, a_nxt, _, is_a = _scan_arith_paren(command, nxt2 + 1)
+                        if is_a:
+                            j = a_nxt
+                            continue
+                    _, j, _ = _scan_balanced_paren_sub(command, nxt1 + 1)
+                    continue
+                if nxt1 < n and command[nxt1] == "{":
+                    j, _ = _scan_param_expansion(command, nxt1 + 1, in_double=True)
+                    continue
+            if c == "`":
+                j += 1
+                while j < n:
+                    if command[j] == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if command[j] == "`":
+                        j += 1
+                        break
+                    j += 1
+                continue
+            if c == '"':
+                sub_double = False
+            j += 1
+            continue
+        if c == "\\" and j + 1 < n:
+            if command[j + 1] == "\n":
+                j += 2
+                continue
+            _advance_case_word_or_pat()
+            at_word_start = False
+            at_cmd_start = False
+            _reset_transient_flags()
+            j += 2
+            continue
+        if c == "<":
+            nxt1 = _skip_line_cont(command, j + 1)
+            if nxt1 < n and command[nxt1] == "<":
+                hd, nxt = _parse_heredoc_op(command, j)
+                if hd is not None:
+                    pending_heredocs.append(hd)
+                at_word_start = False
+                at_cmd_start = False
+                _reset_transient_flags()
+                j = nxt
+                continue
+            if nxt1 < n and command[nxt1] == "(":
+                _advance_case_word_or_pat()
+                _, j, _ = _scan_balanced_paren_sub(command, nxt1 + 1)
+                at_word_start = False
+                at_cmd_start = False
+                _reset_transient_flags()
+                continue
+            if nxt1 < n and command[nxt1] in {"&", ">"}:
+                _advance_case_word_or_pat()
+                at_word_start = True
+                at_cmd_start = False
+                _reset_transient_flags()
+                j = nxt1 + 1
+                continue
+        if c == ">":
+            nxt1 = _skip_line_cont(command, j + 1)
+            if nxt1 < n and command[nxt1] == "(":
+                _advance_case_word_or_pat()
+                _, j, _ = _scan_balanced_paren_sub(command, nxt1 + 1)
+                at_word_start = False
+                at_cmd_start = False
+                _reset_transient_flags()
+                continue
+            if nxt1 < n and command[nxt1] in {">", "&"}:
+                nxt2 = _skip_line_cont(command, nxt1 + 1)
+                _advance_case_word_or_pat()
+                at_word_start = True
+                at_cmd_start = False
+                _reset_transient_flags()
+                j = (nxt2 + 1) if (nxt2 < n and command[nxt2] in {"!", "|"}) else (nxt1 + 1)
+                continue
+            if nxt1 < n and command[nxt1] in {"|", "!"}:
+                _advance_case_word_or_pat()
+                at_word_start = True
+                at_cmd_start = False
+                _reset_transient_flags()
+                j = nxt1 + 1
+                continue
+        if c == "=" and at_word_start:
+            nxt1 = _skip_line_cont(command, j + 1)
+            if nxt1 < n and command[nxt1] == "(":
+                _advance_case_word_or_pat()
+                _, j, _ = _scan_balanced_paren_sub(command, nxt1 + 1)
+                at_word_start = False
+                at_cmd_start = False
+                _reset_transient_flags()
+                continue
+        if c == "&":
+            nxt1 = _skip_line_cont(command, j + 1)
+            if nxt1 < n and command[nxt1] == ">":
+                nxt2 = _skip_line_cont(command, nxt1 + 1)
+                if nxt2 < n and command[nxt2] == ">":
+                    nxt3 = _skip_line_cont(command, nxt2 + 1)
+                    j = (nxt3 + 1) if (nxt3 < n and command[nxt3] in {"!", "|"}) else (nxt2 + 1)
+                elif nxt2 < n and command[nxt2] in {"!", "|"}:
+                    j = nxt2 + 1
+                else:
+                    j = nxt1 + 1
+                _advance_case_word_or_pat()
+                at_word_start = True
+                at_cmd_start = False
+                _reset_transient_flags()
+                continue
+        if c == "$":
+            nxt1 = _skip_line_cont(command, j + 1)
+            if nxt1 < n and command[nxt1] == "'":
+                _advance_case_word_or_pat()
+                sub_ansi_single = True
+                at_word_start = False
+                at_cmd_start = False
+                _reset_transient_flags()
+                j = nxt1 + 1
+                continue
+            if nxt1 < n and command[nxt1] == "{":
+                _advance_case_word_or_pat()
+                j, _ = _scan_param_expansion(command, nxt1 + 1, in_double=False)
+                at_word_start = False
+                at_cmd_start = False
+                _reset_transient_flags()
+                continue
+            if nxt1 < n and command[nxt1] == "(":
+                _advance_case_word_or_pat()
+                nxt2 = _skip_line_cont(command, nxt1 + 1)
+                if nxt2 < n and command[nxt2] == "(":
+                    _, a_nxt, _, is_a = _scan_arith_paren(command, nxt2 + 1)
+                    if is_a:
+                        at_word_start = False
+                        at_cmd_start = False
+                        _reset_transient_flags()
+                        j = a_nxt
+                        continue
+                _, j, _ = _scan_balanced_paren_sub(command, nxt1 + 1)
+                at_word_start = False
+                at_cmd_start = False
+                _reset_transient_flags()
+                continue
+        if c == "'":
+            _advance_case_word_or_pat()
+            sub_single = True
+            at_word_start = False
+            at_cmd_start = False
+            _reset_transient_flags()
+            j += 1
+            continue
+        if c == '"':
+            _advance_case_word_or_pat()
+            sub_double = True
+            at_word_start = False
+            at_cmd_start = False
+            _reset_transient_flags()
+            j += 1
+            continue
+        if c == "`":
+            _advance_case_word_or_pat()
+            j += 1
+            while j < n:
+                if command[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if command[j] == "`":
+                    j += 1
+                    break
+                j += 1
+            at_word_start = False
+            at_cmd_start = False
+            _reset_transient_flags()
+            continue
+        if c == "#" and at_word_start:
+            while j < n and command[j] != "\n":
+                j += 1
+            at_word_start = True
+            continue
+        # case 分支结束符：;; ;& ;|（支持续行前瞻）将当前层 case 切回 pat_start
+        if c == ";":
+            nxt_s = _skip_line_cont(command, j + 1)
+            if nxt_s < n and command[nxt_s] in {";", "&", "|"}:
+                if case_stack and case_stack[-1][0] == depth:
+                    case_stack[-1][1] = "pat_start"
+                    case_stack[-1][2] = False
+                at_word_start = True
+                at_cmd_start = no_cmd_paren_depth == 0
+                in_for_header = 0
+                in_double_bracket = False
+                _reset_transient_flags()
+                j = nxt_s + 1
+                continue
+        in_case_pat = bool(case_stack and case_stack[-1][0] == depth and case_stack[-1][1] in {"pat_start", "pat_more"})
+        nxt_b = _skip_line_cont(command, j + 1)
+        if c == "!" and at_cmd_start and no_cmd_paren_depth == 0 and not in_case_pat and (nxt_b == n or command[nxt_b] in " \t\n;|&()<>"):
+            at_word_start = False
+            at_cmd_start = True
+            _reset_transient_flags()
+            j += 1
+            continue
+        if at_word_start and c not in " \t\n;|&()<>'\"`$\\#{}":
+            word_chars: list[str] = []
+            w_end = j
+            while w_end < n:
+                if command[w_end] == "\\" and w_end + 1 < n and command[w_end + 1] == "\n":
+                    w_end += 2
+                    continue
+                if command[w_end] in " \t\n;|&()<>'\"`$\\":
+                    break
+                word_chars.append(command[w_end])
+                w_end += 1
+            word = "".join(word_chars)
+            is_boundary = w_end == n or command[w_end] in " \t\n;|&()<>"
+            in_same_case = bool(case_stack and case_stack[-1][0] == depth)
+            case_stage = case_stack[-1][1] if in_same_case else ""
+            was_cmd_start = at_cmd_start and no_cmd_paren_depth == 0
+            was_ident_kind = ident_prefix_kind
+            was_time_state = time_opt_state
+            _reset_transient_flags()
+            if w_end < n and command[w_end] == "(" and len(word) > 1 and word.endswith("="):
+                just_saw_assign_eq = True
+            if in_double_bracket:
+                if is_boundary and word == "]]":
+                    in_double_bracket = False
+                at_cmd_start = False
+            elif in_same_case and case_stage == "expect_word":
+                case_stack[-1][1] = "expect_in"
+                at_cmd_start = False
+            elif is_boundary and in_same_case and case_stage == "expect_in" and word == "in":
+                case_stack[-1][1] = "pat_start"
+                case_stack[-1][2] = False
+                at_cmd_start = True
+            elif in_same_case and case_stage == "pat_start":
+                if is_boundary and word == "esac":
+                    case_stack.pop()
+                    at_cmd_start = False
+                else:
+                    case_stack[-1][1] = "pat_more"
+                    at_cmd_start = False
+            elif in_same_case and case_stage == "pat_more":
+                at_cmd_start = False
+            elif is_boundary and was_cmd_start and word == "[[":
+                in_double_bracket = True
+                at_cmd_start = False
+            elif in_for_header == 1:
+                in_for_header = 2
+                at_cmd_start = False
+            elif is_boundary and in_for_header == 2 and word == "in":
+                in_for_header = 0
+                at_cmd_start = False
+            elif is_boundary and in_for_header == 2 and word == "do":
+                in_for_header = 0
+                at_cmd_start = True
+            elif is_boundary and was_cmd_start and word == "case":
+                case_stack.append([depth, "expect_word", False])
+                at_cmd_start = False
+            elif is_boundary and was_cmd_start and word in {"for", "select"}:
+                just_read_for = word == "for"
+                in_for_header = 1
+                at_cmd_start = False
+            elif is_boundary and was_cmd_start and word == "esac" and in_same_case and case_stage == "body":
+                case_stack.pop()
+                at_cmd_start = False
+            elif is_boundary and was_cmd_start and word == "time":
+                at_cmd_start = True
+                time_opt_state = "any"
+            elif is_boundary and was_time_state == "any" and word == "-p":
+                at_cmd_start = True
+                time_opt_state = "only_dash"
+            elif is_boundary and was_time_state in {"any", "only_dash"} and word == "--":
+                at_cmd_start = True
+            elif is_boundary and was_cmd_start and word in _CMD_PREFIX_KEYWORDS:
+                at_cmd_start = True
+            elif is_boundary and was_cmd_start and word in _IDENT_PREFIX_KEYWORDS:
+                at_cmd_start = True
+                ident_prefix_kind = word
+            elif is_boundary and was_ident_kind:
+                if was_ident_kind == "repeat" or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", word):
+                    at_cmd_start = True
+                    if was_ident_kind == "function":
+                        just_read_cmd_word = True
+                else:
+                    at_cmd_start = False
+            else:
+                at_cmd_start = False
+                if is_boundary and was_cmd_start:
+                    just_read_cmd_word = True
+            at_word_start = False
+            j = w_end
+            continue
+        if c == "(":
+            if no_cmd_paren_depth > 0:
+                no_cmd_paren_depth += 1
+                depth += 1
+                at_word_start = True
+                at_cmd_start = False
+                _reset_transient_flags()
+                j += 1
+                continue
+            if just_read_cmd_word and not in_double_bracket:
+                k = _skip_line_cont(command, j + 1)
+                while k < n and command[k] in " \t":
+                    k = _skip_line_cont(command, k + 1)
+                if k < n and command[k] == ")":
+                    j = k + 1
+                    at_word_start = True
+                    at_cmd_start = True
+                    _reset_transient_flags()
+                    continue
+            if (at_cmd_start or just_read_for) and not in_case_pat and not in_double_bracket:
+                nxt1 = _skip_line_cont(command, j + 1)
+                if nxt1 < n and command[nxt1] == "(":
+                    _, a_nxt, _, is_a = _scan_arith_paren(command, nxt1 + 1)
+                    if is_a:
+                        j = a_nxt
+                        at_word_start = True
+                        at_cmd_start = False
+                        _reset_transient_flags()
+                        continue
+            # 非命令位置的 '('（数组赋值、[[ ... ]] 分组、extglob、case 模式括号）均不开启命令位置
+            if just_saw_assign_eq or in_case_pat or in_double_bracket or not at_cmd_start:
+                if case_stack and case_stack[-1][0] == depth and case_stack[-1][1] == "pat_start":
+                    case_stack[-1][1] = "pat_more"
+                    case_stack[-1][2] = True
+                no_cmd_paren_depth = 1
+                depth += 1
+                at_word_start = True
+                at_cmd_start = False
+                _reset_transient_flags()
+                j += 1
+                continue
+            depth += 1
+            at_word_start = True
+            at_cmd_start = True
+            in_for_header = 0
+            _reset_transient_flags()
+        elif c == ")":
+            _reset_transient_flags()
+            if no_cmd_paren_depth > 0:
+                no_cmd_paren_depth -= 1
+                depth -= 1
+                if (
+                    no_cmd_paren_depth == 0
+                    and case_stack
+                    and case_stack[-1][0] == depth
+                    and case_stack[-1][1] in {"pat_start", "pat_more"}
+                    and case_stack[-1][2]
+                ):
+                    case_stack[-1][1] = "body"
+                    case_stack[-1][2] = False
+                    at_cmd_start = True
+                else:
+                    at_cmd_start = False
+                at_word_start = True
+            elif case_stack and case_stack[-1][0] == depth and case_stack[-1][1] in {"pat_start", "pat_more"}:
+                case_stack[-1][1] = "body"
+                case_stack[-1][2] = False
+                at_word_start = True
+                at_cmd_start = True
+            else:
+                depth -= 1
+                in_for_header = 0
+                if (
+                    case_stack
+                    and case_stack[-1][0] == depth
+                    and case_stack[-1][1] in {"pat_start", "pat_more"}
+                    and case_stack[-1][2]
+                ):
+                    case_stack[-1][1] = "body"
+                    case_stack[-1][2] = False
+                    at_cmd_start = True
+                else:
+                    at_cmd_start = False
+                at_word_start = True
+        elif c == "\n":
+            at_word_start = True
+            at_cmd_start = no_cmd_paren_depth == 0 and not in_double_bracket
+            in_for_header = 0
+            _reset_transient_flags()
+            j += 1
+            if pending_heredocs:
+                j, _, _ = _consume_heredocs(command, j, pending_heredocs)
+            continue
+        elif c in " \t":
+            at_word_start = True
+            just_saw_assign_eq = False
+        elif c == "|" and case_stack and case_stack[-1][0] == depth and case_stack[-1][1] in {"pat_start", "pat_more"}:
+            case_stack[-1][1] = "pat_more"
+            at_word_start = True
+            at_cmd_start = False
+            _reset_transient_flags()
+        elif c in ";&|":
+            at_word_start = True
+            if not in_double_bracket:
+                at_cmd_start = no_cmd_paren_depth == 0
+                in_for_header = 0
+            else:
+                at_cmd_start = False
+            _reset_transient_flags()
+        elif c == "{" and at_word_start and (nxt_b == n or command[nxt_b] in " \t\n;|&()<>"):
+            if case_stack and case_stack[-1][0] == depth and case_stack[-1][1] in {"expect_word", "pat_start"}:
+                _advance_case_word_or_pat()
+                at_word_start = True
+                at_cmd_start = False
+            else:
+                at_word_start = True
+                at_cmd_start = no_cmd_paren_depth == 0 and not in_double_bracket
+            _reset_transient_flags()
+        elif c == "}" and at_word_start and (nxt_b == n or command[nxt_b] in " \t\n;|&()<>"):
+            if case_stack and case_stack[-1][0] == depth and case_stack[-1][1] in {"expect_word", "pat_start"}:
+                _advance_case_word_or_pat()
+            at_word_start = True
+            at_cmd_start = False
+            _reset_transient_flags()
+        elif c in "<>":
+            _advance_case_word_or_pat()
+            at_word_start = True
+            at_cmd_start = False
+            _reset_transient_flags()
+        else:
+            _advance_case_word_or_pat()
+            at_word_start = False
+            at_cmd_start = False
+            _reset_transient_flags()
+        j += 1
+    closed = depth == 0
+    inner = command[start : j - 1 if closed else j].strip()
+    return inner, j, closed
+
+
+_ARITH_TOK_RE = re.compile(
+    r"\s*(?:"
+    r"(?P<num>0[xX][0-9a-fA-F]+|\d+)"
+    r"|(?P<ident>[A-Za-z_][A-Za-z0-9_]*)"
+    r"|(?P<incdec>\+\+|--)"
+    r"|(?P<op><<=|>>=|<<|>>|\*\*|[+\-*/%&|^!<>=]=|&&|\|\||[+\-*/%&|^~!=<>?:,])"
+    r"|(?P<lparen>\()"
+    r"|(?P<rparen>\))"
+    r")"
+)
+
+
+_ARITH_RISKY_CMD_NAMES = {
+    "rm", "srm", "unlink", "rmdir", "sh", "bash", "zsh", "dash", "ksh",
+    "eval", "find", "xargs", "git", "curl", "wget", "sudo", "doas", "su",
+}
+_ARITH_UNARY_OPS = {"+", "-", "~", "!"}
+
+
+def _looks_like_pure_arith_expr(expr: str) -> bool:
+    """判断独立 ((...)) 内部文本是否为纯 Bash/Zsh 算术表达式（不含相邻操作数、路径、引号或命令分隔符），避免 (( rm - 1 )) / (( a | sh )) 误报。"""
+    s = expr.strip()
+    if not s:
+        return True
+    pos = 0
+    n = len(s)
+    prev_kind = ""
+    prev_val = ""
+    depth = 0
+    tokens_seen: list[tuple[str, str]] = []
+    while pos < n:
+        m = _ARITH_TOK_RE.match(s, pos)
+        if not m:
+            return False
+        kind = m.lastgroup or ""
+        val = m.group(kind)
+        if kind in {"num", "ident"}:
+            if prev_kind in {"num", "ident", "rparen"}:
+                return False
+        elif kind == "lparen":
+            if prev_kind in {"num", "ident", "rparen"}:
+                return False
+            depth += 1
+        elif kind == "rparen":
+            if depth <= 0 or prev_kind in {"", "op", "lparen"}:
+                return False
+            depth -= 1
+        elif kind == "op":
+            if prev_kind in {"", "op", "lparen"} and val not in _ARITH_UNARY_OPS:
+                return False
+            # 拒绝如 (( rm / x )) 等删除命令后紧跟 '/' 的歧义形式
+            if val == "/" and prev_kind == "ident" and prev_val.lower() in {"rm", "srm", "unlink", "rmdir"}:
+                return False
+        tokens_seen.append((kind, val))
+        prev_kind = kind
+        prev_val = val
+        pos = m.end()
+    if depth != 0 or prev_kind not in {"num", "ident", "rparen", "incdec"}:
+        return False
+    if len(tokens_seen) < 2:
+        return False
+    if tokens_seen[0][0] == "ident" and tokens_seen[0][1].lower() in _ARITH_RISKY_CMD_NAMES:
+        if len(tokens_seen) == 2 and tokens_seen[1][0] == "incdec":
+            return True
+        if len(tokens_seen) == 3 and tokens_seen[1][0] == "op" and tokens_seen[2][0] == "num":
+            return True
+        return False
+    return True
+
+
 def _extract_nested_substitutions(command: str) -> list[str]:
-    """提取命令中的 $(...)、`...`、<( ... )、>( ... ) 嵌套子命令（忽略单引号内字面量，深入 $((...)) 内部）。"""
+    """提取命令中的 $(...)、`...`、<( ... )、>( ... )、=( ... ) 嵌套子命令（跟踪单双引号、$'...'、${...}、$((...))、((...))、heredoc、续行与词首 # 注释）。"""
     nested: list[str] = []
     n = len(command)
     i = 0
     in_single = False
+    in_ansi_single = False
+    in_double = False
+    at_word_start = True
+    bang_at_word_start = False
+    extglob_paren_depth = 0
+    pending_heredocs: list[tuple[str, bool, bool]] = []
     while i < n:
         ch = command[i]
-        if ch == "\\" and not in_single and i + 1 < n:
-            i += 2
-            continue
-        if ch == "'":
-            in_single = not in_single
+        if in_ansi_single:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'":
+                in_ansi_single = False
             i += 1
             continue
         if in_single:
+            if ch == "'":
+                in_single = False
             i += 1
             continue
-        if ch == "$" and i + 1 < n and command[i + 1] == "(":
-            # $((...)) 算术展开本身不是命令替换，但内部仍可嵌套 $(...)，仅跳过外层 $(( 继续向内扫描
-            if i + 2 < n and command[i + 2] == "(":
-                i += 3
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
                 continue
-            depth = 1
-            start = i + 2
-            j = start
-            while j < n and depth > 0:
-                c = command[j]
-                if c == "\\" and j + 1 < n:
-                    j += 2
+            if ch == '"':
+                in_double = False
+                at_word_start = False
+                i += 1
+                continue
+            if ch == "$":
+                nxt1 = _skip_line_cont(command, i + 1)
+                if nxt1 < n and command[nxt1] == "(":
+                    nxt2 = _skip_line_cont(command, nxt1 + 1)
+                    if nxt2 < n and command[nxt2] == "(":
+                        _, a_nxt, _, is_a = _scan_arith_paren(command, nxt2 + 1, out_nested=nested)
+                        if is_a:
+                            i = a_nxt
+                            continue
+                    inner, nxt, _ = _scan_balanced_paren_sub(command, nxt1 + 1)
+                    if inner:
+                        nested.append(inner)
+                    i = nxt
                     continue
-                if c == "(":
-                    depth += 1
-                elif c == ")":
-                    depth -= 1
-                j += 1
-            inner = command[start : j - 1 if depth == 0 else j].strip()
-            if inner:
-                nested.append(inner)
-            i = j
+                if nxt1 < n and command[nxt1] == "{":
+                    i, _ = _scan_param_expansion(command, nxt1 + 1, in_double=True, out_nested=nested)
+                    continue
+            if ch == "`":
+                start = i + 1
+                j = start
+                while j < n:
+                    if command[j] == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if command[j] == "`":
+                        break
+                    j += 1
+                raw_inner = command[start:j].strip()
+                if raw_inner:
+                    nested.append(re.sub(r'\\([$`\\"])', r"\1", raw_inner))
+                i = j + 1
+                continue
+            i += 1
             continue
-        if ch in {"<", ">"} and i + 1 < n and command[i + 1] == "(":
-            depth = 1
-            start = i + 2
-            j = start
-            while j < n and depth > 0:
-                c = command[j]
-                if c == "\\" and j + 1 < n:
-                    j += 2
+        # 引号外
+        if ch == "\\" and i + 1 < n:
+            if command[i + 1] == "\n":
+                i += 2
+                continue
+            at_word_start = False
+            i += 2
+            continue
+        if ch == "<":
+            nxt1 = _skip_line_cont(command, i + 1)
+            if nxt1 < n and command[nxt1] == "<":
+                hd, nxt = _parse_heredoc_op(command, i)
+                if hd is not None:
+                    pending_heredocs.append(hd)
+                at_word_start = False
+                i = nxt
+                continue
+            if nxt1 < n and command[nxt1] == "(":
+                inner, nxt, _ = _scan_balanced_paren_sub(command, nxt1 + 1)
+                if inner:
+                    nested.append(inner)
+                at_word_start = False
+                i = nxt
+                continue
+        if ch == ">":
+            nxt1 = _skip_line_cont(command, i + 1)
+            if nxt1 < n and command[nxt1] == "(":
+                inner, nxt, _ = _scan_balanced_paren_sub(command, nxt1 + 1)
+                if inner:
+                    nested.append(inner)
+                at_word_start = False
+                i = nxt
+                continue
+        if ch == "=" and at_word_start:
+            nxt1 = _skip_line_cont(command, i + 1)
+            if nxt1 < n and command[nxt1] == "(":
+                inner, nxt, _ = _scan_balanced_paren_sub(command, nxt1 + 1)
+                if inner:
+                    nested.append(inner)
+                at_word_start = False
+                i = nxt
+                continue
+        if ch == "#" and at_word_start:
+            while i < n and command[i] != "\n":
+                i += 1
+            at_word_start = True
+            continue
+        if ch == "\n":
+            at_word_start = True
+            i += 1
+            if pending_heredocs:
+                i, _, _ = _consume_heredocs(command, i, pending_heredocs, out_nested=nested)
+            continue
+        if ch == "(" and at_word_start:
+            nxt1 = _skip_line_cont(command, i + 1)
+            if nxt1 < n and command[nxt1] == "(":
+                a_inner, a_nxt, _, is_a = _scan_arith_paren(command, nxt1 + 1, out_nested=nested)
+                if is_a:
+                    # 兼容 POSIX sh 中 ((cmd)) 双重子 shell：仅当内层不是纯算术表达式时才交由外层递归检查
+                    a_stripped = a_inner.strip()
+                    if a_stripped and not _looks_like_pure_arith_expr(a_stripped):
+                        nested.append(a_stripped)
+                    at_word_start = True
+                    i = a_nxt
                     continue
-                if c == "(":
-                    depth += 1
-                elif c == ")":
-                    depth -= 1
-                j += 1
-            inner = command[start : j - 1 if depth == 0 else j].strip()
-            if inner:
-                nested.append(inner)
-            i = j
+        if ch == "$":
+            nxt1 = _skip_line_cont(command, i + 1)
+            if nxt1 < n and command[nxt1] == "'":
+                in_ansi_single = True
+                at_word_start = False
+                i = nxt1 + 1
+                continue
+            if nxt1 < n and command[nxt1] == "{":
+                i, _ = _scan_param_expansion(command, nxt1 + 1, in_double=False, out_nested=nested)
+                at_word_start = False
+                continue
+            if nxt1 < n and command[nxt1] == "(":
+                nxt2 = _skip_line_cont(command, nxt1 + 1)
+                if nxt2 < n and command[nxt2] == "(":
+                    _, a_nxt, _, is_a = _scan_arith_paren(command, nxt2 + 1, out_nested=nested)
+                    if is_a:
+                        at_word_start = False
+                        i = a_nxt
+                        continue
+                inner, nxt, _ = _scan_balanced_paren_sub(command, nxt1 + 1)
+                if inner:
+                    nested.append(inner)
+                at_word_start = False
+                i = nxt
+                continue
+        if ch == "'":
+            in_single = True
+            at_word_start = False
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            at_word_start = False
+            i += 1
             continue
         if ch == "`":
             start = i + 1
@@ -553,37 +2258,1231 @@ def _extract_nested_substitutions(command: str) -> list[str]:
                 if command[j] == "`":
                     break
                 j += 1
-            inner = command[start:j].strip()
-            if inner:
-                nested.append(inner)
+            raw_inner = command[start:j].strip()
+            if raw_inner:
+                nested.append(re.sub(r"\\([$`\\])", r"\1", raw_inner))
+            at_word_start = False
             i = j + 1
             continue
+        if ch == "(":
+            prev_ch = command[i - 1] if i > 0 else ""
+            if not at_word_start and (
+                prev_ch in {"@", "?", "*", "+"}
+                or (prev_ch == "!" and not bang_at_word_start)
+            ):
+                extglob_paren_depth += 1
+                at_word_start = False
+            else:
+                at_word_start = True
+            bang_at_word_start = False
+        elif ch == ")":
+            if extglob_paren_depth > 0:
+                extglob_paren_depth -= 1
+                at_word_start = False
+            else:
+                at_word_start = True
+            bang_at_word_start = False
+        elif ch == "{" and at_word_start:
+            nxt_b = _skip_line_cont(command, i + 1)
+            at_word_start = nxt_b == n or command[nxt_b] in " \t\n;|&()<>"
+            bang_at_word_start = False
+        elif ch in " \t;|&<>":
+            at_word_start = True
+            bang_at_word_start = False
+        else:
+            bang_at_word_start = ch == "!" and at_word_start
+            at_word_start = False
         i += 1
     return nested
 
 
 def _has_ansi_c_quoting(command: str) -> bool:
-    """检测未在普通单引号内的 $'...' ANSI-C 转义引号（可绕过 shlex 词法分析）。"""
+    """检测未在普通单双引号、heredoc 正文或词首 # 注释内的 $'...' ANSI-C 转义引号及跨 Shell 歧义 heredoc 定界符（递归检查命令替换、参数展开与反引号）。"""
     n = len(command)
     i = 0
     in_single = False
+    in_double = False
+    at_word_start = True
+    bang_at_word_start = False
+    extglob_paren_depth = 0
+    pending_heredocs: list[tuple[str, bool, bool]] = []
     while i < n:
         ch = command[i]
-        if ch == "\\" and not in_single and i + 1 < n:
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "$":
+                nxt1 = _skip_line_cont(command, i + 1)
+                if nxt1 < n and command[nxt1] == "(":
+                    nxt2 = _skip_line_cont(command, nxt1 + 1)
+                    if nxt2 < n and command[nxt2] == "(":
+                        sub_nested_a: list[str] = []
+                        ansi_a = [False]
+                        _, a_nxt, _, is_a = _scan_arith_paren(
+                            command, nxt2 + 1, out_nested=sub_nested_a, ansi_c_flag=ansi_a
+                        )
+                        if is_a:
+                            if ansi_a[0] or any(_has_ansi_c_quoting(s) for s in sub_nested_a):
+                                return True
+                            i = a_nxt
+                            continue
+                    inner, i, _ = _scan_balanced_paren_sub(command, nxt1 + 1)
+                    if inner and _has_ansi_c_quoting(inner):
+                        return True
+                    continue
+                if nxt1 < n and command[nxt1] == "{":
+                    sub_nested: list[str] = []
+                    ansi_flag = [False]
+                    i, _ = _scan_param_expansion(
+                        command, nxt1 + 1, in_double=True, out_nested=sub_nested, ansi_c_flag=ansi_flag
+                    )
+                    if ansi_flag[0] or any(_has_ansi_c_quoting(s) for s in sub_nested):
+                        return True
+                    continue
+            if ch == "`":
+                bt_start = i + 1
+                j = bt_start
+                while j < n:
+                    if command[j] == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if command[j] == "`":
+                        break
+                    j += 1
+                raw_inner = command[bt_start:j].strip()
+                if raw_inner:
+                    unescaped = re.sub(r'\\([$`\\"])', r"\1", raw_inner)
+                    folded, _ = fold_shell_line_continuations(unescaped)
+                    if _has_ansi_c_quoting(folded):
+                        return True
+                i = j + 1 if j < n else j
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            if command[i + 1] == "\n":
+                i += 2
+                continue
+            at_word_start = False
             i += 2
             continue
-        if ch == "$" and not in_single and i + 1 < n and command[i + 1] == "'":
-            return True
+        if ch == "<":
+            nxt1 = _skip_line_cont(command, i + 1)
+            if nxt1 < n and command[nxt1] == "<":
+                hd, nxt = _parse_heredoc_op(command, i)
+                raw_op = command[i:nxt].replace("\\\n", "")
+                if _heredoc_op_has_unquoted_dollar_quote(raw_op):
+                    return True
+                if hd is not None:
+                    pending_heredocs.append(hd)
+                at_word_start = False
+                i = nxt
+                continue
+            if nxt1 < n and command[nxt1] == "(":
+                inner, i, _ = _scan_balanced_paren_sub(command, nxt1 + 1)
+                if inner and _has_ansi_c_quoting(inner):
+                    return True
+                at_word_start = False
+                continue
+        if ch == ">":
+            nxt1 = _skip_line_cont(command, i + 1)
+            if nxt1 < n and command[nxt1] == "(":
+                inner, i, _ = _scan_balanced_paren_sub(command, nxt1 + 1)
+                if inner and _has_ansi_c_quoting(inner):
+                    return True
+                at_word_start = False
+                continue
+        if ch == "=" and at_word_start:
+            nxt1 = _skip_line_cont(command, i + 1)
+            if nxt1 < n and command[nxt1] == "(":
+                inner, i, _ = _scan_balanced_paren_sub(command, nxt1 + 1)
+                if inner and _has_ansi_c_quoting(inner):
+                    return True
+                at_word_start = False
+                continue
+        if ch == "#" and at_word_start:
+            while i < n and command[i] != "\n":
+                i += 1
+            at_word_start = True
+            continue
+        if ch == "\n":
+            at_word_start = True
+            i += 1
+            if pending_heredocs:
+                i, _, found_hd = _consume_heredocs(command, i, pending_heredocs, check_ansi_c=True)
+                if found_hd:
+                    return True
+            continue
+        if ch == "(" and at_word_start:
+            nxt1 = _skip_line_cont(command, i + 1)
+            if nxt1 < n and command[nxt1] == "(":
+                sub_nested_a = []
+                ansi_a = [False]
+                _, a_nxt, _, is_a = _scan_arith_paren(
+                    command, nxt1 + 1, out_nested=sub_nested_a, ansi_c_flag=ansi_a
+                )
+                if is_a:
+                    if ansi_a[0] or any(_has_ansi_c_quoting(s) for s in sub_nested_a):
+                        return True
+                    at_word_start = True
+                    i = a_nxt
+                    continue
+        if ch == "$":
+            nxt1 = _skip_line_cont(command, i + 1)
+            if nxt1 < n and command[nxt1] == "'":
+                return True
+            if nxt1 < n and command[nxt1] == "(":
+                nxt2 = _skip_line_cont(command, nxt1 + 1)
+                if nxt2 < n and command[nxt2] == "(":
+                    sub_nested_a = []
+                    ansi_a = [False]
+                    _, a_nxt, _, is_a = _scan_arith_paren(
+                        command, nxt2 + 1, out_nested=sub_nested_a, ansi_c_flag=ansi_a
+                    )
+                    if is_a:
+                        if ansi_a[0] or any(_has_ansi_c_quoting(s) for s in sub_nested_a):
+                            return True
+                        at_word_start = False
+                        i = a_nxt
+                        continue
+                inner, i, _ = _scan_balanced_paren_sub(command, nxt1 + 1)
+                if inner and _has_ansi_c_quoting(inner):
+                    return True
+                at_word_start = False
+                continue
+            if nxt1 < n and command[nxt1] == "{":
+                sub_nested = []
+                ansi_flag = [False]
+                i, _ = _scan_param_expansion(
+                    command, nxt1 + 1, in_double=False, out_nested=sub_nested, ansi_c_flag=ansi_flag
+                )
+                if ansi_flag[0] or any(_has_ansi_c_quoting(s) for s in sub_nested):
+                    return True
+                at_word_start = False
+                continue
+        if ch == "`":
+            bt_start = i + 1
+            j = bt_start
+            while j < n:
+                if command[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if command[j] == "`":
+                    break
+                j += 1
+            raw_inner = command[bt_start:j].strip()
+            if raw_inner:
+                unescaped = re.sub(r"\\([$`\\])", r"\1", raw_inner)
+                folded, _ = fold_shell_line_continuations(unescaped)
+                if _has_ansi_c_quoting(folded):
+                    return True
+            at_word_start = False
+            i = j + 1 if j < n else j
+            continue
         if ch == "'":
-            in_single = not in_single
+            in_single = True
+            at_word_start = False
+            bang_at_word_start = False
+        elif ch == '"':
+            in_double = True
+            at_word_start = False
+            bang_at_word_start = False
+        elif ch == "(":
+            prev_ch = command[i - 1] if i > 0 else ""
+            if not at_word_start and (
+                prev_ch in {"@", "?", "*", "+"}
+                or (prev_ch == "!" and not bang_at_word_start)
+            ):
+                extglob_paren_depth += 1
+                at_word_start = False
+            else:
+                at_word_start = True
+            bang_at_word_start = False
+        elif ch == ")":
+            if extglob_paren_depth > 0:
+                extglob_paren_depth -= 1
+                at_word_start = False
+            else:
+                at_word_start = True
+            bang_at_word_start = False
+        elif ch == "{" and at_word_start:
+            nxt_b = _skip_line_cont(command, i + 1)
+            at_word_start = nxt_b == n or command[nxt_b] in " \t\n;|&()<>"
+            bang_at_word_start = False
+        elif ch in " \t;|&<>":
+            at_word_start = True
+            bang_at_word_start = False
+        else:
+            bang_at_word_start = ch == "!" and at_word_start
+            at_word_start = False
         i += 1
     return False
+
+
+def _fold_backtick_cont(command: str, start: int) -> tuple[str, int, bool]:
+    """从反引号后开始折叠外层 POSIX 续行符 (奇数个 \\ 加 \\n) 直至配对反引号，保留内部反斜杠交由解转义后的内层扫描折叠，返回 (折叠片段含闭合反引号, 下一索引, 未闭合且末尾为续行符)。"""
+    out: list[str] = ["`"]
+    n = len(command)
+    j = start
+    ended_cont = False
+    while j < n:
+        ch = command[j]
+        ended_cont = False
+        if ch == "\\":
+            m = 0
+            while j + m < n and command[j + m] == "\\":
+                m += 1
+            if j + m < n and command[j + m] == "\n":
+                if m % 2 == 1:
+                    if m > 1:
+                        out.append("\\" * (m - 1))
+                    ended_cont = True
+                    j += m + 1
+                    continue
+                out.append("\\" * m)
+                out.append("\n")
+                j += m + 1
+                continue
+            out.append("\\" * m)
+            j += m
+            if m % 2 == 1 and j < n:
+                out.append(command[j])
+                j += 1
+            continue
+        out.append(ch)
+        if ch == "`":
+            return "".join(out), j + 1, False
+        j += 1
+    return "".join(out), n, ended_cont
+
+
+def _fold_arith_body(body: str, *, allow_comments: bool = False) -> tuple[str, bool]:
+    """折叠算术表达式 $((...)) / ((...)) 内部 POSIX 续行符 (\\\n)（按 POSIX 类双引号规则不以单双引号屏蔽展开；独立 ((...)) 保留词首 # 注释），不将位左移 '<<' 误判为 heredoc。"""
+    out: list[str] = []
+    n = len(body)
+    i = 0
+    at_word_start = True
+    ended_cont = False
+    while i < n:
+        ch = body[i]
+        ended_cont = False
+        if ch == "\\" and i + 1 < n:
+            if body[i + 1] == "\n":
+                ended_cont = True
+                i += 2
+                continue
+            out.append(ch)
+            out.append(body[i + 1])
+            at_word_start = False
+            i += 2
+            continue
+        if allow_comments and ch == "#" and at_word_start:
+            while i < n and body[i] != "\n":
+                if body[i] == "`":
+                    seg, i, sub_cont = _fold_backtick_cont(body, i + 1)
+                    out.append(seg)
+                    ended_cont = sub_cont
+                    continue
+                if body[i] == "$":
+                    nxt1 = _skip_line_cont(body, i + 1)
+                    if nxt1 < n and body[nxt1] == "(":
+                        nxt2 = _skip_line_cont(body, nxt1 + 1)
+                        if nxt2 < n and body[nxt2] == "(":
+                            a_raw, a_nxt, a_closed, is_a = _scan_arith_paren(body, nxt2 + 1)
+                            if is_a:
+                                a_folded, a_cont = _fold_arith_body(a_raw, allow_comments=False)
+                                out.append("$((")
+                                out.append(a_folded)
+                                if a_closed:
+                                    out.append("))")
+                                else:
+                                    ended_cont = a_cont
+                                i = a_nxt
+                                continue
+                        _, nxt, closed = _scan_balanced_paren_sub(body, nxt1 + 1)
+                        inner_raw = body[nxt1 + 1 : nxt - 1 if closed else nxt]
+                        inner_folded, inner_cont = fold_shell_line_continuations(inner_raw)
+                        out.append("$(")
+                        out.append(inner_folded)
+                        if closed:
+                            out.append(")")
+                        else:
+                            ended_cont = inner_cont
+                        i = nxt
+                        continue
+                    if nxt1 < n and body[nxt1] == "{":
+                        seg, i, sub_cont = _fold_param_cont(body, nxt1 + 1, in_double=True)
+                        out.append(seg)
+                        ended_cont = sub_cont
+                        continue
+                out.append(body[i])
+                i += 1
+            at_word_start = True
+            continue
+        if ch == "$":
+            nxt1 = _skip_line_cont(body, i + 1)
+            if nxt1 < n and body[nxt1] == "(":
+                nxt2 = _skip_line_cont(body, nxt1 + 1)
+                if nxt2 < n and body[nxt2] == "(":
+                    a_raw, a_nxt, a_closed, is_a = _scan_arith_paren(body, nxt2 + 1)
+                    if is_a:
+                        a_folded, a_cont = _fold_arith_body(a_raw, allow_comments=False)
+                        out.append("$((")
+                        out.append(a_folded)
+                        if a_closed:
+                            out.append("))")
+                        else:
+                            ended_cont = a_cont
+                        at_word_start = False
+                        i = a_nxt
+                        continue
+                _, nxt, closed = _scan_balanced_paren_sub(body, nxt1 + 1)
+                inner_raw = body[nxt1 + 1 : nxt - 1 if closed else nxt]
+                inner_folded, inner_cont = fold_shell_line_continuations(inner_raw)
+                out.append("$(")
+                out.append(inner_folded)
+                if closed:
+                    out.append(")")
+                else:
+                    ended_cont = inner_cont
+                at_word_start = False
+                i = nxt
+                continue
+            if nxt1 < n and body[nxt1] == "{":
+                seg, i, sub_cont = _fold_param_cont(body, nxt1 + 1, in_double=True)
+                out.append(seg)
+                ended_cont = sub_cont
+                at_word_start = False
+                continue
+        if ch == "`":
+            seg, i, sub_cont = _fold_backtick_cont(body, i + 1)
+            out.append(seg)
+            ended_cont = sub_cont
+            at_word_start = False
+            continue
+        out.append(ch)
+        if ch in " \t\n;|&({":
+            at_word_start = True
+        else:
+            at_word_start = False
+        i += 1
+    return "".join(out), ended_cont
+
+
+def _fold_param_cont(command: str, start: int, *, in_double: bool) -> tuple[str, int, bool]:
+    """从 '${' 后开始折叠内部 POSIX 续行符 (\\\n) 直至配对 '}'，返回 (折叠片段含 '${', 下一索引, 未闭合且末尾为续行符)。"""
+    out: list[str] = ["${"]
+    n = len(command)
+    i = start
+    p_depth = 1
+    p_single = False
+    p_ansi_single = False
+    p_double = False
+    ended_cont = False
+    while i < n and p_depth > 0:
+        pc = command[i]
+        ended_cont = False
+        if p_ansi_single:
+            if pc == "\\" and i + 1 < n:
+                out.append(pc)
+                out.append(command[i + 1])
+                i += 2
+                continue
+            out.append(pc)
+            if pc == "'":
+                p_ansi_single = False
+            i += 1
+            continue
+        if p_single:
+            out.append(pc)
+            if pc == "'":
+                p_single = False
+            i += 1
+            continue
+        if p_double:
+            if pc == "\\" and i + 1 < n:
+                if command[i + 1] == "\n":
+                    ended_cont = True
+                    i += 2
+                    continue
+                out.append(pc)
+                out.append(command[i + 1])
+                i += 2
+                continue
+            if pc == "$":
+                nxt1 = _skip_line_cont(command, i + 1)
+                if nxt1 < n and command[nxt1] == "(":
+                    _, nxt, closed = _scan_balanced_paren_sub(command, nxt1 + 1)
+                    inner_raw = command[nxt1 + 1 : nxt - 1 if closed else nxt]
+                    inner_folded, inner_cont = fold_shell_line_continuations(inner_raw)
+                    out.append("$(")
+                    out.append(inner_folded)
+                    if closed:
+                        out.append(")")
+                    else:
+                        ended_cont = inner_cont
+                    i = nxt
+                    continue
+                if nxt1 < n and command[nxt1] == "{":
+                    seg, i, sub_cont = _fold_param_cont(command, nxt1 + 1, in_double=True)
+                    out.append(seg)
+                    ended_cont = sub_cont
+                    continue
+            if pc == "`":
+                seg, i, sub_cont = _fold_backtick_cont(command, i + 1)
+                out.append(seg)
+                ended_cont = sub_cont
+                continue
+            out.append(pc)
+            if pc == '"':
+                p_double = False
+            i += 1
+            continue
+        if pc == "\\" and i + 1 < n:
+            if command[i + 1] == "\n":
+                ended_cont = True
+                i += 2
+                continue
+            out.append(pc)
+            out.append(command[i + 1])
+            i += 2
+            continue
+        if pc == "$":
+            nxt1 = _skip_line_cont(command, i + 1)
+            if not in_double and nxt1 < n and command[nxt1] == "'":
+                p_ansi_single = True
+                out.append("$'")
+                i = nxt1 + 1
+                continue
+            if nxt1 < n and command[nxt1] == "(":
+                _, nxt, closed = _scan_balanced_paren_sub(command, nxt1 + 1)
+                inner_raw = command[nxt1 + 1 : nxt - 1 if closed else nxt]
+                inner_folded, inner_cont = fold_shell_line_continuations(inner_raw)
+                out.append("$(")
+                out.append(inner_folded)
+                if closed:
+                    out.append(")")
+                else:
+                    ended_cont = inner_cont
+                i = nxt
+                continue
+            if nxt1 < n and command[nxt1] == "{":
+                p_depth += 1
+                out.append("${")
+                i = nxt1 + 1
+                continue
+        if pc == "`":
+            seg, i, sub_cont = _fold_backtick_cont(command, i + 1)
+            out.append(seg)
+            ended_cont = sub_cont
+            continue
+        if not in_double and pc == "'":
+            p_single = True
+            out.append(pc)
+            i += 1
+            continue
+        if pc == '"':
+            p_double = True
+            out.append(pc)
+            i += 1
+            continue
+        out.append(pc)
+        if pc == "}":
+            p_depth -= 1
+        i += 1
+    return "".join(out), i, (p_depth > 0 and ended_cont)
+
+
+def _fold_heredoc_op_text(raw: str) -> str:
+    """折叠 heredoc 重定向符及定界符片段中非单引号内的 POSIX 续行符 (\\\n)。"""
+    out: list[str] = []
+    n = len(raw)
+    i = 0
+    in_sq = False
+    in_ansi_sq = False
+    in_dq = False
+    while i < n:
+        ch = raw[i]
+        if in_ansi_sq:
+            if ch == "\\" and i + 1 < n:
+                out.append(ch)
+                out.append(raw[i + 1])
+                i += 2
+                continue
+            out.append(ch)
+            if ch == "'":
+                in_ansi_sq = False
+            i += 1
+            continue
+        if in_sq:
+            out.append(ch)
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            if ch == "\\" and i + 1 < n:
+                if raw[i + 1] == "\n":
+                    i += 2
+                    continue
+                out.append(ch)
+                out.append(raw[i + 1])
+                i += 2
+                continue
+            out.append(ch)
+            if ch == '"':
+                in_dq = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            if raw[i + 1] == "\n":
+                i += 2
+                continue
+            out.append(ch)
+            out.append(raw[i + 1])
+            i += 2
+            continue
+        if ch == "$":
+            nxt_q = _skip_line_cont(raw, i + 1)
+            if nxt_q < n and raw[nxt_q] == "'":
+                in_ansi_sq = True
+                out.append("$'")
+                i = nxt_q + 1
+                continue
+            if nxt_q < n and raw[nxt_q] == '"':
+                in_dq = True
+                out.append('$"')
+                i = nxt_q + 1
+                continue
+        if ch == "'":
+            in_sq = True
+        elif ch == '"':
+            in_dq = True
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _fold_unquoted_heredoc_body(body: str) -> str:
+    """折叠无引号定界符 heredoc 正文及其内 $(...)、${...}、`...` 中的 POSIX 续行符 (\\\n)。"""
+    out: list[str] = []
+    n = len(body)
+    i = 0
+    while i < n:
+        ch = body[i]
+        if ch == "\\" and i + 1 < n:
+            if body[i + 1] == "\n":
+                i += 2
+                continue
+            out.append(ch)
+            out.append(body[i + 1])
+            i += 2
+            continue
+        if ch == "$":
+            nxt1 = _skip_line_cont(body, i + 1)
+            if nxt1 < n and body[nxt1] == "(":
+                _, nxt, closed = _scan_balanced_paren_sub(body, nxt1 + 1)
+                inner_raw = body[nxt1 + 1 : nxt - 1 if closed else nxt]
+                inner_folded, _ = fold_shell_line_continuations(inner_raw)
+                out.append("$(")
+                out.append(inner_folded)
+                if closed:
+                    out.append(")")
+                i = nxt
+                continue
+            if nxt1 < n and body[nxt1] == "{":
+                seg, i, _ = _fold_param_cont(body, nxt1 + 1, in_double=True)
+                out.append(seg)
+                continue
+        if ch == "`":
+            seg, i, _ = _fold_backtick_cont(body, i + 1)
+            out.append(seg)
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def fold_shell_line_continuations(command: str) -> tuple[str, bool]:
+    """词法感知折叠 POSIX 续行符 (\\\n)：仅在非注释、非单引号（含 $'...'）与非引用 heredoc 正文内折叠，正确处理多字符前瞻及双引号、反引号、参数展开、命令替换与无引号 heredoc 嵌套，返回 (折叠后文本, 末尾是否为有效续行符)。"""
+    out: list[str] = []
+    n = len(command)
+    i = 0
+    in_single = False
+    in_ansi_single = False
+    in_double = False
+    at_word_start = True
+    bang_at_word_start = False
+    extglob_paren_depth = 0
+    pending_heredocs: list[tuple[str, bool, bool]] = []
+    ended_with_cont = False
+    while i < n:
+        ch = command[i]
+        ended_with_cont = False
+        if in_ansi_single:
+            if ch == "\\" and i + 1 < n:
+                out.append(ch)
+                out.append(command[i + 1])
+                i += 2
+                continue
+            out.append(ch)
+            if ch == "'":
+                in_ansi_single = False
+            i += 1
+            continue
+        if in_single:
+            out.append(ch)
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                if command[i + 1] == "\n":
+                    ended_with_cont = True
+                    i += 2
+                    continue
+                out.append(ch)
+                out.append(command[i + 1])
+                i += 2
+                continue
+            if ch == "$":
+                nxt1 = _skip_line_cont(command, i + 1)
+                if nxt1 < n and command[nxt1] == "(":
+                    nxt2 = _skip_line_cont(command, nxt1 + 1)
+                    if nxt2 < n and command[nxt2] == "(":
+                        a_raw, a_nxt, a_closed, is_a = _scan_arith_paren(command, nxt2 + 1)
+                        if is_a:
+                            a_folded, a_cont = _fold_arith_body(a_raw)
+                            out.append("$((")
+                            out.append(a_folded)
+                            if a_closed:
+                                out.append("))")
+                            else:
+                                ended_with_cont = a_cont
+                            i = a_nxt
+                            continue
+                    _, nxt, closed = _scan_balanced_paren_sub(command, nxt1 + 1)
+                    inner_raw = command[nxt1 + 1 : nxt - 1 if closed else nxt]
+                    inner_folded, inner_cont = fold_shell_line_continuations(inner_raw)
+                    out.append("$(")
+                    out.append(inner_folded)
+                    if closed:
+                        out.append(")")
+                    else:
+                        ended_with_cont = inner_cont
+                    i = nxt
+                    continue
+                if nxt1 < n and command[nxt1] == "{":
+                    seg, i, sub_cont = _fold_param_cont(command, nxt1 + 1, in_double=True)
+                    out.append(seg)
+                    ended_with_cont = sub_cont
+                    continue
+            if ch == "`":
+                seg, i, sub_cont = _fold_backtick_cont(command, i + 1)
+                out.append(seg)
+                ended_with_cont = sub_cont
+                continue
+            out.append(ch)
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        # 引号外
+        if ch == "\\" and i + 1 < n:
+            if command[i + 1] == "\n":
+                ended_with_cont = True
+                i += 2
+                continue
+            out.append(ch)
+            out.append(command[i + 1])
+            at_word_start = False
+            i += 2
+            continue
+        if ch == "#" and at_word_start:
+            while i < n and command[i] != "\n":
+                out.append(command[i])
+                i += 1
+            at_word_start = True
+            continue
+        if ch == "<":
+            nxt1 = _skip_line_cont(command, i + 1)
+            if nxt1 < n and command[nxt1] == "<":
+                hd, nxt = _parse_heredoc_op(command, i)
+                out.append(_fold_heredoc_op_text(command[i:nxt]))
+                if hd is not None:
+                    pending_heredocs.append(hd)
+                at_word_start = False
+                i = nxt
+                continue
+            if nxt1 < n and command[nxt1] == "(":
+                _, nxt, closed = _scan_balanced_paren_sub(command, nxt1 + 1)
+                inner_raw = command[nxt1 + 1 : nxt - 1 if closed else nxt]
+                inner_folded, inner_cont = fold_shell_line_continuations(inner_raw)
+                out.append("<(")
+                out.append(inner_folded)
+                if closed:
+                    out.append(")")
+                else:
+                    ended_with_cont = inner_cont
+                at_word_start = False
+                i = nxt
+                continue
+        if ch == ">":
+            nxt1 = _skip_line_cont(command, i + 1)
+            if nxt1 < n and command[nxt1] == "(":
+                _, nxt, closed = _scan_balanced_paren_sub(command, nxt1 + 1)
+                inner_raw = command[nxt1 + 1 : nxt - 1 if closed else nxt]
+                inner_folded, inner_cont = fold_shell_line_continuations(inner_raw)
+                out.append(">(")
+                out.append(inner_folded)
+                if closed:
+                    out.append(")")
+                else:
+                    ended_with_cont = inner_cont
+                at_word_start = False
+                i = nxt
+                continue
+        if ch == "=" and at_word_start:
+            nxt1 = _skip_line_cont(command, i + 1)
+            if nxt1 < n and command[nxt1] == "(":
+                _, nxt, closed = _scan_balanced_paren_sub(command, nxt1 + 1)
+                inner_raw = command[nxt1 + 1 : nxt - 1 if closed else nxt]
+                inner_folded, inner_cont = fold_shell_line_continuations(inner_raw)
+                out.append("=(")
+                out.append(inner_folded)
+                if closed:
+                    out.append(")")
+                else:
+                    ended_with_cont = inner_cont
+                at_word_start = False
+                i = nxt
+                continue
+        if ch == "\n":
+            out.append(ch)
+            at_word_start = True
+            i += 1
+            if pending_heredocs:
+                queue = list(pending_heredocs)
+                pending_heredocs.clear()
+                for delim, strip_tabs, quoted in queue:
+                    body_chunks: list[str] = []
+                    delim_chunk = ""
+                    while i < n:
+                        nl = command.find("\n", i)
+                        if nl == -1:
+                            line = command[i:]
+                            raw_line = line
+                            i = n
+                        else:
+                            line = command[i:nl]
+                            raw_line = command[i : nl + 1]
+                            i = nl + 1
+                        cmp_line = line.lstrip("\t") if strip_tabs else line
+                        if cmp_line == delim:
+                            delim_chunk = raw_line
+                            break
+                        body_chunks.append(raw_line)
+                    body_text = "".join(body_chunks)
+                    if not quoted and body_text:
+                        out.append(_fold_unquoted_heredoc_body(body_text))
+                    else:
+                        out.append(body_text)
+                    if delim_chunk:
+                        out.append(delim_chunk)
+            continue
+        if ch == "(" and at_word_start:
+            nxt1 = _skip_line_cont(command, i + 1)
+            if nxt1 < n and command[nxt1] == "(":
+                a_raw, a_nxt, a_closed, is_a = _scan_arith_paren(command, nxt1 + 1)
+                if is_a:
+                    a_folded, a_cont = _fold_arith_body(a_raw, allow_comments=True)
+                    out.append("((")
+                    out.append(a_folded)
+                    if a_closed:
+                        out.append("))")
+                    else:
+                        ended_with_cont = a_cont
+                    at_word_start = True
+                    i = a_nxt
+                    continue
+        if ch == "$":
+            nxt1 = _skip_line_cont(command, i + 1)
+            if nxt1 < n and command[nxt1] == "'":
+                in_ansi_single = True
+                out.append("$'")
+                at_word_start = False
+                i = nxt1 + 1
+                continue
+            if nxt1 < n and command[nxt1] == "(":
+                nxt2 = _skip_line_cont(command, nxt1 + 1)
+                if nxt2 < n and command[nxt2] == "(":
+                    a_raw, a_nxt, a_closed, is_a = _scan_arith_paren(command, nxt2 + 1)
+                    if is_a:
+                        a_folded, a_cont = _fold_arith_body(a_raw)
+                        out.append("$((")
+                        out.append(a_folded)
+                        if a_closed:
+                            out.append("))")
+                        else:
+                            ended_with_cont = a_cont
+                        at_word_start = False
+                        i = a_nxt
+                        continue
+                _, nxt, closed = _scan_balanced_paren_sub(command, nxt1 + 1)
+                inner_raw = command[nxt1 + 1 : nxt - 1 if closed else nxt]
+                inner_folded, inner_cont = fold_shell_line_continuations(inner_raw)
+                out.append("$(")
+                out.append(inner_folded)
+                if closed:
+                    out.append(")")
+                else:
+                    ended_with_cont = inner_cont
+                at_word_start = False
+                i = nxt
+                continue
+            if nxt1 < n and command[nxt1] == "{":
+                seg, i, sub_cont = _fold_param_cont(command, nxt1 + 1, in_double=False)
+                out.append(seg)
+                ended_with_cont = sub_cont
+                at_word_start = False
+                continue
+        if ch == "`":
+            seg, i, sub_cont = _fold_backtick_cont(command, i + 1)
+            out.append(seg)
+            ended_with_cont = sub_cont
+            at_word_start = False
+            continue
+        if ch == "'":
+            in_single = True
+            out.append(ch)
+            at_word_start = False
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            out.append(ch)
+            at_word_start = False
+            i += 1
+            continue
+        out.append(ch)
+        if ch == "(":
+            prev_ch = command[i - 1] if i > 0 else ""
+            if not at_word_start and (
+                prev_ch in {"@", "?", "*", "+"}
+                or (prev_ch == "!" and not bang_at_word_start)
+            ):
+                extglob_paren_depth += 1
+                at_word_start = False
+            else:
+                at_word_start = True
+            bang_at_word_start = False
+        elif ch == ")":
+            if extglob_paren_depth > 0:
+                extglob_paren_depth -= 1
+                at_word_start = False
+            else:
+                at_word_start = True
+            bang_at_word_start = False
+        elif ch == "{" and at_word_start:
+            nxt_b = _skip_line_cont(command, i + 1)
+            at_word_start = nxt_b == n or command[nxt_b] in " \t\n;|&()<>"
+            bang_at_word_start = False
+        elif ch in " \t;|&<>":
+            at_word_start = True
+            bang_at_word_start = False
+        else:
+            bang_at_word_start = ch == "!" and at_word_start
+            at_word_start = False
+        i += 1
+    return "".join(out), ended_with_cont
+
+
+def _scan_shell_context_state(command: str) -> tuple[bool, int]:
+    """扫描交互式 Shell 流末尾的上下文状态，返回 (是否存在未闭合上下文, 最后一个顶层安全换行之后的偏移)。"""
+    n = len(command)
+    i = 0
+    in_single = False
+    in_ansi_single = False
+    in_double = False
+    at_word_start = True
+    bang_at_word_start = False
+    extglob_paren_depth = 0
+    pending_heredocs: list[tuple[str, bool, bool]] = []
+    last_top_nl = 0
+    while i < n:
+        ch = command[i]
+        if in_ansi_single:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'":
+                in_ansi_single = False
+            i += 1
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "$":
+                nxt1 = _skip_line_cont(command, i + 1)
+                if nxt1 < n and command[nxt1] == "(":
+                    nxt2 = _skip_line_cont(command, nxt1 + 1)
+                    if nxt2 < n and command[nxt2] == "(":
+                        _, a_nxt, a_closed, is_a = _scan_arith_paren(command, nxt2 + 1)
+                        if is_a:
+                            if not a_closed:
+                                return True, last_top_nl
+                            i = a_nxt
+                            continue
+                    _, nxt, closed = _scan_balanced_paren_sub(command, nxt1 + 1)
+                    if not closed:
+                        return True, last_top_nl
+                    i = nxt
+                    continue
+                if nxt1 < n and command[nxt1] == "{":
+                    nxt, closed = _scan_param_expansion(command, nxt1 + 1, in_double=True)
+                    if not closed:
+                        return True, last_top_nl
+                    i = nxt
+                    continue
+            if ch == "`":
+                j = i + 1
+                closed = False
+                while j < n:
+                    if command[j] == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if command[j] == "`":
+                        closed = True
+                        j += 1
+                        break
+                    j += 1
+                if not closed:
+                    return True, last_top_nl
+                i = j
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            at_word_start = False
+            continue
+        if ch == "<":
+            nxt1 = _skip_line_cont(command, i + 1)
+            if nxt1 < n and command[nxt1] == "<":
+                hd, nxt = _parse_heredoc_op(command, i)
+                if hd is not None:
+                    pending_heredocs.append(hd)
+                at_word_start = False
+                i = nxt
+                continue
+            if nxt1 < n and command[nxt1] == "(":
+                _, nxt, closed = _scan_balanced_paren_sub(command, nxt1 + 1)
+                if not closed:
+                    return True, last_top_nl
+                at_word_start = False
+                i = nxt
+                continue
+        if ch == ">":
+            nxt1 = _skip_line_cont(command, i + 1)
+            if nxt1 < n and command[nxt1] == "(":
+                _, nxt, closed = _scan_balanced_paren_sub(command, nxt1 + 1)
+                if not closed:
+                    return True, last_top_nl
+                at_word_start = False
+                i = nxt
+                continue
+        if ch == "=" and at_word_start:
+            nxt1 = _skip_line_cont(command, i + 1)
+            if nxt1 < n and command[nxt1] == "(":
+                _, nxt, closed = _scan_balanced_paren_sub(command, nxt1 + 1)
+                if not closed:
+                    return True, last_top_nl
+                at_word_start = False
+                i = nxt
+                continue
+        if ch == "#" and at_word_start:
+            while i < n and command[i] != "\n":
+                i += 1
+            at_word_start = True
+            continue
+        if ch == "\n":
+            at_word_start = True
+            i += 1
+            if pending_heredocs:
+                i, all_closed, _ = _consume_heredocs(
+                    command, i, pending_heredocs, require_trailing_nl=True
+                )
+                if not all_closed:
+                    return True, last_top_nl
+            last_top_nl = i
+            continue
+        if ch == "(" and at_word_start:
+            nxt1 = _skip_line_cont(command, i + 1)
+            if nxt1 < n and command[nxt1] == "(":
+                _, a_nxt, a_closed, is_a = _scan_arith_paren(command, nxt1 + 1)
+                if is_a:
+                    if not a_closed:
+                        return True, last_top_nl
+                    at_word_start = True
+                    i = a_nxt
+                    continue
+                if a_nxt == n and not a_closed:
+                    return True, last_top_nl
+        if ch == "$":
+            nxt1 = _skip_line_cont(command, i + 1)
+            if nxt1 < n and command[nxt1] == "'":
+                in_ansi_single = True
+                at_word_start = False
+                i = nxt1 + 1
+                continue
+            if nxt1 < n and command[nxt1] == "(":
+                nxt2 = _skip_line_cont(command, nxt1 + 1)
+                if nxt2 < n and command[nxt2] == "(":
+                    _, a_nxt, a_closed, is_a = _scan_arith_paren(command, nxt2 + 1)
+                    if is_a:
+                        if not a_closed:
+                            return True, last_top_nl
+                        at_word_start = False
+                        i = a_nxt
+                        continue
+                _, nxt, closed = _scan_balanced_paren_sub(command, nxt1 + 1)
+                if not closed:
+                    return True, last_top_nl
+                at_word_start = False
+                i = nxt
+                continue
+            if nxt1 < n and command[nxt1] == "{":
+                nxt, closed = _scan_param_expansion(command, nxt1 + 1, in_double=False)
+                if not closed:
+                    return True, last_top_nl
+                at_word_start = False
+                i = nxt
+                continue
+        if ch == "`":
+            j = i + 1
+            closed = False
+            while j < n:
+                if command[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if command[j] == "`":
+                    closed = True
+                    j += 1
+                    break
+                j += 1
+            if not closed:
+                return True, last_top_nl
+            at_word_start = False
+            i = j
+            continue
+        if ch == "'":
+            in_single = True
+            at_word_start = False
+            bang_at_word_start = False
+        elif ch == '"':
+            in_double = True
+            at_word_start = False
+            bang_at_word_start = False
+        elif ch == "(":
+            prev_ch = command[i - 1] if i > 0 else ""
+            if not at_word_start and (
+                prev_ch in {"@", "?", "*", "+"}
+                or (prev_ch == "!" and not bang_at_word_start)
+            ):
+                extglob_paren_depth += 1
+                at_word_start = False
+            else:
+                at_word_start = True
+            bang_at_word_start = False
+        elif ch == ")":
+            if extglob_paren_depth > 0:
+                extglob_paren_depth -= 1
+                at_word_start = False
+            else:
+                at_word_start = True
+            bang_at_word_start = False
+        elif ch == "{" and at_word_start:
+            nxt_b = _skip_line_cont(command, i + 1)
+            at_word_start = nxt_b == n or command[nxt_b] in " \t\n;|&()<>"
+            bang_at_word_start = False
+        elif ch in " \t;|&<>":
+            at_word_start = True
+            bang_at_word_start = False
+        else:
+            bang_at_word_start = ch == "!" and at_word_start
+            at_word_start = False
+        i += 1
+    unclosed = in_single or in_ansi_single or in_double or bool(pending_heredocs)
+    return unclosed, last_top_nl
+
+
+def has_unclosed_shell_context(command: str) -> bool:
+    """检测命令末尾是否存在未闭合的单双引号、$'...'、$(...)、${...}、反引号或 heredoc（用于交互式 stdin 跨行缓冲保留）。"""
+    unclosed, _ = _scan_shell_context_state(command)
+    return unclosed
+
+
+def extract_pending_shell_tail(
+    command: str,
+    *,
+    ended_with_cont: bool = False,
+    ends_with_newline: bool = True,
+) -> str:
+    """提取交互式 stdin 流写入后仍需保留到下一次调用的未结束顶层语句尾部，避免截断多行引号或 heredoc。"""
+    unclosed, last_top_nl = _scan_shell_context_state(command)
+    if unclosed or ended_with_cont or not ends_with_newline:
+        return command[last_top_nl:]
+    return ""
+
+
+def _short_flag_takes_next_arg(flag: str, val_chars: set[str]) -> bool:
+    """按 POSIX getopt 语义自左向右扫描短选项串：首个命中 val_chars 的字符若位于末尾则消费下一 token，否则后续字符为其紧贴参数值。"""
+    if not flag.startswith("-") or flag.startswith("--") or len(flag) < 2:
+        return False
+    for pos in range(1, len(flag)):
+        if flag[pos] in val_chars:
+            return pos == len(flag) - 1
+    return False
+
+
+def _is_long_opt_prefix(flag: str, val_long_opts: set[str], bool_long_opts: set[str]) -> bool:
+    """按 GNU getopt_long 语义匹配无歧义长选项前缀（不含 '=' 内联值）。"""
+    if not flag.startswith("--") or "=" in flag or len(flag) <= 2:
+        return False
+    if flag in val_long_opts:
+        return True
+    if flag in bool_long_opts:
+        return False
+    val_matches = [o for o in val_long_opts if o.startswith(flag)]
+    if len(val_matches) != 1:
+        return False
+    return not any(o.startswith(flag) for o in bool_long_opts)
 
 
 def match_high_risk_command(command: str, _depth: int = 0) -> str | None:
     """检测需人工确认的高危命令（如 git push、git reset --hard、rm、删分支等），命中时返回中文原因。"""
     stripped = str(command or "").strip()
     if not stripped:
+        return None
+    stripped, _ = fold_shell_line_continuations(stripped)
+    if not stripped.strip():
         return None
     if _depth > 3:
         return "命令嵌套层级过深，需人工确认"
@@ -602,15 +3501,53 @@ def match_high_risk_command(command: str, _depth: int = 0) -> str | None:
         "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env",
     }
 
+    _REDIR_OPS = {
+        "<", ">", ">>", ">|", ">!", ">>!", ">>|", "<>",
+        "&>", "&>>", "&>!", "&>|", "&>>!", "&>>|",
+        "<<", "<<-", "<<<", ">&", ">&!", ">&|", "<&",
+    }
+    _INPUT_REDIR_OPS = {"<", "<>", "<<", "<<-", "<<<", "<&"}
+
     for tokens, after_pipe in _split_shell_segments_quote_aware(stripped):
         idx = 0
-        # 剥离环境变量赋值及常见命令包装器（含其自身选项）
+        has_leading_input_redir = False
+        # 剥离前置重定向、控制流关键字、环境变量赋值及常见命令包装器（含其自身选项）
         while idx < len(tokens):
             tok = tokens[idx]
             low = Path(tok.lstrip("\\")).name.lower()
-            if tok in {"!", "{", "("}:
+            if tok == "coproc":
+                idx += 1
+                if idx + 1 < len(tokens) and tokens[idx + 1] in {"{", "(", "if", "while", "until", "for", "select", "case", "[["}:
+                    idx += 1
+                continue
+            if tok in {"!", "{", "(", "if", "then", "elif", "else", "do", "while", "until", "noglob", "nocorrect"}:
                 idx += 1
                 continue
+            if low == "builtin":
+                idx += 1
+                if idx < len(tokens) and tokens[idx] == "--":
+                    idx += 1
+                continue
+            if tok in _REDIR_OPS:
+                if tok in _INPUT_REDIR_OPS:
+                    has_leading_input_redir = True
+                idx += 2
+                continue
+            if tok.startswith("<<"):
+                has_leading_input_redir = True
+                idx += 1
+                continue
+            if (tok.isdigit() or re.fullmatch(r"\{[A-Za-z_][A-Za-z0-9_]*\}", tok)) and idx + 1 < len(tokens):
+                nxt_tok = tokens[idx + 1]
+                if nxt_tok in _REDIR_OPS:
+                    if nxt_tok in _INPUT_REDIR_OPS:
+                        has_leading_input_redir = True
+                    idx += 3
+                    continue
+                if nxt_tok.startswith("<<"):
+                    has_leading_input_redir = True
+                    idx += 2
+                    continue
             if "=" in tok and not tok.startswith("-") and not tok.startswith("/"):
                 idx += 1
                 continue
@@ -618,19 +3555,78 @@ def match_high_risk_command(command: str, _depth: int = 0) -> str | None:
                 idx += 1
                 while idx < len(tokens) and tokens[idx].startswith("-"):
                     f = tokens[idx]
-                    idx += 2 if (low == "exec" and f == "-a") else 1
                     if f == "--":
+                        idx += 1
                         break
+                    if low == "exec":
+                        takes_arg = _short_flag_takes_next_arg(f, {"a"})
+                    elif low == "time":
+                        takes_arg = _is_long_opt_prefix(
+                            f,
+                            {"--output", "--format"},
+                            {"--append", "--portability", "--verbose", "--quiet", "--help", "--version"},
+                        ) or _short_flag_takes_next_arg(f, {"o", "f"})
+                    else:
+                        takes_arg = False
+                    idx += 2 if takes_arg else 1
                 continue
             if low == "env":
                 idx += 1
+                _ENV_VAL_LONG = {"--unset", "--chdir", "--argv0"}
+                _ENV_BOOL_LONG = {
+                    "--ignore-environment", "--null", "--block-signal", "--default-signal",
+                    "--ignore-signal", "--list-signal-handling", "--debug", "--help", "--version",
+                    "--split-string",
+                }
+                _ENV_SPLIT_OTHERS = _ENV_VAL_LONG | (_ENV_BOOL_LONG - {"--split-string"})
                 while idx < len(tokens):
                     t = tokens[idx]
                     if t == "--":
                         idx += 1
                         break
-                    if t in {"-u", "-C", "-S"}:
+                    split_val: str | None = None
+                    split_next_idx = idx + 1
+                    t_flag_name = t.split("=", 1)[0]
+                    if "=" in t and _is_long_opt_prefix(t_flag_name, {"--split-string"}, _ENV_SPLIT_OTHERS):
+                        split_val = t.split("=", 1)[1]
+                        split_next_idx = idx + 1
+                    elif "=" not in t and _is_long_opt_prefix(t, {"--split-string"}, _ENV_SPLIT_OTHERS):
+                        split_val = tokens[idx + 1] if idx + 1 < len(tokens) else ""
+                        split_next_idx = idx + 2
+                    elif _is_long_opt_prefix(t, _ENV_VAL_LONG, _ENV_BOOL_LONG):
                         idx += 2
+                        continue
+                    elif t.startswith("-") and not t.startswith("--") and len(t) >= 2:
+                        handled_short = False
+                        for pos in range(1, len(t)):
+                            c_opt = t[pos]
+                            if c_opt == "S":
+                                if pos == len(t) - 1:
+                                    split_val = tokens[idx + 1] if idx + 1 < len(tokens) else ""
+                                    split_next_idx = idx + 2
+                                else:
+                                    split_val = t[pos + 1 :]
+                                    split_next_idx = idx + 1
+                                handled_short = True
+                                break
+                            if c_opt in {"u", "C", "P", "a", "L", "U"}:
+                                idx += 2 if pos == len(t) - 1 else 1
+                                handled_short = True
+                                break
+                        if handled_short and split_val is None:
+                            continue
+                    if split_val is not None:
+                        if split_val:
+                            decoded_split = split_val.replace(r"\_", " ")
+                            hit = match_high_risk_command("env " + decoded_split, _depth + 1)
+                            if hit:
+                                return hit
+                            if split_next_idx < len(tokens):
+                                combined = "env " + decoded_split + " " + shlex.join(tokens[split_next_idx:])
+                                hit = match_high_risk_command(combined, _depth + 1)
+                                if hit:
+                                    return hit
+                        idx = split_next_idx
                         continue
                     if t.startswith("-") or ("=" in t and not t.startswith("/")):
                         idx += 1
@@ -639,29 +3635,50 @@ def match_high_risk_command(command: str, _depth: int = 0) -> str | None:
                 continue
             if low == "sudo":
                 idx += 1
+                _SUDO_VAL_LONG = {
+                    "--user", "--group", "--chdir", "--close-from", "--host",
+                    "--prompt", "--role", "--type", "--command-timeout", "--chroot",
+                }
+                _SUDO_VAL_CHARS = {"u", "g", "C", "D", "h", "p", "r", "t", "T", "R"}
                 while idx < len(tokens) and tokens[idx].startswith("-"):
                     f = tokens[idx]
-                    idx += 2 if f in {"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-T"} else 1
                     if f == "--":
+                        idx += 1
                         break
+                    takes_arg = f in _SUDO_VAL_LONG or _short_flag_takes_next_arg(f, _SUDO_VAL_CHARS)
+                    idx += 2 if takes_arg else 1
                 continue
             if low == "nice":
                 idx += 1
                 while idx < len(tokens) and tokens[idx].startswith("-"):
                     f = tokens[idx]
-                    idx += 2 if f == "-n" else 1
                     if f == "--":
+                        idx += 1
                         break
+                    takes_arg = _is_long_opt_prefix(
+                        f, {"--adjustment"}, {"--help", "--version"}
+                    ) or _short_flag_takes_next_arg(f, {"n"})
+                    idx += 2 if takes_arg else 1
                 continue
             if low == "timeout":
                 idx += 1
                 while idx < len(tokens) and tokens[idx].startswith("-"):
                     f = tokens[idx]
-                    idx += 2 if f in {"-k", "-s", "--kill-after", "--signal"} else 1
                     if f == "--":
+                        idx += 1
                         break
-                # 跳过时长参数（如 10 / 30s）
-                if idx < len(tokens) and re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", tokens[idx]):
+                    takes_arg = _is_long_opt_prefix(
+                        f,
+                        {"--kill-after", "--signal"},
+                        {"--preserve-status", "--foreground", "--verbose", "--help", "--version"},
+                    ) or _short_flag_takes_next_arg(f, {"k", "s"})
+                    idx += 2 if takes_arg else 1
+                # 跳过时长参数（如 10 / +10 / 30s / .5 / 1e2 / 0x10 / inf / infinity，兼容前导空白）
+                if idx < len(tokens) and re.fullmatch(
+                    r"\s*\+?(?:0[xX](?:[0-9a-fA-F]+(?:\.[0-9a-fA-F]*)?|\.[0-9a-fA-F]+)(?:[pP][+-]?\d+)?|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|inf(?:inity)?)[smhd]?",
+                    tokens[idx],
+                    re.IGNORECASE,
+                ):
                     idx += 1
                 continue
             break
@@ -675,41 +3692,53 @@ def match_high_risk_command(command: str, _depth: int = 0) -> str | None:
         if cmd_name in _DELETE_CMDS:
             return f"删除本地文件或目录 ({cmd_name})"
 
-        # sh/bash/zsh -c "<script>" 递归检测内层脚本，并拦截管道/Here-String 喂给解释器
+        # sh/bash/zsh -c "<script>" 递归检测内层脚本（-c 为布尔开关，支持 -eo/-co 组合短选项消费选项名，跳过后续选项与 -- / -），并拦截管道/Here-String/显式 0< 重定向喂给解释器
         if cmd_name in _SHELL_WRAPPERS:
             found_c = False
             a_i = 0
             while a_i < len(args):
                 a = args[a_i]
-                if a == "--":
+                if a in {"--", "-"}:
+                    a_i += 1
                     break
-                if a == "-o" or a == "+o":
+                if a in {"--rcfile", "--init-file"}:
                     a_i += 2
                     continue
-                if a == "-c" or (a.startswith("-") and not a.startswith("--") and "c" in a[1:]):
-                    found_c = True
-                    if a_i + 1 < len(args):
-                        hit = match_high_risk_command(args[a_i + 1], _depth + 1)
-                        if hit:
-                            return hit
-                    break
-                if a.startswith("-") or a.startswith("+"):
+                if (a.startswith("-") or a.startswith("+")) and not a.startswith("--") and len(a) >= 2:
+                    if a.startswith("-") and "c" in a[1:]:
+                        found_c = True
+                    opt_args = sum(1 for ch_o in a[1:] if ch_o in {"o", "O"})
+                    a_i += 1 + opt_args
+                    continue
+                if a.startswith("--"):
                     a_i += 1
                     continue
                 break
-            if not found_c and (after_pipe or any(a.startswith("<") for a in args)):
+            if found_c and a_i < len(args):
+                hit = match_high_risk_command(args[a_i], _depth + 1)
+                if hit:
+                    return hit
+            has_arg_input_redir = any(
+                a.startswith("<") or re.match(r"^0<", a) for a in args
+            ) or any(
+                args[k] == "0" and args[k + 1].startswith("<")
+                for k in range(len(args) - 1)
+            )
+            if not found_c and (after_pipe or has_leading_input_redir or has_arg_input_redir):
                 return f"通过管道或重定向向 Shell 解释器输入命令 ({cmd_name})"
 
-        # eval 递归检测，若含动态变量展开则保守触发确认
+        # eval 递归检测（跳过前导 --），若含动态变量展开或反引号命令替换则保守触发确认
         if cmd_name == "eval" and args:
-            joined = " ".join(args)
-            hit = match_high_risk_command(joined, _depth + 1)
-            if hit:
-                return hit
-            if "$" in joined:
-                return "动态执行 Shell 脚本 (eval)"
+            eval_args = args[1:] if args[0] == "--" else args
+            if eval_args:
+                joined = " ".join(eval_args)
+                hit = match_high_risk_command(joined, _depth + 1)
+                if hit:
+                    return hit
+                if "$" in joined or "`" in joined:
+                    return "动态执行 Shell 脚本 (eval)"
 
-        # find ... -delete / -exec / -execdir / -ok / -okdir 递归检测目标命令
+        # find ... -delete / -exec / -execdir / -ok / -okdir 递归检测目标命令（'+' 仅紧跟 '{}' 时终止）
         if cmd_name == "find" and args:
             if any(a == "-delete" for a in args):
                 return "批量删除匹配文件 (find -delete)"
@@ -717,7 +3746,7 @@ def match_high_risk_command(command: str, _depth: int = 0) -> str | None:
                 if a in {"-exec", "-execdir", "-ok", "-okdir"} and a_i + 1 < len(args):
                     inner_toks: list[str] = []
                     for t in args[a_i + 1 :]:
-                        if t in {";", "+", r"\;"}:
+                        if t in {";", r"\;"} or (t == "+" and inner_toks and inner_toks[-1] == "{}"):
                             break
                         inner_toks.append(t)
                     if inner_toks:
@@ -725,14 +3754,28 @@ def match_high_risk_command(command: str, _depth: int = 0) -> str | None:
                         if hit:
                             return f"通过 find {a} 执行高危命令：{hit}"
 
-        # xargs 跳过自身选项后递归检测目标命令
+        # xargs 跳过自身选项（不含可选参数长选项 --replace/--eof/--max-lines，按 POSIX getopt / GNU getopt_long 扫描）后递归检测目标命令
         if cmd_name == "xargs" and args:
             x_i = 0
+            _XARGS_VAL_LONG = {
+                "--arg-file", "--max-args", "--max-procs",
+                "--max-chars", "--process-slot-var", "--delimiter",
+            }
+            _XARGS_BOOL_LONG = {
+                "--null", "--interactive", "--no-run-if-empty", "--verbose", "--exit",
+                "--show-limits", "--open-tty", "--replace", "--eof", "--max-lines",
+                "--help", "--version",
+            }
+            _XARGS_VAL_CHARS = {"I", "L", "n", "P", "s", "S", "d", "E", "J", "a", "R"}
             while x_i < len(args) and args[x_i].startswith("-"):
                 xf = args[x_i]
-                x_i += 2 if xf in {"-I", "-L", "-n", "-P", "-s", "-d", "-E", "-J"} else 1
                 if xf == "--":
+                    x_i += 1
                     break
+                takes_arg = _is_long_opt_prefix(
+                    xf, _XARGS_VAL_LONG, _XARGS_BOOL_LONG
+                ) or _short_flag_takes_next_arg(xf, _XARGS_VAL_CHARS)
+                x_i += 2 if takes_arg else 1
             if x_i < len(args):
                 hit = match_high_risk_command(shlex.join(args[x_i:]), _depth + 1)
                 if hit:

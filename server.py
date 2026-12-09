@@ -62,7 +62,15 @@ from project_memory import (
     read_memory_content,
     save_memory_entry,
 )
-from safety import DEFAULT_WORKSPACE, is_protected_write_path, match_high_risk_command, validate_command
+from safety import (
+    DEFAULT_WORKSPACE,
+    extract_pending_shell_tail,
+    fold_shell_line_continuations,
+    has_unclosed_shell_context,
+    is_protected_write_path,
+    match_high_risk_command,
+    validate_command,
+)
 from secrets_guard import get_secret_env, is_protected_secret_file, redact_secrets
 from skills_scanner import (
     SKIP_DIR_NAMES,
@@ -363,7 +371,7 @@ def _build_server_icons() -> list[Icon]:
     return icons
 
 
-SERVER_VERSION = "1.11.0"
+SERVER_VERSION = "1.11.1"
 
 mcp = MCPServer(
     name="web-ai-local-mcp",
@@ -4892,34 +4900,37 @@ async def send_job_input(
         async with stdin_lock:
             if job.get("finished_at") is not None or stdin.is_closing():
                 return f"错误：后台任务 {key} 的标准输入管道已关闭。"
-            if get_high_risk_confirm() and any(ch in payload for ch in ("\x08", "\x7f", "\x1b")):
-                return f"安全拦截：高危确认模式下禁止通过 send_job_input 发送退格或终端控制字符。"
+            if any((ord(ch) < 0x20 and ch not in ("\t", "\n", "\r")) or ord(ch) == 0x7F for ch in payload) or re.search(r"\r(?!\n)", text):
+                return "安全拦截：禁止通过 send_job_input 发送控制字符或独立回车符（仅允许可见字符、Tab 与标准换行）。"
+            # 将 CRLF 归一化为 LF 再同时用于安全校验与 stdin 写入，确保 Python 校验与 Unix 非 PTY Shell 解析完全一致
+            normalized_payload = payload.replace("\r\n", "\n")
             prev_buf = str(job.get("stdin_line_buffer") or "")
-            combined_stream = prev_buf + payload
-            # 将续行符 (\\\n) 折叠并按行检查，防止分片拼装绕过安全校验与高危确认
-            logical_stream = combined_stream.replace("\\\r\n", "").replace("\\\n", "")
-            check_lines = [ln for ln in re.split(r"[\r\n]+", logical_stream) if ln.strip()]
-            for candidate_line in check_lines:
-                blocked_reason = validate_command(candidate_line, job_cwd)
+            combined_stream = prev_buf + normalized_payload
+            # 词法感知折叠续行符 (\\\n)：仅在非注释、非单引号与非 heredoc 正文内折叠
+            logical_stream, ended_with_cont = fold_shell_line_continuations(combined_stream)
+            if logical_stream.strip():
+                # 整段多行流校验：保留跨行引号、heredoc 与命令替换上下文，防止拆行绕过
+                blocked_reason = validate_command(logical_stream, job_cwd)
                 if blocked_reason:
                     return blocked_reason
                 approval_err = await _wait_high_risk_approval_if_needed(
-                    "send_job_input", candidate_line, job_cwd, sid, cname
+                    "send_job_input", logical_stream, job_cwd, sid, cname
                 )
                 if approval_err:
                     return approval_err
+            # 预先计算写入后的残留缓冲：按顶层安全换行切分，避免截断多行引号/heredoc 或写入孤立闭合引号
+            next_tail_buf = extract_pending_shell_tail(
+                logical_stream,
+                ended_with_cont=ended_with_cont,
+                ends_with_newline=combined_stream.endswith("\n"),
+            )
+            if len(next_tail_buf.encode("utf-8")) > 4096:
+                return f"安全拦截：单行或未闭合多行输入超过 4096 字节上限，已拒绝写入。"
             if job.get("finished_at") is not None or stdin.is_closing():
                 return f"错误：后台任务 {key} 的标准输入管道已关闭。"
-            stdin.write(payload.encode("utf-8"))
+            stdin.write(normalized_payload.encode("utf-8"))
+            job["stdin_line_buffer"] = next_tail_buf
             await asyncio.wait_for(stdin.drain(), timeout=5.0)
-            # 更新未换行或续行残留缓冲（上限 4KB）
-            if combined_stream.endswith("\\\n") or combined_stream.endswith("\\\r\n"):
-                tail_buf = logical_stream.rsplit("\n", 1)[-1]
-            elif combined_stream.endswith("\n") or combined_stream.endswith("\r"):
-                tail_buf = ""
-            else:
-                tail_buf = combined_stream.rsplit("\n", 1)[-1]
-            job["stdin_line_buffer"] = tail_buf[-4096:]
     except asyncio.TimeoutError:
         return f"错误：向后台任务 {key} 写入标准输入超时（5s），子进程可能未在读取 stdin。"
     except (BrokenPipeError, ConnectionResetError, OSError) as exc:
@@ -4933,12 +4944,12 @@ async def send_job_input(
         key,
         f"发送输入：{preview}",
         category="mutation",
-        detail=redact_secrets(payload[:1000]),
+        detail=redact_secrets(normalized_payload[:1000]),
         session_id=sid,
         client_name=cname,
         project_hint=str(job.get("cwd") or ""),
     )
-    return f"已向后台任务 {key} 发送输入（{len(payload.encode('utf-8'))} bytes）。可调用 get_background_job(job_id=\"{key}\", wait_seconds=5) 查看最新输出。" + _collect_bg_job_notifications(sid, exclude_job_id=key)
+    return f"已向后台任务 {key} 发送输入（{len(normalized_payload.encode('utf-8'))} bytes）。可调用 get_background_job(job_id=\"{key}\", wait_seconds=5) 查看最新输出。" + _collect_bg_job_notifications(sid, exclude_job_id=key)
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
