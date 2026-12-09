@@ -6028,7 +6028,8 @@ async def resource_project_memory_index(project_name: str) -> str:
 async def run_local_subagents(
     tasks: list[dict[str, Any]],
     account_id: str = DEFAULT_SUBAGENT_ACCOUNT_ID,
-    model: str = "unspecified",
+    model: str = "gemini-2.5-pro",
+    thinking_level: str = "HIGH",
     max_concurrency: int = 3,
     timeout_seconds: int = 180,
     force_refresh_cookies: bool = False,
@@ -6036,11 +6037,11 @@ async def run_local_subagents(
     goal: str = "",
     ctx: Context | None = None,
 ) -> str:
-    """Dispatch up to 5 concurrent local subagent prompts via secondary Gemini Web subscription (external-ai-cli acct-2 Chrome cookies + gemini-webapi) without leaving the current @Web AI Local MCP turn. Each task item requires {prompt, id?, role?, files?}."""
+    """Fallback parallel subagent runner backed by Google AI Studio (`gemini-2.5-pro` with HIGH thinking). Prefer Gemini Web's built-in `invoke_subagent` first; use this tool as a high-intelligence fallback without leaving the active `@Web AI Local MCP` turn. Each task item requires {prompt, id?, role?, files?}."""
     sid, cname = _extract_session_info(ctx)
     t0 = time.monotonic()
     task_count = len(tasks) if isinstance(tasks, list) else 0
-    target_label = f"{account_id} · {task_count} 路 ({model})"
+    target_label = f"{account_id} · {task_count} 路 ({model}/{thinking_level})"
     perm_err = _check_permission("run_local_subagents", target_label, required="read", sid=sid, cname=cname)
     if perm_err:
         return perm_err
@@ -6068,6 +6069,7 @@ async def run_local_subagents(
             tasks,
             account_id=account_id,
             model=model,
+            thinking_level=thinking_level,
             max_concurrency=max_concurrency,
             timeout_seconds=timeout_seconds,
             force_refresh_cookies=force_refresh_cookies,
@@ -6092,11 +6094,7 @@ async def run_local_subagents(
 
     dur_ms = max(0, int((time.monotonic() - t0) * 1000))
     status_str = "ok" if report["failed"] == 0 else ("error" if report["succeeded"] == 0 else "ok")
-    summary = (
-        f"完成 {report['succeeded']}/{report['total']} 路（耗时 {report['elapsed_seconds']}s"
-        + ("，已刷新 Cookie" if report["cookies_refreshed"] else "")
-        + "）"
-    )
+    summary = f"完成 {report['succeeded']}/{report['total']} 路（耗时 {report['elapsed_seconds']}s）"
     record_activity(
         "run_local_subagents",
         target_label,
@@ -6109,7 +6107,7 @@ async def run_local_subagents(
     )
 
     lines = [
-        f"## 本地并行子代理执行结果（账号：{report['account_id']}，模型：{report['model']}，成功 {report['succeeded']}/{report['total']}，总耗时 {report['elapsed_seconds']}s）",
+        f"## 本地并行子代理执行结果（通道：{report['account_id']}，模型：{report['model']}，成功 {report['succeeded']}/{report['total']}，总耗时 {report['elapsed_seconds']}s）",
     ]
     for r in report["results"]:
         if r["status"] == "ok":
