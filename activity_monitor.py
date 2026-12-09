@@ -1997,11 +1997,14 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       color: var(--red);
     }
     .session-bar {
-      margin-top: 8px;
+      margin: 0 0 12px 0;
       display: flex;
       gap: 6px;
       align-items: center;
       flex-wrap: wrap;
+    }
+    .session-bar:empty {
+      display: none;
     }
     .session-bar-label { font-size: 11.5px; color: var(--muted); white-space: nowrap; }
     .panel-card .session-bar-label {
@@ -2747,10 +2750,6 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         justify-content: center;
         width: 100%;
       }
-      header.menu-open .session-bar {
-        padding-top: 8px;
-        border-top: 1px solid var(--border);
-      }
       .search-wrap { min-width: 140px; max-width: none; width: 100%; }
     }
     @media (max-width: 460px) {
@@ -3402,7 +3401,6 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
             </button>
           </div>
         </div>
-        <div id="sessionBar" class="session-bar"></div>
       </div>
       <div id="bgBar" class="bg-bar"></div>
     </div>
@@ -3410,6 +3408,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
   <main>
     <div id="questionBar" class="approval-bar" role="region" aria-label="本地代理提问队列"></div>
     <div id="approvalBar" class="approval-bar" role="region" aria-label="高危命令确认队列"></div>
+    <div id="sessionBar" class="session-bar" role="region" aria-label="项目列表"></div>
     <section id="liveSummaryCard" class="live-summary-card" aria-label="现在在做什么"></section>
     <div id="statsPanel" class="panel-card"></div>
     <div id="metricsPanel" class="panel-card"></div>
@@ -3482,7 +3481,6 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       const hasActive = (
         filterMode !== 'all' ||
         !!searchQuery ||
-        selectedSession !== 'all' ||
         paused ||
         permissionMode !== 'full' ||
         showStats ||
