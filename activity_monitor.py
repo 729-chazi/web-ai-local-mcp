@@ -453,6 +453,7 @@ def record_activity(
 
     icons = {
         "edit_file": "✏️  修改文件",
+        "batch_edit_files": "✏️  批量修改",
         "write_file": "📝 写入文件",
         "rollback_file": "↩️ 撤销改动",
         "run_command": "💻 执行命令",
@@ -470,6 +471,9 @@ def record_activity(
         "search_files": "🔍 搜索代码",
         "batch_search_files": "🔎 批量搜索",
         "permission_change": "🛡️ 权限切换",
+        "worktree_manage": "🌿 隔离分支",
+        "swarm_board": "🐝 Swarm 协作板",
+        "hot_restart": "🔄 服务热重启",
         "list_skills": "📚 查看 Skills",
         "read_skill": "📘 读取 Skill",
         "get_recent_handoff": "🤝 读取交接",
@@ -1323,35 +1327,39 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     }
     [data-theme="dark"] {
       color-scheme: dark;
-      --bg: #09090b;
-      --bg-glow: radial-gradient(ellipse 75% 36% at 50% -10%, rgba(129, 140, 248, 0.12), transparent 70%);
-      --header-bg: rgba(9, 9, 11, 0.80);
-      --surface: #121215;
-      --surface-subtle: #18181c;
-      --surface-hover: #1e1e24;
-      --code-bg: #0c0c0f;
-      --border: rgba(255, 255, 255, 0.08);
-      --border-strong: rgba(255, 255, 255, 0.15);
-      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.45);
-      --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 2px 8px rgba(0, 0, 0, 0.35);
-      --text: #f4f4f5;
-      --text-secondary: #a1a1aa;
-      --muted: #71717a;
-      --accent: #a5b4fc;
-      --accent-soft: rgba(129, 140, 248, 0.13);
-      --accent-border: rgba(165, 180, 252, 0.28);
-      --green: #34d399;
-      --green-bg: rgba(52, 211, 153, 0.09);
-      --green-line: #10b981;
-      --red: #fb7185;
-      --red-bg: rgba(251, 113, 133, 0.10);
-      --red-line: #f43f5e;
-      --amber: #fbbf24;
-      --amber-bg: rgba(251, 191, 36, 0.10);
-      --blue: #7dd3fc;
-      --blue-bg: rgba(56, 189, 248, 0.10);
-      --code-norm: #d4d4d8;
+      --bg: #09090c;
+      --bg-glow: radial-gradient(ellipse 75% 36% at 50% -10%, rgba(129, 140, 248, 0.14), transparent 70%);
+      --header-bg: rgba(9, 9, 12, 0.90);
+      --surface: #14151a;
+      --surface-subtle: #1d1f27;
+      --surface-hover: #262934;
+      --code-bg: #0d0e12;
+      --border: rgba(255, 255, 255, 0.15);
+      --border-strong: rgba(255, 255, 255, 0.28);
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.55);
+      --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 2px 10px rgba(0, 0, 0, 0.45);
+      --text: #ffffff;
+      --text-secondary: #d4d8e2;
+      --muted: #a6aec0;
+      --accent: #b8c4ff;
+      --accent-soft: rgba(129, 140, 248, 0.20);
+      --accent-border: rgba(165, 180, 252, 0.44);
+      --green: #4ade80;
+      --green-bg: rgba(74, 222, 128, 0.15);
+      --green-line: #22c55e;
+      --red: #fda4af;
+      --red-bg: rgba(251, 113, 133, 0.16);
+      --red-line: #fb7185;
+      --amber: #fcd34d;
+      --amber-bg: rgba(251, 191, 36, 0.16);
+      --blue: #93c5fd;
+      --blue-bg: rgba(96, 165, 250, 0.16);
+      --code-norm: #e4e7ef;
     }
+    [data-theme="dark"] body { -webkit-font-smoothing: auto; }
+    [data-theme="dark"] .target { font-weight: 500; }
+    [data-theme="dark"] .search-input { background: #171921; border-color: rgba(255, 255, 255, 0.18); }
+    [data-theme="dark"] .badge { box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14); }
     * { box-sizing: border-box; }
     body {
       margin: 0;
@@ -1625,6 +1633,12 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       flex-wrap: wrap;
     }
     .session-bar-label { font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+    .panel-card .session-bar-label {
+      white-space: normal;
+      word-break: break-word;
+      overflow-wrap: anywhere;
+      line-height: 1.55;
+    }
     .session-all-btn {
       padding: 3px 9px;
       font-size: 11.5px;
@@ -1948,11 +1962,11 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     }
     [data-theme="dark"] .session-dot { filter: brightness(1.35) saturate(1.15); }
     [data-theme="dark"] .card-head { padding: 11px 16px; }
-    [data-theme="dark"] .seg-group { background: rgba(255, 255, 255, 0.03); }
+    [data-theme="dark"] .seg-group { background: #1a1c24; }
     [data-theme="dark"] .seg-group button.active {
-      background: #232329;
-      color: #f4f4f5;
-      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 1px 2px rgba(0, 0, 0, 0.4);
+      background: #2c3040;
+      color: #ffffff;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(0, 0, 0, 0.5);
     }
     .badge.edit { background: var(--amber-bg); color: var(--amber); }
     .badge.write { background: var(--green-bg); color: var(--green); }
@@ -1983,11 +1997,11 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     .perm-group button.active-full { background: var(--surface); color: var(--text); box-shadow: var(--shadow-sm); }
     .perm-group button.active-edit { background: var(--amber-bg); color: var(--amber); }
     .perm-group button.active-readonly { background: var(--red-bg); color: var(--red); }
-    [data-theme="dark"] .perm-group { background: rgba(255, 255, 255, 0.03); }
+    [data-theme="dark"] .perm-group { background: #1a1c24; }
     [data-theme="dark"] .perm-group button.active-full {
-      background: #232329;
-      color: #f4f4f5;
-      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 1px 2px rgba(0, 0, 0, 0.4);
+      background: #2c3040;
+      color: #ffffff;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(0, 0, 0, 0.5);
     }
     .target {
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -2232,10 +2246,66 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       cursor: pointer;
     }
     .toast-close:hover { color: var(--text); background: transparent; }
+    .btn-menu-toggle {
+      display: none;
+      position: relative;
+      padding: 5px 8px;
+      border-radius: 8px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text);
+      flex-shrink: 0;
+    }
+    .btn-menu-toggle.open {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+      color: var(--accent);
+    }
+    .menu-active-dot {
+      position: absolute;
+      top: 3px;
+      right: 3px;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--accent);
+      display: none;
+    }
+    .btn-menu-toggle.has-active:not(.open) .menu-active-dot { display: block; }
+    @media (max-width: 720px) {
+      .header-inner { padding: 8px 12px; }
+      .header-top { gap: 8px; }
+      .brand { flex: 1; min-width: 0; gap: 7px; }
+      .brand-title { font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; }
+      .btn-menu-toggle { display: inline-flex; }
+      header:not(.menu-open) .header-actions,
+      header:not(.menu-open) .header-controls { display: none; }
+      header.menu-open .header-actions {
+        display: flex;
+        width: 100%;
+        padding-top: 8px;
+        margin-top: 2px;
+        border-top: 1px solid var(--border);
+      }
+      header.menu-open .header-controls {
+        display: block;
+        max-height: 60vh;
+        overflow-y: auto;
+        padding-bottom: 2px;
+      }
+      .search-wrap { min-width: 140px; max-width: none; }
+    }
+    @media (max-width: 460px) {
+      .live-pill { padding: 4px 6px; gap: 0; }
+      .live-pill #statusText { display: none; }
+    }
+    @media (max-width: 340px) {
+      .ver-pill { display: none !important; }
+    }
   </style>
 </head>
 <body>
-  <header>
+  <header id="pageHeader">
     <div class="header-inner">
       <div class="header-top">
         <div class="brand">
@@ -2257,9 +2327,13 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
           </svg>
           <span class="brand-title">Web AI Local MCP</span>
           <span id="versionBadge" class="ver-pill"></span>
-          <span class="live-pill"><span id="statusDot" class="dot"></span><span id="statusText">本机实时监控</span></span>
+          <span class="live-pill" title="本机实时监控"><span id="statusDot" class="dot"></span><span id="statusText">本机实时监控</span></span>
         </div>
-        <div class="header-actions">
+        <button id="btnHeaderMenu" type="button" class="btn-menu-toggle" aria-expanded="false" aria-controls="headerActions headerControls" aria-label="展开或收起菜单栏" title="展开 / 收起菜单栏" onclick="toggleHeaderMenu()">
+          <svg id="headerMenuIcon" class="ic" aria-hidden="true" viewBox="0 0 24 24"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>
+          <span id="headerMenuDot" class="menu-active-dot" aria-hidden="true"></span>
+        </button>
+        <div id="headerActions" class="header-actions">
           <div class="perm-group" title="实时切换 AI 操作权限，无需重启服务">
             <button id="permFull" class="active-full" onclick="setPermissionMode('full')">全权限</button>
             <button id="permEdit" onclick="setPermissionMode('edit')">仅改代码</button>
@@ -2280,38 +2354,40 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
           </button>
         </div>
       </div>
-      <div class="toolbar">
-        <div class="seg-group" role="tablist">
-          <button id="btnAll" class="active" onclick="setMode('all')">全部</button>
-          <button id="btnMutations" onclick="setMode('mutations')">改动 &amp; 命令</button>
-          <button id="btnErrors" onclick="setMode('errors')">仅报错</button>
+      <div id="headerControls" class="header-controls">
+        <div class="toolbar">
+          <div class="seg-group" role="tablist">
+            <button id="btnAll" class="active" onclick="setMode('all')">全部</button>
+            <button id="btnMutations" onclick="setMode('mutations')">改动 &amp; 命令</button>
+            <button id="btnErrors" onclick="setMode('errors')">仅报错</button>
+          </div>
+          <div class="search-wrap">
+            <svg class="ic" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+            <input id="searchInput" class="search-input" type="search" placeholder="搜索文件名、工具或关键词..." oninput="onSearchInput(this.value)" />
+          </div>
+          <div class="panel-toggles">
+            <button id="btnStats" class="btn-panel" onclick="toggleStats()">
+              <svg class="ic" viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>
+              <span>变更统计</span>
+            </button>
+            <button id="btnMetrics" class="btn-panel" onclick="toggleMetrics()">
+              <svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+              <span>耗时与工具</span>
+            </button>
+            <button id="btnArtifacts" class="btn-panel" onclick="toggleArtifacts()">
+              <svg class="ic" viewBox="0 0 24 24"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>
+              <span>输出产物</span>
+            </button>
+            <button id="btnSwarm" class="btn-panel" onclick="toggleSwarm()">
+              <span class="swarm-active-dot"></span>
+              <svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M10.5 7.2 6.5 15.8"/><path d="M13.5 7.2 17.5 15.8"/><path d="M7.5 18h9"/></svg>
+              <span id="swarmBtnLabel">Swarm 协作板</span>
+            </button>
+          </div>
         </div>
-        <div class="search-wrap">
-          <svg class="ic" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-          <input id="searchInput" class="search-input" type="search" placeholder="搜索文件名、工具或关键词..." oninput="onSearchInput(this.value)" />
-        </div>
-        <div class="panel-toggles">
-          <button id="btnStats" class="btn-panel" onclick="toggleStats()">
-            <svg class="ic" viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>
-            <span>变更统计</span>
-          </button>
-          <button id="btnMetrics" class="btn-panel" onclick="toggleMetrics()">
-            <svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-            <span>耗时与工具</span>
-          </button>
-          <button id="btnArtifacts" class="btn-panel" onclick="toggleArtifacts()">
-            <svg class="ic" viewBox="0 0 24 24"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>
-            <span>输出产物</span>
-          </button>
-          <button id="btnSwarm" class="btn-panel" onclick="toggleSwarm()">
-            <span class="swarm-active-dot"></span>
-            <svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M10.5 7.2 6.5 15.8"/><path d="M13.5 7.2 17.5 15.8"/><path d="M7.5 18h9"/></svg>
-            <span id="swarmBtnLabel">Swarm 协作板</span>
-          </button>
-        </div>
+        <div id="sessionBar" class="session-bar"></div>
       </div>
       <div id="bgBar" class="bg-bar"></div>
-      <div id="sessionBar" class="session-bar"></div>
     </div>
   </header>
   <main>
@@ -2333,6 +2409,44 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     const ICON_PENCIL = '<svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>';
     const ICON_UNDO = '<svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>';
     const ICON_CHEVRON = '<svg class="ic chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>';
+    const ICON_MENU_BARS = '<line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/>';
+    const ICON_MENU_CLOSE = '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>';
+
+    let headerMenuOpen = false;
+    function toggleHeaderMenu(force) {
+      const next = typeof force === 'boolean' ? force : !headerMenuOpen;
+      headerMenuOpen = next;
+      const hdr = document.getElementById('pageHeader');
+      const btn = document.getElementById('btnHeaderMenu');
+      const icon = document.getElementById('headerMenuIcon');
+      if (hdr) hdr.classList.toggle('menu-open', next);
+      if (btn) {
+        btn.classList.toggle('open', next);
+        btn.setAttribute('aria-expanded', next ? 'true' : 'false');
+      }
+      if (icon) icon.innerHTML = next ? ICON_MENU_CLOSE : ICON_MENU_BARS;
+    }
+
+    function updateHeaderMenuIndicator() {
+      const btn = document.getElementById('btnHeaderMenu');
+      if (!btn) return;
+      const hasActive = (
+        filterMode !== 'all' ||
+        !!searchQuery ||
+        selectedSession !== 'all' ||
+        paused ||
+        permissionMode !== 'full' ||
+        showStats ||
+        showMetrics ||
+        showArtifacts ||
+        showSwarm
+      );
+      btn.classList.toggle('has-active', hasActive);
+    }
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && headerMenuOpen) toggleHeaderMenu(false);
+    });
 
     let filterMode = 'all';
     let searchQuery = '';
@@ -2541,6 +2655,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       document.getElementById('btnStats').classList.toggle('active', showStats);
       lastStatsSig = '';
       renderStats(lastStats);
+      updateHeaderMenuIndicator();
     }
 
     function toggleMetrics() {
@@ -2548,6 +2663,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       document.getElementById('btnMetrics').classList.toggle('active', showMetrics);
       lastMetricsSig = '';
       renderMetrics(lastStats);
+      updateHeaderMenuIndicator();
     }
 
     function toggleArtifacts() {
@@ -2555,6 +2671,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       document.getElementById('btnArtifacts').classList.toggle('active', showArtifacts);
       lastArtSig = '';
       renderArtifacts(lastStats);
+      updateHeaderMenuIndicator();
     }
 
     function toggleSwarm() {
@@ -2562,6 +2679,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       document.getElementById('btnSwarm').classList.toggle('active', showSwarm);
       lastSwarmSig = '';
       renderSwarm(lastSwarm);
+      updateHeaderMenuIndicator();
     }
 
     const SWARM_STATUS_LABELS = {
@@ -3229,8 +3347,12 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     function togglePause() {
       paused = !paused;
       document.getElementById('pauseLabel').textContent = paused ? '恢复刷新' : '暂停刷新';
-      document.getElementById('statusText').textContent = paused ? '已暂停刷新' : '本机实时监控';
+      const statusLabel = paused ? '已暂停刷新' : '本机实时监控';
+      document.getElementById('statusText').textContent = statusLabel;
+      const pill = document.querySelector('.live-pill');
+      if (pill) pill.title = statusLabel;
       document.getElementById('statusDot').classList.toggle('paused', paused);
+      updateHeaderMenuIndicator();
     }
 
     async function restartServer(force = false) {
@@ -3339,6 +3461,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       if (bFull) bFull.className = m === 'full' ? 'active-full' : '';
       if (bEdit) bEdit.className = m === 'edit' ? 'active-edit' : '';
       if (bRo) bRo.className = m === 'readonly' ? 'active-readonly' : '';
+      updateHeaderMenuIndicator();
     }
 
     async function setPermissionMode(mode) {
@@ -3432,6 +3555,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         if (!liveIds.has(id)) expandedIds.delete(id);
       }
       updateCollapseBtn();
+      updateHeaderMenuIndicator();
 
       if (searchQuery) {
         events = events.filter(ev => {
