@@ -19,7 +19,7 @@ import socket
 import subprocess
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from pathlib import Path
 from typing import Any
 
@@ -31,19 +31,57 @@ _TOKEN_FILE = _TOKEN_DIR / "mobile_view_token.json"
 _SESSION_TTL_SECONDS = 30 * 86400
 _RATE_LIMIT_WINDOW_SECONDS = 60.0
 _RATE_LIMIT_MAX_FAILS = 10
+_MAX_TRACKED_RATE_KEYS = 1024
 
-_LOCK = threading.Lock()
-_CACHED_TOKEN: str = ""
-_FAILED_ATTEMPTS: dict[str, deque[float]] = {}
+_TOKEN_LOCK = threading.Lock()
+_RATE_LOCK = threading.Lock()
+_CACHED_KEYS: dict[str, str] = {}
+_FAILED_ATTEMPTS: OrderedDict[str, deque[float]] = OrderedDict()
 
 
-def _write_token_file_locked(token: str) -> None:
+def is_loopback_host(host: str) -> bool:
+    """Return True if host is localhost or a loopback IP (including IPv4-mapped IPv6 ::ffff:127.0.0.1)."""
+    raw = str(host or "").strip().lower()
+    if not raw:
+        return False
+    if raw == "localhost":
+        return True
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1]
+    try:
+        ip = ipaddress.ip_address(raw)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        return ip.is_loopback
+    except ValueError:
+        return False
+
+
+def is_trusted_cf_proxy_request(request: Request) -> bool:
+    """Return True only when request arrived from local loopback proxy with Cloudflare Tunnel headers."""
+    client_host = request.client.host if request.client else ""
+    if not is_loopback_host(client_host):
+        return False
+    cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
+    cf_ray = (request.headers.get("cf-ray") or "").strip()
+    return bool(cf_ip and cf_ray)
+
+
+def _write_keys_file_locked(keys: dict[str, str]) -> None:
     _TOKEN_DIR.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(_TOKEN_DIR, 0o700)
     except OSError:
         pass
-    payload = json.dumps({"token": token, "updated_at": int(time.time())}, ensure_ascii=False)
+    payload = json.dumps(
+        {
+            "tunnel_token": keys["tunnel_token"],
+            "lan_token": keys["lan_token"],
+            "session_secret": keys["session_secret"],
+            "updated_at": int(time.time()),
+        },
+        ensure_ascii=False,
+    )
     tmp_path = _TOKEN_FILE.with_suffix(".json.tmp")
     fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
@@ -67,41 +105,61 @@ def _write_token_file_locked(token: str) -> None:
                 pass
 
 
-def get_or_create_mobile_token(rotate: bool = False) -> str:
-    global _CACHED_TOKEN
-    with _LOCK:
-        if not rotate and _CACHED_TOKEN:
-            return _CACHED_TOKEN
+def _get_or_create_mobile_keys(rotate: bool = False) -> dict[str, str]:
+    global _CACHED_KEYS
+    with _TOKEN_LOCK:
+        if (
+            not rotate
+            and _CACHED_KEYS
+            and all(len(_CACHED_KEYS.get(k, "")) >= 32 for k in ("tunnel_token", "lan_token", "session_secret"))
+        ):
+            return dict(_CACHED_KEYS)
         if not rotate and _TOKEN_FILE.is_file():
             try:
                 data = json.loads(_TOKEN_FILE.read_text(encoding="utf-8"))
-                tok = str(data.get("token") or "").strip()
-                if len(tok) >= 32:
-                    _CACHED_TOKEN = tok
-                    return tok
+                tunnel_tok = str(data.get("tunnel_token") or "").strip()
+                lan_tok = str(data.get("lan_token") or "").strip()
+                sess_sec = str(data.get("session_secret") or "").strip()
+                if len(tunnel_tok) >= 32 and len(lan_tok) >= 32 and len(sess_sec) >= 32:
+                    _CACHED_KEYS = {
+                        "tunnel_token": tunnel_tok,
+                        "lan_token": lan_tok,
+                        "session_secret": sess_sec,
+                    }
+                    return dict(_CACHED_KEYS)
             except Exception:
                 pass
-        tok = secrets.token_urlsafe(32)
-        _write_token_file_locked(tok)
-        _CACHED_TOKEN = tok
-        return tok
+        keys = {
+            "tunnel_token": secrets.token_urlsafe(32),
+            "lan_token": secrets.token_urlsafe(32),
+            "session_secret": secrets.token_urlsafe(32),
+        }
+        _write_keys_file_locked(keys)
+        _CACHED_KEYS = keys
+        return dict(keys)
 
 
-def verify_mobile_token(candidate: str) -> bool:
+def get_or_create_mobile_token(rotate: bool = False) -> str:
+    """Return tunnel_token (or rotate all three channel/session keys atomically)."""
+    return _get_or_create_mobile_keys(rotate=rotate)["tunnel_token"]
+
+
+def verify_mobile_token(candidate: str, request: Request | None = None) -> bool:
+    """Channel-bound token verification: Tunnel requests require tunnel_token; direct LAN requires lan_token."""
     cand = str(candidate or "").strip()
     if len(cand) < 32 or len(cand) > 128:
         return False
-    expected = get_or_create_mobile_token(rotate=False)
-    return hmac.compare_digest(cand, expected)
+    keys = _get_or_create_mobile_keys(rotate=False)
+    if request is not None:
+        expected = keys["tunnel_token"] if is_trusted_cf_proxy_request(request) else keys["lan_token"]
+        return hmac.compare_digest(cand, expected)
+    return hmac.compare_digest(cand, keys["tunnel_token"])
 
 
 def _client_rate_key(request: Request) -> str:
-    cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
-    if cf_ip:
+    if is_trusted_cf_proxy_request(request):
+        cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
         return f"cf:{cf_ip[:64]}"
-    xff = (request.headers.get("x-forwarded-for") or "").split(",", 1)[0].strip()
-    if xff:
-        return f"xff:{xff[:64]}"
     host = request.client.host if request.client else "unknown"
     return f"ip:{host[:64]}"
 
@@ -109,7 +167,7 @@ def _client_rate_key(request: Request) -> str:
 def is_rate_limited(request: Request) -> bool:
     key = _client_rate_key(request)
     now = time.monotonic()
-    with _LOCK:
+    with _RATE_LOCK:
         dq = _FAILED_ATTEMPTS.get(key)
         if not dq:
             return False
@@ -124,25 +182,25 @@ def is_rate_limited(request: Request) -> bool:
 def record_auth_failure(request: Request) -> None:
     key = _client_rate_key(request)
     now = time.monotonic()
-    with _LOCK:
-        if len(_FAILED_ATTEMPTS) > 256:
-            stale_keys = [
-                k for k, v in _FAILED_ATTEMPTS.items()
-                if not v or (now - v[-1]) > _RATE_LIMIT_WINDOW_SECONDS
-            ]
-            for k in stale_keys:
-                _FAILED_ATTEMPTS.pop(k, None)
-        dq = _FAILED_ATTEMPTS.setdefault(key, deque())
+    with _RATE_LOCK:
+        dq = _FAILED_ATTEMPTS.get(key)
+        if dq is None:
+            while len(_FAILED_ATTEMPTS) >= _MAX_TRACKED_RATE_KEYS:
+                _FAILED_ATTEMPTS.popitem(last=False)
+            dq = deque()
+            _FAILED_ATTEMPTS[key] = dq
+        else:
+            _FAILED_ATTEMPTS.move_to_end(key)
         while dq and (now - dq[0]) > _RATE_LIMIT_WINDOW_SECONDS:
             dq.popleft()
         dq.append(now)
 
 
 def make_session_cookie_value(ttl_seconds: int = _SESSION_TTL_SECONDS) -> str:
-    token = get_or_create_mobile_token(rotate=False)
+    secret = _get_or_create_mobile_keys(rotate=False)["session_secret"]
     exp = int(time.time()) + max(300, int(ttl_seconds))
     sig = hmac.new(
-        token.encode("utf-8"),
+        secret.encode("utf-8"),
         f"mcp-view-v1:{exp}".encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()[:32]
@@ -159,9 +217,9 @@ def is_valid_session_cookie(raw_value: str) -> bool:
     exp = int(exp_str)
     if exp < int(time.time()):
         return False
-    token = get_or_create_mobile_token(rotate=False)
+    secret = _get_or_create_mobile_keys(rotate=False)["session_secret"]
     expected_sig = hmac.new(
-        token.encode("utf-8"),
+        secret.encode("utf-8"),
         f"mcp-view-v1:{exp}".encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()[:32]
@@ -176,12 +234,14 @@ def is_authorized_readonly_viewer(request: Request) -> bool:
 
 
 def is_https_request(request: Request) -> bool:
-    xfp = (request.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
-    if xfp == "https":
-        return True
-    cf_vis = (request.headers.get("cf-visitor") or "").lower()
-    if '"https"' in cf_vis:
-        return True
+    client_host = request.client.host if request.client else ""
+    if is_loopback_host(client_host):
+        xfp = (request.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
+        if xfp == "https":
+            return True
+        cf_vis = (request.headers.get("cf-visitor") or "").lower()
+        if '"https"' in cf_vis:
+            return True
     return str(request.url.scheme or "").lower() == "https"
 
 
@@ -523,11 +583,11 @@ def render_qr_svg(text: str, *, quiet: int = 4) -> str:
 
 
 def get_mobile_access_info(*, port: int = 8765, lan_bound: bool = False) -> dict[str, Any]:
-    token = get_or_create_mobile_token(rotate=False)
+    keys = _get_or_create_mobile_keys(rotate=False)
     tunnel_host = _detect_tunnel_hostname(port=port)
     lan_ip = _detect_lan_ipv4()
-    tunnel_url = f"https://{tunnel_host}/m/{token}" if tunnel_host else ""
-    lan_url = f"http://{lan_ip}:{int(port)}/m/{token}" if lan_ip else ""
+    tunnel_url = f"https://{tunnel_host}/m/{keys['tunnel_token']}" if tunnel_host else ""
+    lan_url = f"http://{lan_ip}:{int(port)}/m/{keys['lan_token']}" if lan_ip else ""
     return {
         "tunnel_url": tunnel_url,
         "lan_url": lan_url,

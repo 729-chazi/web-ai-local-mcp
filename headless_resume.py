@@ -180,6 +180,66 @@ def _cleanup_on_exit() -> None:
 atexit.register(_cleanup_on_exit)
 
 
+_WATCHER_CONFIG_DIR = Path.home() / ".gemini-local-mcp"
+_WATCHER_CONFIG_FILE = _WATCHER_CONFIG_DIR / "headless_watcher_config.json"
+
+
+def _save_watcher_config_locked() -> None:
+    try:
+        _WATCHER_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(_WATCHER_CONFIG_DIR, 0o700)
+        except OSError:
+            pass
+        payload = json.dumps(
+            {
+                "enabled": bool(_ENABLED),
+                "default_account_id": str(_DEFAULT_ACCOUNT_ID),
+                "updated_at": int(time.time()),
+            },
+            ensure_ascii=False,
+        )
+        tmp_path = _WATCHER_CONFIG_FILE.with_suffix(".json.tmp")
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(payload)
+                f.flush()
+            os.replace(tmp_path, _WATCHER_CONFIG_FILE)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+    except Exception:
+        pass
+
+
+def restore_watcher_config() -> None:
+    """Restore persisted watcher enabled state & default account on server startup / hot-restart."""
+    global _ENABLED, _DEFAULT_ACCOUNT_ID, _LAST_ERROR
+    if not _WATCHER_CONFIG_FILE.is_file():
+        return
+    try:
+        data = json.loads(_WATCHER_CONFIG_FILE.read_text(encoding="utf-8"))
+        saved_enabled = bool(data.get("enabled", False))
+        raw_acct = str(data.get("default_account_id") or "").strip()
+        acct = _validate_account_id(raw_acct) if raw_acct else _DEFAULT_ACCOUNT_ID
+    except Exception:
+        return
+    with _LOCK:
+        _DEFAULT_ACCOUNT_ID = acct
+        _ENABLED = saved_enabled
+        if _ENABLED:
+            try:
+                _ensure_worker_locked()
+                _record_event("start", "", f"服务重启后已自动恢复无头后台续接守护（默认账号：{_DEFAULT_ACCOUNT_ID}）", _DEFAULT_ACCOUNT_ID)
+            except Exception as exc:
+                _LAST_ERROR = redact_secrets(str(exc))
+                _ENABLED = False
+
+
 def toggle_watcher(enabled: bool, default_account_id: str | None = None) -> dict[str, Any]:
     global _ENABLED, _DEFAULT_ACCOUNT_ID, _LAST_ERROR
     proc_to_stop: subprocess.Popen[str] | None = None
@@ -194,6 +254,7 @@ def toggle_watcher(enabled: bool, default_account_id: str | None = None) -> dict
         else:
             proc_to_stop = _detach_worker_locked()
             _record_event("stop", "", "已停止无头 Chrome 后台续接守护")
+        _save_watcher_config_locked()
     if proc_to_stop is not None:
         _terminate_worker_proc(proc_to_stop)
     return get_watcher_snapshot()

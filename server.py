@@ -14,6 +14,7 @@ import difflib
 import fnmatch
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -61,6 +62,7 @@ from code_outline import SUPPORTED_EXTENSIONS, detect_language, extract_outline
 from headless_resume import (
     get_watcher_snapshot,
     register_watched_session,
+    restore_watcher_config,
     toggle_watcher,
     trigger_headless_resume,
 )
@@ -70,6 +72,7 @@ from remote_view import (
     get_or_create_mobile_token,
     is_authorized_readonly_viewer,
     is_https_request,
+    is_loopback_host,
     is_rate_limited,
     make_session_cookie_value,
     record_auth_failure,
@@ -606,7 +609,7 @@ async def mobile_readonly_login(request: Request) -> Response:
     if is_rate_limited(request):
         return HTMLResponse("429 Too Many Requests: 请稍后再试", status_code=429)
     token = str(request.path_params.get("token") or "").strip()
-    if not verify_mobile_token(token):
+    if not verify_mobile_token(token, request):
         record_auth_failure(request)
         return HTMLResponse("403 Forbidden: 手机监控密钥无效或已重置", status_code=403)
     resp = RedirectResponse(
@@ -621,7 +624,7 @@ async def mobile_readonly_login(request: Request) -> Response:
         key=MOBILE_COOKIE_NAME,
         value=make_session_cookie_value(),
         max_age=30 * 86400,
-        path="/",
+        path="/activity",
         httponly=True,
         samesite="lax",
         secure=is_https_request(request),
@@ -909,7 +912,7 @@ async def activity_events(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/activity/mobile-access", methods=["GET"])
 async def activity_mobile_access(request: Request) -> JSONResponse:
-    if not is_local_only_request(request):
+    if not is_local_only_request(request, require_same_origin_get=True):
         return JSONResponse({"error": "forbidden"}, status_code=403)
     info = await asyncio.to_thread(
         get_mobile_access_info,
@@ -6546,6 +6549,75 @@ async def session_handoff(
     return "错误：action 必须是 `load`、`save`、`list` 或 `clear` 之一。" + _collect_bg_job_notifications(sid)
 
 
+_LAN_ALLOWED_PATHS = frozenset(
+    {
+        "/activity",
+        "/activity/events",
+        "/favicon.ico",
+        "/favicon.png",
+        "/apple-touch-icon.png",
+    }
+)
+_SECRET_PATH_LOG_RE = re.compile(r"(/(?:m|mcp)/)[^/\s?]+")
+
+
+class _RedactSecretPathFilter(logging.Filter):
+    """Mask /m/<token> and /mcp/<secret> segments in uvicorn access logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            if isinstance(record.args, tuple) and record.args:
+                record.args = tuple(
+                    _SECRET_PATH_LOG_RE.sub(r"\1[REDACTED]", a) if isinstance(a, str) else a
+                    for a in record.args
+                )
+            elif isinstance(record.msg, str) and ("/m/" in record.msg or "/mcp/" in record.msg):
+                record.msg = _SECRET_PATH_LOG_RE.sub(r"\1[REDACTED]", record.msg)
+        except Exception:
+            pass
+        return True
+
+
+class _LanReadOnlyGateMiddleware:
+    """Block all non-loopback requests except read-only mobile monitor endpoints."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        scope_type = scope.get("type")
+        if scope_type not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        client = scope.get("client")
+        client_host = client[0] if isinstance(client, (list, tuple)) and client else ""
+        if is_loopback_host(client_host):
+            await self.app(scope, receive, send)
+            return
+        if scope_type == "websocket":
+            await send({"type": "websocket.close", "code": 4403})
+            return
+        method = str(scope.get("method") or "").upper()
+        path = str(scope.get("path") or "")
+        is_mobile_login = path.startswith("/m/") and len(path) > 3 and "/" not in path[3:]
+        if method in ("GET", "HEAD") and (path in _LAN_ALLOWED_PATHS or is_mobile_login):
+            await self.app(scope, receive, send)
+            return
+        body = b"403 Forbidden: LAN access is restricted to read-only mobile monitoring"
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 403,
+                "headers": [
+                    (b"content-type", b"text/plain; charset=utf-8"),
+                    (b"cache-control", b"no-store"),
+                    (b"content-length", str(len(body)).encode("ascii")),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Local Streamable HTTP MCP Server for Gemini Web")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
@@ -6577,19 +6649,31 @@ def main() -> None:
     _SERVER_BIND_HOST = str(args.host or "127.0.0.1").strip() or "127.0.0.1"
     _SERVER_BIND_PORT = int(args.port or 8765)
 
+    restore_watcher_config()
+
     mcp_path = f"/mcp/{secret}"
     masked_secret = f"{secret[:4]}****{secret[-4:]}" if len(secret) >= 8 else "****"
     print(f"[web-ai-local-mcp] Listening on http://{args.host}:{args.port}/mcp/{masked_secret}", flush=True)
     print(f"[web-ai-local-mcp] Default workspace: {DEFAULT_WORKSPACE}", flush=True)
 
-    mcp.run(
-        transport="streamable-http",
-        host=args.host,
-        port=args.port,
+    import uvicorn
+
+    access_logger = logging.getLogger("uvicorn.access")
+    access_logger.addFilter(_RedactSecretPathFilter())
+
+    starlette_app = mcp.streamable_http_app(
         streamable_http_path=mcp_path,
         stateless_http=True,
         json_response=True,
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+        host=args.host,
+    )
+    gated_app = _LanReadOnlyGateMiddleware(starlette_app)
+    uvicorn.run(
+        gated_app,
+        host=args.host,
+        port=args.port,
+        log_level=mcp.settings.log_level.lower(),
     )
 
 

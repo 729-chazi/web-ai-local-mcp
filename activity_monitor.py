@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import ipaddress
 import json
 import os
 import re
@@ -1567,7 +1568,29 @@ def clear_swarm_board() -> dict[str, Any]:
         return _copy_swarm_board_locked()
 
 
-def is_local_only_request(request: Request, *, require_same_origin_post: bool = False) -> bool:
+def _is_loopback_client(host: str) -> bool:
+    raw = str(host or "").strip().lower()
+    if not raw:
+        return False
+    if raw == "localhost":
+        return True
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1]
+    try:
+        ip = ipaddress.ip_address(raw)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        return ip.is_loopback
+    except ValueError:
+        return False
+
+
+def is_local_only_request(
+    request: Request,
+    *,
+    require_same_origin_post: bool = False,
+    require_same_origin_get: bool = False,
+) -> bool:
     """Strictly allow only direct localhost requests; block proxy/Cloudflare and DNS rebinding."""
     forbidden_headers = (
         "cf-connecting-ip",
@@ -1590,7 +1613,7 @@ def is_local_only_request(request: Request, *, require_same_origin_post: bool = 
         return False
 
     client_host = request.client.host if request.client else ""
-    if client_host not in ("127.0.0.1", "::1", "localhost"):
+    if not _is_loopback_client(client_host):
         return False
 
     if require_same_origin_post:
@@ -1603,6 +1626,16 @@ def is_local_only_request(request: Request, *, require_same_origin_post: bool = 
         if not sec_fetch and not origin:
             return False
         if sec_fetch and sec_fetch != "same-origin":
+            return False
+        if origin and origin not in (
+            f"http://{host}",
+            f"https://{host}",
+        ):
+            return False
+    elif require_same_origin_get:
+        sec_fetch = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        origin = (request.headers.get("origin") or "").strip().lower()
+        if sec_fetch and sec_fetch not in ("same-origin", "none"):
             return False
         if origin and origin not in (
             f"http://{host}",
