@@ -179,7 +179,8 @@ if [ -z "$SECRET" ]; then
 fi
 
 # 6. 启动本地 MCP 服务（兼容 macOS 默认 Bash 3.2 空数组展开）
-echo "🚀 正在启动本地 MCP 服务 (127.0.0.1:$PORT)..."
+BIND_HOST="${LOCAL_MCP_HOST:-0.0.0.0}"
+echo "🚀 正在启动本地 MCP 服务 ($BIND_HOST:$PORT)..."
 : > "$MCP_LOG"
 EXTRA_ARGS=()
 if [ "${MCP_REQUIRE_CHANGE_SUMMARY:-0}" = "1" ] || [ "${MCP_REQUIRE_CHANGE_SUMMARY:-0}" = "true" ]; then
@@ -188,7 +189,7 @@ fi
 if [ "${MCP_ALLOW_GUI_SUDO:-0}" = "1" ] || [ "${MCP_ALLOW_GUI_SUDO:-0}" = "true" ]; then
   EXTRA_ARGS+=("--allow-gui-sudo")
 fi
-LOCAL_MCP_WORKSPACE="$WORKSPACE_DIR" "$PYTHON_BIN" "$SERVER_SCRIPT" --host 127.0.0.1 --port "$PORT" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} > "$MCP_LOG" 2>&1 &
+LOCAL_MCP_WORKSPACE="$WORKSPACE_DIR" "$PYTHON_BIN" "$SERVER_SCRIPT" --host "$BIND_HOST" --port "$PORT" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} > "$MCP_LOG" 2>&1 &
 MCP_PID=$!
 
 SERVER_READY=0
