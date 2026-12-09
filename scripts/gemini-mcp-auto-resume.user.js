@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Web MCP 自动续接 (Web AI Local MCP Auto-Resume)
 // @namespace    https://github.com/729-chazi/web-ai-local-mcp
-// @version      1.1.0
+// @version      1.1.2
 // @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号，自动触发 @Web AI Local MCP 继续，解决子代理唤醒回合丢失本地 MCP 通道的问题（支持后台与隐藏窗口）。
 // @author       web-ai-local-mcp
 // @match        https://gemini.google.com/*
@@ -141,8 +141,15 @@
       composer.dispatchEvent(new Event('input', { bubbles: true }));
       return;
     }
-    const ok = document.execCommand('insertText', false, text);
-    if (!ok) {
+    const beforeText = getComposerText(composer);
+    let ok = false;
+    try {
+      ok = document.execCommand('insertText', false, text);
+    } catch (_) {
+      ok = false;
+    }
+    if (!ok || getComposerText(composer) === beforeText) {
+      const targetPara = composer.querySelector('p:last-of-type') || composer;
       const sel = window.getSelection();
       if (sel && sel.rangeCount > 0 && composer.contains(sel.anchorNode)) {
         const range = sel.getRangeAt(0);
@@ -154,8 +161,9 @@
         sel.removeAllRanges();
         sel.addRange(range);
       } else {
-        composer.appendChild(document.createTextNode(text));
+        targetPara.appendChild(document.createTextNode(text));
       }
+      composer.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, inputType: 'insertText', data: text }));
       composer.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
     }
   }
@@ -173,13 +181,21 @@
       range.selectNodeContents(composer);
       sel.removeAllRanges();
       sel.addRange(range);
-      const deleted = document.execCommand('delete', false);
+      let deleted = false;
+      try {
+        deleted = document.execCommand('delete', false);
+      } catch (_) {
+        deleted = false;
+      }
       if (!deleted && (composer.innerText || '').trim()) {
         range.deleteContents();
         composer.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
       }
     }
   }
+
+  const EXPLICIT_RESUME_PROMPT_RE =
+    /(?:请|麻烦|直接)[^\n。！？!?.]{0,16}(?:回复|发送|输入)[^\n。！？!?.]{0,24}(?:继续[^\n。！？!?.]{0,12}@?Web AI Local MCP|@?Web AI Local MCP[^\n。！？!?.]{0,12}继续)/i;
 
   function hasStandaloneSentinel(text) {
     if (!text) return false;
@@ -188,7 +204,11 @@
       .map((line) => line.trim())
       .filter((line) => line.length > 0);
     if (lines.length === 0) return false;
-    return lines[lines.length - 1] === CONFIG.sentinel;
+    // 检查末尾 3 条非空行，避免 Gemini 在回复底部附带「已完成 / 所有子智能体均已完成」状态条时遮住暗号
+    const tailLines = lines.slice(-3);
+    if (tailLines.some((line) => line === CONFIG.sentinel)) return true;
+    // 兼容升级前开启的旧会话：未收到新版 SERVER_INSTRUCTIONS 时可能直接写出「请回复 继续 @Web AI Local MCP」
+    return tailLines.some((line) => EXPLICIT_RESUME_PROMPT_RE.test(line));
   }
 
   function getComposerText(composer) {
@@ -213,7 +233,8 @@
     insertTextIntoComposer(composer, `@${CONFIG.appMentionName}`);
 
     let pickedMention = false;
-    const deadline = Date.now() + 1400;
+    const mentionWaitMs = document.hidden ? 4500 : 1800;
+    const deadline = Date.now() + mentionWaitMs;
     while (Date.now() < deadline) {
       const option = findMentionOption(CONFIG.appMentionName);
       if (option) {
@@ -221,17 +242,21 @@
         pickedMention = true;
         break;
       }
-      await sleep(100);
+      await sleep(120);
     }
 
-    await sleep(pickedMention ? 220 : 120);
+    await sleep(pickedMention ? 240 : 160);
     insertTextIntoComposer(composer, ` ${CONFIG.resumeSuffix}`);
     await sleep(260);
 
-    const sendBtn = findSendButton();
-    if (sendBtn) {
-      sendBtn.click();
-      return { ok: true, reason: 'sent' };
+    const sendDeadline = Date.now() + (document.hidden ? 2500 : 1200);
+    while (Date.now() < sendDeadline) {
+      const sendBtn = findSendButton();
+      if (sendBtn) {
+        sendBtn.click();
+        return { ok: true, reason: 'sent' };
+      }
+      await sleep(120);
     }
 
     // 兜底模拟 Enter 发送
@@ -368,17 +393,18 @@
     if (pendingStableTicks < 2) return;
 
     isTriggering = true;
-    lastHandledFingerprint = fingerprint;
     pendingStableFingerprint = '';
     pendingStableTicks = 0;
     updatePill('正在续接...');
     try {
       const outcome = await triggerAutoResume();
       if (outcome.ok) {
+        lastHandledFingerprint = fingerprint;
         consecutiveCount += 1;
         lastTriggerAt = Date.now();
         updatePill(`已续接 (${consecutiveCount})`);
       } else if (outcome.reason === 'draft_present') {
+        lastHandledFingerprint = fingerprint;
         updatePill('有草稿已跳过');
       } else {
         updatePill('未找到输入框');
@@ -400,6 +426,20 @@
     }, 900);
   }
 
+  function startBackgroundHeartbeat() {
+    setInterval(pollLoop, CONFIG.pollIntervalMs);
+    try {
+      const workerCode = `setInterval(() => postMessage('tick'), ${CONFIG.pollIntervalMs});`;
+      const blob = new Blob([workerCode], { type: 'application/javascript' });
+      const worker = new Worker(URL.createObjectURL(blob));
+      worker.onmessage = () => {
+        if (enabled && !isTriggering) pollLoop();
+      };
+    } catch (_) {
+      // 若页面 CSP 禁止 Blob Worker，则自动退回主线程 setInterval + MutationObserver
+    }
+  }
+
   // 启动时先把当前页面已有的最新一条标记为已读，避免刷新页面时误触发旧暗号
   setTimeout(() => {
     const initResp = getLatestModelResponse();
@@ -407,12 +447,12 @@
       lastHandledFingerprint = `${location.pathname}::${initResp.count}::${initResp.text.slice(-260)}`;
     }
     createStatusPill();
-    setInterval(pollLoop, CONFIG.pollIntervalMs);
+    startBackgroundHeartbeat();
     if (document.body) {
       const observer = new MutationObserver(() => {
         if (enabled && !isTriggering) scheduleMutationCheck();
       });
-      observer.observe(document.body, { childList: true, subtree: true });
+      observer.observe(document.body, { childList: true, subtree: true, characterData: true });
     }
     document.addEventListener('visibilitychange', () => {
       if (enabled && !isTriggering) scheduleMutationCheck();
