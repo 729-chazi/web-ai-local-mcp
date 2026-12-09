@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini Web MCP 自动续接 (Web AI Local MCP Auto-Resume)
 // @namespace    https://github.com/729-chazi/web-ai-local-mcp
-// @version      1.1.2
-// @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号，自动触发 @Web AI Local MCP 继续，解决子代理唤醒回合丢失本地 MCP 通道的问题（支持后台与隐藏窗口）。
+// @version      1.2.0
+// @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号自动续接，并支持发送前自动附带 @Web AI Local MCP 蓝标（支持后台、隐藏窗口与独立开关）。
 // @author       web-ai-local-mcp
 // @match        https://gemini.google.com/*
 // @grant        none
@@ -20,9 +20,11 @@
     cooldownMs: 10000,
     maxConsecutive: 30,
     storageKey: 'web_ai_local_mcp_auto_resume_enabled',
+    autoMentionStorageKey: 'web_ai_local_mcp_auto_mention_enabled',
   };
 
   let enabled = localStorage.getItem(CONFIG.storageKey) !== 'false';
+  let autoMentionEnabled = localStorage.getItem(CONFIG.autoMentionStorageKey) !== 'false';
   let consecutiveCount = 0;
   let lastTriggerAt = 0;
   let lastHandledFingerprint = '';
@@ -31,7 +33,9 @@
   let pendingStableFingerprint = '';
   let pendingStableTicks = 0;
   let isTriggering = false;
+  let isAutoMentionSending = false;
   let mutationTimer = null;
+  let autoMentionInterceptorsInstalled = false;
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -84,13 +88,16 @@
   function findComposer() {
     const selectors = [
       'rich-textarea div.ql-editor[contenteditable="true"]',
-      'div.ql-editor[contenteditable="true"]',
-      '[role="textbox"][contenteditable="true"]',
-      'textarea[aria-label]',
+      'input-container div.ql-editor[contenteditable="true"]',
+      'main div.ql-editor[contenteditable="true"]',
+      'main [role="textbox"][contenteditable="true"]',
+      'main textarea[aria-label]',
     ];
     for (const sel of selectors) {
       const el = document.querySelector(sel);
-      if (el && isVisible(el)) return el;
+      if (el && isVisible(el) && !el.closest('mat-dialog-container, [role="dialog"], nav, aside')) {
+        return el;
+      }
     }
     return null;
   }
@@ -266,29 +273,201 @@
     return { ok: true, reason: 'sent' };
   }
 
+  function isMentionMenuOpen() {
+    if (findMentionOption(CONFIG.appMentionName)) return true;
+    const composer = findComposer();
+    if (!composer) return false;
+    const text = getComposerText(composer);
+    if (!/(?:^|\s)@[^\s]*$/.test(text)) return false;
+    const nodes = document.querySelectorAll(
+      '.cdk-overlay-container [role="listbox"], .cdk-overlay-container [role="option"], .cdk-overlay-container .mat-mdc-option'
+    );
+    for (const n of nodes) {
+      if (isVisible(n)) return true;
+    }
+    return false;
+  }
+
+  function hasMentionChip(composer, appName) {
+    if (!composer) return false;
+    const target = appName.toLowerCase();
+    const chipSelectors = [
+      '[data-mention]',
+      '[data-extension]',
+      '.mention',
+      'span[contenteditable="false"]',
+      'button[aria-label]',
+    ];
+    for (const sel of chipSelectors) {
+      const nodes = composer.querySelectorAll(sel);
+      for (const n of nodes) {
+        const txt = (n.innerText || n.textContent || n.getAttribute('aria-label') || '').trim().toLowerCase();
+        if (txt.includes(target)) return true;
+      }
+    }
+    return false;
+  }
+
+  function moveCaretToEnd(composer) {
+    composer.focus();
+    if (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') {
+      const len = (composer.value || '').length;
+      composer.setSelectionRange(len, len);
+      return;
+    }
+    const sel = window.getSelection();
+    if (!sel) return;
+    const target = composer.querySelector('p:last-of-type') || composer;
+    const range = document.createRange();
+    range.selectNodeContents(target);
+    range.collapse(false);
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+
+  async function autoAttachMentionAndSend(composer) {
+    if (!composer || isAutoMentionSending || isTriggering) return;
+    isAutoMentionSending = true;
+    updateAutoMentionBtn('自动@：挂载中...');
+    try {
+      moveCaretToEnd(composer);
+      const curText = getComposerText(composer);
+      const prefix = curText && !/\s$/.test(curText) ? ' ' : '';
+      insertTextIntoComposer(composer, `${prefix}@${CONFIG.appMentionName}`);
+
+      let pickedMention = false;
+      const deadline = Date.now() + (document.hidden ? 4500 : 1800);
+      while (Date.now() < deadline) {
+        const option = findMentionOption(CONFIG.appMentionName);
+        if (option) {
+          option.click();
+          pickedMention = true;
+          break;
+        }
+        await sleep(100);
+      }
+
+      await sleep(pickedMention ? 220 : 140);
+
+      const sendDeadline = Date.now() + 1200;
+      let sent = false;
+      while (Date.now() < sendDeadline) {
+        const sendBtn = findSendButton();
+        if (sendBtn) {
+          sendBtn.click();
+          sent = true;
+          break;
+        }
+        await sleep(100);
+      }
+
+      if (!sent) {
+        composer.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true })
+        );
+      }
+    } catch (err) {
+      console.error('[web-ai-local-mcp auto-mention]', err);
+    } finally {
+      isAutoMentionSending = false;
+      updateAutoMentionBtn();
+    }
+  }
+
+  function installAutoMentionInterceptors() {
+    if (autoMentionInterceptorsInstalled) return;
+    autoMentionInterceptorsInstalled = true;
+
+    document.addEventListener(
+      'keydown',
+      (ev) => {
+        if (!autoMentionEnabled || isAutoMentionSending || isTriggering) return;
+        if (!ev.isTrusted) return;
+        if (ev.key !== 'Enter' || ev.shiftKey || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+        if (ev.isComposing || ev.keyCode === 229) return;
+        const composer = findComposer();
+        if (!composer || !composer.contains(ev.target)) return;
+        if (isMentionMenuOpen() || isGenerating()) return;
+        if (getComposerText(composer).length === 0) return;
+        if (hasMentionChip(composer, CONFIG.appMentionName)) return;
+
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        autoAttachMentionAndSend(composer);
+      },
+      true
+    );
+
+    document.addEventListener(
+      'click',
+      (ev) => {
+        if (!autoMentionEnabled || isAutoMentionSending || isTriggering) return;
+        if (!ev.isTrusted) return;
+        const btn =
+          ev.target && ev.target.closest
+            ? ev.target.closest(
+                'button.send-button, button[aria-label*="Send" i], button[aria-label*="发送"], button[mattooltip*="Send" i], button[mattooltip*="发送"]'
+              )
+            : null;
+        if (!btn || !isVisible(btn) || btn.disabled || btn.getAttribute('aria-disabled') === 'true') return;
+        const composer = findComposer();
+        if (!composer || isGenerating()) return;
+        if (getComposerText(composer).length === 0) return;
+        if (hasMentionChip(composer, CONFIG.appMentionName)) return;
+
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        autoAttachMentionAndSend(composer);
+      },
+      true
+    );
+  }
+
   function createStatusPill() {
-    const id = 'web-ai-local-mcp-resume-pill';
-    if (document.getElementById(id)) return;
-    const pill = document.createElement('button');
-    pill.id = id;
-    pill.type = 'button';
-    pill.style.cssText = [
+    const barId = 'web-ai-local-mcp-control-bar';
+    if (document.getElementById(barId)) return;
+
+    const bar = document.createElement('div');
+    bar.id = barId;
+    bar.style.cssText = [
       'position:fixed',
       'right:18px',
       'bottom:18px',
       'z-index:2147483640',
-      'padding:7px 12px',
+      'display:flex',
+      'align-items:center',
+      'gap:6px',
+      'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif',
+    ].join(';');
+
+    const baseBtnCss = [
+      'padding:7px 11px',
       'border-radius:999px',
       'border:1px solid rgba(148,163,184,0.38)',
       'background:rgba(15,23,42,0.88)',
       'color:#f8fafc',
       'font-size:12px',
-      'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif',
       'cursor:pointer',
       'box-shadow:0 4px 14px rgba(0,0,0,0.28)',
       'backdrop-filter:blur(8px)',
-      'transition:opacity 0.15s ease',
+      'transition:opacity 0.15s ease,border-color 0.15s ease',
     ].join(';');
+
+    const mentionBtn = document.createElement('button');
+    mentionBtn.id = 'web-ai-local-mcp-auto-mention-btn';
+    mentionBtn.type = 'button';
+    mentionBtn.style.cssText = baseBtnCss;
+    mentionBtn.title = '开启后，发送普通消息时自动在末尾附带 @Web AI Local MCP 蓝标';
+    mentionBtn.addEventListener('click', () => {
+      autoMentionEnabled = !autoMentionEnabled;
+      localStorage.setItem(CONFIG.autoMentionStorageKey, String(autoMentionEnabled));
+      updateAutoMentionBtn();
+    });
+
+    const pill = document.createElement('button');
+    pill.id = 'web-ai-local-mcp-resume-pill';
+    pill.type = 'button';
+    pill.style.cssText = baseBtnCss;
     pill.title = '点击切换 MCP 自动续接开关；按住 Shift 点击清零计数';
     pill.addEventListener('click', (ev) => {
       if (ev.shiftKey) {
@@ -301,8 +480,32 @@
       if (enabled) consecutiveCount = 0;
       updatePill();
     });
-    document.body.appendChild(pill);
+
+    bar.appendChild(mentionBtn);
+    bar.appendChild(pill);
+    document.body.appendChild(bar);
+    updateAutoMentionBtn();
     updatePill();
+  }
+
+  function updateAutoMentionBtn(extra = '') {
+    const btn = document.getElementById('web-ai-local-mcp-auto-mention-btn');
+    if (!btn) return;
+    if (extra) {
+      btn.textContent = extra;
+      btn.style.opacity = '0.96';
+      btn.style.borderColor = 'rgba(96,165,250,0.75)';
+      return;
+    }
+    if (autoMentionEnabled) {
+      btn.textContent = '自动@：开';
+      btn.style.opacity = '0.96';
+      btn.style.borderColor = 'rgba(96,165,250,0.75)';
+    } else {
+      btn.textContent = '自动@：关';
+      btn.style.opacity = '0.62';
+      btn.style.borderColor = 'rgba(148,163,184,0.38)';
+    }
   }
 
   function updatePill(extra = '') {
@@ -357,7 +560,7 @@
       }
       return;
     }
-    if (!enabled || isTriggering) return;
+    if (!enabled || isTriggering || isAutoMentionSending) return;
     if (consecutiveCount >= CONFIG.maxConsecutive) {
       updatePill();
       return;
@@ -372,7 +575,7 @@
     const latest = getLatestModelResponse();
     if (!latest || !latest.text) return;
 
-    // 仅当最后一条非空行精确为 [NEED_MCP_RESUME] 时触发，避免正文提及误触发
+    // 仅当末尾 3 行包含独立 [NEED_MCP_RESUME] 或兼容旧会话显式续接提示时触发
     if (!hasStandaloneSentinel(latest.text)) {
       pendingStableFingerprint = '';
       pendingStableTicks = 0;
@@ -433,7 +636,7 @@
       const blob = new Blob([workerCode], { type: 'application/javascript' });
       const worker = new Worker(URL.createObjectURL(blob));
       worker.onmessage = () => {
-        if (enabled && !isTriggering) pollLoop();
+        if (enabled && !isTriggering && !isAutoMentionSending) pollLoop();
       };
     } catch (_) {
       // 若页面 CSP 禁止 Blob Worker，则自动退回主线程 setInterval + MutationObserver
@@ -447,15 +650,16 @@
       lastHandledFingerprint = `${location.pathname}::${initResp.count}::${initResp.text.slice(-260)}`;
     }
     createStatusPill();
+    installAutoMentionInterceptors();
     startBackgroundHeartbeat();
     if (document.body) {
       const observer = new MutationObserver(() => {
-        if (enabled && !isTriggering) scheduleMutationCheck();
+        if (enabled && !isTriggering && !isAutoMentionSending) scheduleMutationCheck();
       });
       observer.observe(document.body, { childList: true, subtree: true, characterData: true });
     }
     document.addEventListener('visibilitychange', () => {
-      if (enabled && !isTriggering) scheduleMutationCheck();
+      if (enabled && !isTriggering && !isAutoMentionSending) scheduleMutationCheck();
     });
   }, 1500);
 })();
