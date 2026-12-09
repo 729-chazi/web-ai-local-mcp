@@ -1,0 +1,687 @@
+#!/usr/bin/env node
+/**
+ * Headless Chrome CDP Auto-Resume Worker for web-ai-local-mcp.
+ *
+ * Reads newline-delimited JSON commands from stdin and writes JSON responses to stdout:
+ *   { "id": "...", "cmd": "resume", "url": "https://gemini.google.com/app/...", "account_id": "acct-1" }
+ *   { "id": "...", "cmd": "shutdown" }
+ *
+ * Uses isolated Chrome profiles under ~/.gemini-local-mcp/watcher-profiles/<account_id>
+ * synced from ~/.external-ai-cli/profiles/<account_id> cookies so external-ai-cli is never blocked.
+ */
+
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
+import { spawn } from 'node:child_process';
+
+const APP_MENTION_NAME = 'Web AI Local MCP';
+const RESUME_SUFFIX = '继续';
+const SENTINEL = '[NEED_MCP_RESUME]';
+const IDLE_SHUTDOWN_MS = 30 * 60 * 1000;
+const GEMINI_URL_RE = /^https:\/\/gemini\.google\.com\/(?:u\/\d+\/)?app\/[A-Za-z0-9_-]+(?:[?#].*)?$/;
+const ACCOUNT_ID_RE = /^[A-Za-z0-9_-]{1,32}$/;
+
+const CHROME_CANDIDATES = [
+  process.env.IMG_GEN_CHROME_BIN || '',
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary',
+  '/Applications/Chromium.app/Contents/MacOS/Chromium',
+  '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+  '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+].filter(Boolean);
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function findChromeBinary() {
+  for (const p of CHROME_CANDIDATES) {
+    try {
+      if (fs.existsSync(p) && fs.statSync(p).isFile()) return p;
+    } catch {}
+  }
+  throw new Error('未找到本机 Chrome 可执行文件，请设置 IMG_GEN_CHROME_BIN');
+}
+
+function pickFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+function resolveImgGenProfile(accountId) {
+  const accountsFile = path.join(os.homedir(), '.external-ai-cli', 'accounts.json');
+  let debugPort = 9223;
+  try {
+    if (fs.existsSync(accountsFile)) {
+      const data = JSON.parse(fs.readFileSync(accountsFile, 'utf8'));
+      if (typeof data.debugPort === 'number' && data.debugPort > 0) debugPort = data.debugPort;
+      for (const acct of data.accounts || []) {
+        if (acct && acct.id === accountId && acct.profileDir) {
+          return { profileDir: path.resolve(acct.profileDir), debugPort };
+        }
+      }
+    }
+  } catch {}
+  return {
+    profileDir: path.join(os.homedir(), '.external-ai-cli', 'profiles', accountId),
+    debugPort,
+  };
+}
+
+function getWatcherProfileDir(accountId) {
+  const base = path.join(os.homedir(), '.gemini-local-mcp', 'watcher-profiles');
+  fs.mkdirSync(base, { recursive: true, mode: 0o700 });
+  const dir = path.join(base, accountId);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return dir;
+}
+
+function killProcessGroup(proc, forceImmediate = false) {
+  if (!proc || proc.exitCode !== null) return;
+  if (forceImmediate) {
+    try {
+      process.kill(-proc.pid, 'SIGKILL');
+    } catch {
+      try {
+        proc.kill('SIGKILL');
+      } catch {}
+    }
+    return;
+  }
+  try {
+    process.kill(-proc.pid, 'SIGTERM');
+  } catch {
+    try {
+      proc.kill('SIGTERM');
+    } catch {}
+  }
+  setTimeout(() => {
+    if (proc.exitCode === null) {
+      try {
+        process.kill(-proc.pid, 'SIGKILL');
+      } catch {
+        try {
+          proc.kill('SIGKILL');
+        } catch {}
+      }
+    }
+  }, 2000).unref();
+}
+
+async function killProcessGroupAndWait(proc, waitMs = 1800) {
+  if (!proc || proc.exitCode !== null) return;
+  try {
+    process.kill(-proc.pid, 'SIGTERM');
+  } catch {
+    try {
+      proc.kill('SIGTERM');
+    } catch {}
+  }
+  const deadline = Date.now() + waitMs;
+  while (proc.exitCode === null && Date.now() < deadline) {
+    await sleep(100);
+  }
+  if (proc.exitCode === null) {
+    killProcessGroup(proc, true);
+    await sleep(100);
+  }
+}
+
+async function fetchJson(url, timeoutMs = 4000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { signal: ctrl.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function waitForTarget(port, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const list = await fetchJson(`http://127.0.0.1:${port}/json/list`, 2000);
+      const page = list.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
+      if (page) return page;
+    } catch {}
+    await sleep(250);
+  }
+  throw new Error(`CDP 端口 ${port} 超时未就绪`);
+}
+
+class CdpClient {
+  constructor(wsUrl) {
+    this.wsUrl = wsUrl;
+    this.ws = null;
+    this.seq = 1;
+    this.pending = new Map();
+  }
+
+  async connect() {
+    this.ws = new WebSocket(this.wsUrl);
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('CDP WebSocket 连接超时')), 10000);
+      this.ws.addEventListener(
+        'open',
+        () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        { once: true }
+      );
+      this.ws.addEventListener(
+        'error',
+        (ev) => {
+          clearTimeout(timer);
+          reject(new Error(ev?.message || 'CDP WebSocket 错误'));
+        },
+        { once: true }
+      );
+    });
+    this.ws.addEventListener('message', (ev) => {
+      try {
+        const msg = JSON.parse(String(ev.data));
+        if (msg.id && this.pending.has(msg.id)) {
+          const { resolve, reject, timer } = this.pending.get(msg.id);
+          clearTimeout(timer);
+          this.pending.delete(msg.id);
+          if (msg.error) reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+          else resolve(msg.result);
+        }
+      } catch {}
+    });
+    this.ws.addEventListener('close', () => {
+      for (const { reject, timer } of this.pending.values()) {
+        clearTimeout(timer);
+        reject(new Error('CDP WebSocket 已关闭'));
+      }
+      this.pending.clear();
+    });
+  }
+
+  send(method, params = {}, timeoutMs = 15000) {
+    return new Promise((resolve, reject) => {
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+        reject(new Error('CDP 未连接'));
+        return;
+      }
+      const id = this.seq++;
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`CDP 方法超时: ${method}`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  async evalJs(expression, timeoutMs = 15000) {
+    const res = await this.send(
+      'Runtime.evaluate',
+      { expression, returnByValue: true, awaitPromise: true },
+      timeoutMs
+    );
+    if (res?.exceptionDetails) {
+      const desc = res.exceptionDetails.exception?.description || res.exceptionDetails.text || 'JS eval error';
+      throw new Error(desc);
+    }
+    return res?.result?.value;
+  }
+
+  close() {
+    try {
+      if (this.ws) this.ws.close();
+    } catch {}
+    this.ws = null;
+  }
+}
+
+async function extractGoogleCookiesFromProfile(accountId) {
+  const { profileDir } = resolveImgGenProfile(accountId);
+  if (!fs.existsSync(profileDir)) {
+    throw new Error(`未找到账号 ${accountId} 的登录目录 (${profileDir})，请先运行 external-ai login --account ${accountId}`);
+  }
+  // 严格保护 external-ai-cli 正在使用的原 profile，避免注入多余标签页或争抢 SingletonLock
+  if (fs.existsSync(path.join(profileDir, 'SingletonLock'))) {
+    throw new Error(`账号 ${accountId} 的浏览器正在被 external-ai-cli 使用，请等生图完成后再试`);
+  }
+  const chromeBin = findChromeBinary();
+  const freePort = await pickFreePort();
+  let proc = null;
+  try {
+    proc = spawn(
+      chromeBin,
+      [
+        '--headless=new',
+        `--remote-debugging-port=${freePort}`,
+        `--user-data-dir=${profileDir}`,
+        '--profile-directory=Default',
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--disable-default-apps',
+        '--disable-background-networking',
+        '--disable-sync',
+        '--disable-blink-features=AutomationControlled',
+        '--window-size=1280,900',
+        'about:blank',
+      ],
+      { stdio: 'ignore', detached: true }
+    );
+    const target = await waitForTarget(freePort, 12000);
+    const cdp = new CdpClient(target.webSocketDebuggerUrl);
+    await cdp.connect();
+    try {
+      await cdp.send('Network.enable');
+      await sleep(800);
+      const { cookies } = await cdp.send('Network.getAllCookies');
+      const googleCookies = (cookies || []).filter((c) => {
+        const d = String(c.domain || '').toLowerCase();
+        return d.endsWith('google.com') || d === 'google.com';
+      });
+      if (!googleCookies.some((c) => c.name === '__Secure-1PSID' && c.value)) {
+        throw new Error(`账号 ${accountId} 未登录或登录已过期，请运行 external-ai login --account ${accountId}`);
+      }
+      return googleCookies;
+    } finally {
+      cdp.close();
+    }
+  } finally {
+    await killProcessGroupAndWait(proc, 1800);
+  }
+}
+
+// Per-account warm headless Chrome pool
+const browserPool = new Map(); // accountId -> { proc, port, lastUsedAt, cookiesSynced }
+
+async function ensureWatcherBrowser(accountId, forceSyncCookies = false) {
+  let entry = browserPool.get(accountId);
+  if (entry && entry.proc && entry.proc.exitCode === null) {
+    try {
+      await fetchJson(`http://127.0.0.1:${entry.port}/json/version`, 2000);
+      entry.lastUsedAt = Date.now();
+      if (forceSyncCookies) {
+        await injectCookiesIntoBrowser(entry.port, accountId);
+        entry.cookiesSynced = true;
+      }
+      return entry;
+    } catch {
+      await killProcessGroupAndWait(entry.proc, 1200);
+      browserPool.delete(accountId);
+    }
+  }
+
+  const chromeBin = findChromeBinary();
+  const watcherDir = getWatcherProfileDir(accountId);
+  const port = await pickFreePort();
+  const proc = spawn(
+    chromeBin,
+    [
+      '--headless=new',
+      `--remote-debugging-port=${port}`,
+      `--user-data-dir=${watcherDir}`,
+      '--profile-directory=Default',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--disable-default-apps',
+      '--disable-background-networking',
+      '--disable-sync',
+      '--disable-blink-features=AutomationControlled',
+      '--window-size=1366,900',
+      'about:blank',
+    ],
+    { stdio: 'ignore', detached: true }
+  );
+  try {
+    await waitForTarget(port, 15000);
+    entry = { proc, port, lastUsedAt: Date.now(), cookiesSynced: false };
+    browserPool.set(accountId, entry);
+
+    // 首次或强制同步时从 external-ai-cli 登录态复制 Google Cookie，绝不占用原 profile 锁
+    await injectCookiesIntoBrowser(port, accountId);
+    entry.cookiesSynced = true;
+    return entry;
+  } catch (err) {
+    browserPool.delete(accountId);
+    await killProcessGroupAndWait(proc, 1500);
+    throw err;
+  }
+}
+
+async function injectCookiesIntoBrowser(port, accountId) {
+  const cookies = await extractGoogleCookiesFromProfile(accountId);
+  const target = await waitForTarget(port, 8000);
+  const cdp = new CdpClient(target.webSocketDebuggerUrl);
+  await cdp.connect();
+  try {
+    await cdp.send('Network.enable');
+    for (const c of cookies) {
+      try {
+        const param = {
+          name: c.name,
+          value: c.value,
+          domain: c.domain,
+          path: c.path || '/',
+          secure: !!c.secure,
+          httpOnly: !!c.httpOnly,
+        };
+        if (c.sameSite) param.sameSite = c.sameSite;
+        if (typeof c.expires === 'number' && c.expires > 0) param.expires = c.expires;
+        await cdp.send('Network.setCookie', param, 5000);
+      } catch {}
+    }
+  } finally {
+    cdp.close();
+  }
+}
+
+const INSPECT_PAGE_EXPR = `(() => {
+  const href = location.href;
+  const isLogin = href.includes('accounts.google.com');
+  const stopSelectors = [
+    'button[aria-label*="Stop" i]',
+    'button[aria-label*="停止"]',
+    'button[mattooltip*="Stop" i]',
+    'button[mattooltip*="停止"]',
+    '.stop-icon',
+  ];
+  let generating = false;
+  for (const sel of stopSelectors) {
+    for (const n of document.querySelectorAll(sel)) {
+      const r = n.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) { generating = true; break; }
+    }
+    if (generating) break;
+  }
+  const respSelectors = ['model-response', '[data-message-author-role="model"]', '.response-container', '.model-response-text'];
+  let latestText = '';
+  let respCount = 0;
+  for (const sel of respSelectors) {
+    const list = Array.from(document.querySelectorAll(sel));
+    if (list.length > 0) {
+      respCount = list.length;
+      const last = list[list.length - 1];
+      latestText = (last.innerText || last.textContent || '').trim();
+      break;
+    }
+  }
+  const composerSelectors = [
+    'rich-textarea div.ql-editor[contenteditable="true"]',
+    'input-container div.ql-editor[contenteditable="true"]',
+    'main div.ql-editor[contenteditable="true"]',
+    'main [role="textbox"][contenteditable="true"]',
+  ];
+  let composerFound = false;
+  let composerText = '';
+  for (const sel of composerSelectors) {
+    const el = document.querySelector(sel);
+    if (el) {
+      composerFound = true;
+      composerText = (el.innerText || el.textContent || '').trim();
+      break;
+    }
+  }
+  const lines = latestText.split(/\\r?\\n/).map(s => s.trim()).filter(Boolean);
+  const tailLines = lines.slice(-3);
+  const explicitRe = /(?:请|麻烦|直接)[^\\n。！？!?.]{0,16}(?:回复|发送|输入)[^\\n。！？!?.]{0,24}(?:继续[^\\n。！？!?.]{0,12}@?Web AI Local MCP|@?Web AI Local MCP[^\\n。！？!?.]{0,12}继续)/i;
+  const hasSentinel = tailLines.some(l => l === ${JSON.stringify(SENTINEL)}) || tailLines.some(l => explicitRe.test(l));
+  return { href, isLogin, generating, respCount, composerFound, composerText, hasSentinel };
+})()`;
+
+async function performResumeInHeadless({ url, accountId }) {
+  if (!GEMINI_URL_RE.test(url)) {
+    throw new Error('安全拦截：仅允许监听 https://gemini.google.com/app/... 会话链接');
+  }
+  if (!ACCOUNT_ID_RE.test(accountId)) {
+    throw new Error(`无效的账号 ID: ${accountId}`);
+  }
+
+  const runAttempt = async (forceSync) => {
+    const entry = await ensureWatcherBrowser(accountId, forceSync);
+    const target = await waitForTarget(entry.port, 8000);
+    const cdp = new CdpClient(target.webSocketDebuggerUrl);
+    await cdp.connect();
+    try {
+      await cdp.send('Page.enable');
+      await cdp.send('Runtime.enable');
+      await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true });
+      await cdp.send('Page.bringToFront');
+      await cdp.send('Page.navigate', { url });
+
+      // 等待会话内容与输入框渲染
+      let state = null;
+      const loadDeadline = Date.now() + 20000;
+      while (Date.now() < loadDeadline) {
+        await sleep(800);
+        try {
+          state = await cdp.evalJs(INSPECT_PAGE_EXPR);
+        } catch {
+          // 页面跳转期间旧执行上下文可能销毁，继续重试直到新页面就绪
+          continue;
+        }
+        if (state?.isLogin) {
+          return { ok: false, reason: 'auth_required' };
+        }
+        if (state?.composerFound && state?.respCount > 0) {
+          break;
+        }
+      }
+      if (!state || !state.composerFound) {
+        return { ok: false, reason: 'no_composer' };
+      }
+      if (state.generating) {
+        return { ok: false, reason: 'still_generating' };
+      }
+      if (!state.hasSentinel) {
+        return { ok: false, reason: 'no_sentinel' };
+      }
+      if (state.composerText && state.composerText.length > 0) {
+        return { ok: false, reason: 'draft_present' };
+      }
+
+      // 聚焦主输入框并用真 CDP Input.insertText 输入 @Web AI Local MCP
+      const focused = await cdp.evalJs(`(() => {
+        const sels = [
+          'rich-textarea div.ql-editor[contenteditable="true"]',
+          'input-container div.ql-editor[contenteditable="true"]',
+          'main div.ql-editor[contenteditable="true"]',
+        ];
+        for (const s of sels) {
+          const el = document.querySelector(s);
+          if (el) { el.focus(); el.click(); return true; }
+        }
+        return false;
+      })()`);
+      if (!focused) return { ok: false, reason: 'focus_failed' };
+
+      await sleep(180);
+      await cdp.send('Input.insertText', { text: `@${APP_MENTION_NAME}` });
+
+      // 等待官方 @Web AI Local MCP 联想菜单出现并点击
+      let picked = false;
+      const menuDeadline = Date.now() + 5000;
+      while (Date.now() < menuDeadline) {
+        picked = await cdp.evalJs(`(() => {
+          const target = ${JSON.stringify(APP_MENTION_NAME.toLowerCase())};
+          const sels = [
+            '[role="listbox"] [role="option"]',
+            '[role="menu"] [role="menuitem"]',
+            '.mat-mdc-option',
+            '.cdk-overlay-container button',
+            '.cdk-overlay-container [role="option"]',
+          ];
+          for (const sel of sels) {
+            for (const item of document.querySelectorAll(sel)) {
+              const r = item.getBoundingClientRect();
+              if (r.width <= 0 || r.height <= 0) continue;
+              const txt = (item.innerText || item.textContent || '').trim().toLowerCase();
+              if (txt.includes(target)) { item.click(); return true; }
+            }
+          }
+          return false;
+        })()`);
+        if (picked) break;
+        await sleep(150);
+      }
+
+      await sleep(picked ? 300 : 180);
+      await cdp.send('Input.insertText', { text: ` ${RESUME_SUFFIX}` });
+      await sleep(300);
+
+      const clickedSend = await cdp.evalJs(`(() => {
+        const sels = [
+          'button.send-button',
+          'button[aria-label*="Send" i]',
+          'button[aria-label*="发送"]',
+          'button[mattooltip*="Send" i]',
+          'button[mattooltip*="发送"]',
+        ];
+        for (const sel of sels) {
+          for (const btn of document.querySelectorAll(sel)) {
+            const r = btn.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0 && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
+              btn.click();
+              return true;
+            }
+          }
+        }
+        return false;
+      })()`);
+
+      if (!clickedSend) {
+        await cdp.send('Input.dispatchKeyEvent', {
+          type: 'keyDown',
+          key: 'Enter',
+          code: 'Enter',
+          windowsVirtualKeyCode: 13,
+          nativeVirtualKeyCode: 13,
+        });
+        await cdp.send('Input.dispatchKeyEvent', {
+          type: 'keyUp',
+          key: 'Enter',
+          code: 'Enter',
+          windowsVirtualKeyCode: 13,
+          nativeVirtualKeyCode: 13,
+        });
+      }
+
+      // 等待输入框清空或进入生成态，确认请求已发出后再切回 about:blank
+      const confirmDeadline = Date.now() + 4500;
+      let submitted = false;
+      while (Date.now() < confirmDeadline) {
+        await sleep(300);
+        try {
+          const post = await cdp.evalJs(INSPECT_PAGE_EXPR);
+          if (post && (post.generating || (post.composerFound && !post.composerText))) {
+            submitted = true;
+            break;
+          }
+        } catch {}
+      }
+      if (!submitted) {
+        return { ok: false, reason: 'submit_unconfirmed' };
+      }
+
+      await sleep(400);
+      // 切回 about:blank 释放页面持续渲染占用
+      try {
+        await cdp.send('Page.navigate', { url: 'about:blank' });
+      } catch {}
+
+      return { ok: true, reason: 'resumed', pickedMention: !!picked };
+    } finally {
+      cdp.close();
+    }
+  };
+
+  const first = await runAttempt(false);
+  if (!first.ok && first.reason === 'auth_required') {
+    return await runAttempt(true);
+  }
+  return first;
+}
+
+// 定期回收空闲超过 30 分钟的无头 Chrome
+setInterval(() => {
+  const now = Date.now();
+  for (const [acctId, entry] of browserPool.entries()) {
+    if (now - entry.lastUsedAt > IDLE_SHUTDOWN_MS) {
+      killProcessGroup(entry.proc);
+      browserPool.delete(acctId);
+    }
+  }
+}, 60 * 1000).unref();
+
+async function shutdownAllAndWait() {
+  const entries = Array.from(browserPool.values());
+  browserPool.clear();
+  await Promise.all(entries.map((entry) => killProcessGroupAndWait(entry.proc, 1500)));
+}
+
+let exiting = false;
+async function gracefulExit(code = 0) {
+  if (exiting) return;
+  exiting = true;
+  try {
+    await shutdownAllAndWait();
+  } catch {}
+  process.exit(code);
+}
+
+process.on('SIGTERM', () => {
+  gracefulExit(0);
+});
+process.on('SIGINT', () => {
+  gracefulExit(0);
+});
+
+let queue = Promise.resolve();
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  let req;
+  try {
+    req = JSON.parse(trimmed);
+  } catch {
+    return;
+  }
+  const id = req.id || '';
+  queue = queue.then(async () => {
+    try {
+      if (req.cmd === 'shutdown') {
+        await shutdownAllAndWait();
+        process.stdout.write(JSON.stringify({ id, ok: true, reason: 'shutdown' }) + '\n');
+        process.exit(0);
+      }
+      if (req.cmd === 'resume') {
+        const res = await performResumeInHeadless({
+          url: String(req.url || ''),
+          accountId: String(req.account_id || 'acct-1'),
+        });
+        process.stdout.write(JSON.stringify({ id, ...res }) + '\n');
+        return;
+      }
+      process.stdout.write(JSON.stringify({ id, ok: false, reason: `unknown_cmd:${req.cmd}` }) + '\n');
+    } catch (err) {
+      process.stdout.write(
+        JSON.stringify({ id, ok: false, reason: 'error', error: String(err?.message || err) }) + '\n'
+      );
+    }
+  });
+});
+
+rl.on('close', () => {
+  gracefulExit(0);
+});
