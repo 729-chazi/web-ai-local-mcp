@@ -1599,6 +1599,7 @@ def is_local_only_request(
         "x-forwarded-for",
         "x-forwarded-host",
         "x-real-ip",
+        "forwarded",
     )
     for h in forbidden_headers:
         if request.headers.get(h):

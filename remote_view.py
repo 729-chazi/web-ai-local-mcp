@@ -196,18 +196,28 @@ def record_auth_failure(request: Request) -> None:
         dq.append(now)
 
 
-def make_session_cookie_value(ttl_seconds: int = _SESSION_TTL_SECONDS) -> str:
+def _request_channel(request: Request | None) -> str:
+    if request is not None and is_trusted_cf_proxy_request(request):
+        return "tunnel"
+    return "lan"
+
+
+def make_session_cookie_value(
+    request: Request | None = None,
+    ttl_seconds: int = _SESSION_TTL_SECONDS,
+) -> str:
     secret = _get_or_create_mobile_keys(rotate=False)["session_secret"]
+    channel = _request_channel(request)
     exp = int(time.time()) + max(300, int(ttl_seconds))
     sig = hmac.new(
         secret.encode("utf-8"),
-        f"mcp-view-v1:{exp}".encode("utf-8"),
+        f"mcp-view-v2:{channel}:{exp}".encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()[:32]
     return f"{exp}.{sig}"
 
 
-def is_valid_session_cookie(raw_value: str) -> bool:
+def is_valid_session_cookie(raw_value: str, request: Request | None = None) -> bool:
     val = str(raw_value or "").strip()
     if "." not in val or len(val) > 80:
         return False
@@ -218,9 +228,10 @@ def is_valid_session_cookie(raw_value: str) -> bool:
     if exp < int(time.time()):
         return False
     secret = _get_or_create_mobile_keys(rotate=False)["session_secret"]
+    channel = _request_channel(request)
     expected_sig = hmac.new(
         secret.encode("utf-8"),
-        f"mcp-view-v1:{exp}".encode("utf-8"),
+        f"mcp-view-v2:{channel}:{exp}".encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()[:32]
     return hmac.compare_digest(sig, expected_sig)
@@ -230,7 +241,7 @@ def is_authorized_readonly_viewer(request: Request) -> bool:
     raw = request.cookies.get(MOBILE_COOKIE_NAME) or ""
     if not raw:
         return False
-    return is_valid_session_cookie(raw)
+    return is_valid_session_cookie(raw, request)
 
 
 def is_https_request(request: Request) -> bool:

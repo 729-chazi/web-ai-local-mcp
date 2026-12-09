@@ -622,7 +622,7 @@ async def mobile_readonly_login(request: Request) -> Response:
     )
     resp.set_cookie(
         key=MOBILE_COOKIE_NAME,
-        value=make_session_cookie_value(),
+        value=make_session_cookie_value(request),
         max_age=30 * 86400,
         path="/activity",
         httponly=True,
@@ -6578,11 +6578,25 @@ class _RedactSecretPathFilter(logging.Filter):
         return True
 
 
-class _LanReadOnlyGateMiddleware:
-    """Block all non-loopback requests except read-only mobile monitor endpoints."""
+_PROXY_HEADER_NAMES = frozenset(
+    {
+        b"cf-connecting-ip",
+        b"cf-ray",
+        b"cf-visitor",
+        b"x-forwarded-for",
+        b"x-forwarded-host",
+        b"x-real-ip",
+        b"forwarded",
+    }
+)
 
-    def __init__(self, app: Any) -> None:
+
+class _LanReadOnlyGateMiddleware:
+    """Enforce ASGI allowlists: direct loopback full access; Tunnel -> MCP + readonly monitor; LAN -> readonly monitor only."""
+
+    def __init__(self, app: Any, *, mcp_path: str = "") -> None:
         self.app = app
+        self.mcp_path = str(mcp_path or "")
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         scope_type = scope.get("type")
@@ -6591,7 +6605,13 @@ class _LanReadOnlyGateMiddleware:
             return
         client = scope.get("client")
         client_host = client[0] if isinstance(client, (list, tuple)) and client else ""
-        if is_loopback_host(client_host):
+        is_loopback = is_loopback_host(client_host)
+        raw_headers = scope.get("headers") or ()
+        has_proxy_hdr = any(
+            isinstance(k, (bytes, bytearray)) and bytes(k).lower() in _PROXY_HEADER_NAMES and bool(v)
+            for k, v in raw_headers
+        )
+        if is_loopback and not has_proxy_hdr:
             await self.app(scope, receive, send)
             return
         if scope_type == "websocket":
@@ -6599,11 +6619,15 @@ class _LanReadOnlyGateMiddleware:
             return
         method = str(scope.get("method") or "").upper()
         path = str(scope.get("path") or "")
+        # Cloudflare Tunnel (loopback + proxy headers) may also reach the exact secret MCP endpoint
+        if is_loopback and has_proxy_hdr and self.mcp_path and path == self.mcp_path:
+            await self.app(scope, receive, send)
+            return
         is_mobile_login = path.startswith("/m/") and len(path) > 3 and "/" not in path[3:]
         if method in ("GET", "HEAD") and (path in _LAN_ALLOWED_PATHS or is_mobile_login):
             await self.app(scope, receive, send)
             return
-        body = b"403 Forbidden: LAN access is restricted to read-only mobile monitoring"
+        body = b"403 Forbidden: remote access is restricted"
         await send(
             {
                 "type": "http.response.start",
@@ -6668,12 +6692,13 @@ def main() -> None:
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
         host=args.host,
     )
-    gated_app = _LanReadOnlyGateMiddleware(starlette_app)
+    gated_app = _LanReadOnlyGateMiddleware(starlette_app, mcp_path=mcp_path)
     uvicorn.run(
         gated_app,
         host=args.host,
         port=args.port,
         log_level=mcp.settings.log_level.lower(),
+        proxy_headers=False,
     )
 
 
