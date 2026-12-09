@@ -3098,15 +3098,165 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     .watcher-toggle-btn:disabled { opacity: 0.55; cursor: not-allowed; }
     body.readonly-view .perm-group,
     body.readonly-view #btnRestart,
-    body.readonly-view #btnMobileAccess,
-    body.readonly-view #mobileAccessPanel,
-    body.readonly-view #watcherBar .watcher-right,
+    body.readonly-view #btnSettings,
+    body.readonly-view #settingsModal,
     body.readonly-view .approval-actions,
     body.readonly-view .bg-stop-btn,
     body.readonly-view .rollback-btn,
     body.readonly-view .rename-btn,
     body.readonly-view .reveal-btn {
       display: none !important;
+    }
+    .settings-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--text-tertiary);
+      display: none;
+      flex-shrink: 0;
+    }
+    .settings-dot.on {
+      display: inline-block;
+      background: var(--green);
+      box-shadow: 0 0 0 2px var(--green-bg);
+    }
+    .settings-dot.wait {
+      display: inline-block;
+      background: #d97706;
+    }
+    .settings-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 900;
+      background: rgba(15, 23, 42, 0.56);
+      backdrop-filter: blur(4px);
+      -webkit-backdrop-filter: blur(4px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px 14px;
+    }
+    .settings-backdrop.open {
+      display: flex;
+    }
+    .settings-dialog {
+      width: min(720px, 100%);
+      max-height: min(86vh, 820px);
+      display: flex;
+      flex-direction: column;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 16px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.35);
+      overflow: hidden;
+    }
+    .settings-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface-subtle);
+    }
+    .settings-title {
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--text);
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .settings-body {
+      padding: 16px 18px 20px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    .settings-section {
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--surface-subtle);
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .settings-section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .settings-section-title {
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--text);
+    }
+    .settings-section-desc {
+      font-size: 12px;
+      color: var(--text-secondary);
+      line-height: 1.45;
+    }
+    .settings-section .watcher-bar {
+      margin: 0;
+      padding: 0;
+      border: none;
+      background: transparent;
+      box-shadow: none;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 10px;
+    }
+    .watcher-controls-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .watcher-session-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-top: 2px;
+      padding-top: 8px;
+      border-top: 1px dashed var(--border);
+    }
+    .watcher-session-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 9px;
+    }
+    .watcher-session-name {
+      color: var(--text);
+      font-weight: 500;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 62%;
+    }
+    .watcher-session-status {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      color: var(--text-tertiary);
+      white-space: nowrap;
+    }
+    .settings-section .panel-card {
+      margin: 0;
+      padding: 0;
+      border: none;
+      background: transparent;
+      box-shadow: none;
+      display: block !important;
     }
     .mobile-qr-grid {
       display: grid;
@@ -3118,7 +3268,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       padding: 12px;
       border-radius: 10px;
       border: 1px solid var(--border);
-      background: var(--surface-subtle);
+      background: var(--surface);
       display: flex;
       flex-direction: column;
       align-items: center;
@@ -3145,7 +3295,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 11px;
       color: var(--text-secondary);
-      background: var(--surface);
+      background: var(--surface-subtle);
       border: 1px solid var(--border);
       border-radius: 6px;
       padding: 5px 8px;
@@ -3198,9 +3348,10 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
             <div class="menu-section-label">快捷操作</div>
             <div class="action-btn-row">
               <button id="btnTheme" class="btn-ghost btn-icon" title="切换浅色 / 深色主题" aria-label="切换浅色或深色主题" onclick="toggleTheme()"></button>
-              <button id="btnMobileAccess" class="btn-ghost" title="生成手机只读监控二维码与链接" onclick="toggleMobileAccess()">
-                <svg class="ic" viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
-                <span>手机监控</span>
+              <button id="btnSettings" class="btn-ghost" title="无头后台续接与手机只读监控设置" onclick="toggleSettingsModal()">
+                <svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+                <span>设置</span>
+                <span id="settingsWatcherDot" class="settings-dot" title="无头后台续接状态"></span>
               </button>
               <button id="btnRestart" class="btn-ghost" onclick="restartServer()">
                 <svg class="ic" viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
@@ -3259,9 +3410,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
   <main>
     <div id="questionBar" class="approval-bar" role="region" aria-label="本地代理提问队列"></div>
     <div id="approvalBar" class="approval-bar" role="region" aria-label="高危命令确认队列"></div>
-    <section id="mobileAccessPanel" class="panel-card" aria-label="手机只读监控入口"></section>
     <section id="liveSummaryCard" class="live-summary-card" aria-label="现在在做什么"></section>
-    <section id="watcherBar" class="watcher-bar" aria-label="无头后台续接控制"></section>
     <div id="statsPanel" class="panel-card"></div>
     <div id="metricsPanel" class="panel-card"></div>
     <div id="artifactsPanel" class="panel-card"></div>
@@ -3269,6 +3418,34 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     <div id="feedFoldBar" class="feed-fold-bar"></div>
     <div id="list"></div>
   </main>
+  <div id="settingsModal" class="settings-backdrop" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle" onclick="if (event.target === this) closeSettingsModal()">
+    <div class="settings-dialog">
+      <div class="settings-header">
+        <span id="settingsModalTitle" class="settings-title">
+          <svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+          <span>面板设置</span>
+        </span>
+        <button type="button" class="btn-ghost" onclick="closeSettingsModal()">关闭</button>
+      </div>
+      <div class="settings-body">
+        <div class="settings-section">
+          <div class="settings-section-head">
+            <span class="settings-section-title">无头后台续接</span>
+          </div>
+          <div class="settings-section-desc">
+            服务后端每 20 秒主动用无头 Chrome 巡检已登记的 Gemini 对话；即使电脑端 Chrome 窗口隐藏或你在手机端回复，也会在后台自动检测停滞并续发，不抢占电脑焦点。
+          </div>
+          <section id="watcherBar" class="watcher-bar" aria-label="无头后台续接控制"></section>
+        </div>
+        <div class="settings-section">
+          <div class="settings-section-head">
+            <span class="settings-section-title">手机只读监控入口</span>
+          </div>
+          <section id="mobileAccessPanel" class="panel-card" aria-label="手机只读监控入口"></section>
+        </div>
+      </div>
+    </div>
+  </div>
   <div id="toast" class="toast" role="status" aria-live="polite">
     <span class="toast-dot"></span>
     <span id="toastMsg"></span>
@@ -5236,17 +5413,31 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       const sig = JSON.stringify({
         en: Boolean(state.enabled),
         run: Boolean(state.running),
+        poll: Number(state.poll_interval_seconds || 20),
         acct: String(state.default_account_id || 'acct-1'),
         accts: rawAccounts.map(a => [a.id, a.display_name || a.email || a.id]),
         tot: Number(state.total_resumed || 0),
-        cnt: sessions.length,
+        sess: sessions.slice(0, 6).map(s => [
+          String(s.url || ''),
+          String(s.title || ''),
+          String(s.last_status || ''),
+          Number(s.resume_count || 0),
+          Number(s.last_checked_at || 0)
+        ]),
         err: String(state.last_error || ''),
         busy: togglingWatcher
       });
+      const navDot = document.getElementById('settingsWatcherDot');
+      if (navDot) {
+        navDot.className = 'settings-dot' + (state.enabled ? (state.running ? ' on' : ' wait') : '');
+      }
       if (sig === lastWatcherSig) return;
       lastWatcherSig = sig;
 
       bar.textContent = '';
+
+      const controlsRow = document.createElement('div');
+      controlsRow.className = 'watcher-controls-row';
 
       const left = document.createElement('div');
       left.className = 'watcher-left';
@@ -5255,16 +5446,12 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       dot.className = 'watcher-dot' + (state.enabled ? (state.running ? ' on' : ' wait') : '');
       left.appendChild(dot);
 
-      const title = document.createElement('span');
-      title.className = 'watcher-title';
-      title.textContent = '无头后台续接';
-      left.appendChild(title);
-
       const meta = document.createElement('span');
       meta.className = 'watcher-meta';
+      const pollSec = Number(state.poll_interval_seconds || 20);
       const statusText = !state.enabled
         ? '已关闭'
-        : (state.running ? '运行中 · 不抢焦点' : '已开启 · 待命中');
+        : (state.running ? `后台主动巡检中（每 ${pollSec} 秒）· 不抢焦点` : '已开启 · 待命中');
       meta.textContent = `${statusText} · 监听 ${sessions.length} 个标签 · 已续接 ${Number(state.total_resumed || 0)} 次`;
       left.appendChild(meta);
 
@@ -5276,7 +5463,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
         left.appendChild(err);
       }
 
-      bar.appendChild(left);
+      controlsRow.appendChild(left);
 
       const right = document.createElement('div');
       right.className = 'watcher-right';
@@ -5317,7 +5504,45 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       });
       right.appendChild(btn);
 
-      bar.appendChild(right);
+      controlsRow.appendChild(right);
+      bar.appendChild(controlsRow);
+
+      if (sessions.length > 0) {
+        const listEl = document.createElement('div');
+        listEl.className = 'watcher-session-list';
+        const statusMap = {
+          watching: '巡检中',
+          generating: '生成中',
+          resumed: '已自动续接',
+          already_resumed: '已续接待回应',
+          draft_present: '有未发送草稿',
+          registered: '已登记',
+          failed: '巡检异常'
+        };
+        for (const s of sessions.slice(0, 6)) {
+          const item = document.createElement('div');
+          item.className = 'watcher-session-item';
+          const name = document.createElement('span');
+          name.className = 'watcher-session-name';
+          const rawUrl = String(s.url || '');
+          let shortTail = rawUrl;
+          try {
+            shortTail = new URL(rawUrl).pathname || rawUrl;
+          } catch {}
+          name.textContent = String(s.title || shortTail || rawUrl);
+          name.title = rawUrl;
+          item.appendChild(name);
+
+          const st = document.createElement('span');
+          st.className = 'watcher-session-status';
+          const stLabel = statusMap[String(s.last_status || '')] || String(s.last_status || '已登记');
+          const cnt = Number(s.resume_count || 0);
+          st.textContent = cnt > 0 ? `${stLabel} · 续接 ${cnt} 次` : stLabel;
+          item.appendChild(st);
+          listEl.appendChild(item);
+        }
+        bar.appendChild(listEl);
+      }
     }
 
     function _watcherAccountLabel(accountId, watcherState) {
@@ -5369,7 +5594,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
     }
 
     let readOnlyView = false;
-    let mobileAccessOpen = false;
+    let settingsModalOpen = false;
     let mobileAccessBusy = false;
 
     function applyReadOnlyView(isRo) {
@@ -5377,6 +5602,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       if (next === readOnlyView) return;
       readOnlyView = next;
       document.body.classList.toggle('readonly-view', next);
+      if (next && settingsModalOpen) closeSettingsModal();
       const st = document.getElementById('statusText');
       if (st) st.textContent = next ? '手机只读监控' : '本机实时监控';
     }
@@ -5425,19 +5651,14 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
 
     function _renderMobileAccessPanel(info) {
       const panel = document.getElementById('mobileAccessPanel');
-      if (!panel) return;
-      if (!mobileAccessOpen || readOnlyView) {
-        panel.classList.remove('visible');
-        return;
-      }
-      panel.classList.add('visible');
+      if (!panel || readOnlyView) return;
       panel.textContent = '';
 
       const head = document.createElement('div');
       head.className = 'panel-header';
       const title = document.createElement('span');
-      title.className = 'panel-title';
-      title.textContent = '手机只读监控入口（扫码后 30 天免重复登录，纯只读不可改权限）';
+      title.className = 'settings-section-desc';
+      title.textContent = '扫码后 30 天免重复登录，纯只读不可改权限或执行命令。';
       head.appendChild(title);
 
       const right = document.createElement('div');
@@ -5449,16 +5670,6 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       rotBtn.textContent = mobileAccessBusy ? '重置中…' : '重置密钥（踢出已登录手机）';
       rotBtn.addEventListener('click', rotateMobileAccessToken);
       right.appendChild(rotBtn);
-
-      const closeBtn = document.createElement('button');
-      closeBtn.type = 'button';
-      closeBtn.className = 'btn-ghost';
-      closeBtn.textContent = '收起';
-      closeBtn.addEventListener('click', () => {
-        mobileAccessOpen = false;
-        panel.classList.remove('visible');
-      });
-      right.appendChild(closeBtn);
       head.appendChild(right);
       panel.appendChild(head);
 
@@ -5486,32 +5697,66 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       panel.appendChild(grid);
     }
 
-    async function toggleMobileAccess() {
+    async function loadMobileAccessInfo() {
       if (readOnlyView) return;
-      mobileAccessOpen = !mobileAccessOpen;
       const panel = document.getElementById('mobileAccessPanel');
-      if (!mobileAccessOpen) {
-        if (panel) panel.classList.remove('visible');
-        return;
+      if (panel && !panel.children.length) {
+        panel.textContent = '';
+        const loading = document.createElement('div');
+        loading.className = 'settings-section-desc';
+        loading.textContent = '正在加载手机只读监控二维码…';
+        panel.appendChild(loading);
       }
       try {
         const res = await fetch('/activity/mobile-access');
         const data = await res.json();
         if (!res.ok || !data.ok) {
           showToast(data.error || '获取手机监控入口失败', 'err', 3500);
-          mobileAccessOpen = false;
           return;
         }
         _renderMobileAccessPanel(data);
       } catch (e) {
         showToast('获取手机监控入口失败：' + e.message, 'err', 3500);
-        mobileAccessOpen = false;
       }
     }
+
+    function openSettingsModal() {
+      if (readOnlyView) return;
+      settingsModalOpen = true;
+      const modal = document.getElementById('settingsModal');
+      if (modal) modal.classList.add('open');
+      if (headerMenuOpen) toggleHeaderMenu(false);
+      loadMobileAccessInfo();
+    }
+
+    function closeSettingsModal() {
+      settingsModalOpen = false;
+      const modal = document.getElementById('settingsModal');
+      if (modal) modal.classList.remove('open');
+    }
+
+    function toggleSettingsModal() {
+      if (settingsModalOpen) {
+        closeSettingsModal();
+      } else {
+        openSettingsModal();
+      }
+    }
+
+    document.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape' && settingsModalOpen) {
+        closeSettingsModal();
+      }
+    });
 
     async function rotateMobileAccessToken() {
       if (mobileAccessBusy || readOnlyView) return;
       mobileAccessBusy = true;
+      const prevBtn = document.querySelector('#mobileAccessPanel .panel-head-right button');
+      if (prevBtn) {
+        prevBtn.disabled = true;
+        prevBtn.textContent = '重置中…';
+      }
       try {
         const res = await fetch('/activity/mobile-access/rotate', {
           method: 'POST',
@@ -5519,13 +5764,23 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
           body: JSON.stringify({})
         });
         const data = await res.json();
+        mobileAccessBusy = false;
         if (!res.ok || !data.ok) {
           showToast(data.error || '重置手机监控密钥失败', 'err', 3500);
+          if (prevBtn) {
+            prevBtn.disabled = false;
+            prevBtn.textContent = '重置密钥（踢出已登录手机）';
+          }
         } else {
           _renderMobileAccessPanel(data);
           showToast('已重置手机只读密钥，旧手机会话已全部失效', 'ok', 3500);
         }
       } catch (e) {
+        mobileAccessBusy = false;
+        if (prevBtn) {
+          prevBtn.disabled = false;
+          prevBtn.textContent = '重置密钥（踢出已登录手机）';
+        }
         showToast('重置密钥失败：' + e.message, 'err', 3500);
       } finally {
         mobileAccessBusy = false;

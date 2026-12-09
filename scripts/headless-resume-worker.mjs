@@ -433,13 +433,14 @@ const INSPECT_PAGE_EXPR = `(() => {
     }
   }
   const lines = latestText.split(/\\r?\\n/).map(s => s.trim()).filter(Boolean);
-  const tailLines = lines.slice(-3);
-  const explicitRe = /(?:请|麻烦|直接)[^\\n。！？!?.]{0,16}(?:回复|发送|输入)[^\\n。！？!?.]{0,24}(?:继续[^\\n。！？!?.]{0,12}@?Web AI Local MCP|@?Web AI Local MCP[^\\n。！？!?.]{0,12}继续)/i;
+  const tailLines = lines.slice(-4);
+  const explicitRe = /(?:请|麻烦|直接)[^\\n。！？!?.]{0,16}(?:回复|发送|输入)[^\\n。！？!?.]{0,30}(?:继续[^\\n。！？!?.]{0,16}@?Web AI Local MCP|@?Web AI Local MCP[^\\n。！？!?.]{0,16}继续)/i;
   const hasSentinel = tailLines.some(l => l === ${JSON.stringify(SENTINEL)}) || tailLines.some(l => explicitRe.test(l));
-  return { href, isLogin, generating, respCount, composerFound, composerText, hasSentinel };
+  const fingerprint = respCount > 0 ? (String(respCount) + ':' + tailLines.join('|').slice(-200)) : '';
+  return { href, isLogin, generating, respCount, composerFound, composerText, hasSentinel, fingerprint };
 })()`;
 
-async function performResumeInHeadless({ url, accountId }) {
+async function performResumeInHeadless({ url, accountId, lastFingerprint = '', pollMode = false }) {
   if (!GEMINI_URL_RE.test(url)) {
     throw new Error('安全拦截：仅允许监听 https://gemini.google.com/app/... 会话链接');
   }
@@ -480,14 +481,18 @@ async function performResumeInHeadless({ url, accountId }) {
       if (!state || !state.composerFound) {
         return { ok: false, reason: 'no_composer' };
       }
+      const fp = String(state.fingerprint || '');
       if (state.generating) {
-        return { ok: false, reason: 'still_generating' };
+        return { ok: pollMode, reason: 'still_generating', fingerprint: fp };
       }
       if (!state.hasSentinel) {
-        return { ok: false, reason: 'no_sentinel' };
+        return { ok: pollMode, reason: pollMode ? 'idle' : 'no_sentinel', fingerprint: fp };
+      }
+      if (lastFingerprint && fp && fp === lastFingerprint) {
+        return { ok: true, reason: 'already_resumed', fingerprint: fp };
       }
       if (state.composerText && state.composerText.length > 0) {
-        return { ok: false, reason: 'draft_present' };
+        return { ok: false, reason: 'draft_present', fingerprint: fp };
       }
 
       // 聚焦主输入框并用真 CDP Input.insertText 输入 @Web AI Local MCP
@@ -594,13 +599,12 @@ async function performResumeInHeadless({ url, accountId }) {
       }
 
       await sleep(400);
-      // 切回 about:blank 释放页面持续渲染占用
-      try {
-        await cdp.send('Page.navigate', { url: 'about:blank' });
-      } catch {}
-
-      return { ok: true, reason: 'resumed', pickedMention: !!picked };
+      return { ok: true, reason: 'resumed', pickedMention: !!picked, fingerprint: fp };
     } finally {
+      // 切回 about:blank 释放页面持续渲染占用（无论是否触发发送）
+      try {
+        await cdp.send('Page.navigate', { url: 'about:blank' }, 4000);
+      } catch {}
       cdp.close();
     }
   };
@@ -669,6 +673,8 @@ rl.on('line', (line) => {
         const res = await performResumeInHeadless({
           url: String(req.url || ''),
           accountId: String(req.account_id || 'acct-1'),
+          lastFingerprint: String(req.last_fingerprint || ''),
+          pollMode: Boolean(req.poll_mode),
         });
         process.stdout.write(JSON.stringify({ id, ...res }) + '\n');
         return;
