@@ -1468,9 +1468,219 @@
     body.readonly-view .approval-actions,
     body.readonly-view .bg-stop-btn,
     body.readonly-view .rollback-btn,
+    body.readonly-view .cp-rollback-btn,
+    body.readonly-view #steeringBar,
     body.readonly-view .rename-btn,
     body.readonly-view .reveal-btn {
       display: none !important;
+    }
+    .steering-bar {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin: 0 0 12px;
+      padding: 10px 14px;
+      border-radius: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+    }
+    .steering-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .steering-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .steering-input {
+      flex: 1;
+      min-width: 0;
+      height: 32px;
+      padding: 0 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text-primary);
+      font-size: 13px;
+      outline: none;
+    }
+    .steering-input:focus {
+      border-color: var(--accent);
+    }
+    .steering-send-btn {
+      height: 32px;
+      padding: 0 12px;
+      border-radius: 8px;
+      border: 1px solid var(--accent-line, var(--border));
+      background: var(--accent-bg, var(--surface-2));
+      color: var(--accent);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .steering-send-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .steering-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+    .steering-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      max-width: 100%;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      background: var(--amber-bg, rgba(217, 119, 6, 0.1));
+      color: var(--amber, #b45309);
+      border: 1px solid var(--amber-line, rgba(217, 119, 6, 0.25));
+    }
+    .steering-chip.delivered {
+      background: var(--green-bg);
+      color: var(--green);
+      border-color: var(--green-line);
+      opacity: 0.85;
+    }
+    .steering-chip-text {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 360px;
+    }
+    .steering-chip-del {
+      border: none;
+      background: transparent;
+      color: inherit;
+      cursor: pointer;
+      font-size: 13px;
+      line-height: 1;
+      padding: 0 2px;
+    }
+    .cp-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .cp-item {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--bg);
+      padding: 10px 12px;
+    }
+    .cp-item.rolled-back {
+      opacity: 0.65;
+    }
+    .cp-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .cp-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+    .cp-id {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+    .cp-stat-add { color: var(--green); font-weight: 600; }
+    .cp-stat-del { color: var(--red, #dc2626); font-weight: 600; }
+    .cp-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .cp-btn {
+      height: 26px;
+      padding: 0 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-primary);
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .cp-rollback-btn {
+      border-color: var(--red-line, rgba(220, 38, 38, 0.3));
+      color: var(--red, #dc2626);
+    }
+    .cp-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .cp-files {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 8px;
+    }
+    .cp-file-tag {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text-secondary);
+    }
+    .cp-diff-wrap {
+      margin-top: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .cp-diff-file-title {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      margin-bottom: 4px;
+    }
+    .cp-diff-box {
+      margin: 0;
+      padding: 8px 0;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
+      line-height: 1.45;
+      overflow-x: auto;
+      max-height: 360px;
+      overflow-y: auto;
+    }
+    .cp-diff-line {
+      padding: 0 10px;
+      white-space: pre;
+      min-width: max-content;
+    }
+    .cp-diff-add {
+      background: rgba(22, 163, 74, 0.12);
+      color: #15803d;
+    }
+    .cp-diff-del {
+      background: rgba(220, 38, 38, 0.12);
+      color: #b91c1c;
+    }
+    .cp-diff-hunk {
+      background: rgba(37, 99, 235, 0.08);
+      color: #1d4ed8;
+      font-weight: 600;
+    }
+    .cp-diff-ctx {
+      color: var(--text-secondary);
     }
     .settings-dot {
       width: 7px;
@@ -1760,6 +1970,10 @@
               <svg class="ic" viewBox="0 0 24 24"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>
               <span>输出产物</span>
             </button>
+            <button id="btnCheckpoints" class="btn-panel" onclick="toggleCheckpoints()">
+              <svg class="ic" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+              <span id="checkpointsBtnLabel">变更 Diff</span>
+            </button>
             <button id="btnSwarm" class="btn-panel" onclick="toggleSwarm()">
               <span class="swarm-active-dot"></span>
               <svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M10.5 7.2 6.5 15.8"/><path d="M13.5 7.2 17.5 15.8"/><path d="M7.5 18h9"/></svg>
@@ -1775,9 +1989,11 @@
     <div id="approvalBar" class="approval-bar" role="region" aria-label="高危命令确认队列"></div>
     <div id="sessionBar" class="session-bar" role="region" aria-label="项目列表"></div>
     <section id="liveSummaryCard" class="live-summary-card" aria-label="现在在做什么"></section>
+    <div id="steeringBar" class="steering-bar" role="region" aria-label="盘中便签"></div>
     <div id="statsPanel" class="panel-card"></div>
     <div id="metricsPanel" class="panel-card"></div>
     <div id="artifactsPanel" class="panel-card"></div>
+    <div id="checkpointsPanel" class="panel-card"></div>
     <div id="swarmPanel" class="panel-card"></div>
     <div id="feedFoldBar" class="feed-fold-bar"></div>
     <div id="list"></div>
@@ -1874,12 +2090,20 @@
     let showStats = false;
     let showMetrics = false;
     let showArtifacts = false;
+    let showCheckpoints = false;
     let showSwarm = false;
     let searchFromHotFile = false;
     let lastRawEvents = [];
     let lastSessions = [];
     let lastStats = null;
     let lastSwarm = null;
+    let lastCheckpoints = [];
+    let lastCheckpointsSig = '';
+    const expandedCheckpointDiffs = {};
+    const cpRollbackBusy = {};
+    let lastSteeringNotes = { pending: [], delivered: [] };
+    let lastSteeringSig = '';
+    let steeringBusy = false;
     let lastLiveSummary = null;
     let lastLiveSummarySig = '';
     let lastPendingApprovals = [];
@@ -3946,14 +4170,442 @@
         lastRawEvents = data.events || [];
         lastStats = data.stats || null;
         lastSwarm = data.swarm || null;
+        lastCheckpoints = data.checkpoints || [];
+        lastSteeringNotes = data.steering_notes || { pending: [], delivered: [] };
         renderBgJobs(runningJobs);
+        renderSteeringBar(lastSteeringNotes);
         renderStats(lastStats);
         renderMetrics(lastStats);
         renderArtifacts(lastStats);
+        renderCheckpoints(lastCheckpoints);
         renderSwarm(lastSwarm);
         renderView();
       } catch (e) {
         console.error(e);
+      }
+    }
+
+    function toggleCheckpoints() {
+      showCheckpoints = !showCheckpoints;
+      const btn = document.getElementById('btnCheckpoints');
+      if (btn) btn.classList.toggle('active', showCheckpoints);
+      lastCheckpointsSig = '';
+      renderCheckpoints(lastCheckpoints);
+    }
+
+    async function fetchCheckpointDiff(cpId, updatedAt, rolledBack) {
+      expandedCheckpointDiffs[cpId] = {
+        loading: true,
+        error: '',
+        files: [],
+        updatedAt: updatedAt,
+        rolledBack: Boolean(rolledBack)
+      };
+      lastCheckpointsSig = '';
+      renderCheckpoints(lastCheckpoints);
+      try {
+        const res = await fetch('/activity/checkpoints/diff?id=' + encodeURIComponent(cpId));
+        const data = await res.json();
+        if (!expandedCheckpointDiffs[cpId]) return;
+        if (!res.ok || !data.ok) {
+          expandedCheckpointDiffs[cpId] = {
+            loading: false,
+            error: data.message || '加载 Diff 失败',
+            files: [],
+            updatedAt: updatedAt,
+            rolledBack: Boolean(rolledBack)
+          };
+        } else {
+          expandedCheckpointDiffs[cpId] = {
+            loading: false,
+            error: '',
+            files: data.files || [],
+            updatedAt: updatedAt,
+            rolledBack: Boolean(data.rolled_back)
+          };
+        }
+      } catch (e) {
+        if (!expandedCheckpointDiffs[cpId]) return;
+        expandedCheckpointDiffs[cpId] = {
+          loading: false,
+          error: '网络错误：' + e.message,
+          files: [],
+          updatedAt: updatedAt,
+          rolledBack: Boolean(rolledBack)
+        };
+      }
+      lastCheckpointsSig = '';
+      renderCheckpoints(lastCheckpoints);
+    }
+
+    async function toggleCheckpointDiff(cpId) {
+      if (expandedCheckpointDiffs[cpId]) {
+        delete expandedCheckpointDiffs[cpId];
+        lastCheckpointsSig = '';
+        renderCheckpoints(lastCheckpoints);
+        return;
+      }
+      const cp = (lastCheckpoints || []).find(c => c.id === cpId);
+      await fetchCheckpointDiff(cpId, cp ? cp.updated_at : 0, cp ? cp.rolled_back : false);
+    }
+
+    async function rollbackCheckpointUI(cpId, force) {
+      if (cpRollbackBusy[cpId]) return;
+      if (!force && !window.confirm('确认将 ' + cpId + ' 涉及的全部文件整组回滚到本次修改前吗？')) {
+        return;
+      }
+      cpRollbackBusy[cpId] = true;
+      lastCheckpointsSig = '';
+      renderCheckpoints(lastCheckpoints);
+      try {
+        const res = await fetch('/activity/checkpoints/rollback', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ checkpoint_id: cpId, force: Boolean(force) })
+        });
+        const data = await res.json();
+        if (res.status === 409 && data.conflict && !force) {
+          cpRollbackBusy[cpId] = false;
+          if (window.confirm((data.message || '文件存在后续改动') + '\n\n仍要强制整组回滚吗？')) {
+            return rollbackCheckpointUI(cpId, true);
+          }
+          lastCheckpointsSig = '';
+          renderCheckpoints(lastCheckpoints);
+          return;
+        }
+        if (!res.ok || !data.ok) {
+          showToast(data.message || '整组回滚失败', 'err', 4000);
+        } else {
+          delete expandedCheckpointDiffs[cpId];
+          showToast(data.message || '已整组回滚', 'ok', 3500);
+          fetchEvents();
+        }
+      } catch (e) {
+        showToast('整组回滚请求失败：' + e.message, 'err', 4000);
+      } finally {
+        cpRollbackBusy[cpId] = false;
+        lastCheckpointsSig = '';
+        renderCheckpoints(lastCheckpoints);
+      }
+    }
+
+    function renderCheckpoints(list) {
+      const panel = document.getElementById('checkpointsPanel');
+      const lbl = document.getElementById('checkpointsBtnLabel');
+      const items = Array.isArray(list) ? list : [];
+      if (lbl) {
+        lbl.textContent = items.length > 0 ? ('变更 Diff (' + items.length + ')') : '变更 Diff';
+      }
+      // Prune evicted checkpoints and refresh expanded diffs whose snapshot updated
+      const validIds = new Set(items.map(c => c.id));
+      for (const key of Object.keys(expandedCheckpointDiffs)) {
+        if (!validIds.has(key)) {
+          delete expandedCheckpointDiffs[key];
+        }
+      }
+      for (const cp of items) {
+        const cached = expandedCheckpointDiffs[cp.id];
+        if (cached && !cached.loading && (cached.updatedAt !== cp.updated_at || cached.rolledBack !== Boolean(cp.rolled_back))) {
+          fetchCheckpointDiff(cp.id, cp.updated_at, cp.rolled_back);
+        }
+      }
+      if (!panel) return;
+      if (!showCheckpoints) {
+        panel.classList.remove('visible');
+        return;
+      }
+      panel.classList.add('visible');
+
+      const sig = JSON.stringify({
+        items: items.map(c => [c.id, c.updated_at, c.file_count, c.total_added, c.total_removed, c.rolled_back, c.can_rollback]),
+        exp: Object.keys(expandedCheckpointDiffs).map(k => [k, expandedCheckpointDiffs[k].loading, expandedCheckpointDiffs[k].error, (expandedCheckpointDiffs[k].files || []).length]),
+        busy: Object.keys(cpRollbackBusy).filter(k => cpRollbackBusy[k])
+      });
+      if (sig === lastCheckpointsSig) return;
+      lastCheckpointsSig = sig;
+
+      panel.innerHTML = '';
+      const header = document.createElement('div');
+      header.className = 'panel-header';
+      const title = document.createElement('span');
+      title.className = 'panel-title';
+      title.textContent = '轮次变更与 Diff 审阅';
+      header.appendChild(title);
+      const meta = document.createElement('span');
+      meta.className = 'session-bar-label';
+      meta.textContent = '共 ' + items.length + ' 组';
+      header.appendChild(meta);
+      panel.appendChild(header);
+
+      if (!items.length) {
+        const empty = document.createElement('div');
+        empty.className = 'session-bar-label';
+        empty.textContent = '暂无文件修改快照。';
+        panel.appendChild(empty);
+        return;
+      }
+
+      const wrap = document.createElement('div');
+      wrap.className = 'cp-list';
+      for (const cp of items) {
+        const card = document.createElement('div');
+        card.className = 'cp-item' + (cp.rolled_back ? ' rolled-back' : '');
+
+        const head = document.createElement('div');
+        head.className = 'cp-head';
+
+        const metaEl = document.createElement('div');
+        metaEl.className = 'cp-meta';
+        const idSpan = document.createElement('span');
+        idSpan.className = 'cp-id';
+        idSpan.textContent = cp.id;
+        metaEl.appendChild(idSpan);
+
+        const timeSpan = document.createElement('span');
+        timeSpan.textContent = cp.time_str || '';
+        metaEl.appendChild(timeSpan);
+
+        const cntSpan = document.createElement('span');
+        cntSpan.textContent = (cp.file_count || 0) + ' 个文件';
+        metaEl.appendChild(cntSpan);
+
+        const addSpan = document.createElement('span');
+        addSpan.className = 'cp-stat-add';
+        addSpan.textContent = '+' + (cp.total_added || 0);
+        metaEl.appendChild(addSpan);
+
+        const delSpan = document.createElement('span');
+        delSpan.className = 'cp-stat-del';
+        delSpan.textContent = '-' + (cp.total_removed || 0);
+        metaEl.appendChild(delSpan);
+
+        if (cp.rolled_back) {
+          const rbBadge = document.createElement('span');
+          rbBadge.textContent = '已回滚';
+          metaEl.appendChild(rbBadge);
+        }
+        head.appendChild(metaEl);
+
+        const actions = document.createElement('div');
+        actions.className = 'cp-actions';
+
+        const diffBtn = document.createElement('button');
+        diffBtn.type = 'button';
+        diffBtn.className = 'cp-btn';
+        diffBtn.textContent = expandedCheckpointDiffs[cp.id] ? '收起 Diff' : '查看 Diff';
+        diffBtn.onclick = () => toggleCheckpointDiff(cp.id);
+        actions.appendChild(diffBtn);
+
+        if (cp.can_rollback && !cp.rolled_back) {
+          const rbBtn = document.createElement('button');
+          rbBtn.type = 'button';
+          rbBtn.className = 'cp-btn cp-rollback-btn';
+          rbBtn.disabled = Boolean(cpRollbackBusy[cp.id]);
+          rbBtn.textContent = cpRollbackBusy[cp.id] ? '回滚中...' : '整组回滚';
+          rbBtn.onclick = () => rollbackCheckpointUI(cp.id, false);
+          actions.appendChild(rbBtn);
+        }
+        head.appendChild(actions);
+        card.appendChild(head);
+
+        const filesRow = document.createElement('div');
+        filesRow.className = 'cp-files';
+        for (const f of (cp.files || [])) {
+          const tag = document.createElement('span');
+          tag.className = 'cp-file-tag';
+          tag.title = f.path || '';
+          tag.textContent = (f.before_existed ? '' : '[新] ') + (f.name || f.path) + ' (+' + (f.added || 0) + '/-' + (f.removed || 0) + ')';
+          filesRow.appendChild(tag);
+        }
+        card.appendChild(filesRow);
+
+        const diffState = expandedCheckpointDiffs[cp.id];
+        if (diffState) {
+          const diffWrap = document.createElement('div');
+          diffWrap.className = 'cp-diff-wrap';
+          if (diffState.loading) {
+            const ld = document.createElement('div');
+            ld.className = 'session-bar-label';
+            ld.textContent = '正在计算 Diff...';
+            diffWrap.appendChild(ld);
+          } else if (diffState.error) {
+            const errEl = document.createElement('div');
+            errEl.className = 'cp-stat-del';
+            errEl.textContent = diffState.error;
+            diffWrap.appendChild(errEl);
+          } else {
+            for (const df of (diffState.files || [])) {
+              const fTitle = document.createElement('div');
+              fTitle.className = 'cp-diff-file-title';
+              fTitle.textContent = (df.path || df.name) + ' (+' + (df.added || 0) + ' / -' + (df.removed || 0) + ')';
+              diffWrap.appendChild(fTitle);
+
+              const box = document.createElement('div');
+              box.className = 'cp-diff-box';
+              const lines = df.diff_lines || [];
+              if (!lines.length) {
+                const emptyLn = document.createElement('div');
+                emptyLn.className = 'cp-diff-line cp-diff-ctx';
+                emptyLn.textContent = '(无文本差异)';
+                box.appendChild(emptyLn);
+              } else {
+                for (const ln of lines) {
+                  const row = document.createElement('div');
+                  let cls = 'cp-diff-ctx';
+                  if (ln.startsWith('@@')) cls = 'cp-diff-hunk';
+                  else if (ln.startsWith('+') && !ln.startsWith('+++')) cls = 'cp-diff-add';
+                  else if (ln.startsWith('-') && !ln.startsWith('---')) cls = 'cp-diff-del';
+                  row.className = 'cp-diff-line ' + cls;
+                  row.textContent = ln;
+                  box.appendChild(row);
+                }
+              }
+              diffWrap.appendChild(box);
+            }
+          }
+          card.appendChild(diffWrap);
+        }
+
+        wrap.appendChild(card);
+      }
+      panel.appendChild(wrap);
+    }
+
+    async function submitSteeringNote() {
+      const inp = document.getElementById('steeringInput');
+      if (!inp || steeringBusy) return;
+      const text = inp.value.trim();
+      if (!text) return;
+      steeringBusy = true;
+      const sendBtn = document.getElementById('steeringSendBtn');
+      if (sendBtn) sendBtn.disabled = true;
+      try {
+        const res = await fetch('/activity/steering-note', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'add', text: text, session_id: selectedSession || 'all' })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          showToast(data.message || '投递便签失败', 'err', 3500);
+        } else {
+          inp.value = '';
+          showToast('盘中便签已排队，将在 Agent 下次工具调用时自动捎带', 'ok', 3000);
+          fetchEvents();
+        }
+      } catch (e) {
+        showToast('投递便签失败：' + e.message, 'err', 3500);
+      } finally {
+        steeringBusy = false;
+        if (sendBtn) sendBtn.disabled = false;
+      }
+    }
+
+    async function deleteSteeringNoteUI(noteId) {
+      try {
+        const res = await fetch('/activity/steering-note', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'delete', note_id: noteId })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          showToast(data.message || '撤回失败', 'err', 3000);
+        } else {
+          fetchEvents();
+        }
+      } catch (e) {
+        showToast('撤回失败：' + e.message, 'err', 3000);
+      }
+    }
+
+    function renderSteeringBar(data) {
+      const bar = document.getElementById('steeringBar');
+      if (!bar) return;
+      const pending = (data && Array.isArray(data.pending)) ? data.pending : [];
+      const delivered = (data && Array.isArray(data.delivered)) ? data.delivered : [];
+      const sig = JSON.stringify({
+        p: pending.map(n => [n.id, n.text]),
+        d: delivered.slice(0, 2).map(n => [n.id, n.delivered_time_str])
+      });
+      if (bar.dataset.initialized === '1' && sig === lastSteeringSig) return;
+      lastSteeringSig = sig;
+
+      if (bar.dataset.initialized !== '1') {
+        bar.dataset.initialized = '1';
+        const row = document.createElement('div');
+        row.className = 'steering-row';
+
+        const lbl = document.createElement('span');
+        lbl.className = 'steering-label';
+        lbl.textContent = '盘中便签';
+        row.appendChild(lbl);
+
+        const inp = document.createElement('input');
+        inp.id = 'steeringInput';
+        inp.className = 'steering-input';
+        inp.type = 'text';
+        inp.maxLength = 500;
+        inp.placeholder = '给正在跑的 Agent 留一句补充要求，下次工具调用自动捎带、阅后即焚...';
+        inp.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Enter' && !ev.isComposing) {
+            ev.preventDefault();
+            submitSteeringNote();
+          }
+        });
+        row.appendChild(inp);
+
+        const btn = document.createElement('button');
+        btn.id = 'steeringSendBtn';
+        btn.type = 'button';
+        btn.className = 'steering-send-btn';
+        btn.textContent = '投递';
+        btn.onclick = submitSteeringNote;
+        row.appendChild(btn);
+
+        const chips = document.createElement('div');
+        chips.id = 'steeringChips';
+        chips.className = 'steering-chips';
+
+        bar.appendChild(row);
+        bar.appendChild(chips);
+      }
+
+      const chips = document.getElementById('steeringChips');
+      if (!chips) return;
+      chips.innerHTML = '';
+      if (!pending.length && !delivered.length) {
+        chips.style.display = 'none';
+        return;
+      }
+      chips.style.display = 'flex';
+      for (const n of pending) {
+        const chip = document.createElement('span');
+        chip.className = 'steering-chip';
+        const txt = document.createElement('span');
+        txt.className = 'steering-chip-text';
+        txt.title = n.text;
+        txt.textContent = '待读: ' + n.text;
+        chip.appendChild(txt);
+
+        const del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'steering-chip-del';
+        del.title = '撤回便签';
+        del.textContent = '×';
+        del.onclick = () => deleteSteeringNoteUI(n.id);
+        chip.appendChild(del);
+        chips.appendChild(chip);
+      }
+      for (const n of delivered.slice(0, 2)) {
+        const chip = document.createElement('span');
+        chip.className = 'steering-chip delivered';
+        const txt = document.createElement('span');
+        txt.className = 'steering-chip-text';
+        txt.title = n.text;
+        txt.textContent = '已读 ' + (n.delivered_time_str || '') + ': ' + n.text;
+        chip.appendChild(txt);
+        chips.appendChild(chip);
       }
     }
 
