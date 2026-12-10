@@ -2,6 +2,25 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.14.0] - 2026-12-10
+
+### Added
+- **低内存无头守护与 3 分钟空闲自动退出 (`scripts/headless-resume-worker.mjs`, `headless_resume.py`)**：
+  - 为无头 Chrome 启用低内存参数（禁用 GPU/扩展/翻译、限制渲染进程数与 V8 堆上限）、CDP 拦截图片/字体/音视频加载，并在空闲满 3 分钟后通过串行队列自动关闭无头进程释放内存；支持非 macOS 平台自动发现 `chrome-headless-shell`。
+  - 巡检新增阶梯退避（连续空闲后逐步拉长至 45 秒与 240 秒），并在油猴脚本发送新消息或进入生成态时通过 `reset_backoff` 立即恢复高频巡检。
+- **多账号邮箱自动路由与油猴脚本 `v1.5.0` (`scripts/gemini-mcp-auto-resume.user.js`, `server.py`, `headless_resume.py`)**：
+  - 油猴脚本仅从顶部账号栏识别当前登录的 Google 邮箱并随注册/触发上报，后端按邮箱自动匹配绑定 `acct-*` 无头配置；遇到未配置无头账号的邮箱时明确标记 `unregistered_account` 而不再静默回落默认账号。
+- **`/activity` 监控页升级 (`static/activity.html`, `sandbox_mac.py`, `hooks_engine.py`, `remote_view.py`)**：
+  - 数据面板各板块开关与筛选模式持久化到 `localStorage`，刷新或热更新不再重置。
+  - 登录窗口运行中时显示醒目 `Cmd+Q` 彻底退出提示条，会话列表新增 `[account_id]` 前缀。
+  - 集成手机端只读监控分享链接、macOS 原生 Seatbelt 沙箱开关（`sandbox-exec`）与零噪音改后语法校验 / `.mcp-rules.json` 路径规则引擎。
+- **中英双语文档同步到 `v1.14.0` (`README.md`, `README.zh-CN.md`)**：
+  - 新增「全新安装」与「老用户升级配齐多账号无头续接」两段可一键复制给 AI Agent 的配置提示词，并补齐多账号无头续接、手机只读监控、macOS 沙箱与工具全表说明。
+
+### Fixed
+- **macOS 钥匙串隔离与防误清 Cookie 护栏 (`scripts/headless-resume-worker.mjs`)**：
+  - macOS 默认继续使用本机 `Google Chrome --headless=new` 以复用 `Chrome Safe Storage` 钥匙串（避免 `chrome-headless-shell` 读 `Chromium Safe Storage` 导致无法解密登录态）；`injectCookiesIntoBrowser` 写入前强制校验源配置包含非空、未过期、归属 `google.com` 的登录态 Cookie，杜绝清空已有登录配置。
+
 ## [v1.13.0] - 2026-12-09
 
 ### Added

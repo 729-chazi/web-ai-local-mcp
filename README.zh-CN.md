@@ -7,17 +7,34 @@
 > **为什么做这个工具？**
 > 许多开发者同时拥有多个 AI 额度池（例如本地 IDE/CLI 额度用完，但网页版 AI 还有大量闲置额度）。与需要自购域名 + 配置 Cloudflare Access 零信任登录的重型方案不同，`web-ai-local-mcp` 主打 **10 秒启动、零域名、关窗即断**，让非运维背景的开发者也能立刻把网页版 AI 变成顺手的本地开发搭档。
 
-## 🤖 一键让你的 AI Agent 自动安装配置
+## 🤖 一键让你的 AI Agent 自动安装或升级配置
 
-不想自己手动敲命令？直接把下面这段提示词复制发给你本地的 **Antigravity、Claude Code、Codex 或 Cursor**：
+不想自己手动敲命令？直接复制下面对应的一段提示词，发给你本地的 **Antigravity、Claude Code、Codex 或 Cursor**：
+
+### 方案 A — 全新安装配置（v1.14.0）
 
 ```text
 请帮我在 Mac 上安装并配置开源项目 https://github.com/729-chazi/web-ai-local-mcp，让我可以通过网页版 AI（如 Gemini 网页版 Custom MCP）读写本地项目文件：
 1. 检查电脑是否已安装 Python 3.10+ 和 cloudflared（若缺少 cloudflared 请用 Homebrew 安装）。
 2. 将仓库克隆到 ~/web-ai-local-mcp，复制 .env.example 为 .env，先询问我的项目目录路径（支持外接硬盘如 /Volumes/硬盘名/项目目录）并写入 LOCAL_MCP_WORKSPACE。
 3. 可选开关（MCP_REQUIRE_CHANGE_SUMMARY、MCP_ALLOW_GUI_SUDO）默认保持关闭，除非我明确要求开启。
-4. 给 start.sh 赋予可执行权限，并在桌面创建一个双击即可运行的启动图标（如 启动WebAI本地连接.command）。
-5. 帮我启动测试，拿到 https://...trycloudflare.com/mcp/<密钥> 网址后，用简单的大白话指导我粘贴进 Gemini 网页版（+ Custom）、把工具权限设为「始终允许」，以及打开本机监控页 http://127.0.0.1:8765/activity。
+4. 给 start.sh 赋予可执行权限，并在桌面创建一个指向 start.sh 的双击启动软链（如 启动WebAI本地连接.command）。
+5. 帮我启动测试，拿到 https://...trycloudflare.com/mcp/<密钥> 网址后，用简单的大白话一步步指导我：
+   - 粘贴进 Gemini 网页版（+ Custom）并把工具权限设为「始终允许」；
+   - 打开本机监控页 http://127.0.0.1:8765/activity；
+   - 可选：在浏览器打开 http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js 安装 v1.5.0 油猴自动续接脚本，并在 /activity 设置面板按需开启 macOS 原生沙箱与多账号无头后台续接。
+```
+
+### 方案 B — 老用户一键升级并配齐多账号无头续接
+
+```text
+请帮我把本地已安装的 web-ai-local-mcp 升级到最新 v1.14.0 并配好新功能：
+1. 拉取最新 main 分支（或同步运行目录），核对 Python 依赖，确认当前没有运行中的后台任务后安全重启服务。
+2. 校验 http://127.0.0.1:8765/activity 已显示 v1.14.0，且 http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js 返回 v1.5.0。
+3. 用大白话一步步指导我完成：
+   - 在我用来开 Gemini 的每一个 Chrome 独立个人资料窗口里，分别打开 http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js 更新油猴脚本到 v1.5.0（以便多账号按邮箱自动路由）；
+   - 在 /activity 设置面板逐个选择账号点「登录账号」，登完对应 Google 账号后在 macOS 上按 Cmd+Q 彻底退出专用登录窗口；
+   - 按需开启 macOS Seatbelt 沙箱开关，以及在设置面板生成手机只读监控链接或二维码。
 ```
 
 ## 真实适用范围
@@ -38,9 +55,18 @@
 - **异步命令执行 & 后台长任务管理**：
   - `run_command` 基于 `asyncio.create_subprocess_exec` 异步运行，单个窗口跑命令不会阻塞其他会话读写文件；
   - `start_background_command` + 纯只读 `get_background_job` 专治耗时较长的 `xcodebuild` / `swift test`，避免隧道超时与 `for/sleep` 轮询弹窗。
-- **按项目自动归类 + 本机实时 Diff 监控页 (`/activity`)**：
-  - 自动从文件路径或命令工作目录识别所属项目/仓库名（支持 Git 根目录与 worktree），分配独立彩色标签；
-  - 严格仅限本机 `127.0.0.1` 访问（经过公网隧道直接 `403` 拦截），支持**按项目一键筛选**、**点击 `✎` 自定义标签名**以及展开查看**红绿代码对比（Diff）**。
+- **按项目自动归类 + 本机实时 Diff 监控页 (`/activity`) + 手机只读监控**：
+  - 默认严格仅限本机 `127.0.0.1` 访问（经过公网隧道直接 `403` 拦截），如需在手机上实时盯进度，可在设置面板一键生成带令牌的**手机只读监控链接或二维码**（严格禁止任何写操作、设置改动与管理动作）；
+  - 自动从文件路径或命令工作目录识别所属项目/仓库名（支持 Git 根目录与 worktree），自动持久化数据面板显示设置，支持**单次改动一键回滚**、检查点与 **Swarm 协作板**。
+- **多账号无头后台自动续接（油猴脚本 `v1.5.0` + 无头守护）**：
+  - 彻底解决 Gemini 网页版切后台标签页停顿、自动唤醒回合丢 MCP 工具的问题，全程不抢占桌面焦点；
+  - 油猴脚本 `v1.5.0` 自动识别每个 Chrome 个人资料右上角登录的 Google 邮箱，将多账号并行会话精准路由到对应无头配置（`acct-1`、`acct-2` 等）；
+  - 内置低内存启动参数、CDP 拦截图片/字体/音视频、阶梯退避巡检以及**空闲 3 分钟自动退出归零内存**。
+- **macOS 原生 Seatbelt 沙箱（`sandbox-exec`）与零噪音改后钩子**：
+  - 在 `/activity` 设置面板一键开关 `sandbox-exec`，拦截 Shell 命令写入 `~/.ssh`、`~/.gnupg`、`~/.aws`、Shell 配置文件与 `.git/hooks`；
+  - 修改 `.py` / `.json` 后自动做确定性语法校验（合法时零输出不占上下文），并支持项目根目录 `.mcp-rules.json` 路径规则按会话去重提醒。
+- **视觉截图质检与 Agent 读改提效套件**：
+  - 内置 `capture_simulator`（iOS 模拟器截图）与 `capture_web_page`（无头 Chrome 网页截图 + 控制台/网络报错采集），以及批量读写搜、零依赖代码大纲 `get_file_outline`、多 Agent 项目记忆、Git worktree 管理与跨窗口交接快照。
 - **自动发现本地 Skills 与项目规范**：内置 `list_skills` / `read_skill`，自动扫描 `~/.gemini/antigravity/skills`、`~/.agents/skills` 以及项目内的 `GEMINI.md` / `AGENTS.md`。
 - **标准 MCP `ToolAnnotations`**：全部只读工具显式声明 `readOnlyHint: true, destructiveHint: false`，减少多余权限弹窗。
 - **多层安全护栏 (`safety.py`)**：拦截 `sudo`、磁盘抹除/格式化、`rm -rf` 根目录/家目录/外接硬盘根目录/工作区根目录、以及写入 macOS 受保护系统目录（兼容 APFS 大小写不敏感）。
@@ -92,6 +118,28 @@ chmod +x start.sh
    连上之后，点进刚刚添加的自定义 MCP 应用详情页，将各项工具的权限统一切换为 **「始终允许」**，避免每次读写文件或跑命令反复弹窗。
 5. 在 Mac 浏览器新开标签页访问 **`http://127.0.0.1:8765/activity`**，即可实时监控多项目的改动与红绿 Diff。
 
+## 🚀 v1.14 新功能配置指南
+
+### 1. 多账号无头后台自动续接（Gemini 网页版）
+
+即使切走窗口、隐藏 Chrome 或用手机看进度，后台也能自动续接 Gemini 会话且不抢焦点：
+
+1. **一键安装 / 更新油猴脚本（`v1.5.0`）**：启动服务后，在 Chrome 地址栏直接打开 `http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js`，在 Tampermonkey 弹窗点「安装 / 更新」。
+   - **多账号必看**：Chrome 的多个独立个人资料窗口**不共享** Tampermonkey 脚本，每个用来跑 Gemini 的 Chrome 个人资料窗口都要打开一次上述地址更新到 `v1.5.0`，再刷新已打开的 Gemini 标签页。
+2. **在 `/activity` 逐个登录无头账号**：打开 `http://127.0.0.1:8765/activity` → 设置 → 无头后台续接：
+   - 选中第一个账号（如 `acct-1`），点「登录账号」，在新弹出的专用 Chrome 窗口里登录对应 Google 账号并确认能进入 Gemini 对话页，然后切到该窗口按 **`Cmd+Q`** 彻底退出进程（macOS 仅点红叉不会退出进程）。
+   - 切到第二个账号（如 `acct-2`），重复点击「登录账号」、登录对应邮箱并按 **`Cmd+Q`** 退出。
+3. **后续全自动切换与节能休眠**：登录完成后无需再手动切下拉框，`v1.5.0` 会按页面右上角邮箱自动把各会话路由到对应账号；任意账号连续空闲满 3 分钟后，对应无头 Chrome 进程会自动退出归零内存。
+
+### 2. 手机远程只读监控
+
+打开 `http://127.0.0.1:8765/activity` → 设置 → 手机只读监控，一键生成带随机令牌的分享链接或二维码。手机扫码即可实时看进度、Diff 和 Swarm 看板，且所有写入、设置修改与高危审批接口在只读端均被硬拦截。
+
+### 3. macOS 原生沙箱与 `.mcp-rules.json` 路径规则
+
+- **原生沙箱**：在 `/activity` → 设置里一键开启 **macOS Seatbelt 沙箱**，所有终端命令自动套上 `sandbox-exec`，防止意外改写 `~/.ssh`、`~/.gnupg`、`~/.aws`、`~/.kube`、Shell 配置文件与 `.git/hooks`。
+- **路径规则**：可在任意项目根目录放置 `.mcp-rules.json`，例如 `{"rules": [{"id": "ui", "glob": "src/**/*.swift", "note": "统一复用主题配色变量"}]}`，编辑命中文件时每会话仅提醒一次，零上下文膨胀。
+
 ## ⚠️ 必看避坑与常见问题
 
 ### 1. 重启终端换了新临时网址后，怎么在 Gemini 网页版更新？
@@ -118,20 +166,20 @@ chmod +x start.sh
 
 | 工具名 | 用途 |
 | :--- | :--- |
-| `list_files` | 列出目录与文件（只读，支持跨盘） |
-| `read_file` | 带行号读取文本文件（只读） |
+| `list_files` / `get_file_info` | 列出目录文件并查看大小、总行数、编码与换行符风格（只读，支持跨盘） |
+| `read_file` / `batch_read_files` | 单文件或单次批量读取最多 6 个文本文件/行区间，支持负数 `start_line` 倒序读尾行（只读） |
+| `get_file_outline` | 零依赖提取 Python、Swift、TS/JS、Go、Rust、Markdown 的符号/标题大纲与行号范围（只读） |
+| `inspect_project` | 一键项目速览：技术栈识别、Git 状态与近期提交、精简目录树及规范文档发现（只读） |
 | `read_image` | 读取本地图片（PNG/JPG/WebP/GIF）并按标准 MCP `ImageContent` 返回，macOS 下自动用原生 `sips` 压缩（只读）。支持可选 `question` 参数与 `.env` 中的 `LOCAL_MCP_VISION_CMD` 本地视觉代理钩子，可在丢弃 `ImageContent` 的客户端（如 Gemini 网页版）中直接返回视觉核验文本报告。 |
-| `search_files` | 跨文件关键词 / 正则搜索（只读） |
-| `write_file` | 新建或覆盖文本文件（自动记录 Diff） |
-| `edit_file` | 精确片段替换（自动记录 Diff 与增删行数） |
-| `run_command` | 异步执行本地终端命令（编译测试、本地 PPT/文档脚本、或本机已登录的 `lark-cli`/飞书、`gh` 等任意 CLI） |
-| `start_background_command` | 启动耗时较长的后台任务（如 `xcodebuild` / `swift test`），立即返回 `job_id`，避免隧道超时 |
-| `get_background_job` | 纯只读等待并查询后台任务状态与最新日志（替代 `for/sleep` 轮询） |
-| `list_background_jobs` | 列出所有运行中与最近结束的后台任务（只读） |
-| `stop_background_job` | 一键终止卡住或跑偏的后台任务进程组 |
-| `list_skills` | 按需检索本地与项目 Skills（支持 `LOCAL_MCP_SKILL_DIRS` 自定义目录及 `~/.agents`、`~/.claude`、`~/.codex`、`~/.cursor`、`~/.gemini` 自动探测）及 `AGENTS.md`/`CLAUDE.md`/`GEMINI.md`（只读，默认精简索引省 Token） |
-| `read_skill` | 按名称或路径读取指定 `SKILL.md` 及附属文件（只读） |
-| `get_recent_handoff` | 通用交接上下文读取（项目 `HANDOFF.md`、`git status`/`log`，如本机装有 Antigravity 则自动附带其最新计划文档）（只读） |
+| `capture_simulator` / `capture_web_page` | 一键截取 macOS iOS 模拟器画面或无头 Chrome 网页截图，并同步采集控制台与网络报错 |
+| `search_files` / `batch_search_files` | 单次或最多 8 路并发关键词/正则搜索（只读） |
+| `write_file` / `edit_file` / `batch_edit_files` | 新建、精确替换或原子批量修改最多 8 处跨文件编辑，自动记录 Diff、撤销快照并触发改后语法与路径规则钩子 |
+| `run_command` / `send_job_input` | 异步执行本地终端命令（可选套用 macOS Seatbelt 沙箱）及向交互式后台任务写入 stdin |
+| `start_background_command` / `get_background_job` / `list_background_jobs` / `stop_background_job` | 启动、查询、列举与清理长耗时后台构建/测试任务（如 `xcodebuild` / `swift test`），避免隧道超时 |
+| `list_skills` / `read_skill` | 按需检索并读取本地/项目 `SKILL.md` 技能及 `AGENTS.md`/`CLAUDE.md`/`GEMINI.md`（只读） |
+| `list_project_memory` / `read_project_memory` / `save_project_memory` | 跨多 Agent 自动发现项目记忆并读写 `.web-ai-memory/` 结构化记忆卡 |
+| `swarm_board` / `worktree_manage` | 实时渲染到 `/activity` 的多代理共享任务协作板与隔离 Git worktree 管理 |
+| `get_recent_handoff` / `session_handoff` | 读取通用交接上下文并保存/读取跨账号、跨窗口的任务交接快照 |
 | `run_admin_command` *(可选)* | 仅在开启 `MCP_ALLOW_GUI_SUDO=1` 时暴露，通过 macOS 原生确认框与密码/指纹框授权执行 |
 
 ## 通用玩法（不止写代码！）
