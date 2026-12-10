@@ -76,6 +76,12 @@ from headless_resume import (
     toggle_watcher,
     trigger_headless_resume,
 )
+from hooks_engine import run_post_edit_hooks
+from sandbox_mac import (
+    get_sandbox_status,
+    set_sandbox_enabled,
+    wrap_command_argv,
+)
 from remote_view import (
     MOBILE_COOKIE_NAME,
     get_mobile_access_info,
@@ -912,6 +918,7 @@ async def activity_events(request: Request) -> JSONResponse:
             "swarm": swarm_snap,
             "checkpoints": list_checkpoints(session_id=session_id, limit=20, allow_rollback=is_local),
             "steering_notes": list_steering_notes(session_id=session_id) if is_local else {"pending": [], "delivered": []},
+            "sandbox": get_sandbox_status() if is_local else {"supported": False, "enabled": False},
         },
         headers={"Cache-Control": "no-store"},
     )
@@ -1355,6 +1362,20 @@ async def activity_steering_note(request: Request) -> JSONResponse:
         status_code, body = await asyncio.to_thread(delete_steering_note, nid)
         return JSONResponse(body, status_code=status_code)
     return JSONResponse({"ok": False, "error": "invalid_action", "message": "action 必须是 add 或 delete"}, status_code=400)
+
+
+@mcp.custom_route("/activity/sandbox/toggle", methods=["POST"])
+async def activity_sandbox_toggle(request: Request) -> JSONResponse:
+    if not is_local_only_request(request, require_same_origin_post=True):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    if not isinstance(payload, dict) or not isinstance(payload.get("enabled"), bool):
+        return JSONResponse({"ok": False, "error": "invalid_enabled", "message": "enabled 必须是布尔值"}, status_code=400)
+    status = await asyncio.to_thread(set_sandbox_enabled, payload["enabled"])
+    return JSONResponse({"ok": True, "sandbox": status}, headers={"Cache-Control": "no-store"})
 
 
 _RESTART_LOCK = threading.Lock()
@@ -3232,7 +3253,8 @@ def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: 
             duration_ms=dur_ms,
             rollback_snapshot=rollback_snap,
         )
-    return f"已写入文件：{target}（{line_count} 行，{_human_size(byte_count)}）"
+    hook_msg = run_post_edit_hooks(target, content, sid)
+    return f"已写入文件：{target}（{line_count} 行，{_human_size(byte_count)}）{hook_msg}"
 
 
 @mcp.tool(annotations=EDIT_ANNOTATIONS)
@@ -3483,7 +3505,8 @@ def _edit_file_sync(
             duration_ms=dur_ms,
             rollback_snapshot=rollback_snap,
         )
-    return f"已修改文件：{target}（替换 {replaced_count} 处）\n```diff\n{redact_secrets(diff_text)}\n```"
+    hook_msg = run_post_edit_hooks(target, updated, sid)
+    return f"已修改文件：{target}（替换 {replaced_count} 处）\n```diff\n{redact_secrets(diff_text)}\n```{hook_msg}"
 
 
 @mcp.tool(annotations=EDIT_ANNOTATIONS)
@@ -3743,6 +3766,7 @@ def _batch_edit_files_sync(
             out_parts.append(
                 f"\n### {target}（替换 {replace_counts[key]} 处，+{added_cnt} / -{removed_cnt}）\n"
                 f"```diff\n{redact_secrets(short_diff)}\n```"
+                + run_post_edit_hooks(target, updated, sid)
             )
 
     return "\n".join(out_parts)
@@ -4939,8 +4963,8 @@ def _shell_argv(command: str) -> list[str]:
         return [comspec, "/c", command]
     for sh in ("/bin/zsh", "/bin/bash", "/bin/sh"):
         if Path(sh).is_file():
-            return [sh, "-c", command]
-    return ["sh", "-c", command]
+            return wrap_command_argv([sh, "-c", command])
+    return wrap_command_argv(["sh", "-c", command])
 
 
 def _subprocess_group_kwargs() -> dict[str, Any]:

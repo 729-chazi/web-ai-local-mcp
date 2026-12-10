@@ -2019,6 +2019,15 @@
         </div>
         <div class="settings-section">
           <div class="settings-section-head">
+            <span class="settings-section-title">macOS 进程沙箱（Seatbelt）</span>
+          </div>
+          <div class="settings-section-desc">
+            使用 macOS 原生 <code>sandbox-exec</code> 为 Agent 执行的终端命令提供内核级写入防护，自动拦截对 <code>~/.ssh</code>、<code>~/.zshrc</code>、<code>.git/hooks</code> 与系统目录的写入，不影响正常编译与测试。
+          </div>
+          <section id="sandboxBar" class="watcher-bar" aria-label="macOS 进程沙箱控制"></section>
+        </div>
+        <div class="settings-section">
+          <div class="settings-section-head">
             <span class="settings-section-title">手机只读监控入口</span>
           </div>
           <section id="mobileAccessPanel" class="panel-card" aria-label="手机只读监控入口"></section>
@@ -4146,6 +4155,7 @@
         }
         renderApprovals(data.pending_approvals || []);
         renderWatcher(data.watcher || null);
+        renderSandbox(data.sandbox || null);
         lastLiveSummary = data.live_summary || null;
         renderLiveSummary(lastLiveSummary);
         if (data.boot_id) currentBootId = String(data.boot_id);
@@ -4183,6 +4193,70 @@
       } catch (e) {
         console.error(e);
       }
+    }
+
+    let lastSandboxSig = '';
+    let sandboxBusy = false;
+
+    async function toggleSandboxUI(nextEnabled) {
+      if (sandboxBusy) return;
+      sandboxBusy = true;
+      lastSandboxSig = '';
+      try {
+        const res = await fetch('/activity/sandbox/toggle', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: Boolean(nextEnabled) })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          showToast(data.message || '切换沙箱状态失败', 'err', 3500);
+        } else {
+          renderSandbox(data.sandbox || null);
+          showToast(nextEnabled ? '已开启 macOS Seatbelt 进程沙箱' : '已关闭 macOS 进程沙箱', 'ok', 3000);
+        }
+      } catch (e) {
+        showToast('切换沙箱状态失败：' + e.message, 'err', 3500);
+      } finally {
+        sandboxBusy = false;
+      }
+    }
+
+    function renderSandbox(sb) {
+      const bar = document.getElementById('sandboxBar');
+      if (!bar) return;
+      const supported = Boolean(sb && sb.supported);
+      const enabled = Boolean(sb && sb.enabled);
+      const sig = JSON.stringify({ supported, enabled, busy: sandboxBusy });
+      if (sig === lastSandboxSig) return;
+      lastSandboxSig = sig;
+
+      bar.innerHTML = '';
+      const row = document.createElement('div');
+      row.className = 'watcher-top';
+
+      const info = document.createElement('div');
+      info.className = 'watcher-info';
+      const statusTxt = document.createElement('span');
+      statusTxt.className = 'watcher-status';
+      if (!supported) {
+        statusTxt.textContent = '当前环境不支持 sandbox-exec';
+      } else {
+        statusTxt.textContent = enabled ? '状态：已开启（内核级敏感目录写保护生效中）' : '状态：未开启（可随时一键启用）';
+      }
+      info.appendChild(statusTxt);
+      row.appendChild(info);
+
+      if (supported) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'watcher-toggle-btn' + (enabled ? ' active' : '');
+        btn.disabled = sandboxBusy;
+        btn.textContent = enabled ? '已开启 · 点击关闭' : '开启进程沙箱';
+        btn.onclick = () => toggleSandboxUI(!enabled);
+        row.appendChild(btn);
+      }
+      bar.appendChild(row);
     }
 
     function toggleCheckpoints() {
