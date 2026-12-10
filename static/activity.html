@@ -3898,6 +3898,7 @@
         sess: sessions.slice(0, 6).map(s => [
           String(s.url || ''),
           String(s.title || ''),
+          String(s.account_id || ''),
           String(s.last_status || ''),
           Number(s.resume_count || 0),
           Number(s.last_checked_at || 0)
@@ -3998,6 +3999,15 @@
       controlsRow.appendChild(right);
       bar.appendChild(controlsRow);
 
+      const hasLoginInProgress = sessions.some(s => String(s.last_status || '') === 'login_in_progress');
+      if (hasLoginInProgress) {
+        const loginHint = document.createElement('div');
+        loginHint.className = 'watcher-err';
+        loginHint.style.marginTop = '8px';
+        loginHint.textContent = '检测到专用登录 Chrome 仍在运行：完成 Google 登录之后，请切到该窗口按 Cmd+Q 彻底退出进程（macOS 仅点红叉不会退出），退出后约 12 秒自动恢复巡检。';
+        bar.appendChild(loginHint);
+      }
+
       if (sessions.length > 0) {
         const listEl = document.createElement('div');
         listEl.className = 'watcher-session-list';
@@ -4010,7 +4020,8 @@
           draft_present: '有未发送草稿',
           auth_required: '未登录或已失效',
           wrong_account_or_missing: '账号不匹配',
-          login_in_progress: '等待登录关闭窗口',
+          unregistered_account: '邮箱未配置无头账号',
+          login_in_progress: '登录窗口运行中 · 请按 Cmd+Q 退出',
           registered: '已登记',
           failed: '巡检异常'
         };
@@ -4024,7 +4035,9 @@
           try {
             shortTail = new URL(rawUrl).pathname || rawUrl;
           } catch {}
-          name.textContent = String(s.title || shortTail || rawUrl);
+          const acctTag = String(s.account_id || '').trim();
+          const baseTitle = String(s.title || shortTail || rawUrl);
+          name.textContent = acctTag ? `[${acctTag}] ${baseTitle}` : baseTitle;
           name.title = rawUrl;
           item.appendChild(name);
 
