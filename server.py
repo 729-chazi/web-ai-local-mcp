@@ -82,6 +82,7 @@ from sandbox_mac import (
     set_sandbox_enabled,
     wrap_command_argv,
 )
+from web_capture import capture_web_page_sync
 from remote_view import (
     MOBILE_COOKIE_NAME,
     get_mobile_access_info,
@@ -1378,6 +1379,90 @@ async def activity_sandbox_toggle(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "sandbox": status}, headers={"Cache-Control": "no-store"})
 
 
+_ARTIFACT_IMAGE_MIMES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+_MAX_ARTIFACT_PREVIEW_BYTES = 10 * 1024 * 1024
+
+
+def _matches_image_magic(data: bytes, mime: str) -> bool:
+    """Verify raw bytes match the expected image format magic header."""
+    if mime == "image/png":
+        return data.startswith(b"\x89PNG\r\n\x1a\n")
+    if mime == "image/jpeg":
+        return data.startswith(b"\xff\xd8\xff")
+    if mime == "image/gif":
+        return data.startswith(b"GIF87a") or data.startswith(b"GIF89a")
+    if mime == "image/webp":
+        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    return False
+
+
+def _read_artifact_image_safe(raw_path: str) -> tuple[int, bytes, str]:
+    """Read a recorded image artifact safely (no symlinks, regular file, 10MB cap, magic-byte verified)."""
+    p = (raw_path or "").strip()
+    if not p:
+        return 400, b"", ""
+    try:
+        target = _resolve_path(p)
+    except (ValueError, PermissionError, OSError):
+        return 403, b"", ""
+    mime = _ARTIFACT_IMAGE_MIMES.get(target.suffix.lower())
+    if not mime:
+        return 415, b"", ""
+    if is_protected_secret_file(target) or not is_recorded_file_path(str(target)):
+        return 403, b"", ""
+    try:
+        dir_fd = os.open(str(target.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            fd = os.open(target.name, flags, dir_fd=dir_fd)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_ARTIFACT_PREVIEW_BYTES:
+                    return 413 if st.st_size > _MAX_ARTIFACT_PREVIEW_BYTES else 404, b"", ""
+                f = os.fdopen(fd, "rb")
+                fd = -1
+                with f:
+                    data = f.read(_MAX_ARTIFACT_PREVIEW_BYTES + 1)
+                if len(data) > _MAX_ARTIFACT_PREVIEW_BYTES:
+                    return 413, b"", ""
+                if not _matches_image_magic(data, mime):
+                    return 415, b"", ""
+                return 200, data, mime
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        return 404, b"", ""
+
+
+@mcp.custom_route("/activity/artifact-preview", methods=["GET"])
+async def activity_artifact_preview(request: Request) -> Response:
+    is_local = is_local_only_request(request)
+    if not is_local and not is_authorized_readonly_viewer(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    raw_path = request.query_params.get("path", "")
+    code, data, mime = await asyncio.to_thread(_read_artifact_image_safe, raw_path)
+    if code != 200:
+        return JSONResponse({"error": "unavailable"}, status_code=code)
+    return Response(
+        content=data,
+        media_type=mime,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+            "Cache-Control": "no-store",
+        },
+    )
+
+
 _RESTART_LOCK = threading.Lock()
 _RESTART_PENDING = False
 
@@ -2595,6 +2680,66 @@ async def capture_simulator(
     extra = _collect_bg_job_notifications(sid)
     if extra and items and isinstance(items[0], TextContent):
         items[0] = TextContent(type="text", text=items[0].text + extra)
+    return items
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def capture_web_page(
+    url: str,
+    width: int = 1280,
+    height: int = 800,
+    wait_ms: int = 800,
+    full_page: bool = False,
+    ctx: Context | None = None,
+) -> list[TextContent | ImageContent]:
+    """Capture a headless Chrome screenshot of a local or public web page and collect console/network errors in one call."""
+    t0 = time.monotonic()
+    sid, cname = _extract_session_info(ctx)
+    res = await asyncio.to_thread(capture_web_page_sync, url, width, height, wait_ms, full_page)
+    dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+    extra = _collect_bg_job_notifications(sid)
+    if not res.get("ok"):
+        err_msg = f"网页截图失败：{res.get('error', '未知错误')}"
+        record_activity(
+            "capture_web_page",
+            url[:120],
+            err_msg[:120],
+            category="read",
+            status="error",
+            detail=err_msg,
+            session_id=sid,
+            client_name=cname,
+            duration_ms=dur_ms,
+        )
+        return [TextContent(type="text", text=err_msg + extra)]
+
+    c_errs = res.get("console_errors") or []
+    n_errs = res.get("network_errors") or []
+    summary_lines = [
+        f"已截取页面：{res.get('title') or res.get('final_url')}（{res.get('width')}x{res.get('height')}，控制台 {len(c_errs)} 错误，网络 {len(n_errs)} 失败）"
+    ]
+    if c_errs:
+        summary_lines.append("控制台错误：\n- " + "\n- ".join(c_errs))
+    if n_errs:
+        summary_lines.append("网络失败：\n- " + "\n- ".join(n_errs))
+
+    record_activity(
+        "capture_web_page",
+        str(res.get("final_url") or url)[:120],
+        summary_lines[0],
+        category="read",
+        status="ok",
+        detail="\n".join(summary_lines),
+        session_id=sid,
+        client_name=cname,
+        duration_ms=dur_ms,
+    )
+    items: list[TextContent | ImageContent] = [
+        TextContent(type="text", text="\n".join(summary_lines) + extra),
+    ]
+    png_b64 = str(res.get("png_base64") or "")
+    if png_b64:
+        items.append(ImageContent(type="image", data=png_b64, mimeType="image/png"))
     return items
 
 
@@ -6590,6 +6735,7 @@ _LAN_ALLOWED_PATHS = frozenset(
         "/activity",
         "/activity/events",
         "/activity/checkpoints/diff",
+        "/activity/artifact-preview",
         "/favicon.ico",
         "/favicon.png",
         "/apple-touch-icon.png",
