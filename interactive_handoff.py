@@ -1,14 +1,10 @@
-"""Interactive local user-question queue and multi-account session handoff store.
+"""Multi-account session handoff store (`session_handoff`).
 
-Provides:
-1. Local Agent Question Queue (`ask_user_question`): renders real-time interactive
-   question cards on `/activity` with multiple-choice options and free-text input,
-   optional macOS desktop notification, and thread-safe blocking wait until answered.
-2. Multi-Account Session Handoff (`session_handoff`): persists structured cross-account /
-   cross-window resume snapshots in `~/.gemini-local-mcp/session_handoff.json` (plus
-   optional project `ACTIVE_SESSIONS.md`) so a fresh Gemini account or browser tab can
-   pick up the exact task state, Git branch/commit, modified files, and Swarm snapshot
-   in one tool call.
+Persists structured cross-account / cross-window resume snapshots in
+`~/.gemini-local-mcp/session_handoff.json` (plus optional project
+`ACTIVE_SESSIONS.md`) so a fresh Gemini account or browser tab can pick up the
+exact task state, Git branch/commit, modified files, and Swarm snapshot in one
+tool call.
 """
 
 from __future__ import annotations
@@ -16,9 +12,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
-import secrets
 import subprocess
-import sys
 import threading
 import time
 import uuid
@@ -33,10 +27,6 @@ from secrets_guard import is_protected_secret_file, redact_secrets
 STATE_DIR = Path.home() / ".gemini-local-mcp"
 HANDOFF_FILE = STATE_DIR / "session_handoff.json"
 HANDOFF_LOCK_FILE = STATE_DIR / ".session_handoff.lock"
-
-_QUESTION_LOCK = threading.Lock()
-_PENDING_QUESTIONS: dict[str, dict[str, Any]] = {}
-_MAX_PENDING_QUESTIONS = 5
 
 _HANDOFF_LOCK = threading.Lock()
 
@@ -60,183 +50,6 @@ def _handoff_file_lock() -> Iterator[None]:
                 fcntl.flock(fd, fcntl.LOCK_UN)
             finally:
                 os.close(fd)
-
-
-def _send_macos_notification(title: str, body: str) -> None:
-    """Fire a best-effort non-blocking macOS notification without shell/AppleScript injection."""
-    if sys.platform != "darwin":
-        return
-    script = (
-        "on run argv\n"
-        "  display notification (item 2 of argv) with title (item 1 of argv)\n"
-        "end run\n"
-    )
-    try:
-        subprocess.Popen(
-            ["osascript", "-e", script, title[:80], body[:180]],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-    except Exception:
-        pass
-
-
-def create_pending_question(
-    *,
-    question: str,
-    context: str = "",
-    options: list[str] | None = None,
-    multi_select: bool = False,
-    allow_free_text: bool = True,
-    timeout_seconds: int = 45,
-    session_id: str = "",
-    notify: bool = True,
-) -> tuple[str, threading.Event, int]:
-    """Register a pending interactive question for `/activity` and return (qid, event, timeout)."""
-    q_text = redact_secrets(str(question or "").strip())
-    if not q_text:
-        raise ValueError("question 不能为空。")
-    ctx_text = redact_secrets(str(context or "").strip())[:1500]
-
-    clean_opts: list[str] = []
-    if isinstance(options, list):
-        for opt in options[:8]:
-            s = redact_secrets(str(opt or "").strip())
-            if s and s not in clean_opts:
-                clean_opts.append(s[:160])
-
-    effective_allow_free = bool(allow_free_text) or len(clean_opts) == 0
-    clamped_timeout = max(10, min(int(timeout_seconds), 300))
-    now_mono = time.monotonic()
-    now_wall = time.time()
-    qid = secrets.token_hex(6)
-    ev = threading.Event()
-
-    entry = {
-        "id": qid,
-        "question": q_text[:400],
-        "context": ctx_text,
-        "options": clean_opts,
-        "multi_select": bool(multi_select) and len(clean_opts) > 1,
-        "allow_free_text": effective_allow_free,
-        "session_id": str(session_id or ""),
-        "created_at": now_wall,
-        "expires_at": now_wall + clamped_timeout,
-        "deadline_mono": now_mono + clamped_timeout,
-        "event": ev,
-        "status": "pending",
-        "selected": [],
-        "free_text": "",
-    }
-    with _QUESTION_LOCK:
-        # 清理已过期遗留项并严格限制并发待答提问上限
-        if len(_PENDING_QUESTIONS) >= _MAX_PENDING_QUESTIONS:
-            expired = [k for k, v in _PENDING_QUESTIONS.items() if v["deadline_mono"] <= now_mono]
-            for k in expired:
-                _PENDING_QUESTIONS.pop(k, None)
-        if len(_PENDING_QUESTIONS) >= _MAX_PENDING_QUESTIONS:
-            raise RuntimeError(
-                f"当前待回复的本地提问数量已达上限（{_MAX_PENDING_QUESTIONS}），请先在 /activity 处理现有提问。"
-            )
-        _PENDING_QUESTIONS[qid] = entry
-
-    if notify:
-        _send_macos_notification("Web AI Local MCP 需要你确认", q_text[:120])
-    return qid, ev, clamped_timeout
-
-
-def list_pending_questions() -> list[dict[str, Any]]:
-    """Return JSON-serializable summary of pending interactive questions for `/activity/events`."""
-    now = time.monotonic()
-    out: list[dict[str, Any]] = []
-    with _QUESTION_LOCK:
-        for qid, q in list(_PENDING_QUESTIONS.items()):
-            rem = max(0, int(round(q["deadline_mono"] - now)))
-            if q["status"] != "pending" or rem <= 0:
-                continue
-            out.append(
-                {
-                    "id": qid,
-                    "question": q["question"],
-                    "context": q["context"],
-                    "options": list(q["options"]),
-                    "multi_select": bool(q["multi_select"]),
-                    "allow_free_text": bool(q["allow_free_text"]),
-                    "session_id": q["session_id"],
-                    "remaining_seconds": rem,
-                    "expires_at": q["expires_at"],
-                    "created_at": q["created_at"],
-                }
-            )
-    out.sort(key=lambda item: item["created_at"])
-    return out
-
-
-def submit_question_answer(
-    qid: str,
-    *,
-    selected: list[str] | None = None,
-    free_text: str = "",
-    cancelled: bool = False,
-) -> tuple[bool, str]:
-    """Resolve a pending question from `/activity` UI and wake the waiting MCP tool."""
-    clean_id = str(qid or "").strip()
-    if not clean_id:
-        return False, "缺少 question_id"
-    with _QUESTION_LOCK:
-        entry = _PENDING_QUESTIONS.get(clean_id)
-        if not entry:
-            return False, "该提问已过期或已处理"
-        if entry["status"] != "pending":
-            return False, "该提问已完成回复"
-
-        if cancelled:
-            entry["status"] = "cancelled"
-            entry["selected"] = []
-            entry["free_text"] = ""
-            entry["event"].set()
-            return True, "已取消本次提问"
-
-        allowed_opts = set(entry["options"])
-        chosen: list[str] = []
-        if isinstance(selected, list):
-            for s in selected:
-                val = str(s or "").strip()
-                if val and (not allowed_opts or val in allowed_opts) and val not in chosen:
-                    chosen.append(val)
-        if not entry["multi_select"] and len(chosen) > 1:
-            chosen = chosen[:1]
-
-        txt = redact_secrets(str(free_text or "").strip())[:2000]
-        if not chosen and not txt:
-            return False, "请至少选择一个选项或输入回复内容"
-
-        entry["status"] = "answered"
-        entry["selected"] = chosen
-        entry["free_text"] = txt
-        entry["event"].set()
-        return True, "回复已提交给本地代理"
-
-
-def wait_for_question_answer(qid: str, ev: threading.Event, timeout_seconds: int) -> dict[str, Any]:
-    """Block in worker thread until the user answers in `/activity` or timeout expires."""
-    try:
-        signaled = ev.wait(timeout=timeout_seconds)
-        with _QUESTION_LOCK:
-            entry = _PENDING_QUESTIONS.pop(qid, None)
-        if not entry:
-            return {"status": "timeout", "selected": [], "free_text": ""}
-        if not signaled or entry["status"] == "pending":
-            return {"status": "timeout", "selected": [], "free_text": ""}
-        return {
-            "status": entry["status"],
-            "selected": list(entry.get("selected") or []),
-            "free_text": str(entry.get("free_text") or ""),
-        }
-    finally:
-        with _QUESTION_LOCK:
-            _PENDING_QUESTIONS.pop(qid, None)
 
 
 def _read_handoff_store_unlocked() -> dict[str, Any]:

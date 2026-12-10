@@ -80,13 +80,9 @@ from remote_view import (
 )
 from interactive_handoff import (
     clear_session_handoff,
-    create_pending_question,
-    list_pending_questions,
     list_session_handoffs,
     load_session_handoff,
     save_session_handoff,
-    submit_question_answer,
-    wait_for_question_answer,
 )
 from local_subagent import DEFAULT_ACCOUNT_ID as DEFAULT_SUBAGENT_ACCOUNT_ID
 from local_subagent import run_parallel_web_subagents
@@ -897,7 +893,6 @@ async def activity_events(request: Request) -> JSONResponse:
             "stats": stats,
             "running_jobs": running_jobs,
             "pending_approvals": pending_approvals,
-            "pending_questions": list_pending_questions(),
             "watcher": get_watcher_snapshot(),
             "high_risk_confirm": get_high_risk_confirm(),
             "live_summary": live_summary,
@@ -1026,32 +1021,6 @@ async def activity_watcher_trigger(request: Request) -> JSONResponse:
     except ValueError as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
     return JSONResponse(res)
-
-
-@mcp.custom_route("/activity/question-answer", methods=["POST"])
-async def activity_answer_question(request: Request) -> JSONResponse:
-    if not is_local_only_request(request, require_same_origin_post=True):
-        return JSONResponse({"error": "forbidden"}, status_code=403)
-    try:
-        payload = await request.json()
-    except Exception:
-        return JSONResponse({"error": "invalid_json"}, status_code=400)
-    if not isinstance(payload, dict):
-        return JSONResponse({"error": "invalid_json"}, status_code=400)
-    qid = str(payload.get("question_id") or payload.get("id") or "").strip()
-    cancelled = payload.get("cancelled") is True
-    raw_selected = payload.get("selected")
-    selected = [x.strip() for x in raw_selected if isinstance(x, str) and x.strip()] if isinstance(raw_selected, list) else []
-    raw_free = payload.get("free_text")
-    free_text = raw_free if isinstance(raw_free, str) else ""
-    ok, msg = submit_question_answer(
-        qid,
-        selected=selected,
-        free_text=free_text,
-        cancelled=cancelled,
-    )
-    status_code = 200 if ok else 400
-    return JSONResponse({"ok": ok, "message": msg}, status_code=status_code)
 
 
 @mcp.custom_route("/activity/confirm-mode", methods=["POST"])
@@ -6303,100 +6272,6 @@ async def run_local_subagents(
         else:
             lines.append(f"\n### [{r['id']}] {r['role']}（失败，{r['elapsed_seconds']}s）\n错误：{r['error']}")
     return "\n".join(lines) + _collect_bg_job_notifications(sid)
-
-
-@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
-async def ask_user_question(
-    question: str,
-    context: str = "",
-    options: list[str] | None = None,
-    multi_select: bool = False,
-    allow_free_text: bool = True,
-    timeout_seconds: int = 45,
-    ctx: Context | None = None,
-) -> str:
-    """Ask the local user an interactive question via the `/activity` dashboard (with optional macOS desktop notification) and wait for their reply.
-
-    Use this when a local agent needs a bounded user decision or confirmation mid-task without ending the current MCP turn.
-    Keep timeout_seconds around 35-45s to stay within cloud MCP HTTP call timeouts; if it times out, fall back to asking in chat.
-    """
-    sid, cname = _extract_session_info(ctx)
-    q_text = str(question or "").strip()
-    if not q_text:
-        return "错误：question 不能为空。" + _collect_bg_job_notifications(sid)
-    t0 = time.monotonic()
-    try:
-        qid, ev, clamped_timeout = create_pending_question(
-            question=q_text,
-            context=str(context or ""),
-            options=options,
-            multi_select=multi_select,
-            allow_free_text=allow_free_text,
-            timeout_seconds=timeout_seconds,
-            session_id=sid,
-            notify=(get_permission_mode() != "readonly"),
-        )
-    except Exception as exc:
-        return f"错误：{exc}" + _collect_bg_job_notifications(sid)
-
-    result = await asyncio.to_thread(wait_for_question_answer, qid, ev, clamped_timeout)
-    dur_ms = max(0, int((time.monotonic() - t0) * 1000))
-    status = result.get("status", "timeout")
-    selected = result.get("selected") or []
-    free_text = str(result.get("free_text") or "")
-
-    if status == "answered":
-        parts = []
-        if selected:
-            parts.append("已选：" + "、".join(selected))
-        if free_text:
-            parts.append("补充：" + free_text)
-        summary = "；".join(parts) or "已收到回复"
-        record_activity(
-            "ask_user_question",
-            q_text[:80],
-            summary[:160],
-            status="ok",
-            category="read",
-            session_id=sid,
-            client_name=cname,
-            duration_ms=dur_ms,
-        )
-        return (
-            f"用户已在本地监控页回复：\n"
-            f"- 问题：{q_text}\n"
-            + (f"- 选中选项：{', '.join(selected)}\n" if selected else "")
-            + (f"- 自由输入：{free_text}\n" if free_text else "")
-            + _collect_bg_job_notifications(sid)
-        )
-
-    if status == "cancelled":
-        record_activity(
-            "ask_user_question",
-            q_text[:80],
-            "用户取消了本次提问",
-            status="ok",
-            category="read",
-            session_id=sid,
-            client_name=cname,
-            duration_ms=dur_ms,
-        )
-        return f"用户取消了本地提问：{q_text}" + _collect_bg_job_notifications(sid)
-
-    record_activity(
-        "ask_user_question",
-        q_text[:80],
-        f"等待回复超时（{clamped_timeout}s）",
-        status="error",
-        category="read",
-        session_id=sid,
-        client_name=cname,
-        duration_ms=dur_ms,
-    )
-    return (
-        f"本地提问在 {clamped_timeout} 秒内未收到 `/activity` 页面回复（已超时），请直接在聊天里向用户确认：{q_text}"
-        + _collect_bg_job_notifications(sid)
-    )
 
 
 @mcp.tool(annotations=EDIT_ANNOTATIONS)
