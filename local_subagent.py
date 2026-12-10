@@ -1,28 +1,36 @@
-"""Local parallel subagent runner backed by Google AI Studio (`gemini-2.5-pro` HIGH thinking).
+"""Local multimodal AI runner defaulting to free Google AI Studio Web quota (`external-ai-cli`).
 
-Dispatches up to 5 concurrent subagent prompts over HTTP directly to Google AI Studio's
-`generateContent` endpoint using `gemini-2.5-pro` with `thinkingLevel="HIGH"`.
-Strictly read-only with respect to local files (blocking secret files via `secrets_guard`)
-and completely independent of `external-ai-cli` / Nano Banana 3 Pro / `external-cli`.
+Default backend (`aistudio_web`) invokes local `external-ai ask --provider auto` over headless Chrome CDP,
+consuming free daily Google AI Studio Web quota (zero API billing) and natively supporting local
+images, screenshots, PDFs, and text files (with `secrets_guard` protection).
+
+An optional `backend="api"` mode retains the direct `generateContent` REST API runner (`gemini-2.5-pro`
+with `thinkingLevel="HIGH"`) for explicit parallel HTTP calls when an API key is configured.
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import errno
 import json
 import mimetypes
 import os
 import re
+import shutil
+import signal
+import stat
 import time
 import urllib.error
 import urllib.request
+import weakref
 from pathlib import Path
 from typing import Any
 
 from secrets_guard import is_protected_secret_file, redact_secrets
 
-DEFAULT_ACCOUNT_ID = "aistudio"
+DEFAULT_ACCOUNT_ID = "auto"
+DEFAULT_BACKEND = "aistudio_web"
 DEFAULT_MODEL = "gemini-2.5-pro"
 DEFAULT_THINKING_LEVEL = "HIGH"
 DEFAULT_KEY_FILE = Path.home() / ".gemini-local-mcp" / "aistudio_api_key.txt"
@@ -30,10 +38,50 @@ MAX_TASKS_PER_CALL = 5
 MAX_CONCURRENCY = 5
 DEFAULT_TIMEOUT_SECONDS = 180
 MAX_INLINE_TEXT_BYTES = 256 * 1024
+MAX_WEB_INLINE_TEXT_BYTES = 96 * 1024
+MAX_WEB_PROMPT_UTF8_BYTES = 100 * 1024
 MAX_INLINE_BINARY_BYTES = 8 * 1024 * 1024
+MAX_WEB_BINARY_BYTES = 20 * 1024 * 1024
 _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,80}$")
+_ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_STRIPPED_SUBPROC_ENV_KEYS = ("GOOGLE_AI_STUDIO_API_KEY", "GEMINI_API_KEY", "MCP_SECRET")
 _VALID_THINKING_LEVELS = {"LOW", "MEDIUM", "HIGH"}
 _BINARY_MIME_PREFIXES = ("image/", "application/pdf", "audio/", "video/")
+_BINARY_EXTENSIONS = {
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".gif",
+    ".heic",
+    ".heif",
+    ".avif",
+    ".bmp",
+    ".tif",
+    ".tiff",
+    ".pdf",
+    ".mp3",
+    ".wav",
+    ".m4a",
+    ".ogg",
+    ".mp4",
+    ".mov",
+    ".webm",
+}
+_BACKEND_ALIASES = {
+    "": "aistudio_web",
+    "default": "aistudio_web",
+    "auto": "aistudio_web",
+    "web": "aistudio_web",
+    "free": "aistudio_web",
+    "aistudio_web": "aistudio_web",
+    "aistudio-web": "aistudio_web",
+    "aistudio": "aistudio_only",
+    "aistudio_only": "aistudio_only",
+    "aistudio-only": "aistudio_only",
+    "api": "api",
+    "rest": "api",
+}
 
 _MODEL_ALIASES = {
     "": DEFAULT_MODEL,
@@ -45,6 +93,175 @@ _MODEL_ALIASES = {
     "gemini-3.1-pro-preview": "gemini-3.1-pro-preview",
     "gemini-2.5-pro": "gemini-2.5-pro",
 }
+
+_WEB_CLI_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
+
+
+def _get_web_cli_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _WEB_CLI_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _WEB_CLI_LOCKS[loop] = lock
+    return lock
+
+
+def _resolve_backend(backend: str) -> str:
+    key = str(backend or DEFAULT_BACKEND).strip().lower()
+    if key in _BACKEND_ALIASES:
+        return _BACKEND_ALIASES[key]
+    raise ValueError(f"无效的 backend：{backend!r}（支持 aistudio_web / aistudio_only / api）")
+
+
+def _build_subprocess_env() -> dict[str, str]:
+    env = os.environ.copy()
+    for secret_key in _STRIPPED_SUBPROC_ENV_KEYS:
+        env.pop(secret_key, None)
+    extra_paths = [
+        str(Path.home() / ".local" / "bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+    ]
+    current_path = env.get("PATH", "")
+    parts = [p for p in current_path.split(os.pathsep) if p]
+    for p in extra_paths:
+        if p not in parts and Path(p).is_dir():
+            parts.insert(0, p)
+    env["PATH"] = os.pathsep.join(parts)
+    return env
+
+
+def _resolve_external_ai_command(search_path: str | None = None) -> list[str]:
+    """Locate local `external-ai` CLI executable for free AI Studio Web execution."""
+    path_env = search_path if search_path is not None else _build_subprocess_env().get("PATH", "")
+
+    def _wrap_executable(cand: Path) -> list[str]:
+        if cand.suffix.lower() == ".mjs" or not os.access(cand, os.X_OK):
+            node_bin = (
+                shutil.which("node", path=path_env)
+                or next((p for p in ("/opt/homebrew/bin/node", "/usr/local/bin/node") if Path(p).is_file()), None)
+                or "node"
+            )
+            return [node_bin, str(cand)]
+        return [str(cand)]
+
+    env_bin = os.environ.get("LOCAL_MCP_IMG_GEN_BIN", "").strip()
+    if env_bin:
+        if "\x00" in env_bin:
+            raise ValueError("LOCAL_MCP_IMG_GEN_BIN 包含非法 NUL 字节。")
+        explicit = Path(os.path.expanduser(env_bin))
+        if not explicit.is_file():
+            raise RuntimeError(f"LOCAL_MCP_IMG_GEN_BIN 指向的可执行文件不存在：{explicit}")
+        return _wrap_executable(explicit)
+
+    candidates: list[Path] = []
+    which_bin = shutil.which("external-ai", path=path_env)
+    if which_bin:
+        candidates.append(Path(which_bin))
+    candidates.append(Path.home() / ".local" / "bin" / "external-ai")
+    candidates.append(Path(__file__).resolve().parent.parent / "external-ai-cli" / "bin" / "external-ai.mjs")
+
+    for cand in candidates:
+        if cand.is_file():
+            return _wrap_executable(cand)
+
+    raise RuntimeError(
+        "未找到本机 `external-ai` CLI（已检查 LOCAL_MCP_IMG_GEN_BIN、PATH、~/.local/bin/external-ai "
+        "与同级目录 external-ai-cli/bin/external-ai.mjs）。请确认 external-ai-cli 已安装。"
+    )
+
+
+def _is_binary_attachment(fp: Path) -> bool:
+    if fp.suffix.lower() in _BINARY_EXTENSIONS:
+        return True
+    mime, _ = mimetypes.guess_type(str(fp))
+    return bool(mime and any(mime.startswith(pfx) for pfx in _BINARY_MIME_PREFIXES))
+
+
+def _sanitize_cli_text(text: str) -> str:
+    return text.replace("\x00", "")
+
+
+def _truncate_utf8(text: str, max_bytes: int, suffix: str) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    suffix_bytes = suffix.encode("utf-8")
+    keep = max(0, max_bytes - len(suffix_bytes))
+    return encoded[:keep].decode("utf-8", errors="ignore") + suffix
+
+
+def _build_web_prompt_and_attachments(prompt: str, files: list[Path]) -> tuple[str, list[str]]:
+    """Split local files into native `--attach` binaries and bounded inlined text blocks."""
+    attachments: list[str] = []
+    text_blocks: list[str] = []
+    remaining_text_bytes = MAX_WEB_INLINE_TEXT_BYTES
+
+    for fp in files:
+        if fp.is_symlink():
+            raise PermissionError(f"安全拦截：禁止通过符号链接附加文件：{fp.name}")
+        resolved = fp.resolve(strict=True)
+        if is_protected_secret_file(fp) or is_protected_secret_file(resolved):
+            raise PermissionError(f"安全拦截：禁止将敏感文件发送给外部模型：{fp.name}")
+        st = resolved.stat()
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"附件不是常规文件：{fp.name}")
+
+        if _is_binary_attachment(resolved):
+            if st.st_size > MAX_WEB_BINARY_BYTES:
+                raise ValueError(f"附件过大（超过 20MB）：{fp.name}")
+            att_str = str(resolved)
+            if "\x00" in att_str:
+                raise ValueError(f"附件路径包含非法 NUL 字节：{fp.name}")
+            attachments.append(att_str)
+        else:
+            if remaining_text_bytes <= 0:
+                text_blocks.append(f"=== FILE: {resolved.name} ===\n[已省略：文本附件总大小超过 96KB 上限]\n=== END FILE ===")
+                continue
+            with resolved.open("rb") as fh:
+                chunk = fh.read(remaining_text_bytes + 1)
+            if len(chunk) > remaining_text_bytes:
+                text_body = _sanitize_cli_text(chunk[:remaining_text_bytes].decode("utf-8", errors="replace"))
+                text_body += f"\n\n[已截断：原文件共 {st.st_size} 字节，仅展示前 {remaining_text_bytes} 字节]"
+                remaining_text_bytes = 0
+            else:
+                text_body = _sanitize_cli_text(chunk.decode("utf-8", errors="replace"))
+                remaining_text_bytes -= len(chunk)
+            text_blocks.append(f"=== FILE: {resolved.name} ===\n{text_body}\n=== END FILE ===")
+
+    clean_prompt = _sanitize_cli_text(prompt)
+    if text_blocks:
+        full_prompt = "\n\n".join(text_blocks) + "\n\n" + clean_prompt
+    else:
+        full_prompt = clean_prompt
+    full_prompt = _truncate_utf8(
+        full_prompt,
+        MAX_WEB_PROMPT_UTF8_BYTES,
+        "\n\n[已截断：总提示词超过 100KB 参数上限]",
+    )
+    return full_prompt, attachments
+
+
+def _parse_external_ai_json(raw_out: str) -> dict[str, Any] | None:
+    cleaned = (raw_out or "").strip()
+    if not cleaned:
+        return None
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    idx = cleaned.rfind("\n{")
+    if idx != -1:
+        try:
+            parsed = json.loads(cleaned[idx + 1 :])
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+    return None
 
 
 def _resolve_ai_studio_api_key() -> str:
@@ -125,6 +342,7 @@ def _build_task_parts(prompt: str, files: list[Path]) -> list[dict[str, Any]]:
 async def run_parallel_web_subagents(
     tasks: list[dict[str, Any]],
     *,
+    backend: str = DEFAULT_BACKEND,
     account_id: str = DEFAULT_ACCOUNT_ID,
     model: str = DEFAULT_MODEL,
     thinking_level: str = DEFAULT_THINKING_LEVEL,
@@ -134,45 +352,242 @@ async def run_parallel_web_subagents(
     temporary: bool = True,
     on_task_update: Any = None,
 ) -> dict[str, Any]:
-    """Dispatch up to 5 concurrent subagent prompts to Google AI Studio (`gemini-2.5-pro` HIGH)."""
+    """Run up to 5 local multimodal AI tasks.
+
+    Defaults to `backend="aistudio_web"`, routing through `external-ai ask --provider auto` to consume
+    free daily Google AI Studio Web quota (zero API billing). Pass `backend="aistudio_only"` to
+    forbid Gemini Web fallback, or `backend="api"` to explicitly use the REST `generateContent` API.
+    """
     del force_refresh_cookies, temporary  # 兼容旧调用签名
     if not tasks or not isinstance(tasks, list):
-        raise ValueError("tasks 不能为空，必须传入至少 1 条子代理任务。")
+        raise ValueError("tasks 不能为空，必须传入至少 1 条任务。")
     if len(tasks) > MAX_TASKS_PER_CALL:
-        raise ValueError(f"单次最多并行调度 {MAX_TASKS_PER_CALL} 个本地子代理（当前传入 {len(tasks)} 个）。")
+        raise ValueError(f"单次最多调度 {MAX_TASKS_PER_CALL} 个本地 AI 任务（当前传入 {len(tasks)} 个）。")
 
-    resolved_model, resolved_thinking = _resolve_model_and_thinking(model, thinking_level)
-    api_key = _resolve_ai_studio_api_key()
+    resolved_backend = _resolve_backend(backend)
+    per_task_timeout = max(15, min(int(timeout_seconds), 450))
 
     norm_tasks: list[dict[str, Any]] = []
     for idx, item in enumerate(tasks, 1):
         if not isinstance(item, dict):
             raise ValueError(f"第 {idx} 条任务格式无效，必须为对象。")
-        prompt = str(item.get("prompt") or "").strip()
+        prompt = _sanitize_cli_text(str(item.get("prompt") or "")).strip()
         if not prompt:
             raise ValueError(f"第 {idx} 条任务缺少 prompt。")
-        tid = str(item.get("id") or f"sub-{idx}").strip()
-        role = str(item.get("role") or f"本地子代理 {idx}").strip()
+        tid = _sanitize_cli_text(str(item.get("id") or f"task-{idx}")).strip() or f"task-{idx}"
+        role = _sanitize_cli_text(str(item.get("role") or f"本地 AI 任务 {idx}")).strip() or f"本地 AI 任务 {idx}"
         raw_files = item.get("files") or []
+        if isinstance(raw_files, str):
+            raw_files = [raw_files]
+        elif not isinstance(raw_files, list):
+            raise ValueError(f"任务 {tid} 的 files 参数必须为路径列表。")
         files: list[Path] = []
-        if isinstance(raw_files, list):
-            for fp in raw_files:
-                raw_p = Path(os.path.expanduser(str(fp)))
-                if raw_p.is_symlink():
-                    raise PermissionError(f"安全拦截：禁止通过符号链接附加文件：{fp}")
-                p = raw_p.resolve()
-                if not p.is_file():
-                    raise FileNotFoundError(f"任务 {tid} 指定的附件不存在：{fp}")
-                if is_protected_secret_file(p):
-                    raise PermissionError(f"安全拦截：禁止将敏感文件发送给外部模型：{p.name}")
-                files.append(p)
+        for fp in raw_files:
+            fp_str = str(fp or "").strip()
+            if not fp_str:
+                continue
+            if "\x00" in fp_str:
+                raise ValueError(f"任务 {tid} 的附件路径包含非法 NUL 字节。")
+            raw_p = Path(os.path.expanduser(fp_str))
+            if raw_p.is_symlink():
+                raise PermissionError(f"安全拦截：禁止通过符号链接附加文件：{fp_str}")
+            if is_protected_secret_file(raw_p):
+                raise PermissionError(f"安全拦截：禁止将敏感文件发送给外部模型：{raw_p.name}")
+            p = raw_p.resolve()
+            if not p.exists():
+                raise FileNotFoundError(f"任务 {tid} 指定的附件不存在：{fp_str}")
+            st = p.stat()
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"任务 {tid} 指定的附件不是常规文件：{fp_str}")
+            if is_protected_secret_file(p):
+                raise PermissionError(f"安全拦截：禁止将敏感文件发送给外部模型：{p.name}")
+            files.append(p)
         norm_tasks.append({"id": tid, "role": role, "prompt": prompt, "files": files})
 
+    started_all = time.monotonic()
+
+    if resolved_backend in {"aistudio_web", "aistudio_only"}:
+        subproc_env = _build_subprocess_env()
+        external_ai_cmd = _resolve_external_ai_command(search_path=subproc_env.get("PATH", ""))
+        provider = "auto" if resolved_backend == "aistudio_web" else "aistudio"
+        raw_acct = str(account_id or DEFAULT_ACCOUNT_ID).strip()
+        web_account = "auto" if raw_acct.lower() in {"", "auto", "aistudio"} else raw_acct
+        if not _ACCOUNT_ID_RE.match(web_account):
+            raise ValueError(f"无效的 account_id：{web_account!r}")
+        web_lock = _get_web_cli_lock()
+
+        async def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
+            if proc.returncode is not None:
+                return
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5)
+            except Exception:
+                pass
+
+        async def _run_one_web(t: dict[str, Any]) -> dict[str, Any]:
+            tid = t["id"]
+            role = t["role"]
+            t0 = time.monotonic()
+            if callable(on_task_update):
+                try:
+                    on_task_update(tid, role, "in_progress", f"排队等待 AI Studio 网页通道 ({provider}/{web_account})")
+                except Exception:
+                    pass
+            try:
+                full_prompt, attachments = await asyncio.to_thread(
+                    _build_web_prompt_and_attachments, t["prompt"], t["files"]
+                )
+                argv = [
+                    *external_ai_cmd,
+                    "ask",
+                    f"--provider={provider}",
+                    f"--account={web_account}",
+                    f"--timeout={per_task_timeout * 1000}",
+                    f"--prompt={full_prompt}",
+                ]
+                for att in attachments:
+                    argv.append(f"--attach={att}")
+
+                async with web_lock:
+                    if callable(on_task_update):
+                        try:
+                            on_task_update(tid, role, "in_progress", f"正在通过 AI Studio 网页免费通道执行（附件 {len(attachments)} 个）")
+                        except Exception:
+                            pass
+                    try:
+                        proc = await asyncio.create_subprocess_exec(
+                            *argv,
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.PIPE,
+                            start_new_session=True,
+                            env=subproc_env,
+                        )
+                    except OSError as exc:
+                        if exc.errno == errno.E2BIG:
+                            raise ValueError("提示词或附件参数过长，超出操作系统命令行参数上限，请精简文本内容。") from exc
+                        raise
+                    try:
+                        stdout_bytes, stderr_bytes = await asyncio.wait_for(
+                            proc.communicate(),
+                            timeout=per_task_timeout + 15,
+                        )
+                    except asyncio.TimeoutError:
+                        await _kill_process_group(proc)
+                        raise TimeoutError(f"AI Studio 网页执行超时（>{per_task_timeout}s）")
+                    except BaseException:
+                        await _kill_process_group(proc)
+                        raise
+
+                raw_out = stdout_bytes.decode("utf-8", errors="replace").strip()
+                raw_err = stderr_bytes.decode("utf-8", errors="replace").strip()
+                parsed = _parse_external_ai_json(raw_out) or _parse_external_ai_json(raw_err)
+
+                if parsed is not None:
+                    if parsed.get("ok") is True:
+                        text = redact_secrets(str(parsed.get("text") or "").strip())
+                        if not text:
+                            raise RuntimeError("AI Studio 网页通道返回了空文本。")
+                        used_provider = str(parsed.get("provider") or provider)
+                        used_account = str(parsed.get("accountId") or web_account)
+                        elapsed = round(time.monotonic() - t0, 2)
+                        if callable(on_task_update):
+                            try:
+                                on_task_update(
+                                    tid,
+                                    role,
+                                    "done",
+                                    f"完成（{used_provider}/{used_account}，{elapsed}s，{len(text)} 字符）",
+                                )
+                            except Exception:
+                                pass
+                        return {
+                            "id": tid,
+                            "role": role,
+                            "status": "ok",
+                            "elapsed_seconds": elapsed,
+                            "provider": used_provider,
+                            "account_id": used_account,
+                            "text": text,
+                            "thoughts_tokens": 0,
+                        }
+                    if parsed.get("needsLogin"):
+                        login_cmd = str(parsed.get("loginCommand") or f"external-ai login --account {parsed.get('accountId') or 'acct-3'}")
+                        err_detail = str(parsed.get("error") or "需要重新登录 Google 账号")
+                        raise RuntimeError(f"需要登录（请执行 `{login_cmd}`）：{err_detail}")
+                    err_detail = str(parsed.get("error") or parsed.get("message") or raw_err or raw_out)
+                    raise RuntimeError(err_detail[:2000])
+
+                if proc.returncode == 0 and raw_out:
+                    text = redact_secrets(raw_out)
+                    elapsed = round(time.monotonic() - t0, 2)
+                    if callable(on_task_update):
+                        try:
+                            on_task_update(tid, role, "done", f"完成（{elapsed}s，{len(text)} 字符）")
+                        except Exception:
+                            pass
+                    return {
+                        "id": tid,
+                        "role": role,
+                        "status": "ok",
+                        "elapsed_seconds": elapsed,
+                        "provider": provider,
+                        "account_id": web_account,
+                        "text": text,
+                        "thoughts_tokens": 0,
+                    }
+
+                raise RuntimeError((raw_err or raw_out or f"external-ai ask 退出码 {proc.returncode}")[:2000])
+            except Exception as exc:
+                elapsed = round(time.monotonic() - t0, 2)
+                raw_err = str(exc).strip() or type(exc).__name__
+                err_msg = redact_secrets(raw_err)[:2000]
+                if callable(on_task_update):
+                    try:
+                        on_task_update(tid, role, "blocked", f"失败：{err_msg[:120]}")
+                    except Exception:
+                        pass
+                return {
+                    "id": tid,
+                    "role": role,
+                    "status": "error",
+                    "elapsed_seconds": elapsed,
+                    "error": err_msg,
+                }
+
+        results: list[dict[str, Any]] = []
+        for t in norm_tasks:
+            results.append(await _run_one_web(t))
+
+        ok_count = sum(1 for r in results if r["status"] == "ok")
+        used_accounts = sorted({str(r.get("account_id")) for r in results if r.get("account_id")})
+        used_providers = sorted({str(r.get("provider")) for r in results if r.get("provider")})
+        return {
+            "backend": resolved_backend,
+            "account_id": ", ".join(used_accounts) if used_accounts else web_account,
+            "model": f"AI Studio Web 免费通道 ({', '.join(used_providers) if used_providers else provider})",
+            "cookies_refreshed": False,
+            "total": len(results),
+            "succeeded": ok_count,
+            "failed": len(results) - ok_count,
+            "elapsed_seconds": round(time.monotonic() - started_all, 2),
+            "results": results,
+        }
+
+    # Optional explicit REST API backend (`backend="api"`)
+    resolved_model, resolved_thinking = _resolve_model_and_thinking(model, thinking_level)
+    api_key = _resolve_ai_studio_api_key()
     conc = max(1, min(int(max_concurrency), MAX_CONCURRENCY, len(norm_tasks)))
-    per_task_timeout = max(15, min(int(timeout_seconds), 450))
     endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{resolved_model}:generateContent"
     sem = asyncio.Semaphore(conc)
-    started_all = time.monotonic()
 
     def _post_generate_sync(payload: dict[str, Any]) -> dict[str, Any]:
         req = urllib.request.Request(
@@ -188,13 +603,13 @@ async def run_parallel_web_subagents(
             body_preview = redact_secrets(exc.read().decode("utf-8", errors="replace")[:300])
             raise RuntimeError(f"AI Studio HTTP {exc.code}: {body_preview}") from exc
 
-    async def _run_one(t: dict[str, Any]) -> dict[str, Any]:
+    async def _run_one_api(t: dict[str, Any]) -> dict[str, Any]:
         tid = t["id"]
         role = t["role"]
         t0 = time.monotonic()
         if callable(on_task_update):
             try:
-                on_task_update(tid, role, "in_progress", f"正在通过 AI Studio {resolved_model} ({resolved_thinking}) 执行")
+                on_task_update(tid, role, "in_progress", f"正在通过 AI Studio API {resolved_model} ({resolved_thinking}) 执行")
             except Exception:
                 pass
         try:
@@ -250,11 +665,12 @@ async def run_parallel_web_subagents(
                 "error": err_msg,
             }
 
-    results = await asyncio.gather(*(_run_one(t) for t in norm_tasks))
+    results = await asyncio.gather(*(_run_one_api(t) for t in norm_tasks))
 
     ok_count = sum(1 for r in results if r["status"] == "ok")
     return {
-        "account_id": account_id or DEFAULT_ACCOUNT_ID,
+        "backend": "api",
+        "account_id": account_id or "aistudio-api",
         "model": f"{resolved_model} ({resolved_thinking})",
         "cookies_refreshed": False,
         "total": len(results),
