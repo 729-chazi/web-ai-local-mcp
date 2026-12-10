@@ -11,7 +11,8 @@ All notable changes to `web-ai-local-mcp` are documented in this file.
 - **多账号邮箱自动路由与油猴脚本 `v1.5.0` (`scripts/gemini-mcp-auto-resume.user.js`, `server.py`, `headless_resume.py`)**：
   - 油猴脚本仅从顶部账号栏识别当前登录的 Google 邮箱并随注册/触发上报，后端按邮箱自动匹配绑定 `acct-*` 无头配置；遇到未配置无头账号的邮箱时明确标记 `unregistered_account` 而不再静默回落默认账号。
 - **`/activity` 监控页升级 (`static/activity.html`, `sandbox_mac.py`, `hooks_engine.py`, `remote_view.py`)**：
-  - 数据面板各板块开关与筛选模式持久化到 `localStorage`，刷新或热更新不再重置。
+  - 数据面板各板块开关与筛选模式持久化到 `localStorage`，刷新或热更新不再重置；「盘中便签」纳入菜单栏可自定义显隐，并优化窄屏排版让灰色说明文字完整展示。
+  - 优化主区层级与响应式观感：「筛选与搜索」移至「项目」下方与「现在在做什么」上方并升级为分段胶囊样式，「运行中后台任务」移至「现在在做什么」下方，深色模式同步适配。
   - 登录窗口运行中时显示醒目 `Cmd+Q` 彻底退出提示条，会话列表新增 `[account_id]` 前缀。
   - 集成手机端只读监控分享链接、macOS 原生 Seatbelt 沙箱开关（`sandbox-exec`）与零噪音改后语法校验 / `.mcp-rules.json` 路径规则引擎。
 - **中英双语文档同步到 `v1.14.0` (`README.md`, `README.zh-CN.md`)**：
