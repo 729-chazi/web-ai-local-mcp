@@ -203,51 +203,61 @@
       color: var(--text);
     }
     .toolbar {
-      margin-top: 10px;
+      margin-top: 8px;
       display: flex;
       gap: 10px;
       align-items: center;
       flex-wrap: wrap;
     }
+    .filter-search-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px 12px;
+      margin: 0 0 12px;
+      padding: 8px 12px;
+      border-radius: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      box-shadow: var(--shadow-card);
+    }
     .seg-group {
       display: inline-flex;
+      align-items: center;
       gap: 2px;
-      padding: 0;
-      border: none;
-      border-bottom: 1px solid var(--border);
-      border-radius: 0;
-      background: transparent;
+      padding: 3px;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      background: var(--surface-subtle);
       flex-shrink: 0;
     }
     .seg-group button {
       border: none;
-      border-bottom: 2px solid transparent;
-      border-radius: 0;
+      border-radius: 7px;
       background: transparent;
       color: var(--text-secondary);
-      padding: 5px 10px;
-      margin-bottom: -1px;
-      font-size: 12.5px;
+      padding: 5px 11px;
+      font-size: 12px;
       font-weight: 500;
       white-space: nowrap;
+      line-height: 1.25;
     }
     .seg-group button:hover { color: var(--text); background: transparent; }
     .seg-group button.active {
-      background: transparent;
+      background: var(--surface);
       color: var(--accent);
-      border-bottom-color: var(--accent);
       font-weight: 600;
-      box-shadow: none;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
     }
     .search-wrap {
       position: relative;
       flex: 1;
       min-width: 170px;
-      max-width: 320px;
+      max-width: 340px;
     }
     .search-wrap svg.ic {
       position: absolute;
-      left: 9px;
+      left: 10px;
       top: 50%;
       transform: translateY(-50%);
       color: var(--muted);
@@ -255,18 +265,20 @@
     }
     .search-input {
       width: 100%;
-      background: var(--surface);
+      height: 32px;
+      background: var(--bg);
       color: var(--text);
       border: 1px solid var(--border);
       border-radius: 8px;
-      padding: 5px 10px 5px 29px;
+      padding: 0 10px 0 30px;
       font-size: 12.5px;
       font-family: inherit;
       outline: none;
-      transition: border-color 0.14s ease, box-shadow 0.14s ease;
+      transition: border-color 0.14s ease, box-shadow 0.14s ease, background 0.14s ease;
     }
     .search-input::placeholder { color: var(--muted); }
     .search-input:focus {
+      background: var(--surface);
       border-color: var(--accent);
       box-shadow: 0 0 0 3px var(--accent-soft);
     }
@@ -291,12 +303,12 @@
       color: var(--accent);
     }
     .bg-bar {
-      margin-top: 8px;
+      margin: 0 0 12px;
       display: none;
       flex-direction: column;
       gap: 6px;
-      padding: 9px 11px;
-      border-radius: 10px;
+      padding: 10px 14px;
+      border-radius: 12px;
       background: var(--accent-soft);
       border: 1px solid var(--accent-border);
       font-size: 12px;
@@ -702,12 +714,11 @@
     }
     [data-theme="dark"] .session-dot { filter: brightness(1.35) saturate(1.15); }
     [data-theme="dark"] .card-head { padding: 11px 16px; }
-    [data-theme="dark"] .seg-group { background: transparent; }
+    [data-theme="dark"] .seg-group { background: var(--bg); }
     [data-theme="dark"] .seg-group button.active {
-      background: transparent;
+      background: var(--surface-hover);
       color: var(--accent);
-      border-bottom-color: var(--accent);
-      box-shadow: none;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
     }
     .badge.edit { background: var(--amber-bg); color: var(--amber); }
     .badge.write { background: var(--green-bg); color: var(--green); }
@@ -1098,14 +1109,8 @@
         margin-top: 0;
         flex-direction: column;
         align-items: stretch;
-        gap: 10px;
+        gap: 8px;
       }
-      header.menu-open .seg-group {
-        width: 100%;
-        display: grid;
-        grid-template-columns: repeat(3, 1fr);
-      }
-      header.menu-open .seg-group button { text-align: center; }
       header.menu-open .panel-toggles {
         display: grid;
         grid-template-columns: repeat(2, 1fr);
@@ -1116,7 +1121,28 @@
         justify-content: center;
         width: 100%;
       }
-      .search-wrap { min-width: 140px; max-width: none; width: 100%; }
+    }
+    @media (max-width: 640px) {
+      .filter-search-bar {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 8px;
+        padding: 10px 12px;
+      }
+      .filter-search-bar .seg-group {
+        width: 100%;
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+      }
+      .filter-search-bar .seg-group button {
+        text-align: center;
+        padding: 6px 4px;
+      }
+      .filter-search-bar .search-wrap {
+        min-width: 0;
+        max-width: none;
+        width: 100%;
+      }
     }
     @media (max-width: 460px) {
       .live-pill { padding: 4px 6px; gap: 0; }
@@ -1470,19 +1496,36 @@
     body.readonly-view .rollback-btn,
     body.readonly-view .cp-rollback-btn,
     body.readonly-view #steeringBar,
+    body.readonly-view #btnSteering,
     body.readonly-view .rename-btn,
     body.readonly-view .reveal-btn {
       display: none !important;
     }
     .steering-bar {
-      display: flex;
+      display: none;
       flex-direction: column;
       gap: 8px;
       margin: 0 0 12px;
-      padding: 10px 14px;
+      padding: 11px 14px;
       border-radius: 12px;
       background: var(--surface);
       border: 1px solid var(--border);
+      box-shadow: var(--shadow-card);
+    }
+    .steering-bar.visible {
+      display: flex;
+    }
+    .steering-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 4px 10px;
+      flex-wrap: wrap;
+    }
+    .steering-hint {
+      font-size: 11.5px;
+      color: var(--muted);
+      line-height: 1.4;
     }
     .steering-row {
       display: flex;
@@ -1504,12 +1547,17 @@
       border-radius: 8px;
       border: 1px solid var(--border);
       background: var(--bg);
-      color: var(--text-primary);
-      font-size: 13px;
+      color: var(--text);
+      font-size: 12.5px;
+      font-family: inherit;
       outline: none;
+      transition: border-color 0.14s ease, box-shadow 0.14s ease, background 0.14s ease;
     }
+    .steering-input::placeholder { color: var(--muted); }
     .steering-input:focus {
+      background: var(--surface);
       border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-soft);
     }
     .steering-send-btn {
       height: 32px;
@@ -1980,16 +2028,6 @@
       </div>
       <div id="headerControls" class="header-controls">
         <div class="toolbar">
-          <div class="menu-section-label">筛选与搜索</div>
-          <div class="seg-group" role="tablist">
-            <button id="btnAll" class="active" onclick="setMode('all')">全部</button>
-            <button id="btnMutations" onclick="setMode('mutations')">改动 &amp; 命令</button>
-            <button id="btnErrors" onclick="setMode('errors')">仅报错</button>
-          </div>
-          <div class="search-wrap">
-            <svg class="ic" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-            <input id="searchInput" class="search-input" type="search" placeholder="搜索文件名、工具或关键词..." oninput="onSearchInput(this.value)" />
-          </div>
           <div class="menu-section-label">数据面板</div>
           <div class="panel-toggles">
             <button id="btnStats" class="btn-panel" onclick="toggleStats()">
@@ -2013,16 +2051,31 @@
               <svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M10.5 7.2 6.5 15.8"/><path d="M13.5 7.2 17.5 15.8"/><path d="M7.5 18h9"/></svg>
               <span id="swarmBtnLabel">Swarm 协作板</span>
             </button>
+            <button id="btnSteering" class="btn-panel" onclick="toggleSteering()">
+              <svg class="ic" viewBox="0 0 24 24"><path d="M16 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8Z"/><path d="M15 3v4a2 2 0 0 0 2 2h4"/><path d="M8 13h8"/><path d="M8 17h5"/></svg>
+              <span>盘中便签</span>
+            </button>
           </div>
         </div>
       </div>
-      <div id="bgBar" class="bg-bar"></div>
     </div>
   </header>
   <main>
     <div id="approvalBar" class="approval-bar" role="region" aria-label="高危命令确认队列"></div>
     <div id="sessionBar" class="session-bar" role="region" aria-label="项目列表"></div>
+    <div id="filterSearchBar" class="filter-search-bar" role="region" aria-label="筛选与搜索">
+      <div class="seg-group" role="tablist">
+        <button id="btnAll" class="active" onclick="setMode('all')">全部</button>
+        <button id="btnMutations" onclick="setMode('mutations')">改动 &amp; 命令</button>
+        <button id="btnErrors" onclick="setMode('errors')">仅报错</button>
+      </div>
+      <div class="search-wrap">
+        <svg class="ic" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        <input id="searchInput" class="search-input" type="search" placeholder="搜索文件名、工具或关键词..." oninput="onSearchInput(this.value)" />
+      </div>
+    </div>
     <section id="liveSummaryCard" class="live-summary-card" aria-label="现在在做什么"></section>
+    <div id="bgBar" class="bg-bar" role="region" aria-label="运行中后台任务"></div>
     <div id="steeringBar" class="steering-bar" role="region" aria-label="盘中便签"></div>
     <div id="statsPanel" class="panel-card"></div>
     <div id="metricsPanel" class="panel-card"></div>
@@ -2102,16 +2155,16 @@
     function updateHeaderMenuIndicator() {
       const btn = document.getElementById('btnHeaderMenu');
       if (!btn) return;
+      const isRo = document.body.classList.contains('readonly-view');
       const hasActive = (
-        filterMode !== 'all' ||
-        !!searchQuery ||
         paused ||
-        permissionMode !== 'full' ||
+        (!isRo && permissionMode !== 'full') ||
         showStats ||
         showMetrics ||
         showArtifacts ||
         showCheckpoints ||
-        showSwarm
+        showSwarm ||
+        (!isRo && showSteering)
       );
       btn.classList.toggle('has-active', hasActive);
     }
@@ -2129,7 +2182,8 @@
         showMetrics: false,
         showArtifacts: false,
         showCheckpoints: false,
-        showSwarm: false
+        showSwarm: false,
+        showSteering: false
       };
       try {
         const raw = localStorage.getItem(PANEL_PREFS_STORAGE_KEY);
@@ -2137,7 +2191,7 @@
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === 'object') {
           if (ALLOWED_FILTER_MODES.includes(parsed.filterMode)) defaults.filterMode = parsed.filterMode;
-          for (const k of ['showStats', 'showMetrics', 'showArtifacts', 'showCheckpoints', 'showSwarm']) {
+          for (const k of ['showStats', 'showMetrics', 'showArtifacts', 'showCheckpoints', 'showSwarm', 'showSteering']) {
             if (typeof parsed[k] === 'boolean') defaults[k] = parsed[k];
           }
         }
@@ -2161,6 +2215,7 @@
     let showArtifacts = _initPanelPrefs.showArtifacts;
     let showCheckpoints = _initPanelPrefs.showCheckpoints;
     let showSwarm = _initPanelPrefs.showSwarm;
+    let showSteering = _initPanelPrefs.showSteering;
     function savePanelPrefs() {
       try {
         localStorage.setItem(PANEL_PREFS_STORAGE_KEY, JSON.stringify({
@@ -2169,7 +2224,8 @@
           showMetrics,
           showArtifacts,
           showCheckpoints,
-          showSwarm
+          showSwarm,
+          showSteering
         }));
       } catch (e) {}
     }
@@ -2185,11 +2241,14 @@
       const btnArtifacts = document.getElementById('btnArtifacts');
       const btnCheckpoints = document.getElementById('btnCheckpoints');
       const btnSwarm = document.getElementById('btnSwarm');
+      const btnSteering = document.getElementById('btnSteering');
       if (btnStats) btnStats.classList.toggle('active', showStats);
       if (btnMetrics) btnMetrics.classList.toggle('active', showMetrics);
       if (btnArtifacts) btnArtifacts.classList.toggle('active', showArtifacts);
       if (btnCheckpoints) btnCheckpoints.classList.toggle('active', showCheckpoints);
       if (btnSwarm) btnSwarm.classList.toggle('active', showSwarm);
+      if (btnSteering) btnSteering.classList.toggle('active', showSteering);
+      renderSteeringBar(lastSteeringNotes);
       updateHeaderMenuIndicator();
     }
     let searchFromHotFile = false;
@@ -2769,6 +2828,16 @@
       savePanelPrefs();
       lastSwarmSig = '';
       renderSwarm(lastSwarm);
+      updateHeaderMenuIndicator();
+    }
+
+    function toggleSteering() {
+      showSteering = !showSteering;
+      const btn = document.getElementById('btnSteering');
+      if (btn) btn.classList.toggle('active', showSteering);
+      savePanelPrefs();
+      lastSteeringSig = '';
+      renderSteeringBar(lastSteeringNotes);
       updateHeaderMenuIndicator();
     }
 
@@ -4150,6 +4219,7 @@
       if (next && settingsModalOpen) closeSettingsModal();
       const st = document.getElementById('statusText');
       if (st) st.textContent = next ? '手机只读监控' : '本机实时监控';
+      updateHeaderMenuIndicator();
     }
 
     function _renderMobileQrBox(title, sub, url, svgMarkup) {
@@ -4795,6 +4865,11 @@
     function renderSteeringBar(data) {
       const bar = document.getElementById('steeringBar');
       if (!bar) return;
+      if (!showSteering) {
+        bar.classList.remove('visible');
+        return;
+      }
+      bar.classList.add('visible');
       const pending = (data && Array.isArray(data.pending)) ? data.pending : [];
       const delivered = (data && Array.isArray(data.delivered)) ? data.delivered : [];
       const sig = JSON.stringify({
@@ -4806,20 +4881,28 @@
 
       if (bar.dataset.initialized !== '1') {
         bar.dataset.initialized = '1';
-        const row = document.createElement('div');
-        row.className = 'steering-row';
+        const head = document.createElement('div');
+        head.className = 'steering-head';
 
         const lbl = document.createElement('span');
         lbl.className = 'steering-label';
         lbl.textContent = '盘中便签';
-        row.appendChild(lbl);
+        head.appendChild(lbl);
+
+        const hint = document.createElement('span');
+        hint.className = 'steering-hint';
+        hint.textContent = '下次工具调用自动捎带 · 阅后即焚';
+        head.appendChild(hint);
+
+        const row = document.createElement('div');
+        row.className = 'steering-row';
 
         const inp = document.createElement('input');
         inp.id = 'steeringInput';
         inp.className = 'steering-input';
         inp.type = 'text';
         inp.maxLength = 500;
-        inp.placeholder = '给正在跑的 Agent 留一句补充要求，下次工具调用自动捎带、阅后即焚...';
+        inp.placeholder = '给运行中的 Agent 留一句补充要求...';
         inp.addEventListener('keydown', (ev) => {
           if (ev.key === 'Enter' && !ev.isComposing) {
             ev.preventDefault();
@@ -4840,6 +4923,7 @@
         chips.id = 'steeringChips';
         chips.className = 'steering-chips';
 
+        bar.appendChild(head);
         bar.appendChild(row);
         bar.appendChild(chips);
       }
