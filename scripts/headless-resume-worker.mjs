@@ -248,13 +248,40 @@ class CdpClient {
   }
 }
 
+function isProfileLockedByLiveProcess(profileDir) {
+  const lockPath = path.join(profileDir, 'SingletonLock');
+  let target = '';
+  try {
+    target = fs.readlinkSync(lockPath);
+  } catch {
+    return false;
+  }
+  const str = String(target);
+  const idx = str.lastIndexOf('-');
+  if (idx <= 0) return true;
+  const lockHost = str.slice(0, idx);
+  const pidStr = str.slice(idx + 1);
+  if (!/^\d+$/.test(pidStr)) return true;
+  const localHost = os.hostname();
+  if (localHost && lockHost && lockHost !== localHost) return true;
+  const pid = Number(pidStr);
+  if (!Number.isInteger(pid) || pid <= 0) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    // EPERM means the process exists (owned by another user); ESRCH means stale symlink
+    return err && err.code === 'EPERM';
+  }
+}
+
 async function extractGoogleCookiesFromProfile(accountId) {
   const { profileDir } = resolveImgGenProfile(accountId);
   if (!fs.existsSync(profileDir)) {
-    throw new Error(`未找到账号 ${accountId} 的登录目录 (${profileDir})，请先运行 external-ai login --account ${accountId}`);
+    throw new Error(`账号 ${accountId} 无头浏览器尚未登录，请在 /activity 设置面板点击「登录账号」完成一次登录`);
   }
   // 严格保护 external-ai-cli 正在使用的原 profile，避免注入多余标签页或争抢 SingletonLock
-  if (fs.existsSync(path.join(profileDir, 'SingletonLock'))) {
+  if (isProfileLockedByLiveProcess(profileDir)) {
     throw new Error(`账号 ${accountId} 的浏览器正在被 external-ai-cli 使用，请等生图完成后再试`);
   }
   const chromeBin = findChromeBinary();
@@ -291,8 +318,9 @@ async function extractGoogleCookiesFromProfile(accountId) {
         return d.endsWith('google.com') || d === 'google.com';
       });
       if (!googleCookies.some((c) => c.name === '__Secure-1PSID' && c.value)) {
-        throw new Error(`账号 ${accountId} 未登录或登录已过期，请运行 external-ai login --account ${accountId}`);
+        throw new Error(`账号 ${accountId} 未登录或登录已过期，请在设置面板点击「登录无头账号」完成登录`);
       }
+      await cdp.send('Browser.close', {}, 2000).catch(() => {});
       return googleCookies;
     } finally {
       cdp.close();
@@ -324,6 +352,12 @@ async function ensureWatcherBrowser(accountId, forceSyncCookies = false) {
 
   const chromeBin = findChromeBinary();
   const watcherDir = getWatcherProfileDir(accountId);
+  if (isProfileLockedByLiveProcess(watcherDir)) {
+    const lockErr = new Error(`账号 ${accountId} 正在进行登录或被其他 Chrome 窗口占用，请完成登录后关闭该窗口`);
+    lockErr.code = 'LOGIN_IN_PROGRESS';
+    throw lockErr;
+  }
+  const hasExistingCookies = fs.existsSync(path.join(watcherDir, 'Default', 'Cookies'));
   const port = await pickFreePort();
   const proc = spawn(
     chromeBin,
@@ -345,12 +379,19 @@ async function ensureWatcherBrowser(accountId, forceSyncCookies = false) {
   );
   try {
     await waitForTarget(port, 15000);
-    entry = { proc, port, lastUsedAt: Date.now(), cookiesSynced: false };
+    entry = { proc, port, lastUsedAt: Date.now(), cookiesSynced: hasExistingCookies };
     browserPool.set(accountId, entry);
 
-    // 首次或强制同步时从 external-ai-cli 登录态复制 Google Cookie，绝不占用原 profile 锁
-    await injectCookiesIntoBrowser(port, accountId);
-    entry.cookiesSynced = true;
+    // 仅在首次初始化（尚无本地 Cookies DB）或强制重同步时从 external-ai-cli 复制 Cookie，
+    // 避免覆盖用户直接在 watcher-profiles 中登录的原生 DBSC 持久会话。
+    if (forceSyncCookies || !hasExistingCookies) {
+      try {
+        await injectCookiesIntoBrowser(port, accountId);
+        entry.cookiesSynced = true;
+      } catch (syncErr) {
+        if (forceSyncCookies) throw syncErr;
+      }
+    }
     return entry;
   } catch (err) {
     browserPool.delete(accountId);
@@ -366,16 +407,23 @@ async function injectCookiesIntoBrowser(port, accountId) {
   await cdp.connect();
   try {
     await cdp.send('Network.enable');
+    await cdp.send('Network.clearBrowserCookies').catch(() => {});
     for (const c of cookies) {
       try {
+        const isHostCookie = String(c.name || '').startsWith('__Host-') || !String(c.domain || '').startsWith('.');
+        const cleanHost = String(c.domain || '').replace(/^\./, '');
         const param = {
           name: c.name,
           value: c.value,
-          domain: c.domain,
           path: c.path || '/',
           secure: !!c.secure,
           httpOnly: !!c.httpOnly,
         };
+        if (isHostCookie && cleanHost) {
+          param.url = `https://${cleanHost}${param.path}`;
+        } else {
+          param.domain = c.domain;
+        }
         if (c.sameSite) param.sameSite = c.sameSite;
         if (typeof c.expires === 'number' && c.expires > 0) param.expires = c.expires;
         await cdp.send('Network.setCookie', param, 5000);
@@ -386,9 +434,41 @@ async function injectCookiesIntoBrowser(port, accountId) {
   }
 }
 
-const INSPECT_PAGE_EXPR = `(() => {
-  const href = location.href;
-  const isLogin = href.includes('accounts.google.com');
+function buildInspectPageExpr(expectedConvId = '') {
+  return `(() => {
+  const href = String(location.href || '');
+  const pathname = String(location.pathname || '');
+  const expectedId = ${JSON.stringify(String(expectedConvId || ''))};
+  const convMatch = pathname.match(/^\\/(?:u\\/\\d+\\/)?app\\/([A-Za-z0-9_-]+)(?:\\/|$)/);
+  const onTargetConv = !expectedId || Boolean(convMatch && convMatch[1] === expectedId);
+  const onBareAppHome = /^\\/(?:u\\/\\d+\\/)?app\\/?$/.test(pathname);
+  const isVisibleEl = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const hasSignedInAvatar = Boolean(
+    document.querySelector('a[href*="accounts.google.com/SignOutOptions"], a[href*="accounts.google.com"][aria-label*="@"], a[aria-label*="Google"][aria-label*="@"]')
+  );
+  const hasServiceLoginLink = Boolean(
+    document.querySelector('a[href*="accounts.google.com/ServiceLogin"], a[href*="accounts.google.com/v3/signin"]')
+  );
+  const loginButtonSelectors = [
+    'button[aria-label="Sign in" i]',
+    'a[aria-label="Sign in" i]',
+    'button[aria-label="登录"]',
+    'a[aria-label="登录"]',
+  ];
+  let hasSignInUi = !hasSignedInAvatar && hasServiceLoginLink;
+  if (!hasSignInUi && !hasSignedInAvatar) {
+    for (const sel of loginButtonSelectors) {
+      for (const n of document.querySelectorAll(sel)) {
+        if (isVisibleEl(n)) { hasSignInUi = true; break; }
+      }
+      if (hasSignInUi) break;
+    }
+  }
+  const isLogin = href.includes('accounts.google.com') || hasSignInUi;
   const stopSelectors = [
     'button[aria-label*="Stop" i]',
     'button[aria-label*="停止"]',
@@ -399,8 +479,7 @@ const INSPECT_PAGE_EXPR = `(() => {
   let generating = false;
   for (const sel of stopSelectors) {
     for (const n of document.querySelectorAll(sel)) {
-      const r = n.getBoundingClientRect();
-      if (r.width > 0 && r.height > 0) { generating = true; break; }
+      if (isVisibleEl(n)) { generating = true; break; }
     }
     if (generating) break;
   }
@@ -433,12 +512,31 @@ const INSPECT_PAGE_EXPR = `(() => {
     }
   }
   const lines = latestText.split(/\\r?\\n/).map(s => s.trim()).filter(Boolean);
-  const tailLines = lines.slice(-4);
-  const explicitRe = /(?:请|麻烦|直接)[^\\n。！？!?.]{0,16}(?:回复|发送|输入)[^\\n。！？!?.]{0,30}(?:继续[^\\n。！？!?.]{0,16}@?Web AI Local MCP|@?Web AI Local MCP[^\\n。！？!?.]{0,16}继续)/i;
-  const hasSentinel = tailLines.some(l => l === ${JSON.stringify(SENTINEL)}) || tailLines.some(l => explicitRe.test(l));
+  const tailLines = lines.slice(-5);
+  const stripDecor = (l) => l.replace(/^[\\s>*_\`~•\\-]+|[\\s*_\`~。！!.]+$/g, '').trim();
+  const hasExactSentinel = tailLines.some(l => stripDecor(l) === ${JSON.stringify(SENTINEL)});
+  const tailBlock = tailLines.join(' ').slice(-420);
+  const blockerRe = /(?:请先登录|请提供|请告诉我|需要你手动|请手动|请确认后再|请先在设置面板)/;
+  const explicitRe = /(?:请|麻烦|直接|回复|发送|输入|等待|切回|未挂载|没有挂载|无法调用)[^。！？!?]{0,40}(?:(?:继续|续接|重新挂载|唤醒)[^。！？!?]{0,24}@?Web AI Local MCP|@?Web AI Local MCP[^。！？!?]{0,24}(?:继续|续接|重新挂载|唤醒))/i;
+  const unmountedRe = /(?:未挂载|没有挂载|无法调用|需要重新挂载|自动唤醒回合)[^。！？!?]{0,30}(?:本地工具|本地\\s*MCP|Web AI Local MCP)/i;
+  const hasSentinel = hasExactSentinel || (!blockerRe.test(tailBlock) && (explicitRe.test(tailBlock) || unmountedRe.test(tailBlock)));
   const fingerprint = respCount > 0 ? (String(respCount) + ':' + tailLines.join('|').slice(-200)) : '';
-  return { href, isLogin, generating, respCount, composerFound, composerText, hasSentinel, fingerprint };
+  return {
+    href,
+    pathname,
+    onTargetConv,
+    onBareAppHome,
+    isLogin,
+    generating,
+    respCount,
+    latestTextLen: latestText.length,
+    composerFound,
+    composerText,
+    hasSentinel,
+    fingerprint,
+  };
 })()`;
+}
 
 async function performResumeInHeadless({ url, accountId, lastFingerprint = '', pollMode = false }) {
   if (!GEMINI_URL_RE.test(url)) {
@@ -447,9 +545,19 @@ async function performResumeInHeadless({ url, accountId, lastFingerprint = '', p
   if (!ACCOUNT_ID_RE.test(accountId)) {
     throw new Error(`无效的账号 ID: ${accountId}`);
   }
+  const expectedConvId = (url.match(/\/app\/([A-Za-z0-9_-]+)/) || [])[1] || '';
+  const inspectExpr = buildInspectPageExpr(expectedConvId);
 
   const runAttempt = async (forceSync) => {
-    const entry = await ensureWatcherBrowser(accountId, forceSync);
+    let entry;
+    try {
+      entry = await ensureWatcherBrowser(accountId, forceSync);
+    } catch (err) {
+      if (err && err.code === 'LOGIN_IN_PROGRESS') {
+        return { ok: false, reason: 'login_in_progress', error: err.message };
+      }
+      throw err;
+    }
     const target = await waitForTarget(entry.port, 8000);
     const cdp = new CdpClient(target.webSocketDebuggerUrl);
     await cdp.connect();
@@ -460,26 +568,78 @@ async function performResumeInHeadless({ url, accountId, lastFingerprint = '', p
       await cdp.send('Page.bringToFront');
       await cdp.send('Page.navigate', { url });
 
-      // 等待会话内容与输入框渲染
+      // 等待目标会话内容与输入框完成水合，并立即识别未登录/跳回首页/账号不匹配
       let state = null;
+      let bareHomeTicks = 0;
       const loadDeadline = Date.now() + 20000;
       while (Date.now() < loadDeadline) {
         await sleep(800);
         try {
-          state = await cdp.evalJs(INSPECT_PAGE_EXPR);
+          state = await cdp.evalJs(inspectExpr);
         } catch {
           // 页面跳转期间旧执行上下文可能销毁，继续重试直到新页面就绪
           continue;
         }
-        if (state?.isLogin) {
-          return { ok: false, reason: 'auth_required' };
+        if (!state) continue;
+        if (state.isLogin) {
+          return {
+            ok: false,
+            reason: 'auth_required',
+            error: `账号 ${accountId} 无头浏览器未登录或登录态已失效，请在设置面板点击「登录无头账号」完成一次登录`,
+          };
         }
-        if (state?.composerFound && state?.respCount > 0) {
+        if (expectedConvId && !state.onTargetConv && state.onBareAppHome && state.composerFound) {
+          bareHomeTicks += 1;
+          if (bareHomeTicks >= 2) {
+            return {
+              ok: false,
+              reason: 'wrong_account_or_missing',
+              error: `账号 ${accountId} 无法打开该会话（被跳回 Gemini 首页，可能属于其他 Google 账号）`,
+            };
+          }
+          continue;
+        }
+        bareHomeTicks = 0;
+        if (state.onTargetConv && state.composerFound && state.respCount > 0 && state.latestTextLen > 0) {
+          // 若尚未检测到暗号且未在生成中，多等 1 次短暂稳定帧，避免长会话最后一条消息尚未水合完
+          if (!state.hasSentinel && !state.generating) {
+            const prevLen = state.latestTextLen;
+            const prevCount = state.respCount;
+            await sleep(700);
+            try {
+              const settled = await cdp.evalJs(inspectExpr);
+              if (settled) {
+                state = settled;
+                if (settled.latestTextLen !== prevLen || settled.respCount !== prevCount) {
+                  await sleep(700);
+                  const settled2 = await cdp.evalJs(inspectExpr).catch(() => null);
+                  if (settled2) state = settled2;
+                }
+              }
+            } catch {}
+          }
           break;
         }
       }
-      if (!state || !state.composerFound) {
-        return { ok: false, reason: 'no_composer' };
+      if (!state) {
+        return { ok: false, reason: 'load_timeout', error: '会话页面加载超时' };
+      }
+      if (state.isLogin) {
+        return {
+          ok: false,
+          reason: 'auth_required',
+          error: `账号 ${accountId} 无头浏览器未登录或登录态已失效，请在设置面板点击「登录无头账号」完成一次登录`,
+        };
+      }
+      if (expectedConvId && !state.onTargetConv) {
+        return {
+          ok: false,
+          reason: 'wrong_account_or_missing',
+          error: `账号 ${accountId} 无法打开该会话（页面未停留在目标会话）`,
+        };
+      }
+      if (!state.composerFound) {
+        return { ok: false, reason: 'no_composer', error: '未找到 Gemini 输入框' };
       }
       const fp = String(state.fingerprint || '');
       if (state.generating) {
@@ -587,7 +747,7 @@ async function performResumeInHeadless({ url, accountId, lastFingerprint = '', p
       while (Date.now() < confirmDeadline) {
         await sleep(300);
         try {
-          const post = await cdp.evalJs(INSPECT_PAGE_EXPR);
+          const post = await cdp.evalJs(inspectExpr);
           if (post && (post.generating || (post.composerFound && !post.composerText))) {
             submitted = true;
             break;
@@ -611,9 +771,38 @@ async function performResumeInHeadless({ url, accountId, lastFingerprint = '', p
 
   const first = await runAttempt(false);
   if (!first.ok && first.reason === 'auth_required') {
-    return await runAttempt(true);
+    try {
+      return await runAttempt(true);
+    } catch (syncErr) {
+      return {
+        ok: false,
+        reason: 'auth_required',
+        error: String(syncErr?.message || first.error || '无头浏览器未登录，请在设置面板点击「登录无头账号」'),
+      };
+    }
   }
   return first;
+}
+
+async function closeWatcherAccount(accountId) {
+  if (!ACCOUNT_ID_RE.test(accountId)) {
+    throw new Error(`无效的账号 ID: ${accountId}`);
+  }
+  const entry = browserPool.get(accountId);
+  if (!entry) return { ok: true, closed: false };
+  browserPool.delete(accountId);
+  try {
+    const target = await waitForTarget(entry.port, 1500);
+    const cdp = new CdpClient(target.webSocketDebuggerUrl);
+    await cdp.connect();
+    try {
+      await cdp.send('Browser.close', {}, 1500).catch(() => {});
+    } finally {
+      cdp.close();
+    }
+  } catch {}
+  await killProcessGroupAndWait(entry.proc, 1800);
+  return { ok: true, closed: true };
 }
 
 // 定期回收空闲超过 30 分钟的无头 Chrome
@@ -668,6 +857,11 @@ rl.on('line', (line) => {
         await shutdownAllAndWait();
         process.stdout.write(JSON.stringify({ id, ok: true, reason: 'shutdown' }) + '\n');
         process.exit(0);
+      }
+      if (req.cmd === 'close_account') {
+        const res = await closeWatcherAccount(String(req.account_id || 'acct-1'));
+        process.stdout.write(JSON.stringify({ id, ...res }) + '\n');
+        return;
       }
       if (req.cmd === 'resume') {
         const res = await performResumeInHeadless({

@@ -25,8 +25,16 @@ from typing import Any
 
 from secrets_guard import redact_secrets
 
-_GEMINI_URL_RE = re.compile(r"^https://gemini\.google\.com/(?:u/\d+/)?app/[A-Za-z0-9_-]+(?:[?#].*)?$")
+_GEMINI_URL_RE = re.compile(r"^https://gemini\.google\.com/(?:u/\d+/)?app/([A-Za-z0-9_-]+)(?:[?#].*)?$")
 _ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+_CHROME_CANDIDATES = (
+    os.environ.get("IMG_GEN_CHROME_BIN", ""),
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+)
 _WORKER_SCRIPT = Path(__file__).resolve().parent / "scripts" / "headless-resume-worker.mjs"
 _MAX_WATCHED_SESSIONS = 20
 _MAX_RECENT_EVENTS = 30
@@ -47,9 +55,11 @@ _TOTAL_RESUMED = 0
 
 def _validate_gemini_url(url: str) -> str:
     cleaned = str(url or "").strip()
-    if not _GEMINI_URL_RE.match(cleaned):
+    m = _GEMINI_URL_RE.match(cleaned)
+    if not m:
         raise ValueError("仅支持 https://gemini.google.com/app/... 会话链接")
-    return cleaned.split("#", 1)[0]
+    # 统一归一化为单账号规范 URL，消除 /u/0/ 与 ?pli=1 造成的重复监听与跳错账号
+    return f"https://gemini.google.com/app/{m.group(1)}"
 
 
 def _validate_account_id(account_id: str) -> str:
@@ -183,11 +193,12 @@ atexit.register(_cleanup_on_exit)
 
 _WATCHER_CONFIG_DIR = Path.home() / ".gemini-local-mcp"
 _WATCHER_CONFIG_FILE = _WATCHER_CONFIG_DIR / "headless_watcher_config.json"
-_POLL_INTERVAL_SECONDS = 20.0
+_POLL_INTERVAL_SECONDS = 12.0
 _POLL_SESSION_MAX_AGE_SECONDS = 12 * 3600
 _POLL_MAX_SESSIONS_PER_TICK = 3
 _POLL_DRAFT_BACKOFF_SECONDS = 120.0
-_POLL_ERROR_BACKOFF_SECONDS = 300.0
+_POLL_ERROR_BACKOFF_SECONDS = 180.0
+_POLL_LOGIN_BACKOFF_SECONDS = 15.0
 _POLLER_THREAD: threading.Thread | None = None
 _POLLER_STOP = threading.Event()
 
@@ -344,6 +355,8 @@ def toggle_watcher(enabled: bool, default_account_id: str | None = None) -> dict
             _DEFAULT_ACCOUNT_ID = _validate_account_id(default_account_id)
         _ENABLED = bool(enabled)
         _LAST_ERROR = ""
+        for s in _WATCHED_SESSIONS.values():
+            s["next_poll_at"] = 0.0
         if _ENABLED:
             _ensure_worker_locked()
             _ensure_poller_thread_locked()
@@ -355,6 +368,154 @@ def toggle_watcher(enabled: bool, default_account_id: str | None = None) -> dict
     if proc_to_stop is not None:
         _terminate_worker_proc(proc_to_stop)
     return get_watcher_snapshot()
+
+
+def _find_chrome_binary() -> str:
+    for candidate in _CHROME_CANDIDATES:
+        if candidate and Path(candidate).is_file():
+            return candidate
+    raise RuntimeError("未找到本机 Chrome 可执行文件，请设置 IMG_GEN_CHROME_BIN")
+
+
+def _is_profile_locked_by_live_process(profile_dir: Path) -> bool:
+    lock_path = profile_dir / "SingletonLock"
+    try:
+        target = os.readlink(lock_path)
+    except OSError:
+        return False
+    idx = target.rfind("-")
+    if idx <= 0:
+        return True
+    lock_host = target[:idx]
+    pid_str = target[idx + 1 :]
+    if not pid_str.isdigit():
+        return True
+    try:
+        local_host = os.uname().nodename
+    except Exception:
+        local_host = ""
+    if local_host and lock_host and lock_host != local_host:
+        return True
+    pid = int(pid_str)
+    if pid <= 0:
+        return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _refresh_global_last_error_locked() -> None:
+    """Recompute global _LAST_ERROR from remaining errored sessions so one idle session never masks another's error."""
+    global _LAST_ERROR
+    for s in _WATCHED_SESSIONS.values():
+        err_msg = str(s.get("last_error") or "").strip()
+        if err_msg and s.get("last_status") in ("auth_required", "wrong_account_or_missing", "failed"):
+            _LAST_ERROR = err_msg
+            return
+    _LAST_ERROR = ""
+
+
+def launch_watcher_login(account_id: str | None = None) -> dict[str, Any]:
+    """Close headless Chrome for account_id and open a visible Chrome window on its isolated watcher profile."""
+    with _LOCK:
+        target_account = _validate_account_id(account_id) if account_id else _DEFAULT_ACCOUNT_ID
+        # 先为目标账号写入登录退避，防止在关闭无头浏览器与可见 Chrome 创建 SingletonLock 之间被后台巡检抢锁
+        backoff_until = time.time() + _POLL_LOGIN_BACKOFF_SECONDS
+        for s in _WATCHED_SESSIONS.values():
+            eff_acct = str(s.get("account_id") or _DEFAULT_ACCOUNT_ID)
+            if eff_acct == target_account:
+                s["next_poll_at"] = backoff_until
+
+    chrome_bin = _find_chrome_binary()
+    profile_dir = _WATCHER_CONFIG_DIR / "watcher-profiles" / target_account
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(_WATCHER_CONFIG_DIR, 0o700)
+        os.chmod(profile_dir.parent, 0o700)
+        os.chmod(profile_dir, 0o700)
+    except OSError:
+        pass
+
+    # 全程持有 _WORKER_IO_LOCK 串行化 close_account + 锁检查 + 可见 Chrome 启动，
+    # 既避免后台巡检在窗口期重新拉起无头实例，也防止双击并发拉起多个可见登录窗口。
+    already_open = False
+    with _WORKER_IO_LOCK:
+        with _LOCK:
+            proc = _WORKER_PROC if (_WORKER_PROC is not None and _WORKER_PROC.poll() is None) else None
+
+        if proc is not None:
+            detached_on_err: subprocess.Popen[str] | None = None
+            try:
+                if proc.poll() is None and proc.stdin is not None and proc.stdout is not None:
+                    req_id = uuid.uuid4().hex[:10]
+                    proc.stdin.write(
+                        json.dumps({"id": req_id, "cmd": "close_account", "account_id": target_account}) + "\n"
+                    )
+                    proc.stdin.flush()
+                    resp_line = _readline_with_timeout(proc, 10.0)
+                    if not resp_line:
+                        raise RuntimeError("close_account_eof")
+                    resp_obj = json.loads(resp_line)
+                    if str(resp_obj.get("id") or "") != req_id or not resp_obj.get("ok"):
+                        raise RuntimeError("close_account_failed")
+            except Exception:
+                with _LOCK:
+                    detached_on_err = _detach_worker_locked(expected_proc=proc)
+                if detached_on_err is not None:
+                    _terminate_worker_proc(detached_on_err, io_lock_held=True)
+
+        if _is_profile_locked_by_live_process(profile_dir):
+            already_open = True
+        else:
+            subprocess.Popen(
+                [
+                    chrome_bin,
+                    f"--user-data-dir={profile_dir}",
+                    "--profile-directory=Default",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "https://gemini.google.com/app",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+
+    if already_open:
+        return {
+            "ok": True,
+            "already_open": True,
+            "account_id": target_account,
+            "watcher": get_watcher_snapshot(),
+        }
+
+    with _LOCK:
+        backoff_until = time.time() + _POLL_LOGIN_BACKOFF_SECONDS
+        for s in _WATCHED_SESSIONS.values():
+            eff_acct = str(s.get("account_id") or _DEFAULT_ACCOUNT_ID)
+            if eff_acct != target_account:
+                continue
+            s["next_poll_at"] = backoff_until
+            if s.get("last_status") in ("auth_required", "wrong_account_or_missing", "failed"):
+                s["last_status"] = "login_in_progress"
+                s["last_error"] = ""
+        _refresh_global_last_error_locked()
+        _record_event(
+            "login",
+            "",
+            f"已打开无头专用 Chrome 登录窗口（账号 {target_account}），登录完成并关闭该窗口后将自动恢复巡检",
+            target_account,
+        )
+    return {
+        "ok": True,
+        "account_id": target_account,
+        "watcher": get_watcher_snapshot(),
+    }
 
 
 def register_watched_session(url: str, title: str = "", account_id: str = "") -> dict[str, Any]:
@@ -497,7 +658,6 @@ def trigger_headless_resume(
 
         if res.get("ok") and reason_code == "resumed":
             _TOTAL_RESUMED += 1
-            _LAST_ERROR = ""
             if sess is not None:
                 sess["last_resumed_at"] = int(time.time())
                 sess["next_poll_at"] = 0.0
@@ -505,12 +665,21 @@ def trigger_headless_resume(
                 if final_fp:
                     sess["last_fingerprint"] = final_fp
                 sess["last_status"] = "resumed"
+                sess["last_error"] = ""
                 sess["resume_count"] = int(sess.get("resume_count") or 0) + 1
+            _refresh_global_last_error_locked()
             _save_watcher_config_locked()
             mode_txt = "后台主动巡检并已自动续接" if is_poll else "无头后台已自动续接"
             _record_event("resumed", norm_url, f"{mode_txt}（账号 {target_account}）", target_account)
+        elif reason_code == "login_in_progress":
+            if sess is not None:
+                sess["last_status"] = "login_in_progress"
+                sess["last_error"] = ""
+                sess["next_poll_at"] = time.time() + _POLL_LOGIN_BACKOFF_SECONDS
+            _refresh_global_last_error_locked()
         elif reason_code == "already_resumed" or (is_poll and reason_code in ("idle", "still_generating", "draft_present")):
             if sess is not None:
+                sess["last_error"] = ""
                 if reason_code == "still_generating":
                     sess["last_status"] = "generating"
                     sess["next_poll_at"] = 0.0
@@ -523,11 +692,13 @@ def trigger_headless_resume(
                 else:
                     sess["last_status"] = "watching"
                     sess["next_poll_at"] = 0.0
+            _refresh_global_last_error_locked()
         else:
-            reason = str(res.get("error") or reason_code or "failed")
-            _LAST_ERROR = redact_secrets(reason)
+            reason = redact_secrets(str(res.get("error") or reason_code or "failed"))
+            _LAST_ERROR = reason
             if sess is not None:
                 sess["last_status"] = reason_code or "failed"
+                sess["last_error"] = reason
                 if is_poll:
                     sess["next_poll_at"] = time.time() + _POLL_ERROR_BACKOFF_SECONDS
             _record_event("skip", norm_url, f"未续接：{reason}", target_account)
@@ -575,16 +746,37 @@ def _extract_profile_email(profile_dir: Path) -> str:
 
 
 def list_watcher_accounts() -> list[dict[str, str]]:
-    """Dynamically discover external-ai-cli accounts and their local Chrome emails (60s cache)."""
+    """Dynamically discover watcher profiles & optional external-ai-cli accounts (60s cache)."""
     global _ACCOUNTS_CACHE
     now = time.monotonic()
     cached_ts, cached_list = _ACCOUNTS_CACHE
     if cached_list and (now - cached_ts) < _ACCOUNTS_CACHE_TTL:
         return [dict(item) for item in cached_list]
 
+    by_id: dict[str, dict[str, str]] = {}
+
+    # 1. Discover native watcher profiles under ~/.gemini-local-mcp/watcher-profiles/<account_id>
+    watcher_profiles_root = _WATCHER_CONFIG_DIR / "watcher-profiles"
+    if watcher_profiles_root.is_dir():
+        try:
+            for child in sorted(watcher_profiles_root.iterdir()):
+                if not child.is_dir() or child.is_symlink():
+                    continue
+                acct_id = child.name.strip()
+                if not acct_id or not _ACCOUNT_ID_RE.match(acct_id):
+                    continue
+                email = _extract_profile_email(child)
+                by_id[acct_id] = {
+                    "id": acct_id,
+                    "email": email,
+                    "display_name": email or ("默认账号" if acct_id == "default" else acct_id),
+                }
+        except OSError:
+            pass
+
+    # 2. Optionally enrich from ~/.external-ai-cli/accounts.json when installed
     base = Path.home() / ".external-ai-cli"
     acc_file = base / "accounts.json"
-    items: list[dict[str, str]] = []
     if acc_file.is_file():
         try:
             data = json.loads(acc_file.read_text(encoding="utf-8", errors="ignore"))
@@ -598,21 +790,19 @@ def list_watcher_accounts() -> list[dict[str, str]]:
                 if not acct_id or not _ACCOUNT_ID_RE.match(acct_id):
                     continue
                 pdir = Path(str(entry.get("profileDir") or (base / "profiles" / acct_id)))
-                email = _extract_profile_email(pdir)
+                email = by_id.get(acct_id, {}).get("email") or _extract_profile_email(pdir)
                 label = str(entry.get("label") or "").strip()
-                items.append(
-                    {
-                        "id": acct_id,
-                        "email": email,
-                        "display_name": email or label or acct_id,
-                    }
-                )
+                by_id[acct_id] = {
+                    "id": acct_id,
+                    "email": email,
+                    "display_name": email or label or acct_id,
+                }
         except Exception:
             pass
 
+    items = list(by_id.values())
     if not items:
-        for aid in ("acct-1", "acct-2", "acct-3"):
-            items.append({"id": aid, "email": "", "display_name": aid})
+        items = [{"id": "default", "email": "", "display_name": "默认账号"}]
     else:
         items.sort(key=lambda x: x["id"])
 
