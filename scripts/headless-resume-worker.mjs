@@ -6,8 +6,8 @@
  *   { "id": "...", "cmd": "resume", "url": "https://gemini.google.com/app/...", "account_id": "acct-1" }
  *   { "id": "...", "cmd": "shutdown" }
  *
- * Uses isolated Chrome profiles under ~/.gemini-local-mcp/watcher-profiles/<account_id>
- * synced from ~/.external-ai-cli/profiles/<account_id> cookies so external-ai-cli is never blocked.
+ * Uses isolated Chrome profiles under ~/.gemini-local-mcp/watcher-profiles/<account_id>,
+ * optionally syncing cookies from LOCAL_MCP_EXTERNAL_ACCOUNTS_DIR when configured.
  */
 
 import fs from 'node:fs';
@@ -49,7 +49,8 @@ const BLOCKED_MEDIA_URL_PATTERNS = [
 ];
 
 const CHROME_CANDIDATES = [
-  process.env.IMG_GEN_CHROME_BIN || '',
+  process.env.MCP_HEADLESS_CHROME_BIN || '',
+  process.env.MCP_CHROME_PATH || '',
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
   '/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary',
   '/Applications/Chromium.app/Contents/MacOS/Chromium',
@@ -80,7 +81,6 @@ function findChromeHeadlessShell() {
   const home = os.homedir();
   const staticCandidates = [
     path.join(home, '.gemini-local-mcp', 'bin', 'chrome-headless-shell'),
-    path.join(home, '.external-ai-cli', 'bin', 'chrome-headless-shell'),
     '/opt/homebrew/bin/chrome-headless-shell',
     '/usr/local/bin/chrome-headless-shell',
   ];
@@ -123,7 +123,7 @@ function findChromeBinary({ preferHeadlessShell = true } = {}) {
   for (const p of CHROME_CANDIDATES) {
     if (isExecutableFile(p)) return p;
   }
-  throw new Error('未找到本机 Chrome 可执行文件，请设置 MCP_HEADLESS_CHROME_BIN 或 IMG_GEN_CHROME_BIN');
+  throw new Error('未找到本机 Chrome 可执行文件，请设置 MCP_HEADLESS_CHROME_BIN 或 MCP_CHROME_PATH');
 }
 
 function isChromeHeadlessShellBinary(binaryPath) {
@@ -178,22 +178,47 @@ function pickFreePort() {
   });
 }
 
-function resolveImgGenProfile(accountId) {
-  const accountsFile = path.join(os.homedir(), '.external-ai-cli', 'accounts.json');
+function resolveExternalProfile(accountId) {
+  const safeId = String(accountId || '').trim();
+  if (!/^[A-Za-z0-9_-]{1,32}$/.test(safeId)) {
+    throw new Error(`非法的账号标识：${safeId}`);
+  }
+  const extDir = String(process.env.LOCAL_MCP_EXTERNAL_ACCOUNTS_DIR || '').trim();
+  if (!extDir) {
+    return { profileDir: '', debugPort: 9223 };
+  }
+  let baseDir;
+  if (extDir === '~') {
+    baseDir = os.homedir();
+  } else if (extDir.startsWith('~/')) {
+    baseDir = path.join(os.homedir(), extDir.slice(2));
+  } else {
+    baseDir = path.resolve(extDir);
+  }
+  baseDir = path.resolve(baseDir);
+  const ensureInsideBase = (candidate) => {
+    const resolved = path.resolve(candidate);
+    const rel = path.relative(baseDir, resolved);
+    if (rel.startsWith('..') || path.isAbsolute(rel)) {
+      throw new Error(`账号配置目录越界（必须位于 LOCAL_MCP_EXTERNAL_ACCOUNTS_DIR 内）：${resolved}`);
+    }
+    return resolved;
+  };
+  const accountsFile = path.join(baseDir, 'accounts.json');
   let debugPort = 9223;
   try {
     if (fs.existsSync(accountsFile)) {
       const data = JSON.parse(fs.readFileSync(accountsFile, 'utf8'));
       if (typeof data.debugPort === 'number' && data.debugPort > 0) debugPort = data.debugPort;
       for (const acct of data.accounts || []) {
-        if (acct && acct.id === accountId && acct.profileDir) {
-          return { profileDir: path.resolve(acct.profileDir), debugPort };
+        if (acct && acct.id === safeId && acct.profileDir) {
+          return { profileDir: ensureInsideBase(acct.profileDir), debugPort };
         }
       }
     }
   } catch {}
   return {
-    profileDir: path.join(os.homedir(), '.external-ai-cli', 'profiles', accountId),
+    profileDir: ensureInsideBase(path.join(baseDir, 'profiles', safeId)),
     debugPort,
   };
 }
@@ -397,13 +422,13 @@ function isProfileLockedByLiveProcess(profileDir) {
 }
 
 async function extractGoogleCookiesFromProfile(accountId) {
-  const { profileDir } = resolveImgGenProfile(accountId);
-  if (!fs.existsSync(profileDir)) {
+  const { profileDir } = resolveExternalProfile(accountId);
+  if (!profileDir || !fs.existsSync(profileDir)) {
     throw new Error(`账号 ${accountId} 无头浏览器尚未登录，请在 /activity 设置面板点击「登录账号」完成一次登录`);
   }
-  // 严格保护 external-ai-cli 正在使用的原 profile，避免注入多余标签页或争抢 SingletonLock
+  // 严格保护外部工具正在使用的原 profile，避免注入多余标签页或争抢 SingletonLock
   if (isProfileLockedByLiveProcess(profileDir)) {
-    throw new Error(`账号 ${accountId} 的浏览器正在被 external-ai-cli 使用，请等生图完成后再试`);
+    throw new Error(`账号 ${accountId} 的浏览器配置目录正在被其他进程占用，请稍后再试`);
   }
   const chromeBin = findChromeBinary({ preferHeadlessShell: true });
   const freePort = await pickFreePort();
@@ -487,7 +512,7 @@ async function ensureWatcherBrowser(accountId, forceSyncCookies = false) {
     entry = { proc, port, lastUsedAt: Date.now(), cookiesSynced: hasExistingCookies };
     browserPool.set(accountId, entry);
 
-    // 仅在首次初始化（尚无本地 Cookies DB）或强制重同步时从 external-ai-cli 复制 Cookie，
+    // 仅在首次初始化（尚无本地 Cookies DB）或强制重同步时从外部账号目录复制 Cookie，
     // 避免覆盖用户直接在 watcher-profiles 中登录的原生 DBSC 持久会话。
     if (forceSyncCookies || !hasExistingCookies) {
       try {

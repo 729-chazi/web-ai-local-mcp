@@ -2,6 +2,27 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v2.0.0] - 2026-12-10
+
+### Breaking Changes — Tool Consolidation (35 → 20 Default / 21 Opt-In)
+- **High-Cohesion Tool Matrix with Strict Read/Write Separation (`server.py`)**:
+  - Consolidated 35 overlapping MCP tools into **20 default tools** (21 when `MCP_ALLOW_GUI_SUDO=1`) while keeping high-frequency Read-Only (`readOnlyHint=True`) and Read-Write tools strictly separated so clients preserve silent auto-approval:
+    - **`read_file`** (RO): Unified `read_file` + `batch_read_files` + `get_file_info` + `get_file_outline` via `mode="content"|"outline"|"info"` and `files` batch list (water-filling byte budget, per-item `mode`/`symbol`/negative `start_line`, plus top-5 `difflib` fuzzy symbol suggestions on miss).
+    - **`search_files`** (RO): Unified `search_files` + `batch_search_files` + `search_and_read` via `mode="matches"|"files"|"symbols"` and `queries` batch list (all 3 modes supported in both single and batch queries).
+    - **`edit_file`** (RW): Unified `edit_file` + `batch_edit_files` + `batch_edit_and_verify` via `edits` batch list (with top-level `path` as default) and `verify_command` + `verify_cwd` + `rollback_on_verify_fail` (pre-validates `command` permission, safety rules, and high-risk approval before modifying any file).
+    - **`run_command`** (RW): Unified `run_command` + `batch_run_commands` + `start_background_command` via `commands` parallel pool, `background=True`, `interactive=True` (implies `background=True`), and `output_mode="auto"`.
+    - **`wait_background_job`** (RO) & **`control_background_job`** (RW): Unified the 5 background-job management tools (`list`/`get`/`wait` in `wait_background_job`, `stop`/`input` in `control_background_job`).
+    - **`skills`** (RO): Unified `list_skills` + `read_skill` (non-empty `name` reads; empty lists/searches).
+    - **`read_project_memory`** (RO): Unified `list_project_memory` + `read_project_memory` (non-empty `memory_id` reads; empty lists/searches).
+    - **`read_handoff`** (RO) & **`write_handoff`** (RW): Split `session_handoff` + `get_recent_handoff` cleanly by read/write boundary (`load`/`list`/`recent` vs. `save`/`clear`).
+  - Enhanced **`inspect_project`** with lightweight counts of discovered Skills, project memories, and handoff snapshots so agents know in 1 call what context exists.
+
+### Improved — Protocol-Native Routing & Open-Source Privacy Decoupling
+- **MCP-Native Fast-Routing Guidance (`server.py`)**: Rewrote `SERVER_INSTRUCTIONS` and tool docstrings to embed parameter selection rules and v1→v2 mappings directly in the MCP protocol layer (no global `AGENTS.md` pollution for local agents).
+- **Generic Environment Hooks (`local_subagent.py`, `sandbox_mac.py`, `headless_resume.py`, `scripts/*.mjs`, `.env.example`)**:
+  - Decoupled all private CLI/profile references into generic opt-in environment hooks: `LOCAL_MCP_EXTERNAL_AI_CMD`, `LOCAL_MCP_EXTRA_PROTECTED_DIRS`, `LOCAL_MCP_EXTERNAL_ACCOUNTS_DIR`, and `MCP_HEADLESS_CHROME_BIN`.
+- **Activity Monitor Compatibility (`activity_monitor.py`)**: Added icons, clean labels, and action categories for all v2.0.0 tools while preserving full display compatibility for historical v1 tool names in `activity.jsonl`.
+
 ## [v1.17.0] - 2026-12-10
 
 ### Added — Task Efficiency & Parallel Execution Pack

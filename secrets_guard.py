@@ -74,8 +74,54 @@ def _norm_compare_path(p: Path) -> str:
     return s
 
 
+def get_extra_protected_dirs() -> list[str]:
+    """Parse optional colon-separated LOCAL_MCP_EXTRA_PROTECTED_DIRS into deduplicated real paths.
+
+    Shared by both Python file tools (`is_protected_secret_file`) and macOS Seatbelt (`sandbox_mac`).
+    Logs a stderr warning when an entry is skipped or looks misconfigured (e.g., comma-separated or relative).
+    """
+    raw = os.environ.get("LOCAL_MCP_EXTRA_PROTECTED_DIRS", "").strip()
+    if not raw:
+        return []
+    seen: set[str] = set()
+    result: list[str] = []
+    for seg in raw.split(os.pathsep):
+        cleaned = seg.strip()
+        if not cleaned:
+            continue
+        if "\x00" in cleaned or "\n" in cleaned or "\r" in cleaned:
+            print("[secrets_guard] 警告：LOCAL_MCP_EXTRA_PROTECTED_DIRS 包含控制字符，已跳过该项。", file=sys.stderr)
+            continue
+        if "," in cleaned or (os.pathsep != ";" and ";" in cleaned):
+            print(
+                f"[secrets_guard] 警告：LOCAL_MCP_EXTRA_PROTECTED_DIRS 项包含逗号/分号（请使用 `{os.pathsep}` 分隔）：{cleaned}",
+                file=sys.stderr,
+            )
+        expanded = os.path.expanduser(cleaned)
+        if not os.path.isabs(expanded):
+            print(
+                f"[secrets_guard] 警告：LOCAL_MCP_EXTRA_PROTECTED_DIRS 仅接受绝对路径，已跳过相对路径：{cleaned}",
+                file=sys.stderr,
+            )
+            continue
+        for cand in (os.path.normpath(expanded), os.path.realpath(expanded)):
+            if cand and cand != "/" and cand not in seen:
+                seen.add(cand)
+                result.append(cand)
+    return result
+
+
+def _is_within_dir(target_norm: str, dir_norm: str) -> bool:
+    if not dir_norm:
+        return False
+    if target_norm == dir_norm:
+        return True
+    prefix = dir_norm if dir_norm.endswith(os.sep) else (dir_norm + os.sep)
+    return target_norm.startswith(prefix)
+
+
 def is_protected_secret_file(target: Path) -> bool:
-    """Block direct reads/searches/writes of `.env.secrets`, `.mcp_secret`, and `web_fallback_cookies.json` (incl. case variants & hard links)."""
+    """Block direct reads/searches/writes of `.env.secrets`, `.mcp_secret`, `web_fallback_cookies.json`, and `LOCAL_MCP_EXTRA_PROTECTED_DIRS`."""
     _PROTECTED_NAMES = {".env.secrets", ".mcp_secret", "web_fallback_cookies.json"}
     if target.name.lower() in _PROTECTED_NAMES:
         return True
@@ -85,6 +131,12 @@ def is_protected_secret_file(target: Path) -> bool:
         resolved = target
     if resolved.name.lower() in _PROTECTED_NAMES:
         return True
+
+    target_norms = {_norm_compare_path(target), _norm_compare_path(resolved)}
+    for extra_dir in get_extra_protected_dirs():
+        extra_norm = _norm_compare_path(Path(extra_dir))
+        if any(_is_within_dir(tn, extra_norm) for tn in target_norms):
+            return True
 
     protected_paths = [
         _MCP_SECRET_FILE,

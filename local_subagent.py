@@ -1,8 +1,8 @@
-"""Local multimodal AI runner defaulting to free Google AI Studio Web quota (`external-ai-cli`).
+"""Local multimodal AI runner with pluggable external CLI (`LOCAL_MCP_EXTERNAL_AI_CMD`) and REST API backend.
 
-Default backend (`aistudio_web`) invokes local `external-ai ask --provider auto` over headless Chrome CDP,
-consuming free daily Google AI Studio Web quota (zero API billing) and natively supporting local
-images, screenshots, PDFs, and text files (with `secrets_guard` protection).
+Default backend (`aistudio_web`) invokes the user-configured external multimodal CLI via
+`LOCAL_MCP_EXTERNAL_AI_CMD` (parsed safely via `shlex.split`, `shell=False`), supporting local
+images, screenshots, PDFs, and text files with `secrets_guard` protection.
 
 An optional `backend="api"` mode retains the direct `generateContent` REST API runner (`gemini-2.5-pro`
 with `thinkingLevel="HIGH"`) for explicit parallel HTTP calls when an API key is configured.
@@ -17,6 +17,7 @@ import json
 import mimetypes
 import os
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -132,7 +133,7 @@ def _build_subprocess_env() -> dict[str, str]:
 
 
 def _resolve_external_ai_command(search_path: str | None = None) -> list[str]:
-    """Locate local `external-ai` CLI executable for free AI Studio Web execution."""
+    """Resolve user-configured external multimodal AI CLI from LOCAL_MCP_EXTERNAL_AI_CMD."""
     path_env = search_path if search_path is not None else _build_subprocess_env().get("PATH", "")
 
     def _wrap_executable(cand: Path) -> list[str]:
@@ -145,30 +146,37 @@ def _resolve_external_ai_command(search_path: str | None = None) -> list[str]:
             return [node_bin, str(cand)]
         return [str(cand)]
 
-    env_bin = os.environ.get("LOCAL_MCP_IMG_GEN_BIN", "").strip()
-    if env_bin:
-        if "\x00" in env_bin:
-            raise ValueError("LOCAL_MCP_IMG_GEN_BIN 包含非法 NUL 字节。")
-        explicit = Path(os.path.expanduser(env_bin))
+    raw_cmd = os.environ.get("LOCAL_MCP_EXTERNAL_AI_CMD", "").strip()
+    if not raw_cmd:
+        raise RuntimeError(
+            "未配置外部多模态 AI CLI（请在 .env 中设置 `LOCAL_MCP_EXTERNAL_AI_CMD=/path/to/your-ai-cli`），"
+            "或改用 `backend=\"api\"` 并配置 `GOOGLE_AI_STUDIO_API_KEY`。"
+        )
+    if "\x00" in raw_cmd or "\n" in raw_cmd or "\r" in raw_cmd:
+        raise ValueError("LOCAL_MCP_EXTERNAL_AI_CMD 包含非法控制字符。")
+    try:
+        tokens = shlex.split(raw_cmd)
+    except ValueError as exc:
+        raise ValueError(f"LOCAL_MCP_EXTERNAL_AI_CMD 语法无效：{exc}") from exc
+    if not tokens or not tokens[0].strip():
+        raise ValueError("LOCAL_MCP_EXTERNAL_AI_CMD 不能为空。")
+
+    exe_raw = os.path.expanduser(tokens[0].strip())
+    extra_args = tokens[1:]
+    if os.path.sep in exe_raw or (os.path.altsep and os.path.altsep in exe_raw):
+        if not os.path.isabs(exe_raw):
+            raise ValueError(f"LOCAL_MCP_EXTERNAL_AI_CMD 含路径分隔符时必须使用绝对路径：{exe_raw}")
+        explicit = Path(exe_raw)
         if not explicit.is_file():
-            raise RuntimeError(f"LOCAL_MCP_IMG_GEN_BIN 指向的可执行文件不存在：{explicit}")
-        return _wrap_executable(explicit)
+            raise RuntimeError(f"LOCAL_MCP_EXTERNAL_AI_CMD 指向的可执行文件不存在：{explicit}")
+        if explicit.suffix.lower() not in {".mjs", ".js"} and not os.access(explicit, os.X_OK):
+            raise RuntimeError(f"LOCAL_MCP_EXTERNAL_AI_CMD 指向的文件不可执行（缺少 +x 权限）：{explicit}")
+        return [*_wrap_executable(explicit), *extra_args]
 
-    candidates: list[Path] = []
-    which_bin = shutil.which("external-ai", path=path_env)
-    if which_bin:
-        candidates.append(Path(which_bin))
-    candidates.append(Path.home() / ".local" / "bin" / "external-ai")
-    candidates.append(Path(__file__).resolve().parent.parent / "external-ai-cli" / "bin" / "external-ai.mjs")
-
-    for cand in candidates:
-        if cand.is_file():
-            return _wrap_executable(cand)
-
-    raise RuntimeError(
-        "未找到本机 `external-ai` CLI（已检查 LOCAL_MCP_IMG_GEN_BIN、PATH、~/.local/bin/external-ai "
-        "与同级目录 external-ai-cli/bin/external-ai.mjs）。请确认 external-ai-cli 已安装。"
-    )
+    resolved = shutil.which(exe_raw, path=path_env)
+    if not resolved:
+        raise RuntimeError(f"在 PATH 中未找到 LOCAL_MCP_EXTERNAL_AI_CMD 指定的命令：{exe_raw}")
+    return [*_wrap_executable(Path(resolved)), *extra_args]
 
 
 def _is_binary_attachment(fp: Path) -> bool:
@@ -354,9 +362,9 @@ async def run_parallel_web_subagents(
 ) -> dict[str, Any]:
     """Run up to 5 local multimodal AI tasks.
 
-    Defaults to `backend="aistudio_web"`, routing through `external-ai ask --provider auto` to consume
-    free daily Google AI Studio Web quota (zero API billing). Pass `backend="aistudio_only"` to
-    forbid Gemini Web fallback, or `backend="api"` to explicitly use the REST `generateContent` API.
+    Defaults to `backend="aistudio_web"`, routing through the user-configured
+    `LOCAL_MCP_EXTERNAL_AI_CMD` CLI. Pass `backend="aistudio_only"` to restrict provider to
+    `aistudio`, or `backend="api"` to explicitly use the REST `generateContent` API.
     """
     del force_refresh_cookies, temporary  # 兼容旧调用签名
     if not tasks or not isinstance(tasks, list):
@@ -495,7 +503,7 @@ async def run_parallel_web_subagents(
                     if parsed.get("ok") is True:
                         text = redact_secrets(str(parsed.get("text") or "").strip())
                         if not text:
-                            raise RuntimeError("AI Studio 网页通道返回了空文本。")
+                            raise RuntimeError("外部 AI 通道返回了空文本。")
                         used_provider = str(parsed.get("provider") or provider)
                         used_account = str(parsed.get("accountId") or web_account)
                         elapsed = round(time.monotonic() - t0, 2)
@@ -520,9 +528,10 @@ async def run_parallel_web_subagents(
                             "thoughts_tokens": 0,
                         }
                     if parsed.get("needsLogin"):
-                        login_cmd = str(parsed.get("loginCommand") or f"external-ai login --account {parsed.get('accountId') or 'acct-3'}")
-                        err_detail = str(parsed.get("error") or "需要重新登录 Google 账号")
-                        raise RuntimeError(f"需要登录（请执行 `{login_cmd}`）：{err_detail}")
+                        login_cmd = str(parsed.get("loginCommand") or "").strip()
+                        err_detail = str(parsed.get("error") or "需要重新登录外部 AI 账号")
+                        hint = f"（请执行 `{login_cmd}`）" if login_cmd else ""
+                        raise RuntimeError(f"需要登录{hint}：{err_detail}")
                     err_detail = str(parsed.get("error") or parsed.get("message") or raw_err or raw_out)
                     raise RuntimeError(err_detail[:2000])
 
@@ -545,7 +554,7 @@ async def run_parallel_web_subagents(
                         "thoughts_tokens": 0,
                     }
 
-                raise RuntimeError((raw_err or raw_out or f"external-ai ask 退出码 {proc.returncode}")[:2000])
+                raise RuntimeError((raw_err or raw_out or f"外部 AI CLI 退出码 {proc.returncode}")[:2000])
             except Exception as exc:
                 elapsed = round(time.monotonic() - t0, 2)
                 raw_err = str(exc).strip() or type(exc).__name__
