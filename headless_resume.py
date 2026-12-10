@@ -28,7 +28,8 @@ from secrets_guard import redact_secrets
 _GEMINI_URL_RE = re.compile(r"^https://gemini\.google\.com/(?:u/\d+/)?app/([A-Za-z0-9_-]+)(?:[?#].*)?$")
 _ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 _CHROME_CANDIDATES = (
-    os.environ.get("IMG_GEN_CHROME_BIN", ""),
+    os.environ.get("MCP_HEADLESS_CHROME_BIN", ""),
+    os.environ.get("MCP_CHROME_PATH", ""),
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
@@ -391,7 +392,7 @@ def _find_chrome_binary() -> str:
     for candidate in _CHROME_CANDIDATES:
         if candidate and Path(candidate).is_file():
             return candidate
-    raise RuntimeError("未找到本机 Chrome 可执行文件，请设置 IMG_GEN_CHROME_BIN")
+    raise RuntimeError("未找到本机 Chrome 可执行文件，请设置 MCP_HEADLESS_CHROME_BIN 或 MCP_CHROME_PATH")
 
 
 def _is_profile_locked_by_live_process(profile_dir: Path) -> bool:
@@ -829,7 +830,7 @@ def _extract_profile_email(profile_dir: Path) -> str:
 
 
 def list_watcher_accounts() -> list[dict[str, str]]:
-    """Dynamically discover watcher profiles & optional external-ai-cli accounts (60s cache)."""
+    """Dynamically discover watcher profiles & optional external accounts dir (60s cache)."""
     global _ACCOUNTS_CACHE
     now = time.monotonic()
     cached_ts, cached_list = _ACCOUNTS_CACHE
@@ -857,31 +858,33 @@ def list_watcher_accounts() -> list[dict[str, str]]:
         except OSError:
             pass
 
-    # 2. Optionally enrich from ~/.external-ai-cli/accounts.json when installed
-    base = Path.home() / ".external-ai-cli"
-    acc_file = base / "accounts.json"
-    if acc_file.is_file():
-        try:
-            data = json.loads(acc_file.read_text(encoding="utf-8", errors="ignore"))
-            raw_accounts = data.get("accounts") or []
-            if isinstance(raw_accounts, dict):
-                raw_accounts = [{"id": k, **(v if isinstance(v, dict) else {})} for k, v in raw_accounts.items()]
-            for entry in raw_accounts:
-                if not isinstance(entry, dict):
-                    continue
-                acct_id = str(entry.get("id") or "").strip()
-                if not acct_id or not _ACCOUNT_ID_RE.match(acct_id):
-                    continue
-                pdir = Path(str(entry.get("profileDir") or (base / "profiles" / acct_id)))
-                email = by_id.get(acct_id, {}).get("email") or _extract_profile_email(pdir)
-                label = str(entry.get("label") or "").strip()
-                by_id[acct_id] = {
-                    "id": acct_id,
-                    "email": email,
-                    "display_name": email or label or acct_id,
-                }
-        except Exception:
-            pass
+    # 2. Optionally enrich from LOCAL_MCP_EXTERNAL_ACCOUNTS_DIR/accounts.json when configured
+    ext_dir = os.environ.get("LOCAL_MCP_EXTERNAL_ACCOUNTS_DIR", "").strip()
+    if ext_dir:
+        base = Path(os.path.expanduser(ext_dir))
+        acc_file = base / "accounts.json"
+        if acc_file.is_file():
+            try:
+                data = json.loads(acc_file.read_text(encoding="utf-8", errors="ignore"))
+                raw_accounts = data.get("accounts") or []
+                if isinstance(raw_accounts, dict):
+                    raw_accounts = [{"id": k, **(v if isinstance(v, dict) else {})} for k, v in raw_accounts.items()]
+                for entry in raw_accounts:
+                    if not isinstance(entry, dict):
+                        continue
+                    acct_id = str(entry.get("id") or "").strip()
+                    if not acct_id or not _ACCOUNT_ID_RE.match(acct_id):
+                        continue
+                    pdir = Path(str(entry.get("profileDir") or (base / "profiles" / acct_id)))
+                    email = by_id.get(acct_id, {}).get("email") or _extract_profile_email(pdir)
+                    label = str(entry.get("label") or "").strip()
+                    by_id[acct_id] = {
+                        "id": acct_id,
+                        "email": email,
+                        "display_name": email or label or acct_id,
+                    }
+            except Exception:
+                pass
 
     items = list(by_id.values())
     if not items:

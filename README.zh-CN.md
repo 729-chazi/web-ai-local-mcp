@@ -11,7 +11,7 @@
 
 不想自己手动敲命令？直接复制下面对应的一段提示词，发给你本地的 **Antigravity、Claude Code、Codex 或 Cursor**：
 
-### 方案 A — 全新安装配置（v1.17.0）
+### 方案 A — 全新安装配置（v2.0.0）
 
 ```text
 请帮我在 Mac 上安装并配置开源项目 https://github.com/729-chazi/web-ai-local-mcp，让我可以通过网页版 AI（如 Gemini 网页版 Custom MCP）读写本地项目文件：
@@ -28,9 +28,9 @@
 ### 方案 B — 老用户一键升级并配齐多账号无头续接
 
 ```text
-请帮我把本地已安装的 web-ai-local-mcp 升级到最新 v1.17.0 并配好新功能：
+请帮我把本地已安装的 web-ai-local-mcp 升级到最新 v2.0.0 并配好新功能：
 1. 拉取最新 main 分支（或同步运行目录），核对 Python 依赖，确认当前没有运行中的后台任务后安全重启服务。
-2. 校验 http://127.0.0.1:8765/activity 已显示 v1.17.0，且 http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js 返回 v1.5.1.
+2. 校验 http://127.0.0.1:8765/activity 已显示 v2.0.0，且 http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js 返回 v1.5.1.
 3. 用大白话一步步指导我完成：
    - 在我用来开 Gemini 的每一个 Chrome 独立个人资料窗口里，分别打开 http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js 更新油猴脚本到 v1.5.1（以便多账号按邮箱自动路由）；
    - 在 /activity 设置面板逐个选择账号点「登录账号」，登完对应 Google 账号后在 macOS 上按 Cmd+Q 彻底退出专用登录窗口；
@@ -53,8 +53,8 @@
 - **零域名一键启动（强制 HTTP/2）**：内置 `cloudflared` 临时加密隧道（默认强制 `--protocol http2`，避免代理环境下 QUIC 断流导致 `530` 报错），10 秒生成带 32 位随机密钥的 `https://...trycloudflare.com/mcp/<密钥>`，用完关窗即断。
 - **跨盘与外接硬盘友好**：支持将默认工作区指向外接 SSD（如 `/Volumes/MySSD/Projects`），启动前自动检测外接硬盘是否挂载，同时支持跨盘读取 `~/Library/Developer/Xcode/` 等系统开发日志。
 - **异步命令执行 & 后台长任务管理**：
-  - `run_command` 基于 `asyncio.create_subprocess_exec` 异步运行，单个窗口跑命令不会阻塞其他会话读写文件；
-  - `start_background_command` + 纯只读 `get_background_job` 专治耗时较长的 `xcodebuild` / `swift test`，避免隧道超时与 `for/sleep` 轮询弹窗。
+  - `run_command` 基于 `asyncio.create_subprocess_exec` 异步运行（支持 `commands` 并行命令池、`background=True` 后台长任务与 `interactive=True` 交互式 stdin），单个窗口跑命令不会阻塞其他会话读写文件；
+  - 纯只读 `wait_background_job`（多任务长轮询等待/单次快照/列表）配合 `control_background_job`（`input`/`stop`）专治耗时较长的 `xcodebuild` / `swift test`，避免隧道超时与 `for/sleep` 轮询弹窗。
 - **按项目自动归类 + 本机实时 Diff 监控页 (`/activity`) + 手机只读监控**：
   - 默认严格仅限本机 `127.0.0.1` 访问（经过公网隧道直接 `403` 拦截），如需在手机上实时盯进度，可在设置面板一键生成带令牌的**手机只读监控链接或二维码**（严格禁止任何写操作、设置改动与管理动作）；
   - 自动从文件路径或命令工作目录识别所属项目/仓库名（支持 Git 根目录与 worktree），自动持久化数据面板显示设置，支持**单次改动一键回滚**、检查点与 **Swarm 协作板**。
@@ -66,8 +66,8 @@
   - 在 `/activity` 设置面板一键开关 `sandbox-exec`，拦截 Shell 命令写入 `~/.ssh`、`~/.gnupg`、`~/.aws`、Shell 配置文件与 `.git/hooks`；
   - 修改 `.py` / `.json` 后自动做确定性语法校验（合法时零输出不占上下文），并支持项目根目录 `.mcp-rules.json` 路径规则按会话去重提醒。
 - **视觉截图质检与 Agent 读改提效套件**：
-  - 内置 `capture_simulator`（iOS 模拟器截图）与 `capture_web_page`（无头 Chrome 网页截图 + 控制台/网络报错采集），以及批量读写搜、零依赖代码大纲 `get_file_outline`、多 Agent 项目记忆、Git worktree 管理与跨窗口交接快照。
-- **自动发现本地 Skills 与项目规范**：内置 `list_skills` / `read_skill`，自动扫描 `~/.gemini/antigravity/skills`、`~/.agents/skills` 以及项目内的 `GEMINI.md` / `AGENTS.md`。
+  - 内置 `capture_simulator`（iOS 模拟器截图）与 `capture_web_page`（无头 Chrome 网页截图 + 控制台/网络报错采集），以及统一批量读写/大纲/元信息 `read_file`、AST 符号体直读搜索 `search_files(mode="symbols")`、原子批量改完即验/回滚 `edit_file`、多 Agent 项目记忆、Git worktree 管理与跨窗口交接快照。
+- **自动发现本地 Skills 与项目规范**：内置 `skills` 工具，按需自动扫描并读取 `~/.gemini/antigravity/skills`、`~/.agents/skills` 以及项目内的 `GEMINI.md` / `AGENTS.md`。
 - **标准 MCP `ToolAnnotations`**：全部只读工具显式声明 `readOnlyHint: true, destructiveHint: false`，减少多余权限弹窗。
 - **多层安全护栏 (`safety.py`)**：拦截 `sudo`、磁盘抹除/格式化、`rm -rf` 根目录/家目录/外接硬盘根目录/工作区根目录、以及写入 macOS 受保护系统目录（兼容 APFS 大小写不敏感）。
 
@@ -137,7 +137,7 @@ chmod +x start.sh
 
 ### 3. macOS 原生沙箱与 `.mcp-rules.json` 路径规则
 
-- **原生沙箱**：在 `/activity` → 设置里一键开启 **macOS Seatbelt 沙箱**，所有终端命令自动套上 `sandbox-exec`，防止意外改写 `~/.ssh`、`~/.gnupg`、`~/.aws`、`~/.kube`、Shell 配置文件与 `.git/hooks`。
+- **原生沙箱**：在 `/activity` → 设置里一键开启 **macOS Seatbelt 沙箱**，所有 `run_command`（同步、并行与 `background=True`）自动套上 `sandbox-exec`，防止意外改写 `~/.ssh`、`~/.gnupg`、`~/.aws`、`~/.kube`、Shell 配置文件与 `.git/hooks`（并可通过 `LOCAL_MCP_EXTRA_PROTECTED_DIRS` 追加自定义保护目录）。
 - **路径规则**：可在任意项目根目录放置 `.mcp-rules.json`，例如 `{"rules": [{"id": "ui", "glob": "src/**/*.swift", "note": "统一复用主题配色变量"}]}`，编辑命中文件时每会话仅提醒一次，零上下文膨胀。
 
 ## ⚠️ 必看避坑与常见问题
@@ -160,28 +160,33 @@ chmod +x start.sh
 ### 4. 超长对话触发上下文压缩后，自动唤醒回合找不到本地 MCP 工具怎么办？
 - **现象说明**：在 Gemini 网页版的超长对话中，一旦历史长度触及上限并触发上下文压缩，后续由后台子代理等触发的**内部自动唤醒回合**可能暂时丢失自定义 MCP 工具声明，表现为工具无法调用或返回 `not-found`。
 - **恢复方式**：只需在对话框发送任意一条普通消息（如「继续」），宿主就会立刻重新同步自定义 MCP 连接器，无需每次手动 `@` 连接器名称。
-- **最佳实践**：遇到超长历史会话时，建议直接新开一个干净的对话窗口，配合 `list_project_memory` 或 `get_recent_handoff` 衔接项目上下文，即可保持全程不断连。
+- **最佳实践**：遇到超长历史会话时，建议直接新开一个干净的对话窗口，配合 `read_project_memory` 或 `read_handoff` 衔接项目上下文，即可保持全程不断连。
 
-## 暴露的 MCP 工具一览
+## 暴露的 MCP 工具一览（v2.0.0 — 默认 20 个 / 可选 21 个）
 
-| 工具名 | 用途 |
-| :--- | :--- |
-| `list_files` / `get_file_info` | 列出目录文件并查看大小、总行数、编码与换行符风格（只读，支持跨盘） |
-| `read_file` / `batch_read_files` | 单文件或单次批量读取最多 6 个文本文件/行区间，支持负数 `start_line` 倒序读尾行（只读） |
-| `get_file_outline` | 零依赖提取 Python、Swift、TS/JS、Go、Rust、Markdown 的符号/标题大纲与行号范围（只读） |
-| `inspect_project` | 一键项目速览：技术栈识别、Git 状态与近期提交、精简目录树及规范文档发现（只读） |
-| `read_image` | 读取本地图片（PNG/JPG/WebP/GIF）并按标准 MCP `ImageContent` 返回，macOS 下自动用原生 `sips` 压缩（只读）。支持可选 `question` 参数与 `.env` 中的 `LOCAL_MCP_VISION_CMD` 本地视觉代理钩子，可在丢弃 `ImageContent` 的客户端（如 Gemini 网页版）中直接返回视觉核验文本报告。 |
-| `capture_simulator` / `capture_web_page` | 一键截取 macOS iOS 模拟器画面或无头 Chrome 网页截图，并同步采集控制台与网络报错 |
-| `ask_local_ai` | 调用本地多模态 AI 查看本机截图、图片、PDF 或文本文件（支持 `prompt`+`files` 或批量 `tasks`），默认通过 `external-ai-cli` 走 Google AI Studio 网页免费额度（零 API 消耗），可选 `api` 通道 |
-| `search_files` / `batch_search_files` | 单次或最多 8 路并发关键词/正则搜索（只读） |
-| `write_file` / `edit_file` / `batch_edit_files` | 新建、精确替换或原子批量修改最多 8 处跨文件编辑，自动记录 Diff、撤销快照并触发改后语法与路径规则钩子 |
-| `run_command` / `send_job_input` | 异步执行本地终端命令（可选套用 macOS Seatbelt 沙箱）及向交互式后台任务写入 stdin |
-| `start_background_command` / `get_background_job` / `list_background_jobs` / `stop_background_job` | 启动、查询、列举与清理长耗时后台构建/测试任务（如 `xcodebuild` / `swift test`），避免隧道超时 |
-| `list_skills` / `read_skill` | 按需检索并读取本地/项目 `SKILL.md` 技能及 `AGENTS.md`/`CLAUDE.md`/`GEMINI.md`（只读） |
-| `list_project_memory` / `read_project_memory` / `save_project_memory` | 跨多 Agent 自动发现项目记忆并读写 `.web-ai-memory/` 结构化记忆卡 |
-| `swarm_board` / `worktree_manage` | 实时渲染到 `/activity` 的多代理共享任务协作板与隔离 Git worktree 管理 |
-| `get_recent_handoff` / `session_handoff` | 读取通用交接上下文并保存/读取跨账号、跨窗口的任务交接快照 |
-| `run_admin_command` *(可选)* | 仅在开启 `MCP_ALLOW_GUI_SUDO=1` 时暴露，通过 macOS 原生确认框与密码/指纹框授权执行 |
+| 工具名 | 权限 | 用途 |
+| :--- | :---: | :--- |
+| `inspect_project` | 只读 | 一键项目速览：技术栈识别、Git 状态与近期提交、精简目录树、规范文档及 Skills/记忆/交接数量 |
+| `list_files` | 只读 | 列出目录文件与文件夹（支持跨盘） |
+| `read_file` | 只读 | 统一文件读取：单文件或 `files` 批量最多 6 个（注水动态预算）、`symbol` 符号直读（未命中返回模糊候选）、负数 `start_line` 倒序读尾行、`mode="outline"` 代码大纲与 `mode="info"` 文件元信息 |
+| `search_files` | 只读 | 统一搜索：单次或 `queries` 最多 8 路并发，支持 `mode="matches"`（含 `context_lines`）、`mode="files"` 与 `mode="symbols"`（命中后直读最内层完整 AST 符号体） |
+| `write_file` | 写入 | 新建或覆写 UTF-8 文本文件（自动建父目录、记录 Diff 与撤销快照） |
+| `edit_file` | 写入 | 统一原子编辑：单处替换或 `edits` 最多 8 处跨文件原子修改（支持顶层默认 `path`），可选 `verify_command` 改完即验与 `rollback_on_verify_fail=True` 失败自动回滚 |
+| `run_command` | 写入 | 异步本地命令执行：单条命令、`commands` 最多 6 路并行池、`background=True` / `interactive=True` 后台长任务、`output_mode="auto"`（脱敏落盘 + 错误簇摘要）与可选 macOS Seatbelt 沙箱 |
+| `wait_background_job` | 只读 | 统一后台任务观察：长轮询等待 1–6 个任务（`wait_for="any"\|"all"`）、`timeout_seconds=0` 瞬时快照，或留空列出全部后台任务 |
+| `control_background_job` | 写入 | 控制运行中的后台任务：`action="stop"` 干净终止进程组，或 `action="input"` 向交互式任务写入 stdin |
+| `read_image` | 只读 | 读取本地图片（PNG/JPG/WebP/GIF）返回标准 MCP `ImageContent`（macOS 下自动 `sips` 缩放）；支持 `question` + `LOCAL_MCP_VISION_CMD` 钩子兼容纯文本客户端 |
+| `capture_simulator` | 只读 | 一键截取已启动的 macOS iOS 模拟器画面（可选附带视觉质检） |
+| `capture_web_page` | 只读 | 一键截取无头 Chrome 网页截图并同步采集控制台与网络报错 |
+| `ask_local_ai` | 只读 | 调用本地多模态 AI 查看本机截图、图片、PDF 或文本文件（`prompt`+`files` 或批量 `tasks`），通过外部 CLI（`LOCAL_MCP_EXTERNAL_AI_CMD`）或可选 `api` 通道执行 |
+| `skills` | 只读 | 按需检索（`name=""`）或读取（`name="..."`）本地/项目 `SKILL.md` 技能与 `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` |
+| `read_project_memory` | 只读 | 检索（`memory_id=""`）或读取（`memory_id="..."`）跨多 Agent 项目记忆 |
+| `save_project_memory` | 写入 | 在 `.web-ai-memory/` 写入或更新结构化项目记忆卡 |
+| `read_handoff` | 只读 | 读取跨窗口/跨账号任务交接快照（`action="load"\|"list"\|"recent"`） |
+| `write_handoff` | 写入 | 保存或清理结构化会话交接快照（`action="save"\|"clear"`） |
+| `worktree_manage` | 写入 | 管理隔离 Git worktree（`list`、`diff`、`create`、`merge`、`remove`） |
+| `swarm_board` | 写入 | 实时渲染到 `/activity` 的多代理共享任务协作板 |
+| `run_admin_command` *(可选)* | 写入 | 仅在开启 `MCP_ALLOW_GUI_SUDO=1` 时暴露，通过 macOS 原生确认框与密码/指纹框授权执行 |
 
 ## 通用玩法（不止写代码！）
 
@@ -217,12 +222,12 @@ chmod +x start.sh
 1. **不支持交互式终端与密码输入（无 PTY）**：所有命令都在非交互子进程中运行，无法使用 `vim`、`top`、交互式 `ssh` 登录，也无法中途手动输入 `y/N` 或密码；相关 CLI 需要加非交互参数（如 `-y`、`--yes`、`--non-interactive`）。
 2. **Gemini 网页版原生不支持接收 MCP 图片块**：`read_image` 虽然按标准 MCP `ImageContent` 返回图片，但 Gemini 网页版当前的自定义 MCP 客户端会丢弃图片块，只传回文本。**应对方式**：日常可手动粘贴截图到对话框；如需让 AI 跑完模拟器/真机截图后自动看图验收，请在 `.env` 中配置专为该限制设计的可选视觉代理钩子 **`LOCAL_MCP_VISION_CMD`**，让 `read_image(path, question=...)` 直接返回文本版视觉质检报告（在 Claude Desktop / Code 等原生支持 `ImageContent` 的客户端中无需配置即可直接看图）。
 3. **不是桌面 GUI 模拟点击工具**：无法控制鼠标键盘、操作图形界面窗口或代过验证码；手机真机或桌面自动化测试需要通过命令行工具链驱动（如 `xcodebuild`、`xcrun devicectl`、`xcrun simctl`、Playwright 等），并输出结构化文本或 JSON 日志供 AI 分析。
-4. **单次命令超时、输出截断与后台并发上限**：`run_command` 默认单次超时 120 秒，耗时较长的构建或测试必须改用 `start_background_command` 配合 `get_background_job` 异步轮询（最多同时运行 10 个后台任务）；大文件读取与命令输出均设上限截断，不适合一次性吐出几十 MB 原始日志。
+4. **单次命令超时、输出截断与后台并发上限**：`run_command` 默认单次超时 120 秒，耗时较长的构建或测试必须改用 `run_command(background=True)` 配合 `wait_background_job` 异步等待（最多同时运行 10 个后台任务）；大文件读取与命令输出均设上限截断，不适合一次性吐出几十 MB 原始日志。
 5. **每次重启都要换新网址，不适合 24 小时常驻**：Cloudflare 临时隧道每次重启都会生成新的随机 `trycloudflare.com` 域名，而 Gemini 网页版暂不支持修改已有自定义连接的 URL，每次重启都必须先删旧连接再重新 `+ Custom`；同时无 OAuth 鉴权，不能长期挂在公网。
 6. **超长对话压缩后的平台侧断连边界**：在 Gemini 网页版超长会话触发上下文压缩后，由后台子代理触发的内部自动唤醒回合可能暂时丢失自定义 MCP 工具声明，需发送一条普通消息或新开干净窗口恢复。
 7. **仅原生编辑文本文件且拦截敏感路径**：`read_file`、`edit_file`、`write_file` 仅面向 UTF-8 文本文件，二进制文件（PDF、DOCX、PPTX、图片等）需通过 `run_command` 调用本地脚本生成或处理；安全护栏会硬拦截受保护系统目录、`.env.secrets`、`.mcp_secret` 及危险删除命令。
 8. **跨平台能力差异**：Windows 完整支持文件读写、PowerShell 命令执行、后台进程树清理、密钥隔离与监控页资源管理器定位，但 `run_admin_command`（原生弹窗提权）与 `read_image` 的 `sips` 自动缩放仅支持 macOS。
-9. **暂未接入原生 MCP Tasks 协议**：上游 Python `mcp` SDK 尚未提供原生 MCP Tasks 装饰器，当前通过 `start_background_command`、`get_background_job` 与 `stop_background_job` 实现异步后台任务。
+9. **暂未接入原生 MCP Tasks 协议**：上游 Python `mcp` SDK 尚未提供原生 MCP Tasks 装饰器，当前通过 `run_command(background=True)`、`wait_background_job` 与 `control_background_job` 实现异步后台任务。
 
 ## License
 

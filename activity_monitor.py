@@ -531,6 +531,7 @@ def record_activity(
         "list_background_jobs": "📋 后台列表",
         "stop_background_job": "🛑 停止任务",
         "send_job_input": "⌨️ 后台输入",
+        "control_background_job": "🎛️ 控制后台",
         "run_admin_command": "🔐 管理员命令",
         "high_risk_approval": "🛡️ 高危确认",
         "read_file": "📖 读取文件",
@@ -551,7 +552,10 @@ def record_activity(
         "run_local_subagents": "🤖 本地子代理",
         "ask_user_question": "💬 本地提问",
         "session_handoff": "🔄 跨号接力",
+        "read_handoff": "🤝 读取接力",
+        "write_handoff": "💾 保存接力",
         "hot_restart": "🔄 服务热重启",
+        "skills": "📚 本地 Skills",
         "list_skills": "📚 查看 Skills",
         "read_skill": "📘 读取 Skill",
         "get_recent_handoff": "🤝 读取交接",
@@ -719,7 +723,7 @@ _FILE_REVEALABLE_ACTIONS = {
     "read_image",
     "capture_simulator",
 }
-_COMMAND_ACTIONS = {"run_command", "batch_run_commands", "batch_edit_and_verify", "start_background_command", "send_job_input", "run_admin_command", "worktree_manage"}
+_COMMAND_ACTIONS = {"run_command", "batch_run_commands", "batch_edit_and_verify", "start_background_command", "send_job_input", "control_background_job", "run_admin_command", "worktree_manage"}
 _ACTION_CLEAN_LABELS = {
     "edit_file": "修改文件",
     "batch_edit_files": "批量修改",
@@ -734,6 +738,7 @@ _ACTION_CLEAN_LABELS = {
     "list_background_jobs": "后台列表",
     "stop_background_job": "停止任务",
     "send_job_input": "后台输入",
+    "control_background_job": "控制后台",
     "run_admin_command": "管理员命令",
     "high_risk_approval": "高危确认",
     "worktree_manage": "分支工作树",
@@ -742,6 +747,8 @@ _ACTION_CLEAN_LABELS = {
     "run_local_subagents": "本地子代理",
     "ask_user_question": "本地提问",
     "session_handoff": "跨号接力",
+    "read_handoff": "读取接力",
+    "write_handoff": "保存接力",
     "hot_restart": "服务热重启",
     "read_file": "读取文件",
     "batch_read_files": "批量读取",
@@ -755,6 +762,7 @@ _ACTION_CLEAN_LABELS = {
     "batch_search_files": "批量搜索",
     "search_and_read": "搜索并直读",
     "permission_change": "权限切换",
+    "skills": "本地 Skills",
     "list_skills": "查看 Skills",
     "read_skill": "读取 Skill",
     "get_recent_handoff": "读取交接",
@@ -1128,14 +1136,18 @@ _READ_RESEARCH_ACTIONS = {
     "list_files",
     "search_files",
     "batch_search_files",
+    "search_and_read",
     "inspect_project",
+    "skills",
     "list_skills",
     "read_skill",
     "list_project_memory",
     "read_project_memory",
     "get_recent_handoff",
+    "read_handoff",
     "read_image",
     "capture_simulator",
+    "capture_web_page",
 }
 _BUILD_TEST_CMD_RE = re.compile(
     r"\b(?:xcodebuild|swift\s+(?:build|test)|pytest|py_compile|unittest|npm\s+(?:test|run\s+build)|"

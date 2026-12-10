@@ -6,7 +6,7 @@ swift, xcodebuild) run normally while kernel-blocking writes and hardlinks to se
 - Shell RC files (~/.zshrc, ~/.zprofile, ~/.zshenv, ~/.bashrc, ~/.bash_profile, ~/.profile)
 - System directories (/System, /Library, /usr, /bin, /sbin, /etc, /private/etc)
 - Any .git/hooks and .git/config (case-insensitive POSIX ERE for APFS)
-- ~/.external-ai-cli/profiles (protects user's standalone image-gen browser profiles)
+- Optional extra paths from LOCAL_MCP_EXTRA_PROTECTED_DIRS (colon-separated)
 """
 
 from __future__ import annotations
@@ -41,6 +41,13 @@ def _escape_sbpl_literal(path_str: str) -> str:
     return path_str.replace("\\", "\\\\").replace('"', '\\"')
 
 
+def _parse_extra_protected_dirs() -> list[str]:
+    """Delegate to shared secrets_guard.get_extra_protected_dirs() so Seatbelt & file tools stay in sync."""
+    from secrets_guard import get_extra_protected_dirs
+
+    return get_extra_protected_dirs()
+
+
 def build_seatbelt_profile() -> str:
     """Build a deterministic macOS Seatbelt profile protecting sensitive paths from writes & hardlinks."""
     home = Path.home()
@@ -65,7 +72,6 @@ def build_seatbelt_profile() -> str:
         ".kube",
         ".docker",
         ".web-ai-local-mcp",
-        ".external-ai-cli/profiles",
     ]
     home_literals = [
         ".zshrc",
@@ -83,6 +89,9 @@ def build_seatbelt_profile() -> str:
     for h in homes:
         for rel in home_subpaths:
             subpath_denies.append(os.path.join(h, rel))
+
+    for extra in _parse_extra_protected_dirs():
+        subpath_denies.append(extra)
 
     literal_denies: list[str] = []
     for h in homes:
@@ -202,16 +211,20 @@ def get_sandbox_status() -> dict[str, Any]:
     with _LOCK:
         _load_config_locked()
         active = bool(_ENABLED and supported)
+    extra_dirs = _parse_extra_protected_dirs()
+    targets = [
+        "~/.ssh / ~/.gnupg / ~/.aws / ~/.kube / ~/.docker",
+        "~/.zshrc / ~/.zprofile / ~/.zshenv / ~/.bashrc / ~/.profile",
+        "任意仓库的 .git/hooks 与 .git/config（含大小写变体与硬链接防护）",
+        "/System / /Library / /usr / /bin / /sbin / /etc",
+        "~/.web-ai-local-mcp",
+    ]
+    if extra_dirs:
+        targets.append("自定义保护目录（LOCAL_MCP_EXTRA_PROTECTED_DIRS）")
     return {
         "supported": supported,
         "enabled": active,
-        "protected_targets": [
-            "~/.ssh / ~/.gnupg / ~/.aws / ~/.kube / ~/.docker",
-            "~/.zshrc / ~/.zprofile / ~/.zshenv / ~/.bashrc / ~/.profile",
-            "任意仓库的 .git/hooks 与 .git/config（含大小写变体与硬链接防护）",
-            "/System / /Library / /usr / /bin / /sbin / /etc",
-            "~/.web-ai-local-mcp 与 ~/.external-ai-cli/profiles",
-        ],
+        "protected_targets": targets,
     }
 
 
