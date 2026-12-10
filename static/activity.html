@@ -464,12 +464,18 @@
       .page-shell > header .header-inner {
         max-width: none;
         margin: 0;
-        padding: 12px 14px;
+        padding: 14px 16px;
       }
       .page-shell > header .header-top {
         flex-direction: column;
         align-items: stretch;
         gap: 10px;
+      }
+      .page-shell > header .brand {
+        width: 100%;
+      }
+      .page-shell > header .live-pill {
+        margin-left: auto;
       }
       .page-shell > header .header-actions {
         width: 100%;
@@ -477,15 +483,62 @@
         align-items: stretch;
         gap: 8px;
       }
+      .page-shell > header .menu-section-block {
+        width: 100%;
+      }
       .page-shell > header .perm-group {
-        width: fit-content;
-        max-width: 100%;
+        width: 100%;
+        display: grid;
+        grid-template-columns: auto repeat(4, minmax(0, 1fr));
+      }
+      .page-shell > header .perm-group button {
+        justify-content: center;
+        padding: 5px 4px;
+        white-space: nowrap;
+      }
+      .page-shell > header .action-btn-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        width: 100%;
+        flex-wrap: nowrap;
+      }
+      .page-shell > header .action-btn-row .btn-icon {
+        flex: 0 0 32px;
+        height: 30px;
+        padding: 0;
+      }
+      .page-shell > header .action-btn-row .btn-ghost:not(.btn-icon) {
+        flex: 1 1 0;
+        min-width: 0;
+        height: 30px;
+        padding: 0 6px;
+        justify-content: center;
+        white-space: nowrap;
       }
       .page-shell > header .toolbar {
         margin-top: 10px;
         padding-top: 10px;
         border-top: 1px solid var(--border);
+        gap: 0;
+      }
+      .page-shell > header .panel-toggles {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
         gap: 6px;
+        width: 100%;
+      }
+      .page-shell > header .panel-toggles .btn-panel {
+        width: 100%;
+        height: 30px;
+        padding: 0 8px;
+        justify-content: center;
+        min-width: 0;
+      }
+      .page-shell > header .panel-toggles .btn-panel span:not(.swarm-active-dot) {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
       }
       .page-shell > main,
       .page-shell > main > .main-layout {
