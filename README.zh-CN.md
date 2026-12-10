@@ -11,7 +11,7 @@
 
 不想自己手动敲命令？直接复制下面对应的一段提示词，发给你本地的 **Antigravity、Claude Code、Codex 或 Cursor**：
 
-### 方案 A — 全新安装配置（v1.14.0）
+### 方案 A — 全新安装配置（v1.15.0）
 
 ```text
 请帮我在 Mac 上安装并配置开源项目 https://github.com/729-chazi/web-ai-local-mcp，让我可以通过网页版 AI（如 Gemini 网页版 Custom MCP）读写本地项目文件：
@@ -22,17 +22,17 @@
 5. 帮我启动测试，拿到 https://...trycloudflare.com/mcp/<密钥> 网址后，用简单的大白话一步步指导我：
    - 粘贴进 Gemini 网页版（+ Custom）并把工具权限设为「始终允许」；
    - 打开本机监控页 http://127.0.0.1:8765/activity；
-   - 可选：在浏览器打开 http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js 安装 v1.5.0 油猴自动续接脚本，并在 /activity 设置面板按需开启 macOS 原生沙箱与多账号无头后台续接。
+   - 可选：在浏览器打开 http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js 安装 v1.5.1 油猴自动续接脚本，并在 /activity 设置面板按需开启 macOS 原生沙箱与多账号无头后台续接。
 ```
 
 ### 方案 B — 老用户一键升级并配齐多账号无头续接
 
 ```text
-请帮我把本地已安装的 web-ai-local-mcp 升级到最新 v1.14.0 并配好新功能：
+请帮我把本地已安装的 web-ai-local-mcp 升级到最新 v1.15.0 并配好新功能：
 1. 拉取最新 main 分支（或同步运行目录），核对 Python 依赖，确认当前没有运行中的后台任务后安全重启服务。
-2. 校验 http://127.0.0.1:8765/activity 已显示 v1.14.0，且 http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js 返回 v1.5.0。
+2. 校验 http://127.0.0.1:8765/activity 已显示 v1.15.0，且 http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js 返回 v1.5.1。
 3. 用大白话一步步指导我完成：
-   - 在我用来开 Gemini 的每一个 Chrome 独立个人资料窗口里，分别打开 http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js 更新油猴脚本到 v1.5.0（以便多账号按邮箱自动路由）；
+   - 在我用来开 Gemini 的每一个 Chrome 独立个人资料窗口里，分别打开 http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js 更新油猴脚本到 v1.5.1（以便多账号按邮箱自动路由）；
    - 在 /activity 设置面板逐个选择账号点「登录账号」，登完对应 Google 账号后在 macOS 上按 Cmd+Q 彻底退出专用登录窗口；
    - 按需开启 macOS Seatbelt 沙箱开关，以及在设置面板生成手机只读监控链接或二维码。
 ```
@@ -172,6 +172,7 @@ chmod +x start.sh
 | `inspect_project` | 一键项目速览：技术栈识别、Git 状态与近期提交、精简目录树及规范文档发现（只读） |
 | `read_image` | 读取本地图片（PNG/JPG/WebP/GIF）并按标准 MCP `ImageContent` 返回，macOS 下自动用原生 `sips` 压缩（只读）。支持可选 `question` 参数与 `.env` 中的 `LOCAL_MCP_VISION_CMD` 本地视觉代理钩子，可在丢弃 `ImageContent` 的客户端（如 Gemini 网页版）中直接返回视觉核验文本报告。 |
 | `capture_simulator` / `capture_web_page` | 一键截取 macOS iOS 模拟器画面或无头 Chrome 网页截图，并同步采集控制台与网络报错 |
+| `ask_local_ai` | 调用本地多模态 AI 查看本机截图、图片、PDF 或文本文件（支持 `prompt`+`files` 或批量 `tasks`），默认通过 `external-ai-cli` 走 Google AI Studio 网页免费额度（零 API 消耗），可选 `api` 通道 |
 | `search_files` / `batch_search_files` | 单次或最多 8 路并发关键词/正则搜索（只读） |
 | `write_file` / `edit_file` / `batch_edit_files` | 新建、精确替换或原子批量修改最多 8 处跨文件编辑，自动记录 Diff、撤销快照并触发改后语法与路径规则钩子 |
 | `run_command` / `send_job_input` | 异步执行本地终端命令（可选套用 macOS Seatbelt 沙箱）及向交互式后台任务写入 stdin |

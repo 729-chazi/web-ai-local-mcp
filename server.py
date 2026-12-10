@@ -103,6 +103,7 @@ from interactive_handoff import (
     save_session_handoff,
 )
 from local_subagent import DEFAULT_ACCOUNT_ID as DEFAULT_SUBAGENT_ACCOUNT_ID
+from local_subagent import DEFAULT_BACKEND as DEFAULT_SUBAGENT_BACKEND
 from local_subagent import run_parallel_web_subagents
 from project_memory import (
     discover_project_memories,
@@ -345,9 +346,9 @@ SERVER_INSTRUCTIONS = (
     "local MCP tools attached, read the completed subagents, summarize key findings concisely, and "
     "end your reply with `[NEED_MCP_RESUME]` on its own line so the user's browser auto-resume "
     "script immediately reconnects `@Web AI Local MCP`. "
-    "Treat `run_local_subagents` strictly as an optional last-resort fallback when built-in "
-    "`invoke_subagent` is unavailable—never prefer weaker Flash/Lite local subagent models over "
-    "built-in Pro High subagents for code review."
+    "Use `ask_local_ai(prompt=..., files=[...])` when you need a local multimodal model to inspect "
+    "local screenshots, images, or PDFs (defaults to free Google AI Studio Web quota via `external-ai-cli`, "
+    "zero API spend)—keep using built-in `invoke_subagent` for text/code review subagents."
     + (
         " Visual inspection is enabled via `read_image(path, question=...)` and "
         "`capture_simulator(question=..., device='booted')`: after iOS UI changes, "
@@ -428,7 +429,7 @@ def _build_server_icons() -> list[Icon]:
     return icons
 
 
-SERVER_VERSION = "1.14.0"
+SERVER_VERSION = "1.15.0"
 
 mcp = MCPServer(
     name="web-ai-local-mcp",
@@ -6518,54 +6519,109 @@ async def resource_project_memory_index(project_name: str) -> str:
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
-async def run_local_subagents(
-    tasks: list[dict[str, Any]],
+async def ask_local_ai(
+    prompt: str = "",
+    files: list[str] | None = None,
+    tasks: list[dict[str, Any]] | None = None,
+    backend: str = DEFAULT_SUBAGENT_BACKEND,
     account_id: str = DEFAULT_SUBAGENT_ACCOUNT_ID,
     model: str = "gemini-2.5-pro",
     thinking_level: str = "HIGH",
     max_concurrency: int = 3,
     timeout_seconds: int = 180,
-    force_refresh_cookies: bool = False,
-    sync_swarm_board: bool = True,
+    sync_swarm_board: bool = False,
     goal: str = "",
     ctx: Context | None = None,
 ) -> str:
-    """Fallback parallel subagent runner backed by Google AI Studio (`gemini-2.5-pro` with HIGH thinking). Prefer Gemini Web's built-in `invoke_subagent` first; use this tool as a high-intelligence fallback without leaving the active `@Web AI Local MCP` turn. Each task item requires {prompt, id?, role?, files?}."""
+    """Ask a local multimodal AI (default: free Google AI Studio Web quota via `external-ai-cli`, zero API spend) to inspect local screenshots, images, PDFs, or text files.
+
+    Pass `prompt` + optional `files` for a single visual/file query, OR `tasks=[{prompt, id?, role?, files?}, ...]` (up to 5 tasks).
+    `backend`: `aistudio_web` (default, free AI Studio Web waterfall across accounts), `aistudio_only` (strictly AI Studio Web), or `api` (opt-in REST API key mode).
+    """
     sid, cname = _extract_session_info(ctx)
     t0 = time.monotonic()
-    task_count = len(tasks) if isinstance(tasks, list) else 0
-    target_label = f"{account_id} · {task_count} 路 ({model}/{thinking_level})"
-    perm_err = _check_permission("run_local_subagents", target_label, required="read", sid=sid, cname=cname)
+
+    has_tasks = isinstance(tasks, list) and len(tasks) > 0
+    has_prompt = bool(str(prompt or "").strip())
+    if has_tasks and has_prompt:
+        return "错误：不能同时传入 `prompt` 和 `tasks`，请二选一。" + _collect_bg_job_notifications(sid)
+
+    def _normalize_task_files(raw_files: Any) -> list[str]:
+        if raw_files is None:
+            return []
+        items = [raw_files] if isinstance(raw_files, str) else (list(raw_files) if isinstance(raw_files, list) else [])
+        resolved_list: list[str] = []
+        for fp in items:
+            s = str(fp or "").strip()
+            if not s:
+                continue
+            p = Path(os.path.expanduser(s))
+            if not p.is_absolute():
+                p = (DEFAULT_WORKSPACE / p)
+            resolved_list.append(str(p))
+        return resolved_list
+
+    effective_tasks: list[dict[str, Any]]
+    if has_tasks:
+        effective_tasks = []
+        for item in tasks or []:
+            if isinstance(item, dict):
+                copied = dict(item)
+                if "files" in copied:
+                    copied["files"] = _normalize_task_files(copied.get("files"))
+                effective_tasks.append(copied)
+            else:
+                effective_tasks.append(item)
+    elif has_prompt:
+        effective_tasks = [
+            {
+                "id": "ask-1",
+                "role": "本地 AI 视觉/文件分析",
+                "prompt": str(prompt).strip(),
+                "files": _normalize_task_files(files),
+            }
+        ]
+    else:
+        return "错误：必须提供 `prompt` 或非空 `tasks` 列表。" + _collect_bg_job_notifications(sid)
+
+    task_count = len(effective_tasks)
+    backend_label = str(backend or DEFAULT_SUBAGENT_BACKEND).strip()
+    target_label = (
+        f"{backend_label} ({account_id}) · {task_count} 路"
+        if backend_label.lower() != "api"
+        else f"api · {task_count} 路 ({model}/{thinking_level})"
+    )
+    perm_err = _check_permission("ask_local_ai", target_label, required="read", sid=sid, cname=cname)
     if perm_err:
         return perm_err
 
-    if sync_swarm_board and isinstance(tasks, list) and tasks:
+    if sync_swarm_board and effective_tasks:
         board_tasks = []
-        for idx, item in enumerate(tasks, 1):
+        for idx, item in enumerate(effective_tasks, 1):
             if isinstance(item, dict):
-                tid = str(item.get("id") or f"sub-{idx}").strip()
-                role = str(item.get("role") or f"本地子代理 {idx}").strip()
-                board_tasks.append({"id": tid, "title": role, "owner": f"{account_id}:{tid}", "status": "todo"})
+                tid = str(item.get("id") or f"task-{idx}").strip()
+                role = str(item.get("role") or f"本地 AI 任务 {idx}").strip()
+                board_tasks.append({"id": tid, "title": role, "owner": f"{backend_label}:{tid}", "status": "todo"})
         if board_tasks:
-            init_swarm_board(goal.strip() or f"本地并行子代理 ({account_id}, {len(board_tasks)} 路)", board_tasks)
+            init_swarm_board(goal.strip() or f"本地 AI 调度 ({backend_label}, {len(board_tasks)} 路)", board_tasks)
 
     def _on_update(tid: str, role: str, status: str, note: str) -> None:
         if not sync_swarm_board:
             return
         try:
-            update_swarm_task(tid, status=status, owner=f"{account_id}:{tid}", note=note)
+            update_swarm_task(tid, status=status, owner=f"{backend_label}:{tid}", note=note)
         except Exception:
             pass
 
     try:
         report = await run_parallel_web_subagents(
-            tasks,
+            effective_tasks,
+            backend=backend,
             account_id=account_id,
             model=model,
             thinking_level=thinking_level,
             max_concurrency=max_concurrency,
             timeout_seconds=timeout_seconds,
-            force_refresh_cookies=force_refresh_cookies,
             temporary=True,
             on_task_update=_on_update if sync_swarm_board else None,
         )
@@ -6573,9 +6629,9 @@ async def run_local_subagents(
         dur_ms = max(0, int((time.monotonic() - t0) * 1000))
         err_text = redact_secrets(str(exc))
         record_activity(
-            "run_local_subagents",
+            "ask_local_ai",
             target_label,
-            f"本地子代理调度失败：{err_text[:120]}",
+            f"本地 AI 调用失败：{err_text[:120]}",
             status="error",
             category="read",
             detail=err_text,
@@ -6587,9 +6643,9 @@ async def run_local_subagents(
 
     dur_ms = max(0, int((time.monotonic() - t0) * 1000))
     status_str = "ok" if report["failed"] == 0 else ("error" if report["succeeded"] == 0 else "ok")
-    summary = f"完成 {report['succeeded']}/{report['total']} 路（耗时 {report['elapsed_seconds']}s）"
+    summary = f"完成 {report['succeeded']}/{report['total']} 路（{report['account_id']}，耗时 {report['elapsed_seconds']}s）"
     record_activity(
-        "run_local_subagents",
+        "ask_local_ai",
         target_label,
         summary,
         status=status_str,
@@ -6600,11 +6656,12 @@ async def run_local_subagents(
     )
 
     lines = [
-        f"## 本地并行子代理执行结果（通道：{report['account_id']}，模型：{report['model']}，成功 {report['succeeded']}/{report['total']}，总耗时 {report['elapsed_seconds']}s）",
+        f"## 本地 AI 执行结果（后端：{report.get('backend', backend_label)}，账号：{report['account_id']}，模型：{report['model']}，成功 {report['succeeded']}/{report['total']}，总耗时 {report['elapsed_seconds']}s）",
     ]
     for r in report["results"]:
         if r["status"] == "ok":
-            lines.append(f"\n### [{r['id']}] {r['role']}（成功，{r['elapsed_seconds']}s）\n{r['text']}")
+            chan = f"{r['provider']}/{r['account_id']}，" if r.get("provider") else ""
+            lines.append(f"\n### [{r['id']}] {r['role']}（成功，{chan}{r['elapsed_seconds']}s）\n{r['text']}")
         else:
             lines.append(f"\n### [{r['id']}] {r['role']}（失败，{r['elapsed_seconds']}s）\n错误：{r['error']}")
     return "\n".join(lines) + _collect_bg_job_notifications(sid)
