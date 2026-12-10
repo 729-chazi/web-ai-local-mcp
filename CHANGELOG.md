@@ -38,7 +38,7 @@ All notable changes to `web-ai-local-mcp` are documented in this file.
 ### Changed
 - **本地多模态工具升级为 `ask_local_ai` 并默认走 AI Studio 网页每日免费额度 (`local_subagent.py`, `server.py`, `activity_monitor.py`, `.env.example`)**：
   - 将原 `run_local_subagents` 重命名为更贴合日常视觉/文件分析场景的 `ask_local_ai`，新增单任务快捷入参 `prompt` + `files`（同时保留多任务 `tasks` 列表），默认 `sync_swarm_board=False` 避免看图时覆盖正在进行的 Swarm 看板。
-  - 默认 `backend="aistudio_web"` 改为通过本机 `external-ai-cli` (`external-ai ask --provider=auto --account=auto`) 走 Google AI Studio 网页版每日免费额度池，**零 API 消耗**，并在子进程环境中自动剔除 `GOOGLE_AI_STUDIO_API_KEY` / `GEMINI_API_KEY` / `MCP_SECRET`；同时支持 `backend="aistudio_only"` 与显式 `backend="api"`。
+  - 默认 `backend="aistudio_web"` 改为通过本地外部多模态 CLI 走 Google AI Studio 网页版每日免费额度池，**零 API 消耗**，并在子进程环境中自动剔除 `GOOGLE_AI_STUDIO_API_KEY` / `GEMINI_API_KEY` / `MCP_SECRET`；同时支持 `backend="aistudio_only"` 与显式 `backend="api"`。
   - 强化安全与稳定性护栏：全链路双检 `secrets_guard`、符号链接与非常规文件拦截、`\x00` 清洗、文本附件流式限长读取与 100 KB UTF-8 参数上限（附 `E2BIG` 友好提示）、单会话 `asyncio.Lock` 串行排队，以及 `TimeoutError` / `CancelledError` 统一进程组清理；`activity_monitor.py` 保留旧 `run_local_subagents` 映射兼容历史日志。
 
 ### Fixed & Polished
@@ -87,7 +87,7 @@ All notable changes to `web-ai-local-mcp` are documented in this file.
 - **三层组合方案解决子代理唤醒回合丢失本地 MCP 通道**：
   - **第一层前端自动续接脚本 (`scripts/gemini-mcp-auto-resume.user.js`)**：监听 `gemini.google.com` 回复末尾的 `[NEED_MCP_RESUME]` 握手标记，自动触发 `@Web AI Local MCP` 应用选择、填入 `继续` 并发送，内置右下角开关状态胶囊、指纹去重、冷却期与连续触发上限；同步在 `server.py` 新增仅限本机访问的一键安装路由 `GET /scripts/gemini-mcp-auto-resume.user.js`。
   - **第二层协议级指令增强 (`server.py`)**：强化 `SERVER_INSTRUCTIONS`，引导跨轮保持 `Web AI Local MCP` 活跃、丢失通道时输出 `[NEED_MCP_RESUME]`，并优先调用 `run_local_subagents` 进行同回合并发子代理调度。
-  - **第三层本地并发子代理通道 (`local_subagent.py` + `run_local_subagents`)**：新增只读工具 `run_local_subagents`，通过 CDP 从 `external-ai-cli` 无头 Chrome 账号 2 (`acct-2`) 提取完整 `.google.com` / `gemini.google.com` Cookie 并基于 `gemini-webapi` 并发调度最多 5 个临时子代理，纯消耗账号 2 网页订阅额度，不调用 API Key，也不混入 `external-cli` 流程；自动同步状态到 `/activity` Swarm 看板并在 `secrets_guard.py` 保护 `~/.gemini-local-mcp/web_fallback_cookies.json`。
+  - **第三层本地并发子代理通道 (`local_subagent.py` + `run_local_subagents`)**：新增只读工具 `run_local_subagents`，通过 CDP 从独立无头 Chrome 账号配置（如 `acct-2`）提取完整 `.google.com` / `gemini.google.com` Cookie 并并发调度最多 5 个临时子代理，纯消耗网页订阅额度，不调用 API Key，与主会话完全隔离；自动同步状态到 `/activity` Swarm 看板并在 `secrets_guard.py` 保护 `~/.gemini-local-mcp/web_fallback_cookies.json`。
 
 ## [v1.11.1] - 2026-12-09
 
