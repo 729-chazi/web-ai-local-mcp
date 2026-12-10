@@ -2184,9 +2184,10 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       letter-spacing: 0.03em;
     }
     .metric-row {
-      display: flex;
+      display: grid;
+      grid-template-columns: 74px minmax(64px, 1fr) 216px;
       align-items: center;
-      gap: 8px;
+      gap: 10px;
       padding: 5px 8px;
       border-radius: 7px;
       cursor: pointer;
@@ -2199,12 +2200,12 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       font-size: 12px;
       font-weight: 500;
       color: var(--text);
-      min-width: 74px;
       white-space: nowrap;
-      flex-shrink: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     .metric-bar-track {
-      flex: 1;
+      width: 100%;
       height: 6px;
       border-radius: 999px;
       background: var(--surface-subtle);
@@ -2216,6 +2217,13 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       border-radius: 999px;
       background: var(--accent);
     }
+    .metric-meta {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 6px;
+      min-width: 0;
+    }
     .metric-nums {
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 11px;
@@ -2225,6 +2233,7 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       min-width: 0;
       overflow: hidden;
       text-overflow: ellipsis;
+      text-align: right;
     }
     .metric-err-pill {
       font-size: 10.5px;
@@ -2234,6 +2243,12 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
       border-radius: 4px;
       white-space: nowrap;
       flex-shrink: 0;
+    }
+    @media (max-width: 560px) {
+      .metric-row {
+        grid-template-columns: 64px minmax(48px, 1fr) 152px;
+        gap: 8px;
+      }
     }
     .slow-row {
       display: flex;
@@ -4493,22 +4508,25 @@ ACTIVITY_PAGE_HTML = """<!doctype html>
           track.className = 'metric-bar-track';
           const fill = document.createElement('div');
           fill.className = 'metric-bar-fill';
-          fill.style.width = `${Math.max(6, Math.round((t.count / maxCnt) * 100))}%`;
+          fill.style.width = `${Math.min(100, Math.max(4, Math.round((t.count / maxCnt) * 100)))}%`;
           track.appendChild(fill);
           row.appendChild(track);
 
+          const meta = document.createElement('div');
+          meta.className = 'metric-meta';
           const nums = document.createElement('span');
           nums.className = 'metric-nums';
           const durPart = t.timed_count > 0 ? ` · ${formatDuration(t.total_ms)} / 均 ${formatDuration(t.avg_ms)}` : '';
           nums.textContent = `${t.count} 次${durPart}`;
-          row.appendChild(nums);
+          meta.appendChild(nums);
 
           if (t.errors > 0) {
             const ep = document.createElement('span');
             ep.className = 'metric-err-pill';
             ep.textContent = `${t.errors} 错`;
-            row.appendChild(ep);
+            meta.appendChild(ep);
           }
+          row.appendChild(meta);
           colLeft.appendChild(row);
         }
       }
