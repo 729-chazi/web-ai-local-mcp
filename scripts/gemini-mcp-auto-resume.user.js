@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini Web MCP 自动续接 (Web AI Local MCP Auto-Resume)
 // @namespace    https://github.com/729-chazi/web-ai-local-mcp
-// @version      1.5.1
-// @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号自动续接，支持发送前自动附带 @Web AI Local MCP 蓝标，并支持后台标签页交由本机无头 Chrome 守护自动续接。
+// @version      1.6.0
+// @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号自动续接，支持发送前自动附带 @Web AI Local MCP 蓝标、自动点击 MCP 工具调用权限确认（优先「始终允许」，回退「允许一次」/「允许」），并支持后台标签页交由本机无头 Chrome 守护自动续接。
 // @author       web-ai-local-mcp
 // @match        https://gemini.google.com/*
 // @grant        GM_xmlhttpRequest
@@ -24,12 +24,17 @@
     maxConsecutive: 30,
     storageKey: 'web_ai_local_mcp_auto_resume_enabled',
     autoMentionStorageKey: 'web_ai_local_mcp_auto_mention_enabled',
+    autoApproveStorageKey: 'web_ai_local_mcp_auto_approve_enabled',
+    autoApproveCooldownMs: 650,
   };
 
   let enabled = localStorage.getItem(CONFIG.storageKey) !== 'false';
   let autoMentionEnabled = localStorage.getItem(CONFIG.autoMentionStorageKey) !== 'false';
+  let autoApproveEnabled = localStorage.getItem(CONFIG.autoApproveStorageKey) !== 'false';
   let consecutiveCount = 0;
+  let autoApproveCount = 0;
   let lastTriggerAt = 0;
+  let lastAutoApproveAt = 0;
   let lastHandledFingerprint = '';
   let lastPathname = location.pathname;
   let awaitingPostSwitchSnapshot = false;
@@ -39,7 +44,9 @@
   let isAutoMentionSending = false;
   let wasGenerating = false;
   let mutationTimer = null;
+  let approveMutationTimer = null;
   let autoMentionInterceptorsInstalled = false;
+  const clickedApproveButtons = new WeakSet();
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -510,6 +517,178 @@
     );
   }
 
+  const APPROVE_ALWAYS_LABELS = new Set([
+    '始终允许',
+    '总是允许',
+    '一律允许',
+    '一律允許',
+    '始終允許',
+    '總是允許',
+    'always allow',
+  ]);
+  const APPROVE_ONCE_LABELS = new Set([
+    '允许一次',
+    '仅允许一次',
+    '本次允许',
+    '允許一次',
+    '僅允許一次',
+    'allow once',
+    'allow this time',
+  ]);
+  const APPROVE_PLAIN_LABELS = new Set(['允许', '允許', 'allow']);
+  const REJECT_SIBLING_LABELS = new Set([
+    '拒绝',
+    '拒絕',
+    '不允许',
+    '不允許',
+    '取消',
+    '拒絶',
+    'cancel',
+    'deny',
+    'decline',
+    "don't allow",
+    'do not allow',
+    'reject',
+  ]);
+  const APPROVE_FORBIDDEN_CONTEXT_RE =
+    /(?:删除对话|删除此对话|delete\s+chat|断开连接|移除连接|disconnect|remove\s+app|退出登录|sign\s+out|cookie|通知权限|桌面通知|browser\s+notifications?)/i;
+  const APPROVE_POSITIVE_CONTEXT_RE =
+    /(?:web\s*ai\s*local\s*mcp|mcp|工具|tool|扩展|extension|关联应用|connected\s+app|是否允许|请求权限|运行|执行|调用|访问|allow\s+.+\s+to|confirm\s+action|permission)/i;
+
+  function getCleanButtonText(btn) {
+    if (!btn) return '';
+    let raw = '';
+    if (btn.childNodes && btn.childNodes.length > 0) {
+      const parts = [];
+      const walk = (node) => {
+        if (!node) return;
+        if (node.nodeType === 3) {
+          parts.push(node.nodeValue || '');
+          return;
+        }
+        if (node.nodeType !== 1) return;
+        const el = node;
+        if (
+          el.getAttribute('aria-hidden') === 'true' ||
+          el.tagName === 'MAT-ICON' ||
+          el.tagName === 'SVG' ||
+          (el.classList &&
+            (el.classList.contains('mat-icon') ||
+              el.classList.contains('material-icons') ||
+              el.classList.contains('material-symbols-outlined') ||
+              el.classList.contains('google-symbols')))
+        ) {
+          return;
+        }
+        for (const child of el.childNodes) walk(child);
+      };
+      walk(btn);
+      raw = parts.join(' ');
+    }
+    if (!raw.trim()) {
+      raw = btn.innerText || btn.textContent || btn.getAttribute('aria-label') || '';
+    }
+    return raw.replace(/\s+/g, ' ').trim();
+  }
+
+  function classifyApproveLabel(label) {
+    const norm = String(label || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    if (!norm) return 0;
+    if (APPROVE_ALWAYS_LABELS.has(norm)) return 1;
+    if (APPROVE_ONCE_LABELS.has(norm)) return 2;
+    if (APPROVE_PLAIN_LABELS.has(norm)) return 3;
+    return 0;
+  }
+
+  function findPermissionContainer(btn) {
+    if (!btn || !btn.closest) return null;
+    const explicit = btn.closest(
+      'mat-dialog-container, [role="dialog"], [role="alertdialog"], .cdk-overlay-pane, model-response, [data-message-author-role="model"], .response-container'
+    );
+    if (explicit) return explicit;
+    // 兜底向上找 4 层包含多个操作按钮的卡片容器
+    let cur = btn.parentElement;
+    for (let depth = 0; cur && depth < 5; depth += 1) {
+      if (cur === document.body || cur === document.documentElement) break;
+      const btns = cur.querySelectorAll('button, [role="button"]');
+      if (btns.length >= 2 && btns.length <= 8) return cur;
+      cur = cur.parentElement;
+    }
+    return btn.parentElement;
+  }
+
+  function tryAutoApprovePermission() {
+    if (!autoApproveEnabled) return false;
+    if (Date.now() - lastAutoApproveAt < CONFIG.autoApproveCooldownMs) return false;
+
+    const controlBar = document.getElementById('web-ai-local-mcp-control-bar');
+    const candidates = Array.from(
+      document.querySelectorAll(
+        'mat-dialog-container button, [role="dialog"] button, [role="alertdialog"] button, .cdk-overlay-pane button, main button, chat-window button, model-response button, mat-dialog-container [role="button"], [role="dialog"] [role="button"]'
+      )
+    );
+
+    const byContainer = new Map();
+    for (const btn of candidates) {
+      if (!btn || clickedApproveButtons.has(btn)) continue;
+      if (controlBar && controlBar.contains(btn)) continue;
+      if (!isVisible(btn) || btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
+      const label = getCleanButtonText(btn);
+      const priority = classifyApproveLabel(label);
+      if (priority === 0) continue;
+      const container = findPermissionContainer(btn);
+      if (!container) continue;
+      let group = byContainer.get(container);
+      if (!group) {
+        group = [];
+        byContainer.set(container, group);
+      }
+      group.push({ btn, label, priority });
+    }
+
+    for (const [container, items] of byContainer.entries()) {
+      const containerText = String(container.innerText || container.textContent || '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 2000);
+      if (!containerText || APPROVE_FORBIDDEN_CONTEXT_RE.test(containerText)) continue;
+
+      const allBtns = Array.from(container.querySelectorAll('button, [role="button"]')).filter((b) => isVisible(b));
+      const hasRejectSibling = allBtns.some((b) =>
+        REJECT_SIBLING_LABELS.has(getCleanButtonText(b).toLowerCase())
+      );
+      const hasPositiveContext = APPROVE_POSITIVE_CONTEXT_RE.test(containerText);
+
+      // 按优先级排序：始终允许(1) > 允许一次(2) > 允许(3)
+      items.sort((a, b) => a.priority - b.priority);
+      const best = items[0];
+
+      // 安全护栏：
+      // - 含「始终允许」时，需有 MCP/工具上下文 或 同容器存在拒绝/取消按钮
+      // - 仅「允许一次」/「允许」时，必须同时满足存在拒绝/取消按钮 且 具备 MCP/工具上下文，严防误点无关按钮
+      const allowed =
+        best.priority === 1
+          ? hasPositiveContext || hasRejectSibling
+          : hasPositiveContext && hasRejectSibling;
+      if (!allowed) continue;
+
+      clickedApproveButtons.add(best.btn);
+      lastAutoApproveAt = Date.now();
+      autoApproveCount += 1;
+      try {
+        best.btn.click();
+      } catch (err) {
+        console.error('[web-ai-local-mcp auto-approve]', err);
+        continue;
+      }
+      updateAutoApproveBtn(`自动允许：已点${best.label}`);
+      setTimeout(() => updateAutoApproveBtn(), 1800);
+      reportCurrentSession({ resetBackoff: true });
+      return true;
+    }
+    return false;
+  }
+
   function createStatusPill() {
     const barId = 'web-ai-local-mcp-control-bar';
     if (document.getElementById(barId)) return;
@@ -580,11 +759,56 @@
       pill.blur();
     });
 
+    const approveBtn = document.createElement('button');
+    approveBtn.id = 'web-ai-local-mcp-auto-approve-btn';
+    approveBtn.type = 'button';
+    approveBtn.tabIndex = -1;
+    approveBtn.style.cssText = baseBtnCss;
+    approveBtn.title =
+      '开启后，自动点击 MCP 工具调用权限确认（优先「始终允许」，无则回退「允许一次」/「允许」）；Shift+点击清零计数';
+    approveBtn.addEventListener('mousedown', (ev) => {
+      ev.preventDefault();
+    });
+    approveBtn.addEventListener('click', (ev) => {
+      if (ev.shiftKey) {
+        autoApproveCount = 0;
+        updateAutoApproveBtn();
+        approveBtn.blur();
+        return;
+      }
+      autoApproveEnabled = !autoApproveEnabled;
+      localStorage.setItem(CONFIG.autoApproveStorageKey, String(autoApproveEnabled));
+      updateAutoApproveBtn();
+      approveBtn.blur();
+    });
+
+    bar.appendChild(approveBtn);
     bar.appendChild(mentionBtn);
     bar.appendChild(pill);
     document.body.appendChild(bar);
+    updateAutoApproveBtn();
     updateAutoMentionBtn();
     updatePill();
+  }
+
+  function updateAutoApproveBtn(extra = '') {
+    const btn = document.getElementById('web-ai-local-mcp-auto-approve-btn');
+    if (!btn) return;
+    if (extra) {
+      btn.textContent = extra;
+      btn.style.opacity = '0.96';
+      btn.style.borderColor = 'rgba(52,211,153,0.85)';
+      return;
+    }
+    if (autoApproveEnabled) {
+      btn.textContent = `自动允许：开 (${autoApproveCount})`;
+      btn.style.opacity = '0.96';
+      btn.style.borderColor = 'rgba(52,211,153,0.75)';
+    } else {
+      btn.textContent = `自动允许：关 (${autoApproveCount})`;
+      btn.style.opacity = '0.62';
+      btn.style.borderColor = 'rgba(148,163,184,0.38)';
+    }
   }
 
   function updateAutoMentionBtn(extra = '') {
@@ -629,6 +853,8 @@
 
   async function pollLoop() {
     createStatusPill();
+    // 优先检测并自动点击 MCP 工具调用权限确认弹窗（即使正在生成中或已暂停自动续接也可独立工作）
+    tryAutoApprovePermission();
     if (location.pathname !== lastPathname) {
       lastPathname = location.pathname;
       consecutiveCount = 0;
@@ -776,6 +1002,14 @@
     }
   }
 
+  function scheduleApproveCheck() {
+    if (!autoApproveEnabled || approveMutationTimer !== null) return;
+    approveMutationTimer = setTimeout(() => {
+      approveMutationTimer = null;
+      tryAutoApprovePermission();
+    }, 220);
+  }
+
   function scheduleMutationCheck() {
     if (mutationTimer !== null) return;
     mutationTimer = setTimeout(() => {
@@ -791,6 +1025,7 @@
       const blob = new Blob([workerCode], { type: 'application/javascript' });
       const worker = new Worker(URL.createObjectURL(blob));
       worker.onmessage = () => {
+        if (autoApproveEnabled) tryAutoApprovePermission();
         if (enabled && !isTriggering && !isAutoMentionSending) pollLoop();
       };
     } catch (_) {
@@ -811,15 +1046,20 @@
     setInterval(() => reportCurrentSession(), 60000);
     if (document.body) {
       const observer = new MutationObserver(() => {
+        if (autoApproveEnabled) scheduleApproveCheck();
         if (enabled && !isTriggering && !isAutoMentionSending) scheduleMutationCheck();
       });
       observer.observe(document.body, { childList: true, subtree: true, characterData: true });
     }
     document.addEventListener('visibilitychange', () => {
+      if (autoApproveEnabled) scheduleApproveCheck();
       if (enabled && !isTriggering && !isAutoMentionSending) scheduleMutationCheck();
     });
     window.addEventListener('storage', (ev) => {
-      if (ev.key === CONFIG.autoMentionStorageKey) {
+      if (ev.key === CONFIG.autoApproveStorageKey) {
+        autoApproveEnabled = ev.newValue !== 'false';
+        updateAutoApproveBtn();
+      } else if (ev.key === CONFIG.autoMentionStorageKey) {
         autoMentionEnabled = ev.newValue !== 'false';
         updateAutoMentionBtn();
       } else if (ev.key === CONFIG.storageKey) {
