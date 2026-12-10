@@ -2047,7 +2047,7 @@
             <span class="settings-section-title">无头后台续接</span>
           </div>
           <div class="settings-section-desc">
-            服务后端每 20 秒主动用无头 Chrome 巡检已登记的 Gemini 对话；即使电脑端 Chrome 窗口隐藏或你在手机端回复，也会在后台自动检测停滞并续发，不抢占电脑焦点。
+            服务后端每 12 秒主动用无头 Chrome 巡检已登记的 Gemini 对话；即使电脑端 Chrome 窗口隐藏或你在手机端回复，也会在后台自动检测停滞并续发，不抢占电脑焦点。
           </div>
           <section id="watcherBar" class="watcher-bar" aria-label="无头后台续接控制"></section>
         </div>
@@ -2110,6 +2110,7 @@
         showStats ||
         showMetrics ||
         showArtifacts ||
+        showCheckpoints ||
         showSwarm
       );
       btn.classList.toggle('has-active', hasActive);
@@ -2119,7 +2120,32 @@
       if (e.key === 'Escape' && headerMenuOpen) toggleHeaderMenu(false);
     });
 
-    let filterMode = 'all';
+    const PANEL_PREFS_STORAGE_KEY = 'mcp_panel_prefs_v1';
+    const ALLOWED_FILTER_MODES = ['all', 'mutations', 'errors'];
+    function loadPanelPrefs() {
+      const defaults = {
+        filterMode: 'all',
+        showStats: false,
+        showMetrics: false,
+        showArtifacts: false,
+        showCheckpoints: false,
+        showSwarm: false
+      };
+      try {
+        const raw = localStorage.getItem(PANEL_PREFS_STORAGE_KEY);
+        if (!raw) return defaults;
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          if (ALLOWED_FILTER_MODES.includes(parsed.filterMode)) defaults.filterMode = parsed.filterMode;
+          for (const k of ['showStats', 'showMetrics', 'showArtifacts', 'showCheckpoints', 'showSwarm']) {
+            if (typeof parsed[k] === 'boolean') defaults[k] = parsed[k];
+          }
+        }
+      } catch (e) {}
+      return defaults;
+    }
+    const _initPanelPrefs = loadPanelPrefs();
+    let filterMode = _initPanelPrefs.filterMode;
     let searchQuery = '';
     let selectedSession = 'all';
     let paused = false;
@@ -2130,11 +2156,42 @@
     let lastMetricsSig = '';
     let lastArtSig = '';
     let lastSwarmSig = '';
-    let showStats = false;
-    let showMetrics = false;
-    let showArtifacts = false;
-    let showCheckpoints = false;
-    let showSwarm = false;
+    let showStats = _initPanelPrefs.showStats;
+    let showMetrics = _initPanelPrefs.showMetrics;
+    let showArtifacts = _initPanelPrefs.showArtifacts;
+    let showCheckpoints = _initPanelPrefs.showCheckpoints;
+    let showSwarm = _initPanelPrefs.showSwarm;
+    function savePanelPrefs() {
+      try {
+        localStorage.setItem(PANEL_PREFS_STORAGE_KEY, JSON.stringify({
+          filterMode,
+          showStats,
+          showMetrics,
+          showArtifacts,
+          showCheckpoints,
+          showSwarm
+        }));
+      } catch (e) {}
+    }
+    function applySavedPanelPrefsToUI() {
+      const btnAll = document.getElementById('btnAll');
+      const btnMutations = document.getElementById('btnMutations');
+      const btnErrors = document.getElementById('btnErrors');
+      if (btnAll) btnAll.classList.toggle('active', filterMode === 'all');
+      if (btnMutations) btnMutations.classList.toggle('active', filterMode === 'mutations');
+      if (btnErrors) btnErrors.classList.toggle('active', filterMode === 'errors');
+      const btnStats = document.getElementById('btnStats');
+      const btnMetrics = document.getElementById('btnMetrics');
+      const btnArtifacts = document.getElementById('btnArtifacts');
+      const btnCheckpoints = document.getElementById('btnCheckpoints');
+      const btnSwarm = document.getElementById('btnSwarm');
+      if (btnStats) btnStats.classList.toggle('active', showStats);
+      if (btnMetrics) btnMetrics.classList.toggle('active', showMetrics);
+      if (btnArtifacts) btnArtifacts.classList.toggle('active', showArtifacts);
+      if (btnCheckpoints) btnCheckpoints.classList.toggle('active', showCheckpoints);
+      if (btnSwarm) btnSwarm.classList.toggle('active', showSwarm);
+      updateHeaderMenuIndicator();
+    }
     let searchFromHotFile = false;
     let lastRawEvents = [];
     let lastSessions = [];
@@ -2677,7 +2734,9 @@
 
     function toggleStats() {
       showStats = !showStats;
-      document.getElementById('btnStats').classList.toggle('active', showStats);
+      const btn = document.getElementById('btnStats');
+      if (btn) btn.classList.toggle('active', showStats);
+      savePanelPrefs();
       lastStatsSig = '';
       renderStats(lastStats);
       updateHeaderMenuIndicator();
@@ -2685,7 +2744,9 @@
 
     function toggleMetrics() {
       showMetrics = !showMetrics;
-      document.getElementById('btnMetrics').classList.toggle('active', showMetrics);
+      const btn = document.getElementById('btnMetrics');
+      if (btn) btn.classList.toggle('active', showMetrics);
+      savePanelPrefs();
       lastMetricsSig = '';
       renderMetrics(lastStats);
       updateHeaderMenuIndicator();
@@ -2693,7 +2754,9 @@
 
     function toggleArtifacts() {
       showArtifacts = !showArtifacts;
-      document.getElementById('btnArtifacts').classList.toggle('active', showArtifacts);
+      const btn = document.getElementById('btnArtifacts');
+      if (btn) btn.classList.toggle('active', showArtifacts);
+      savePanelPrefs();
       lastArtSig = '';
       renderArtifacts(lastStats);
       updateHeaderMenuIndicator();
@@ -2701,7 +2764,9 @@
 
     function toggleSwarm() {
       showSwarm = !showSwarm;
-      document.getElementById('btnSwarm').classList.toggle('active', showSwarm);
+      const btn = document.getElementById('btnSwarm');
+      if (btn) btn.classList.toggle('active', showSwarm);
+      savePanelPrefs();
       lastSwarmSig = '';
       renderSwarm(lastSwarm);
       updateHeaderMenuIndicator();
@@ -3290,11 +3355,16 @@
     }
 
     function setMode(mode) {
-      filterMode = mode;
+      filterMode = ALLOWED_FILTER_MODES.includes(mode) ? mode : 'all';
+      savePanelPrefs();
       lastRenderSig = '';
-      document.getElementById('btnAll').classList.toggle('active', mode === 'all');
-      document.getElementById('btnMutations').classList.toggle('active', mode === 'mutations');
-      document.getElementById('btnErrors').classList.toggle('active', mode === 'errors');
+      const btnAll = document.getElementById('btnAll');
+      const btnMutations = document.getElementById('btnMutations');
+      const btnErrors = document.getElementById('btnErrors');
+      if (btnAll) btnAll.classList.toggle('active', filterMode === 'all');
+      if (btnMutations) btnMutations.classList.toggle('active', filterMode === 'mutations');
+      if (btnErrors) btnErrors.classList.toggle('active', filterMode === 'errors');
+      updateHeaderMenuIndicator();
       fetchEvents();
     }
 
@@ -4377,8 +4447,10 @@
       showCheckpoints = !showCheckpoints;
       const btn = document.getElementById('btnCheckpoints');
       if (btn) btn.classList.toggle('active', showCheckpoints);
+      savePanelPrefs();
       lastCheckpointsSig = '';
       renderCheckpoints(lastCheckpoints);
+      updateHeaderMenuIndicator();
     }
 
     async function fetchCheckpointDiff(cpId, updatedAt, rolledBack) {
@@ -4797,6 +4869,7 @@
       }
     }
 
+    applySavedPanelPrefsToUI();
     updateCollapseBtn();
     checkPendingRestartToast();
     fetchEvents();
