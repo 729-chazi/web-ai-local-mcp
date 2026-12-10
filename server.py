@@ -58,6 +58,16 @@ from activity_monitor import (
     render_activity_html,
     update_swarm_task,
 )
+from checkpoints import (
+    add_steering_note,
+    consume_steering_notes,
+    delete_steering_note,
+    get_checkpoint_diff,
+    list_checkpoints,
+    list_steering_notes,
+    record_checkpoint_file,
+    rollback_checkpoint,
+)
 from code_outline import SUPPORTED_EXTENSIONS, detect_language, extract_outline
 from headless_resume import (
     get_watcher_snapshot,
@@ -900,6 +910,8 @@ async def activity_events(request: Request) -> JSONResponse:
             "version": SERVER_VERSION,
             "boot_id": _SERVER_BOOT_ID,
             "swarm": swarm_snap,
+            "checkpoints": list_checkpoints(session_id=session_id, limit=20, allow_rollback=is_local),
+            "steering_notes": list_steering_notes(session_id=session_id) if is_local else {"pending": [], "delivered": []},
         },
         headers={"Cache-Control": "no-store"},
     )
@@ -1267,6 +1279,82 @@ async def activity_rollback_file(request: Request) -> JSONResponse:
     force = bool(payload.get("force", False))
     status_code, body = await asyncio.to_thread(_perform_rollback_sync, event_id, force)
     return JSONResponse(body, status_code=status_code)
+
+
+@mcp.custom_route("/activity/checkpoints/diff", methods=["GET"])
+async def activity_checkpoint_diff(request: Request) -> JSONResponse:
+    is_local = is_local_only_request(request)
+    if not is_local and not is_authorized_readonly_viewer(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    cid = (request.query_params.get("id") or "").strip()
+    fpath = (request.query_params.get("path") or "").strip() or None
+    try:
+        max_lines = int(request.query_params.get("max_lines", "400"))
+    except ValueError:
+        max_lines = 400
+    status_code, body = await asyncio.to_thread(get_checkpoint_diff, cid, fpath, max_lines)
+    return JSONResponse(body, status_code=status_code, headers={"Cache-Control": "no-store"})
+
+
+@mcp.custom_route("/activity/checkpoints/rollback", methods=["POST"])
+async def activity_checkpoint_rollback(request: Request) -> JSONResponse:
+    if not is_local_only_request(request, require_same_origin_post=True):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    cid = str(payload.get("checkpoint_id") or "").strip()
+    if not cid:
+        return JSONResponse({"error": "invalid_checkpoint_id"}, status_code=400)
+    force = bool(payload.get("force", False))
+    t0 = time.monotonic()
+    status_code, body = await asyncio.to_thread(
+        rollback_checkpoint,
+        cid,
+        force=force,
+        get_file_lock=_get_file_lock,
+        atomic_write_bytes=_atomic_write_bytes,
+        find_symlink_in_path=_find_symlink_in_path,
+        resolve_path=_resolve_path,
+        is_protected_write_path=is_protected_write_path,
+        is_protected_secret_file=is_protected_secret_file,
+    )
+    if status_code == 200 and body.get("ok"):
+        dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+        record_activity(
+            "rollback_checkpoint",
+            cid,
+            str(body.get("message") or f"整组回滚 {cid}"),
+            category="mutation",
+            duration_ms=dur_ms,
+        )
+    return JSONResponse(body, status_code=status_code)
+
+
+@mcp.custom_route("/activity/steering-note", methods=["POST"])
+async def activity_steering_note(request: Request) -> JSONResponse:
+    if not is_local_only_request(request, require_same_origin_post=True):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    action = str(payload.get("action") or "add").strip().lower()
+    if action == "add":
+        text = str(payload.get("text") or "")
+        sid = str(payload.get("session_id") or "all").strip() or "all"
+        status_code, body = await asyncio.to_thread(add_steering_note, text, sid)
+        return JSONResponse(body, status_code=status_code)
+    if action == "delete":
+        nid = str(payload.get("note_id") or "").strip()
+        status_code, body = await asyncio.to_thread(delete_steering_note, nid)
+        return JSONResponse(body, status_code=status_code)
+    return JSONResponse({"ok": False, "error": "invalid_action", "message": "action 必须是 add 或 delete"}, status_code=400)
 
 
 _RESTART_LOCK = threading.Lock()
@@ -3102,21 +3190,35 @@ def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: 
             detail = "\n".join(f"+{ln}" for ln in preview_lines)
             if line_count > 120:
                 detail += "\n... (新文件内容预览已截断)"
+            added_cnt, removed_cnt = line_count, 0
             summary = f"新建文件，共 {line_count} 行"
 
         try:
             snap_target = str(target.resolve())
         except OSError:
             snap_target = str(target)
+        after_sha = hashlib.sha256(content_bytes).hexdigest()
         rollback_snap = (
             {
                 "target_path": snap_target,
                 "before_existed": existed,
                 "before_bytes": old_raw_bytes if existed else None,
-                "after_sha256": hashlib.sha256(content_bytes).hexdigest(),
+                "after_sha256": after_sha,
             }
             if can_snapshot
             else None
+        )
+        record_checkpoint_file(
+            session_id=sid,
+            client_name=cname,
+            tool="write_file",
+            target_path=snap_target,
+            before_existed=existed,
+            before_bytes=old_raw_bytes if existed else None,
+            after_bytes=content_bytes,
+            after_sha256=after_sha,
+            added=added_cnt,
+            removed=removed_cnt,
         )
         dur_ms = max(0, int((time.monotonic() - t0) * 1000))
         record_activity(
@@ -3345,15 +3447,29 @@ def _edit_file_sync(
             snap_target = str(target.resolve())
         except OSError:
             snap_target = str(target)
+        updated_bytes = updated.encode("utf-8")
+        after_sha = hashlib.sha256(updated_bytes).hexdigest()
         rollback_snap = (
             {
                 "target_path": snap_target,
                 "before_existed": True,
                 "before_bytes": orig_raw_bytes,
-                "after_sha256": hashlib.sha256(updated.encode("utf-8")).hexdigest(),
+                "after_sha256": after_sha,
             }
             if orig_raw_bytes is not None
             else None
+        )
+        record_checkpoint_file(
+            session_id=sid,
+            client_name=cname,
+            tool="edit_file",
+            target_path=snap_target,
+            before_existed=True,
+            before_bytes=orig_raw_bytes,
+            after_bytes=updated_bytes,
+            after_sha256=after_sha,
+            added=added_cnt,
+            removed=removed_cnt,
         )
         dur_ms = max(0, int((time.monotonic() - t0) * 1000))
         record_activity(
@@ -3559,10 +3675,15 @@ def _batch_edit_files_sync(
 
         # Phase 3: Record per-file activity + rollback snapshots while locks are still held
         dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+        batch_group_id = f"batch-{secrets.token_hex(6)}"
         out_parts.append(f"批量原子修改完成：共应用 {len(parsed)} 处编辑，更新 {len(modified_keys)} 个文件。")
 
         for key in modified_keys:
             target = unique_targets[key][0]
+            try:
+                snap_target = str(target.resolve())
+            except OSError:
+                snap_target = str(target)
             original = orig_text_map[key]
             updated = cur_text_map[key]
             orig_raw = orig_bytes_map[key]
@@ -3584,15 +3705,29 @@ def _batch_edit_files_sync(
             short_diff = "\n".join(diff_lines[:40])
             if len(diff_lines) > 40:
                 short_diff += "\n... (diff 已截断)"
+            after_sha = hashlib.sha256(new_raw).hexdigest()
             rollback_snap = (
                 {
-                    "target_path": str(target),
+                    "target_path": snap_target,
                     "before_existed": True,
                     "before_bytes": orig_raw,
-                    "after_sha256": hashlib.sha256(new_raw).hexdigest(),
+                    "after_sha256": after_sha,
                 }
                 if len(orig_raw) <= MAX_ROLLBACK_BYTES
                 else None
+            )
+            record_checkpoint_file(
+                session_id=sid,
+                client_name=cname,
+                tool="batch_edit_files",
+                target_path=snap_target,
+                before_existed=True,
+                before_bytes=orig_raw if len(orig_raw) <= MAX_ROLLBACK_BYTES else None,
+                after_bytes=new_raw,
+                after_sha256=after_sha,
+                added=added_cnt,
+                removed=removed_cnt,
+                group_id=batch_group_id,
             )
             record_activity(
                 "batch_edit_files",
@@ -4732,9 +4867,10 @@ def _classify_bg_job_profile(command: str) -> dict[str, Any]:
 
 
 def _collect_bg_job_notifications(session_id: str = "", exclude_job_id: str = "") -> str:
-    """Build piggyback completion/stall notices for background jobs belonging to this session."""
+    """Build piggyback completion/stall notices for background jobs + unread mid-turn steering notes."""
+    steering_notice = consume_steering_notes(session_id)
     if not _BG_JOBS:
-        return ""
+        return steering_notice
     now_wall = time.time()
     now_mono = time.monotonic()
     notices: list[str] = []
@@ -4768,7 +4904,8 @@ def _collect_bg_job_notifications(session_id: str = "", exclude_job_id: str = ""
                     f"[⚠️ 后台任务疑似卡住] {jid} 已连续 {int(idle)}s 无新日志输出（总耗时 {elapsed}s，命令：{short_cmd}），"
                     f"建议调用 get_background_job(\"{jid}\") 检查状态或 stop_background_job 终止。"
                 )
-    return ("\n\n" + "\n".join(notices)) if notices else ""
+    bg_part = ("\n\n" + "\n".join(notices)) if notices else ""
+    return bg_part + steering_notice
 
 
 def _cleanup_bg_jobs_on_exit() -> None:
@@ -6428,6 +6565,7 @@ _LAN_ALLOWED_PATHS = frozenset(
     {
         "/activity",
         "/activity/events",
+        "/activity/checkpoints/diff",
         "/favicon.ico",
         "/favicon.png",
         "/apple-touch-icon.png",
