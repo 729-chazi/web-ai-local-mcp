@@ -7,13 +7,12 @@
   <link rel="icon" type="image/png" href="/favicon.png?v=1.8.1" />
   <script>
     (function () {
-      try {
-        var pref = localStorage.getItem('mcp_activity_theme') || 'system';
-        var resolved = pref === 'dark' || pref === 'light'
-          ? pref
-          : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
-        document.documentElement.setAttribute('data-theme', resolved);
-      } catch (_) {}
+      var pref = 'system';
+      try { pref = localStorage.getItem('mcp_activity_theme') || 'system'; } catch (_) {}
+      var resolved = pref === 'dark' || pref === 'light'
+        ? pref
+        : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+      document.documentElement.setAttribute('data-theme', resolved);
     })();
   </script>
   <style>
@@ -202,6 +201,11 @@
       padding: 5px 8px;
       min-width: 30px;
       justify-content: center;
+      white-space: nowrap;
+    }
+    .btn-icon .theme-label {
+      white-space: nowrap;
+      line-height: 1;
     }
     .btn-ghost {
       background: var(--surface-subtle);
@@ -2928,7 +2932,7 @@
       }
 
       window.addEventListener('storage', (ev) => {
-        if (ev.key === THEME_STORAGE_KEY) {
+        if (ev.key === THEME_STORAGE_KEY || ev.key === null) {
           applyTheme(ev.newValue || 'system', { persist: false });
         }
       });
