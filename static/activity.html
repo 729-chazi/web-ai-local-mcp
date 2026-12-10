@@ -5,6 +5,17 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Web AI Local MCP · 实时监控</title>
   <link rel="icon" type="image/png" href="/favicon.png?v=1.8.1" />
+  <script>
+    (function () {
+      try {
+        var pref = localStorage.getItem('mcp_activity_theme') || 'system';
+        var resolved = pref === 'dark' || pref === 'light'
+          ? pref
+          : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.setAttribute('data-theme', resolved);
+      } catch (_) {}
+    })();
+  </script>
   <style>
     :root, [data-theme="light"] {
       color-scheme: light;
@@ -507,6 +518,9 @@
         flex: 0 0 32px;
         height: 30px;
         padding: 0;
+      }
+      .page-shell > header .action-btn-row .btn-icon .theme-label {
+        display: none;
       }
       .page-shell > header .action-btn-row .btn-ghost:not(.btn-icon) {
         flex: 1 1 0;
@@ -2188,7 +2202,7 @@
           <div class="menu-section-block">
             <div class="menu-section-label">快捷操作</div>
             <div class="action-btn-row">
-              <button id="btnTheme" class="btn-ghost btn-icon" title="切换浅色 / 深色主题" aria-label="切换浅色或深色主题" onclick="toggleTheme()"></button>
+              <button id="btnTheme" class="btn-ghost btn-icon" title="切换主题（跟随系统 / 浅色 / 深色）" aria-label="切换主题（跟随系统、浅色或深色）" onclick="toggleTheme()"></button>
               <button id="btnSettings" class="btn-ghost" title="无头后台续接与手机只读监控设置" onclick="toggleSettingsModal()">
                 <svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
                 <span>设置</span>
@@ -2331,6 +2345,7 @@
   <script>
     const ICON_SUN = '<svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>';
     const ICON_MOON = '<svg class="ic" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>';
+    const ICON_SYSTEM = '<svg class="ic" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/></svg>';
     const ICON_FOLDER = '<svg class="ic ic-sm" viewBox="0 0 24 24"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/></svg>';
     const ICON_PENCIL = '<svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>';
     const ICON_UNDO = '<svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>';
@@ -2854,23 +2869,69 @@
     const revealingPaths = new Set();
     const rollingBackIds = new Set();
 
-    function applyTheme(theme) {
-      const t = theme === 'dark' ? 'dark' : 'light';
-      document.documentElement.setAttribute('data-theme', t);
+    const THEME_STORAGE_KEY = 'mcp_activity_theme';
+    const THEME_MODES = ['system', 'light', 'dark'];
+    const systemDarkMedia = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+    let currentThemePref = 'system';
+
+    function normalizeThemePref(pref) {
+      return pref === 'light' || pref === 'dark' || pref === 'system' ? pref : 'system';
+    }
+
+    function resolveTheme(pref) {
+      if (pref === 'dark' || pref === 'light') return pref;
+      return systemDarkMedia && systemDarkMedia.matches ? 'dark' : 'light';
+    }
+
+    function applyTheme(pref, { persist = true } = {}) {
+      const mode = normalizeThemePref(pref);
+      currentThemePref = mode;
+      const resolved = resolveTheme(mode);
+      document.documentElement.setAttribute('data-theme', resolved);
       const btn = document.getElementById('btnTheme');
-      if (btn) btn.innerHTML = t === 'dark' ? ICON_SUN : ICON_MOON;
-      try { localStorage.setItem('mcp_activity_theme', t); } catch (_) {}
+      if (btn) {
+        const icon = mode === 'system' ? ICON_SYSTEM : (mode === 'dark' ? ICON_MOON : ICON_SUN);
+        const label = mode === 'system' ? '自动' : (mode === 'dark' ? '深色' : '浅色');
+        const nextHint = mode === 'system' ? '浅色' : (mode === 'light' ? '深色' : '跟随系统');
+        const titleText = mode === 'system'
+          ? `主题：跟随系统（当前${resolved === 'dark' ? '深色' : '浅色'}）· 点击切换为${nextHint}`
+          : `主题：${label} · 点击切换为${nextHint}`;
+        btn.innerHTML = `${icon}<span class="theme-label">${label}</span>`;
+        btn.title = titleText;
+        btn.setAttribute('aria-label', titleText);
+      }
+      if (persist) {
+        try { localStorage.setItem(THEME_STORAGE_KEY, mode); } catch (_) {}
+      }
     }
 
     function toggleTheme() {
-      const cur = document.documentElement.getAttribute('data-theme') || 'light';
-      applyTheme(cur === 'dark' ? 'light' : 'dark');
+      const idx = THEME_MODES.indexOf(currentThemePref);
+      const next = THEME_MODES[(idx + 1) % THEME_MODES.length];
+      applyTheme(next);
     }
 
     (function initTheme() {
-      let saved = 'light';
-      try { saved = localStorage.getItem('mcp_activity_theme') || 'light'; } catch (_) {}
-      applyTheme(saved);
+      let saved = 'system';
+      try { saved = localStorage.getItem(THEME_STORAGE_KEY) || 'system'; } catch (_) {}
+      applyTheme(saved, { persist: false });
+
+      if (systemDarkMedia) {
+        const onSystemChange = () => {
+          if (currentThemePref === 'system') applyTheme('system', { persist: false });
+        };
+        if (typeof systemDarkMedia.addEventListener === 'function') {
+          systemDarkMedia.addEventListener('change', onSystemChange);
+        } else if (typeof systemDarkMedia.addListener === 'function') {
+          systemDarkMedia.addListener(onSystemChange);
+        }
+      }
+
+      window.addEventListener('storage', (ev) => {
+        if (ev.key === THEME_STORAGE_KEY) {
+          applyTheme(ev.newValue || 'system', { persist: false });
+        }
+      });
     })();
 
     function stripEmoji(label) {
