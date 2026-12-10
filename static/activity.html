@@ -4409,17 +4409,24 @@
     }
 
     let readOnlyView = false;
+    let accessMode = 'local';
     let settingsModalOpen = false;
     let mobileAccessBusy = false;
 
-    function applyReadOnlyView(isRo) {
+    function applyReadOnlyView(isRo, mode) {
       const next = Boolean(isRo);
-      if (next === readOnlyView) return;
+      const nextMode = mode || (next ? 'readonly' : 'local');
+      if (next === readOnlyView && nextMode === accessMode) return;
       readOnlyView = next;
+      accessMode = nextMode;
       document.body.classList.toggle('readonly-view', next);
       if (next && settingsModalOpen) closeSettingsModal();
       const st = document.getElementById('statusText');
-      if (st) st.textContent = next ? '手机只读监控' : '本机实时监控';
+      if (st) {
+        st.textContent = next
+          ? '公网只读监控'
+          : (nextMode === 'lan_edit' ? '局域网可控监控' : '本机实时监控');
+      }
       updateHeaderMenuIndicator();
     }
 
@@ -4474,7 +4481,7 @@
       head.className = 'panel-header';
       const title = document.createElement('span');
       title.className = 'settings-section-desc';
-      title.textContent = '扫码后 30 天免重复登录，纯只读不可改权限或执行命令。';
+      title.textContent = '扫码后 30 天免重复登录：局域网直连可编辑控制，外网隧道严格只读。';
       head.appendChild(title);
 
       const right = document.createElement('div');
@@ -4493,18 +4500,18 @@
       grid.className = 'mobile-qr-grid';
       grid.appendChild(
         _renderMobileQrBox(
-          '外网隧道访问（4G / 5G 随时看）',
-          '走 Cloudflare HTTPS 隧道，出门在外也能随时看',
+          '外网隧道访问（公网只读）',
+          '走 Cloudflare HTTPS 隧道，出门在外随时看，严格只读不可改权限或执行命令',
           info.tunnel_url || '',
           info.tunnel_qr_svg || ''
         )
       );
       const lanSub = info.lan_bound
-        ? '家里同一 Wi-Fi 直连电脑，延迟更低'
+        ? '家里同一 Wi-Fi 直连电脑，扫码后支持切换权限、高危审批、回滚与热重启'
         : '当前服务仅监听 127.0.0.1，请用 0.0.0.0 启动以启用局域网直连';
       grid.appendChild(
         _renderMobileQrBox(
-          '家里 Wi-Fi 局域网直连',
+          '家里 Wi-Fi 局域网直连（可编辑）',
           lanSub,
           info.lan_url || '',
           info.lan_qr_svg || ''
@@ -4516,6 +4523,16 @@
     async function loadMobileAccessInfo() {
       if (readOnlyView) return;
       const panel = document.getElementById('mobileAccessPanel');
+      if (accessMode !== 'local') {
+        if (panel) {
+          panel.textContent = '';
+          const note = document.createElement('div');
+          note.className = 'settings-section-desc';
+          note.textContent = '为保障公网隧道密钥安全，二维码查看与密钥重置仅限在 Mac 本机浏览器（127.0.0.1）操作。';
+          panel.appendChild(note);
+        }
+        return;
+      }
       if (panel && !panel.children.length) {
         panel.textContent = '';
         const loading = document.createElement('div');
@@ -4615,7 +4632,7 @@
         const res = await fetch('/activity/events?' + qs.toString());
         if (mySeq !== reqSeq) return;
         const data = await res.json();
-        applyReadOnlyView(Boolean(data.read_only_view));
+        applyReadOnlyView(Boolean(data.read_only_view), data.access_mode);
         const sessions = data.sessions || [];
         const runningJobs = data.running_jobs || [];
         if (data.permission_mode && switchingPermCount === 0 && myPermEpoch === permEpoch) {

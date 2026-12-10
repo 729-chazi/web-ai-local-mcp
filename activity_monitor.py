@@ -1588,38 +1588,16 @@ def _is_loopback_client(host: str) -> bool:
         return False
 
 
-def is_local_only_request(
+def check_same_origin_request(
     request: Request,
     *,
     require_same_origin_post: bool = False,
     require_same_origin_get: bool = False,
 ) -> bool:
-    """Strictly allow only direct localhost requests; block proxy/Cloudflare and DNS rebinding."""
-    forbidden_headers = (
-        "cf-connecting-ip",
-        "cf-ray",
-        "cf-visitor",
-        "x-forwarded-for",
-        "x-forwarded-host",
-        "x-real-ip",
-        "forwarded",
-    )
-    for h in forbidden_headers:
-        if request.headers.get(h):
-            return False
-
+    """Verify same-origin CSRF headers against the request Host header."""
     host = (request.headers.get("host") or "").strip().lower()
-    if host.startswith("["):
-        hostname = host.split("]", 1)[0] + "]" if "]" in host else host
-    else:
-        hostname = host.split(":", 1)[0]
-    if hostname not in ("127.0.0.1", "localhost", "[::1]"):
+    if not host:
         return False
-
-    client_host = request.client.host if request.client else ""
-    if not _is_loopback_client(client_host):
-        return False
-
     if require_same_origin_post:
         ctype = (request.headers.get("content-type") or "").lower()
         media_type = ctype.split(";", 1)[0].strip()
@@ -1646,8 +1624,59 @@ def is_local_only_request(
             f"https://{host}",
         ):
             return False
-
     return True
+
+
+def is_local_only_request(
+    request: Request,
+    *,
+    require_same_origin_post: bool = False,
+    require_same_origin_get: bool = False,
+) -> bool:
+    """Strictly allow only direct localhost requests; block proxy/Cloudflare and DNS rebinding."""
+    forbidden_headers = (
+        "cf-connecting-ip",
+        "cf-ray",
+        "cf-visitor",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "x-real-ip",
+        "true-client-ip",
+        "forwarded",
+        "via",
+    )
+    for h in forbidden_headers:
+        if request.headers.get(h):
+            return False
+
+    host = (request.headers.get("host") or "").strip().lower()
+    if host.startswith("["):
+        end = host.find("]")
+        if end < 0:
+            return False
+        rest = host[end + 1:]
+        if rest and not (rest.startswith(":") and rest[1:].isdigit()):
+            return False
+        hostname = host[: end + 1]
+    elif ":" in host:
+        hostname, port = host.rsplit(":", 1)
+        if not port.isdigit():
+            return False
+    else:
+        hostname = host
+    if hostname not in ("127.0.0.1", "localhost", "[::1]"):
+        return False
+
+    client_host = request.client.host if request.client else ""
+    if not _is_loopback_client(client_host):
+        return False
+
+    return check_same_origin_request(
+        request,
+        require_same_origin_post=require_same_origin_post,
+        require_same_origin_get=require_same_origin_get,
+    )
 
 
 _ACTIVITY_TEMPLATE_PATH = Path(__file__).resolve().parent / "static" / "activity.html"

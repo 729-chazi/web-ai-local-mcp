@@ -39,6 +39,28 @@ _CACHED_KEYS: dict[str, str] = {}
 _FAILED_ATTEMPTS: OrderedDict[str, deque[float]] = OrderedDict()
 
 
+_PRIVATE_LAN_NETWORKS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+)
+_MDNS_LOCAL_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.local$")
+_FORBIDDEN_DIRECT_PROXY_HEADERS = (
+    "cf-connecting-ip",
+    "cf-ray",
+    "cf-visitor",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-real-ip",
+    "true-client-ip",
+    "forwarded",
+    "via",
+)
+
+
 def is_loopback_host(host: str) -> bool:
     """Return True if host is localhost or a loopback IP (including IPv4-mapped IPv6 ::ffff:127.0.0.1)."""
     raw = str(host or "").strip().lower()
@@ -48,6 +70,8 @@ def is_loopback_host(host: str) -> bool:
         return True
     if raw.startswith("[") and raw.endswith("]"):
         raw = raw[1:-1]
+    if "%" in raw:
+        raw = raw.split("%", 1)[0]
     try:
         ip = ipaddress.ip_address(raw)
         if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
@@ -55,6 +79,74 @@ def is_loopback_host(host: str) -> bool:
         return ip.is_loopback
     except ValueError:
         return False
+
+
+def is_private_lan_ip(host: str) -> bool:
+    """Return True strictly for RFC1918 IPv4 or IPv6 ULA/link-local LAN addresses (never loopback/public)."""
+    raw = str(host or "").strip().lower()
+    if not raw:
+        return False
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1]
+    if "%" in raw:
+        raw = raw.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(raw)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if ip.is_loopback or ip.is_multicast or ip.is_unspecified:
+            return False
+        return any(ip in net for net in _PRIVATE_LAN_NETWORKS)
+    except ValueError:
+        return False
+
+
+def _extract_request_hostname(request: Request) -> str:
+    host = (request.headers.get("host") or "").strip().lower()
+    if not host:
+        return ""
+    if host.startswith("["):
+        end = host.find("]")
+        if end < 0:
+            return ""
+        rest = host[end + 1:]
+        if rest and not (rest.startswith(":") and rest[1:].isdigit()):
+            return ""
+        return host[: end + 1]
+    if ":" in host:
+        h, port = host.rsplit(":", 1)
+        if not port.isdigit():
+            return ""
+        return h
+    return host
+
+
+def is_direct_loopback_request(request: Request) -> bool:
+    """Return True only for direct (non-proxied) localhost requests with loopback client & Host header."""
+    for h in _FORBIDDEN_DIRECT_PROXY_HEADERS:
+        if request.headers.get(h):
+            return False
+    client_host = request.client.host if request.client else ""
+    if not is_loopback_host(client_host):
+        return False
+    hostname = _extract_request_hostname(request)
+    return hostname in ("127.0.0.1", "localhost", "[::1]")
+
+
+def is_direct_lan_request(request: Request) -> bool:
+    """Return True only for direct (non-proxied) private-LAN requests with a private-IP or .local Host header."""
+    for h in _FORBIDDEN_DIRECT_PROXY_HEADERS:
+        if request.headers.get(h):
+            return False
+    client_host = request.client.host if request.client else ""
+    if not is_private_lan_ip(client_host):
+        return False
+    hostname = _extract_request_hostname(request)
+    if not hostname:
+        return False
+    if is_private_lan_ip(hostname):
+        return True
+    return bool(_MDNS_LOCAL_HOST_RE.match(hostname.rstrip(".")))
 
 
 def is_trusted_cf_proxy_request(request: Request) -> bool:
@@ -145,14 +237,17 @@ def get_or_create_mobile_token(rotate: bool = False) -> str:
 
 
 def verify_mobile_token(candidate: str, request: Request | None = None) -> bool:
-    """Channel-bound token verification: Tunnel requests require tunnel_token; direct LAN requires lan_token."""
+    """Channel-bound token verification: Tunnel requests require tunnel_token; direct LAN/loopback requires lan_token."""
     cand = str(candidate or "").strip()
     if len(cand) < 32 or len(cand) > 128:
         return False
     keys = _get_or_create_mobile_keys(rotate=False)
     if request is not None:
-        expected = keys["tunnel_token"] if is_trusted_cf_proxy_request(request) else keys["lan_token"]
-        return hmac.compare_digest(cand, expected)
+        if is_trusted_cf_proxy_request(request):
+            return hmac.compare_digest(cand, keys["tunnel_token"])
+        if is_direct_lan_request(request) or is_direct_loopback_request(request):
+            return hmac.compare_digest(cand, keys["lan_token"])
+        return False
     return hmac.compare_digest(cand, keys["tunnel_token"])
 
 
@@ -217,7 +312,12 @@ def make_session_cookie_value(
     return f"{exp}.{sig}"
 
 
-def is_valid_session_cookie(raw_value: str, request: Request | None = None) -> bool:
+def is_valid_session_cookie(
+    raw_value: str,
+    request: Request | None = None,
+    *,
+    expected_channel: str | None = None,
+) -> bool:
     val = str(raw_value or "").strip()
     if "." not in val or len(val) > 80:
         return False
@@ -228,7 +328,7 @@ def is_valid_session_cookie(raw_value: str, request: Request | None = None) -> b
     if exp < int(time.time()):
         return False
     secret = _get_or_create_mobile_keys(rotate=False)["session_secret"]
-    channel = _request_channel(request)
+    channel = expected_channel or _request_channel(request)
     expected_sig = hmac.new(
         secret.encode("utf-8"),
         f"mcp-view-v2:{channel}:{exp}".encode("utf-8"),
@@ -242,6 +342,16 @@ def is_authorized_readonly_viewer(request: Request) -> bool:
     if not raw:
         return False
     return is_valid_session_cookie(raw, request)
+
+
+def is_authorized_lan_editor(request: Request) -> bool:
+    """Return True only for authenticated direct-LAN requests with a LAN-scoped session cookie."""
+    if not is_direct_lan_request(request):
+        return False
+    raw = request.cookies.get(MOBILE_COOKIE_NAME) or ""
+    if not raw:
+        return False
+    return is_valid_session_cookie(raw, request, expected_channel="lan")
 
 
 def is_https_request(request: Request) -> bool:
