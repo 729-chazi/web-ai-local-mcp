@@ -2,6 +2,24 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.16.0] - 2026-12-10
+
+### Added & Improved
+- **网页监控局域网可控、公网严格只读 (`remote_view.py`, `activity_monitor.py`, `server.py`, `static/activity.html`)**：
+  - 手机在同一 Wi-Fi 下扫描「家里 Wi-Fi 局域网直连」二维码登录后，可在 `/activity` 直接切换权限模式、审批高危命令、回滚文件/检查点、发送盘中便签、开关沙箱与触发热重启（顶栏显示「局域网可控监控」）。
+  - 公网 Cloudflare 隧道与公网 IP 访问继续保持严格只读（顶栏显示「公网只读监控」）；全链路实施通道绑定 Cookie（`expected_channel="lan"`）、私网 CIDR（RFC1918 + IPv6 ULA/Link-Local）+ `.local` 防 DNS Rebinding、代理头拦截（阻断 nginx/frp/ngrok 等本地反代）与同源 CSRF 校验，且 `/activity/mobile-access*` 密钥管理继续严格限定仅 Mac 本机 `127.0.0.1` 访问。
+- **P0 — `run_command` 脱敏落盘 + 保真摘要 (`server.py`)**：
+  - `raw` 超长或 `digest` 折叠/超长时，先经 `redact_secrets` 脱敏再以 `0600` + `O_NOFOLLOW` 写入 `~/.cache/web-ai-local-mcp/spill/`（`0700` 目录 + 自动清理超过 24 小时或 20 份旧日志）。
+  - 返回「开头 + 去重错误簇（±1 行）+ 结尾」定额摘要（单行超长 JSON 自动退化为字符级首尾截断），并附落盘路径供 `read_file`/`search_files` 无损精查。
+- **P1 — `read_file(symbol=...)` 符号直读与截断导航 (`server.py`)**：
+  - 新增 `symbol` 可选参数支持 5 级严格优先级匹配（精确限定名 → 精确短名 → 忽略大小写限定名 → 忽略大小写短名 → 子串），多匹配返回脱敏候选列表。
+  - 文件截断时展示全文件总行数与总大小，并自动附带「未读部分符号大纲」（上限 40 项 / 2500 字节）。
+- **P2 — `search_files` / `batch_search_files` 上下文行 (`server.py`)**：
+  - 新增 `context_lines`（0–5，批量查询支持单条覆盖），自动合并重叠区间、跨文件插入 `--`、块级原子写入防孤立上下文，并在 `max_results` 处保留最后一条命中的后置上下文；配 `24 KB` 单查询 / `48 KB` 批量硬帽。
+- **P3 — `batch_read_files` 注水动态配额与 `batch_edit_files` 一次性汇总报错 (`server.py`)**：
+  - `batch_read_files` 支持按 `symbol` 读取，采用注水配额 + 后续文件保留预算 + 单块硬帽，小文件余量自动流向大文件且前序大文件不会饿死后续小文件。
+  - `batch_edit_files` 在保持全有或全无原子性的前提下，一次校验完所有文件并汇总全部失败项与最接近匹配提示。
+
 ## [v1.15.0] - 2026-12-10
 
 ### Changed

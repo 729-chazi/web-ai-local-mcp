@@ -41,6 +41,7 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Re
 from activity_monitor import (
     MAX_ROLLBACK_BYTES,
     build_live_summary,
+    check_same_origin_request,
     claim_rollback_snapshot,
     clear_swarm_board,
     commit_rollback_snapshot,
@@ -88,6 +89,7 @@ from remote_view import (
     MOBILE_COOKIE_NAME,
     get_mobile_access_info,
     get_or_create_mobile_token,
+    is_authorized_lan_editor,
     is_authorized_readonly_viewer,
     is_https_request,
     is_loopback_host,
@@ -429,7 +431,7 @@ def _build_server_icons() -> list[Icon]:
     return icons
 
 
-SERVER_VERSION = "1.15.0"
+SERVER_VERSION = "1.16.0"
 
 mcp = MCPServer(
     name="web-ai-local-mcp",
@@ -880,10 +882,34 @@ def _get_running_bg_jobs_summary() -> list[dict[str, Any]]:
     return out
 
 
+def _is_activity_admin_request(
+    request: Request,
+    *,
+    require_same_origin_post: bool = False,
+    require_same_origin_get: bool = False,
+) -> bool:
+    """Allow direct localhost OR authenticated direct-LAN mobile sessions (public/Cloudflare stays strictly read-only)."""
+    if is_local_only_request(
+        request,
+        require_same_origin_post=require_same_origin_post,
+        require_same_origin_get=require_same_origin_get,
+    ):
+        return True
+    if is_authorized_lan_editor(request):
+        return check_same_origin_request(
+            request,
+            require_same_origin_post=require_same_origin_post,
+            require_same_origin_get=require_same_origin_get,
+        )
+    return False
+
+
 @mcp.custom_route("/activity/events", methods=["GET"])
 async def activity_events(request: Request) -> JSONResponse:
     is_local = is_local_only_request(request)
-    if not is_local and not is_authorized_readonly_viewer(request):
+    is_lan_edit = (not is_local) and is_authorized_lan_editor(request)
+    can_edit = is_local or is_lan_edit
+    if not can_edit and not is_authorized_readonly_viewer(request):
         return JSONResponse({"error": "forbidden"}, status_code=403)
     only_mut = request.query_params.get("only_mutations", "1") == "1"
     only_err = request.query_params.get("only_errors", "0") == "1"
@@ -892,7 +918,7 @@ async def activity_events(request: Request) -> JSONResponse:
     events, sessions, stats = await asyncio.to_thread(
         get_activity_snapshot, only_mut, session_id, only_err
     )
-    if not is_local:
+    if not can_edit:
         events = [dict(ev, can_rollback=False) for ev in events]
     running_jobs = _get_running_bg_jobs_summary()
     pending_approvals = _get_pending_approvals_summary()
@@ -904,9 +930,11 @@ async def activity_events(request: Request) -> JSONResponse:
         pending_approvals,
         swarm_snap,
     )
+    access_mode = "local" if is_local else ("lan_edit" if is_lan_edit else "readonly")
     return JSONResponse(
         {
-            "read_only_view": not is_local,
+            "read_only_view": not can_edit,
+            "access_mode": access_mode,
             "events": events,
             "sessions": sessions,
             "stats": stats,
@@ -919,9 +947,9 @@ async def activity_events(request: Request) -> JSONResponse:
             "version": SERVER_VERSION,
             "boot_id": _SERVER_BOOT_ID,
             "swarm": swarm_snap,
-            "checkpoints": list_checkpoints(session_id=session_id, limit=20, allow_rollback=is_local),
-            "steering_notes": list_steering_notes(session_id=session_id) if is_local else {"pending": [], "delivered": []},
-            "sandbox": get_sandbox_status() if is_local else {"supported": False, "enabled": False},
+            "checkpoints": list_checkpoints(session_id=session_id, limit=20, allow_rollback=can_edit),
+            "steering_notes": list_steering_notes(session_id=session_id) if can_edit else {"pending": [], "delivered": []},
+            "sandbox": get_sandbox_status() if can_edit else {"supported": False, "enabled": False},
         },
         headers={"Cache-Control": "no-store"},
     )
@@ -979,7 +1007,7 @@ def _is_allowed_watcher_bridge_request(request: Request) -> bool:
 
 @mcp.custom_route("/activity/watcher/toggle", methods=["POST"])
 async def activity_watcher_toggle(request: Request) -> JSONResponse:
-    if not is_local_only_request(request, require_same_origin_post=True):
+    if not _is_activity_admin_request(request, require_same_origin_post=True):
         return JSONResponse({"error": "forbidden"}, status_code=403)
     try:
         payload = await request.json()
@@ -1000,7 +1028,7 @@ async def activity_watcher_toggle(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/activity/watcher/login", methods=["POST"])
 async def activity_watcher_login(request: Request) -> JSONResponse:
-    if not is_local_only_request(request, require_same_origin_post=True):
+    if not _is_activity_admin_request(request, require_same_origin_post=True):
         return JSONResponse({"error": "forbidden"}, status_code=403)
     try:
         payload = await request.json()
@@ -1076,7 +1104,7 @@ async def activity_watcher_trigger(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/activity/confirm-mode", methods=["POST"])
 async def activity_set_confirm_mode(request: Request) -> JSONResponse:
-    if not is_local_only_request(request, require_same_origin_post=True):
+    if not _is_activity_admin_request(request, require_same_origin_post=True):
         return JSONResponse({"error": "forbidden"}, status_code=403)
     try:
         payload = await request.json()
@@ -1098,7 +1126,7 @@ async def activity_set_confirm_mode(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/activity/approval", methods=["POST"])
 async def activity_decide_approval(request: Request) -> JSONResponse:
-    if not is_local_only_request(request, require_same_origin_post=True):
+    if not _is_activity_admin_request(request, require_same_origin_post=True):
         return JSONResponse({"error": "forbidden"}, status_code=403)
     try:
         payload = await request.json()
@@ -1114,7 +1142,7 @@ async def activity_decide_approval(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/activity/permission", methods=["POST"])
 async def activity_set_permission(request: Request) -> JSONResponse:
-    if not is_local_only_request(request, require_same_origin_post=True):
+    if not _is_activity_admin_request(request, require_same_origin_post=True):
         return JSONResponse({"error": "forbidden"}, status_code=403)
     try:
         payload = await request.json()
@@ -1140,7 +1168,7 @@ async def activity_set_permission(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/activity/rename", methods=["POST"])
 async def activity_rename(request: Request) -> JSONResponse:
-    if not is_local_only_request(request, require_same_origin_post=True):
+    if not _is_activity_admin_request(request, require_same_origin_post=True):
         return JSONResponse({"error": "forbidden"}, status_code=403)
     try:
         payload = await request.json()
@@ -1158,7 +1186,7 @@ async def activity_rename(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/activity/bg-jobs/stop", methods=["POST"])
 async def activity_stop_bg_job(request: Request) -> JSONResponse:
-    if not is_local_only_request(request, require_same_origin_post=True):
+    if not _is_activity_admin_request(request, require_same_origin_post=True):
         return JSONResponse({"error": "forbidden"}, status_code=403)
     try:
         payload = await request.json()
@@ -1298,7 +1326,7 @@ def _perform_rollback_sync(event_id: int, force: bool = False) -> tuple[int, dic
 
 @mcp.custom_route("/activity/rollback", methods=["POST"])
 async def activity_rollback_file(request: Request) -> JSONResponse:
-    if not is_local_only_request(request, require_same_origin_post=True):
+    if not _is_activity_admin_request(request, require_same_origin_post=True):
         return JSONResponse({"error": "forbidden"}, status_code=403)
     try:
         payload = await request.json()
@@ -1337,7 +1365,7 @@ async def activity_checkpoint_diff(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/activity/checkpoints/rollback", methods=["POST"])
 async def activity_checkpoint_rollback(request: Request) -> JSONResponse:
-    if not is_local_only_request(request, require_same_origin_post=True):
+    if not _is_activity_admin_request(request, require_same_origin_post=True):
         return JSONResponse({"error": "forbidden"}, status_code=403)
     try:
         payload = await request.json()
@@ -1375,7 +1403,7 @@ async def activity_checkpoint_rollback(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/activity/steering-note", methods=["POST"])
 async def activity_steering_note(request: Request) -> JSONResponse:
-    if not is_local_only_request(request, require_same_origin_post=True):
+    if not _is_activity_admin_request(request, require_same_origin_post=True):
         return JSONResponse({"error": "forbidden"}, status_code=403)
     try:
         payload = await request.json()
@@ -1398,7 +1426,7 @@ async def activity_steering_note(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/activity/sandbox/toggle", methods=["POST"])
 async def activity_sandbox_toggle(request: Request) -> JSONResponse:
-    if not is_local_only_request(request, require_same_origin_post=True):
+    if not _is_activity_admin_request(request, require_same_origin_post=True):
         return JSONResponse({"error": "forbidden"}, status_code=403)
     try:
         payload = await request.json()
@@ -1529,7 +1557,7 @@ def _perform_hot_restart() -> None:
 @mcp.custom_route("/activity/restart", methods=["POST"])
 async def activity_restart_server(request: Request) -> JSONResponse:
     global _RESTART_PENDING
-    if not is_local_only_request(request, require_same_origin_post=True):
+    if not _is_activity_admin_request(request, require_same_origin_post=True):
         return JSONResponse({"error": "forbidden"}, status_code=403)
     try:
         payload = await request.json()
@@ -1603,7 +1631,7 @@ async def activity_restart_server(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/activity/reveal", methods=["POST"])
 async def activity_reveal_file(request: Request) -> JSONResponse:
-    if not is_local_only_request(request, require_same_origin_post=True):
+    if not _is_activity_admin_request(request, require_same_origin_post=True):
         return JSONResponse({"error": "forbidden"}, status_code=403)
     try:
         payload = await request.json()
@@ -1807,6 +1835,117 @@ def _classify_result_status(result_text: str) -> str:
     return "ok"
 
 
+def _build_qualified_symbols(symbols: list[Any]) -> list[tuple[str, Any]]:
+    """Build (qualified_name, OutlineSymbol) pairs using nesting depth."""
+    stack: list[tuple[int, str]] = []
+    out: list[tuple[str, Any]] = []
+    for sym in symbols:
+        while stack and stack[-1][0] >= sym.depth:
+            stack.pop()
+        qname = ".".join([name for _, name in stack] + [sym.name]) if stack else sym.name
+        out.append((qname, sym))
+        stack.append((sym.depth, sym.name))
+    return out
+
+
+def _resolve_symbol_range(target: Path, symbol: str) -> tuple[int | None, int | None, str]:
+    """Resolve `symbol` inside `target` via code_outline.py -> (start_line, end_line, error_or_candidates)."""
+    sym_query = str(symbol or "").strip()
+    if not sym_query:
+        return None, None, ""
+    if not target.exists():
+        return None, None, f"错误：文件不存在：{target}"
+    if not target.is_file():
+        return None, None, f"错误：路径不是文件：{target}"
+    if is_protected_secret_file(target):
+        return None, None, f"安全拦截：禁止直接读取隔离密钥文件：{target}"
+    lang = detect_language(target)
+    if not lang:
+        return None, None, f"错误：暂不支持对 {target.suffix or target.name} 按 symbol 定位，请改用 start_line/end_line 或 search_files。"
+    try:
+        st = target.stat()
+        if st.st_size > _MAX_OUTLINE_BYTES:
+            return None, None, f"错误：文件过大（{_human_size(st.st_size)}），超过 symbol 解析上限（{_human_size(_MAX_OUTLINE_BYTES)}），请改用 search_files 定位行号。"
+        raw_b = target.read_bytes()
+        if _is_binary_bytes(raw_b[:4096]):
+            return None, None, f"错误：检测到二进制文件，无法解析 symbol：{target}"
+        source = raw_b.decode("utf-8", errors="replace")
+        _, symbols, outline_truncated = extract_outline(target, source, max_symbols=500)
+    except Exception as exc:
+        return None, None, f"错误：解析文件符号大纲失败：{exc}"
+
+    if not symbols:
+        return None, None, f"错误：{target.name} 中未提取到任何符号，请改用 search_files 定位。"
+
+    qpairs = _build_qualified_symbols(symbols)
+    q_lower = sym_query.lower()
+
+    exact = [(qn, s) for qn, s in qpairs if qn == sym_query]
+    if not exact:
+        exact = [(qn, s) for qn, s in qpairs if s.name == sym_query]
+    if not exact:
+        exact = [(qn, s) for qn, s in qpairs if qn.lower() == q_lower]
+    if not exact:
+        exact = [(qn, s) for qn, s in qpairs if s.name.lower() == q_lower]
+    if not exact:
+        exact = [(qn, s) for qn, s in qpairs if q_lower in qn.lower()]
+
+    if len(exact) == 1:
+        _, chosen = exact[0]
+        return chosen.start_line, chosen.end_line, ""
+    if len(exact) > 1:
+        lines = [f"在 {target} 中找到 {len(exact)} 个匹配 `{sym_query}` 的符号，请指定完整限定名（如 Class.method）或行号："]
+        for qn, s in exact[:15]:
+            lines.append(f"- {s.kind} {qn}{s.signature} (L{s.start_line}-L{s.end_line})")
+        if len(exact) > 15:
+            lines.append(f"... 其余 {len(exact) - 15} 个匹配已省略")
+        return None, None, redact_secrets("\n".join(lines))
+
+    top_hints = [f"{s.kind} {qn} (L{s.start_line}-L{s.end_line})" for qn, s in qpairs if s.depth == 0][:15]
+    hint_block = ("\n顶层符号参考：\n- " + "\n- ".join(top_hints)) if top_hints else ""
+    trunc_note = "（注：该文件符号数超过 500 上限，大纲已截断，建议改用 search_files 定位）" if outline_truncated else ""
+    return None, None, redact_secrets(f"错误：在 {target} 中未找到符号 `{sym_query}`。{trunc_note}{hint_block}")
+
+
+def _format_unread_outline_hint(target: Path, last_shown: int) -> str:
+    """Return a compact, capped outline of symbols starting after `last_shown`."""
+    if not detect_language(target):
+        return ""
+    try:
+        if target.stat().st_size > _MAX_OUTLINE_BYTES:
+            return ""
+        source = target.read_text(encoding="utf-8", errors="replace")
+        _, symbols, _ = extract_outline(target, source, max_symbols=500)
+    except Exception:
+        return ""
+    unread = [s for s in symbols if s.start_line > last_shown]
+    if not unread:
+        return ""
+    display = unread
+    top_only = False
+    if len(unread) > 40:
+        top = [s for s in unread if s.depth == 0]
+        if top:
+            display = top
+            top_only = True
+    lines = ["[未读部分符号大纲" + ("（仅列顶层）" if top_only else "") + "]"]
+    used = len(lines[0].encode("utf-8"))
+    shown = 0
+    for s in display[:40]:
+        indent = "  " * min(s.depth, 3)
+        entry = f"{indent}{s.kind} {s.name} (L{s.start_line}-L{s.end_line})"
+        elen = len(entry.encode("utf-8")) + 1
+        if used + elen > 2500:
+            break
+        lines.append(entry)
+        used += elen
+        shown += 1
+    rem = len(unread) - shown
+    if rem > 0:
+        lines.append(f"... 其余 {rem} 个未读符号，可用 get_file_outline 或 read_file(symbol=...) 查看")
+    return "\n" + "\n".join(lines)
+
+
 def _read_file_sync(
     path: str,
     start_line: int = 1,
@@ -1814,10 +1953,14 @@ def _read_file_sync(
     max_bytes: int = MAX_READ_BYTES,
     sid: str = "",
     cname: str = "",
+    symbol: str = "",
 ) -> str:
     t0 = time.monotonic()
     target = _resolve_path(path)
-    if start_line < 0:
+    sym_clean = str(symbol or "").strip()
+    if sym_clean:
+        line_hint = f"符号 {sym_clean}"
+    elif start_line < 0:
         line_hint = f"末尾 {abs(start_line)} 行"
     elif end_line:
         line_hint = f"第 {start_line}–{end_line} 行"
@@ -1828,6 +1971,15 @@ def _read_file_sync(
     status = "error"
     detail = ""
     try:
+        if sym_clean:
+            s_lo, s_hi, sym_err = _resolve_symbol_range(target, sym_clean)
+            if sym_err:
+                res = sym_err
+                status = _classify_result_status(res)
+                if status != "ok":
+                    detail = res[:500]
+                return res
+            start_line, end_line = s_lo or 1, s_hi
         res = _read_file_body(target, start_line, end_line, max_bytes)
         status = _classify_result_status(res)
         if status != "ok":
@@ -1999,17 +2151,48 @@ def _read_file_body(
     if not out_lines and start_line > line_count:
         return f"文件：{target} 共 {line_count} 行，请求的起始行 {start_line} 超出范围。"
 
-    header = (
-        f"文件：{target} (显示第 {start_line}-{last_shown} 行，文件仍有后续内容)"
-        if has_more
-        else f"文件：{target} (共 {line_count} 行)"
-    )
+    total_lines_known: int | None = None
+    total_bytes_known: int | None = None
+    if truncated:
+        try:
+            total_bytes_known = target.stat().st_size
+            if total_bytes_known <= 8 * 1024 * 1024:
+                with target.open("rb") as fb_cnt:
+                    cnt = 0
+                    last_b = b""
+                    while True:
+                        blk = fb_cnt.read(65536)
+                        if not blk:
+                            break
+                        cnt += blk.count(b"\n")
+                        last_b = blk[-1:]
+                    if last_b and last_b != b"\n":
+                        cnt += 1
+                    total_lines_known = cnt
+        except OSError:
+            pass
+
+    if has_more:
+        meta_parts = [f"显示第 {start_line}-{last_shown} 行"]
+        if total_lines_known is not None:
+            meta_parts.append(f"共 {total_lines_known} 行")
+        if total_bytes_known is not None:
+            meta_parts.append(_human_size(total_bytes_known))
+        else:
+            meta_parts.append("文件仍有后续内容")
+        header = f"文件：{target} ({'，'.join(meta_parts)})"
+    else:
+        header = f"文件：{target} (共 {line_count} 行)"
     result_lines = [header] + out_lines
     if truncated:
+        total_desc = f" / 共 {total_lines_known} 行" if total_lines_known is not None else ""
         result_lines.append(
-            f"\n[已截断：显示第 {start_line}-{last_shown} 行。"
+            f"\n[已截断：显示第 {start_line}-{last_shown} 行{total_desc}。"
             f"继续读取请传 start_line={last_shown + 1}]"
         )
+        outline_hint = _format_unread_outline_hint(target, last_shown)
+        if outline_hint:
+            result_lines.append(outline_hint)
     return redact_secrets("\n".join(result_lines)) + _build_rule_reminder_if_needed(target)
 
 
@@ -2019,11 +2202,12 @@ async def read_file(
     start_line: int = 1,
     end_line: int | None = None,
     max_bytes: int = MAX_READ_BYTES,
+    symbol: str = "",
     ctx: Context | None = None,
 ) -> str:
-    """Read a text file with line numbers. Supports negative start_line (e.g. -80 reads the last 80 lines) and cross-drive paths."""
+    """Read a text file with line numbers. Supports negative start_line (e.g. -80 reads the last 80 lines), direct `symbol` lookup (e.g. `MyClass.method`), and cross-drive paths."""
     sid, cname = _extract_session_info(ctx)
-    res = await asyncio.to_thread(_read_file_sync, path, start_line, end_line, max_bytes, sid, cname)
+    res = await asyncio.to_thread(_read_file_sync, path, start_line, end_line, max_bytes, sid, cname, symbol)
     return res + _collect_bg_job_notifications(sid)
 
 
@@ -2783,6 +2967,7 @@ def _search_files_sync(
     max_results: int = 100,
     sid: str = "",
     cname: str = "",
+    context_lines: int = 0,
 ) -> str:
     t0 = time.monotonic()
     target = _resolve_path(path)
@@ -2805,7 +2990,7 @@ def _search_files_sync(
     status = "error"
     detail = ""
     try:
-        res = _search_files_body(query, target, is_regex, case_sensitive, file_glob, max_results)
+        res = _search_files_body(query, target, is_regex, case_sensitive, file_glob, max_results, context_lines=context_lines)
         status = _classify_result_status(res)
         if status != "ok":
             detail = res[:500]
@@ -2825,6 +3010,9 @@ def _search_files_sync(
         )
 
 
+_MAX_SEARCH_OUTPUT_BYTES = 24 * 1024
+
+
 def _search_files_body(
     query: str,
     target: Path,
@@ -2832,6 +3020,8 @@ def _search_files_body(
     case_sensitive: bool = False,
     file_glob: str = "",
     max_results: int = 100,
+    context_lines: int = 0,
+    max_output_bytes: int = _MAX_SEARCH_OUTPUT_BYTES,
 ) -> str:
     if not target.exists():
         return f"错误：路径不存在：{target}"
@@ -2843,7 +3033,14 @@ def _search_files_body(
         return f"错误：正则表达式无效：{exc}"
 
     max_results = max(1, min(max_results, 500))
+    ctx_lines = max(0, min(_safe_int(context_lines, 0), 5))
+    byte_limit = max(2048, min(_safe_int(max_output_bytes, _MAX_SEARCH_OUTPUT_BYTES), _MAX_SEARCH_OUTPUT_BYTES))
     matches: list[str] = []
+    match_count = 0
+    used_bytes = 0
+    byte_capped = False
+    limit_reached = False
+    has_emitted_any = False
 
     def _iter_candidate_files():
         if target.is_file():
@@ -2872,15 +3069,41 @@ def _search_files_body(
                     continue
                 yield fpath
 
+    def _clean_snippet(raw: str, strip_ws: bool = True) -> str:
+        s = redact_secrets(raw.strip() if strip_ws else raw.rstrip())
+        return (s[:300] + "...") if len(s) > 300 else s
+
+    def _append_block(block_lines: list[str]) -> bool:
+        nonlocal used_bytes, byte_capped, has_emitted_any
+        blen = sum(len(t.encode("utf-8")) + 1 for t in block_lines)
+        if used_bytes + blen > byte_limit and matches:
+            byte_capped = True
+            return False
+        matches.extend(block_lines)
+        used_bytes += blen
+        has_emitted_any = True
+        return True
+
     max_search_line_chars = 8192
     is_target_dir = target.is_dir()
     for fpath in _iter_candidate_files():
+        if byte_capped or limit_reached:
+            break
         try:
             with fpath.open("rb") as fb:
                 if _is_binary_bytes(fb.read(4096)):
                     continue
+            display_path = str(fpath)
+            if is_target_dir:
+                try:
+                    display_path = str(fpath.relative_to(target))
+                except ValueError:
+                    pass
             with fpath.open("r", encoding="utf-8", errors="replace") as ft:
                 idx = 0
+                prev_buf: deque[tuple[int, str]] = deque(maxlen=ctx_lines) if ctx_lines > 0 else deque(maxlen=0)
+                last_emitted_line = 0
+                after_remaining = 0
                 while True:
                     raw_line = ft.readline(max_search_line_chars)
                     if not raw_line:
@@ -2893,28 +3116,67 @@ def _search_files_body(
                             if not extra or extra.endswith("\n") or extra.endswith("\r"):
                                 break
                     line = raw_line.rstrip("\r\n")
-                    if pattern.search(line):
-                        display_path = str(fpath)
-                        if is_target_dir:
-                            try:
-                                display_path = str(fpath.relative_to(target))
-                            except ValueError:
-                                pass
-                        snippet = redact_secrets(line.strip())
-                        if len(snippet) > 300:
-                            snippet = snippet[:300] + "..."
-                        matches.append(f"{display_path}:{idx}: {snippet}")
-                        if len(matches) >= max_results:
-                            matches.append(
-                                f"\n[已达到最大返回条数 {max_results}，请缩小搜索范围或提供 file_glob。]"
+                    is_hit = bool(pattern.search(line))
+                    if limit_reached:
+                        if is_hit or after_remaining <= 0:
+                            break
+                        if not _append_block([f"{display_path}-{idx}- {_clean_snippet(line, strip_ws=False)}"]):
+                            break
+                        last_emitted_line = idx
+                        after_remaining -= 1
+                        if after_remaining <= 0:
+                            break
+                        continue
+                    if is_hit:
+                        if ctx_lines > 0:
+                            pending_before = [(ln, txt) for ln, txt in prev_buf if ln > last_emitted_line]
+                            first_block_line = pending_before[0][0] if pending_before else idx
+                            hunk: list[str] = []
+                            need_sep = (
+                                (last_emitted_line == 0 and has_emitted_any)
+                                or (last_emitted_line > 0 and first_block_line > last_emitted_line + 1)
                             )
-                            return f"搜索：{query}（目录：{target}）\n" + "\n".join(matches)
+                            if need_sep:
+                                hunk.append("--")
+                            for b_ln, b_txt in pending_before:
+                                hunk.append(f"{display_path}-{b_ln}- {_clean_snippet(b_txt, strip_ws=False)}")
+                            hunk.append(f"{display_path}:{idx}: {_clean_snippet(line, strip_ws=False)}")
+                            if not _append_block(hunk):
+                                break
+                            last_emitted_line = idx
+                            after_remaining = ctx_lines
+                            prev_buf.clear()
+                        else:
+                            if not _append_block([f"{display_path}:{idx}: {_clean_snippet(line, strip_ws=True)}"]):
+                                break
+                        match_count += 1
+                        if match_count >= max_results:
+                            limit_reached = True
+                            if ctx_lines == 0:
+                                break
+                    elif ctx_lines > 0:
+                        if after_remaining > 0:
+                            if not _append_block([f"{display_path}-{idx}- {_clean_snippet(line, strip_ws=False)}"]):
+                                break
+                            last_emitted_line = idx
+                            after_remaining -= 1
+                        else:
+                            prev_buf.append((idx, line))
         except OSError:
             continue
 
     if not matches:
         return f"未找到匹配内容：{query}（目录：{target}）"
-    return f"搜索：{query}（目录：{target}，共 {len(matches)} 条匹配）\n" + "\n".join(matches)
+    if limit_reached:
+        matches.append(
+            f"\n[已达到最大返回条数 {max_results}，请缩小搜索范围或提供 file_glob。]"
+        )
+    elif byte_capped:
+        matches.append(
+            f"\n[搜索输出已达 {_human_size(byte_limit)} 上限，后续匹配已省略；可缩小范围或设 context_lines=0。]"
+        )
+    ctx_note = f"，前后各 {ctx_lines} 行上下文" if ctx_lines > 0 else ""
+    return f"搜索：{query}（目录：{target}，共 {match_count} 条匹配{ctx_note}）\n" + "\n".join(matches)
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
@@ -2925,11 +3187,12 @@ async def search_files(
     case_sensitive: bool = False,
     file_glob: str = "",
     max_results: int = 100,
+    context_lines: int = 0,
     ctx: Context | None = None,
 ) -> str:
-    """Search text or regex across files. Defaults to the configured workspace (LOCAL_MCP_WORKSPACE); supports cross-drive paths."""
+    """Search text or regex across files (supports optional `context_lines` 0–5 to include surrounding lines and merge overlaps). Defaults to the configured workspace (LOCAL_MCP_WORKSPACE); supports cross-drive paths."""
     sid, cname = _extract_session_info(ctx)
-    res = await asyncio.to_thread(_search_files_sync, query, path, is_regex, case_sensitive, file_glob, max_results, sid, cname)
+    res = await asyncio.to_thread(_search_files_sync, query, path, is_regex, case_sensitive, file_glob, max_results, sid, cname, context_lines)
     return res + _collect_bg_job_notifications(sid)
 
 
@@ -3121,11 +3384,13 @@ def _batch_search_files_sync(
     max_results_per_query: int,
     sid: str,
     cname: str,
+    context_lines: int = 0,
 ) -> str:
     t0 = time.monotonic()
     if not isinstance(queries, list) or not queries:
         return "错误：queries 必须是非空列表（最多 8 条）。"
 
+    default_ctx = max(0, min(_safe_int(context_lines, 0), 5))
     specs: list[dict[str, Any]] = []
     for item in queries:
         if len(specs) >= _MAX_BATCH_SEARCH_QUERIES:
@@ -3140,11 +3405,13 @@ def _batch_search_files_sync(
                         "is_regex": is_regex,
                         "case_sensitive": case_sensitive,
                         "file_glob": file_glob,
+                        "context_lines": default_ctx,
                     }
                 )
         elif isinstance(item, dict):
             q = str(item.get("query") or "").strip()
             if q:
+                item_ctx = max(0, min(_safe_int(item.get("context_lines"), default_ctx), 5))
                 specs.append(
                     {
                         "query": q,
@@ -3152,6 +3419,7 @@ def _batch_search_files_sync(
                         "is_regex": bool(item.get("is_regex", is_regex)),
                         "case_sensitive": bool(item.get("case_sensitive", case_sensitive)),
                         "file_glob": str(item.get("file_glob") if item.get("file_glob") is not None else file_glob),
+                        "context_lines": item_ctx,
                     }
                 )
 
@@ -3159,6 +3427,7 @@ def _batch_search_files_sync(
         return "错误：queries 中未包含有效关键词。"
 
     per_cap = max(1, min(_safe_int(max_results_per_query, 20), 50))
+    per_query_bytes = max(6144, min(_MAX_SEARCH_OUTPUT_BYTES, _MAX_BATCH_SEARCH_BYTES // max(1, len(specs))))
     default_target = _resolve_path(path)
 
     def _run_one(spec: dict[str, Any]) -> tuple[str, str]:
@@ -3171,6 +3440,8 @@ def _batch_search_files_sync(
                 spec["case_sensitive"],
                 spec["file_glob"],
                 per_cap,
+                context_lines=spec["context_lines"],
+                max_output_bytes=per_query_bytes,
             )
             return spec["query"], out
         except Exception as exc:
@@ -3216,9 +3487,10 @@ async def batch_search_files(
     case_sensitive: bool = False,
     file_glob: str = "",
     max_results_per_query: int = 20,
+    context_lines: int = 0,
     ctx: Context | None = None,
 ) -> str:
-    """Run up to 8 concurrent text/regex searches in a single call to minimize web-client round-trips. Each entry in `queries` may be a string or an object `{query, path?, is_regex?, case_sensitive?, file_glob?}`."""
+    """Run up to 8 concurrent text/regex searches in a single call to minimize web-client round-trips. Each entry in `queries` may be a string or an object `{query, path?, is_regex?, case_sensitive?, file_glob?, context_lines?}`."""
     sid, cname = _extract_session_info(ctx)
     res = await asyncio.to_thread(
         _batch_search_files_sync,
@@ -3230,8 +3502,30 @@ async def batch_search_files(
         max_results_per_query,
         sid,
         cname,
+        context_lines,
     )
     return res + _collect_bg_job_notifications(sid)
+
+
+def _allocate_water_filling_budgets(estimates: list[int], total_budget: int, min_slot: int = 1024) -> list[int]:
+    """Allocate `total_budget` across items via water-filling so small files don't waste quota."""
+    n = len(estimates)
+    if n == 0:
+        return []
+    allocs = [0] * n
+    order = sorted(range(n), key=lambda i: estimates[i])
+    remaining = max(0, total_budget)
+    for pos, idx in enumerate(order):
+        left = n - pos
+        fair = remaining // left if left > 0 else 0
+        need = max(min_slot, estimates[idx])
+        if need <= fair:
+            alloc = need
+        else:
+            alloc = min(remaining, max(256, fair))
+        allocs[idx] = alloc
+        remaining = max(0, remaining - alloc)
+    return allocs
 
 
 def _batch_read_files_sync(
@@ -3251,7 +3545,7 @@ def _batch_read_files_sync(
         if isinstance(item, str):
             p = item.strip()
             if p:
-                specs.append({"path": p, "start_line": 1, "end_line": None})
+                specs.append({"path": p, "start_line": 1, "end_line": None, "symbol": ""})
         elif isinstance(item, dict):
             p = str(item.get("path") or "").strip()
             if p:
@@ -3262,35 +3556,65 @@ def _batch_read_files_sync(
                     parsed_el = _safe_int(raw_el, 0)
                     if parsed_el >= 1:
                         el = max(sl, parsed_el)
-                specs.append({"path": p, "start_line": sl, "end_line": el})
+                sym = str(item.get("symbol") or "").strip()
+                specs.append({"path": p, "start_line": sl, "end_line": el, "symbol": sym})
 
     if not specs:
         return "错误：files 中未包含有效文件路径。"
 
     budget = max(4096, min(_safe_int(total_max_bytes, 65536), 131072))
-    parts: list[str] = [f"批量读取完成（共 {len(specs)} 个文件，总预算 {_human_size(budget)}）"]
+    parts: list[str] = [f"批量读取完成（共 {len(specs)} 个文件，总预算 {_human_size(budget)}，动态配额分配）"]
     if len(files) > _MAX_BATCH_READ_FILES:
         parts.append(f"[提示：超过上限，仅读取前 {_MAX_BATCH_READ_FILES} 个文件]")
 
-    first_target: Path | None = None
+    targets: list[Path] = [_resolve_path(spec["path"]) for spec in specs]
+    estimates: list[int] = []
+    for spec, tgt in zip(specs, targets):
+        if spec["symbol"]:
+            estimates.append(min(budget, 12288))
+        elif spec["end_line"] is not None:
+            est_lines = max(1, spec["end_line"] - spec["start_line"] + 1)
+            estimates.append(min(budget, est_lines * 100 + 512))
+        elif spec["start_line"] < 0:
+            estimates.append(min(budget, abs(spec["start_line"]) * 100 + 512))
+        else:
+            try:
+                fsize = tgt.stat().st_size if tgt.is_file() else 1024
+                # Account for line-number prefixes (~18% overhead + header)
+                estimates.append(min(budget, int(fsize * 1.2) + 512))
+            except OSError:
+                estimates.append(1024)
+
+    slot_budgets = _allocate_water_filling_budgets(estimates, budget)
+
+    first_target: Path | None = targets[0] if targets else None
     remaining_budget = budget
-    for idx, spec in enumerate(specs, start=1):
+    for idx, (spec, target, planned_slot) in enumerate(zip(specs, targets, slot_budgets), start=1):
         remaining_files = len(specs) - idx + 1
         if remaining_budget <= 0:
             parts.append(f"\n[已达本批总预算 {_human_size(budget)}，其余 {remaining_files} 个文件已省略。]")
             break
-        slot_budget = max(256, remaining_budget // remaining_files)
-        target = _resolve_path(spec["path"])
-        if first_target is None:
-            first_target = target
+        # Protect planned quotas for remaining files while letting unused surplus flow forward
+        future_reserved = sum(slot_budgets[idx:])
+        max_this_slot = max(256, remaining_budget - future_reserved)
+        slot_budget = min(remaining_budget, max(planned_slot, max_this_slot))
         try:
-            body = _read_file_body(target, spec["start_line"], spec["end_line"], slot_budget)
+            sl, el = spec["start_line"], spec["end_line"]
+            if spec["symbol"]:
+                s_lo, s_hi, sym_err = _resolve_symbol_range(target, spec["symbol"])
+                if sym_err:
+                    body = sym_err
+                else:
+                    body = _read_file_body(target, s_lo or 1, s_hi, slot_budget)
+            else:
+                body = _read_file_body(target, sl, el, slot_budget)
         except Exception as exc:
             body = f"错误：读取文件异常：{exc}"
         block = f"\n=== [{idx}/{len(specs)}] {spec['path']} ===\n{body}"
         b_len = len(block.encode("utf-8"))
-        if b_len > slot_budget:
-            block = block.encode("utf-8")[:slot_budget].decode("utf-8", errors="ignore") + "\n... (单文件预算截断)"
+        hard_cap = min(slot_budget, remaining_budget)
+        if b_len > hard_cap:
+            block = block.encode("utf-8")[:hard_cap].decode("utf-8", errors="ignore") + "\n... (单文件预算截断)"
             b_len = len(block.encode("utf-8"))
         parts.append(block)
         remaining_budget = max(0, remaining_budget - b_len)
@@ -3316,7 +3640,7 @@ async def batch_read_files(
     total_max_bytes: int = 65536,
     ctx: Context | None = None,
 ) -> str:
-    """Read up to 6 local text files or line ranges in a single call with balanced byte budgets. Each entry in `files` may be a file path string or `{path, start_line?, end_line?}`."""
+    """Read up to 6 local text files, line ranges, or symbols in a single call with dynamic water-filling byte budgets. Each entry in `files` may be a file path string or `{path, start_line?, end_line?, symbol?}`."""
     sid, cname = _extract_session_info(ctx)
     res = await asyncio.to_thread(_batch_read_files_sync, files, total_max_bytes, sid, cname)
     return res + _collect_bg_job_notifications(sid)
@@ -3826,7 +4150,15 @@ def _batch_edit_files_sync(
             orig_text_map[key] = decoded
             cur_text_map[key] = decoded
 
+        batch_errors: list[str] = []
+        fail_count = 0
+        skip_count = 0
+        failed_canons: set[str] = set()
         for idx, target, _resolved, canon, old_text, new_text, replace_all, exp_rep, s_line, e_line in parsed:
+            if canon in failed_canons:
+                batch_errors.append(f"第 {idx} 项（{target}）：因同文件前序修改校验失败，已跳过后续匹配校验。")
+                skip_count += 1
+                continue
             buf = cur_text_map[canon]
             updated_buf, rep_cnt, edit_err = _apply_targeted_edit(
                 buf,
@@ -3840,9 +4172,21 @@ def _batch_edit_files_sync(
                 batch_prefix=f"第 {idx} 项",
             )
             if edit_err or updated_buf is None:
-                return f"{edit_err} 已取消整批修改（未写入任何文件）。"
+                batch_errors.append(edit_err or f"错误：第 {idx} 项（{target}）修改失败。")
+                failed_canons.add(canon)
+                fail_count += 1
+                continue
             cur_text_map[canon] = updated_buf
             replace_counts[canon] += rep_cnt
+
+        if batch_errors:
+            if len(batch_errors) == 1:
+                return f"{batch_errors[0]} 已取消整批修改（未写入任何文件）。"
+            skip_note = f"（另有 {skip_count} 项因同文件前序失败跳过）" if skip_count > 0 else ""
+            return (
+                f"错误：批量修改校验发现 {fail_count} 处失败{skip_note}，已取消整批修改（未写入任何文件）：\n\n"
+                + "\n\n".join(batch_errors)
+            )
 
         modified_keys = [k for k in sorted_keys if cur_text_map[k] != orig_text_map[k]]
         for key in modified_keys:
@@ -4593,6 +4937,183 @@ _DIGEST_NOISE_RE = re.compile(
 )
 
 
+_SPILL_DIR = Path.home() / ".cache" / "web-ai-local-mcp" / "spill"
+_MAX_SPILL_FILES = 20
+_SPILL_TTL_SECONDS = 24 * 3600
+_SPILL_ERROR_LINE_RE = re.compile(
+    r"(?:\berror(?::|\b)|\bfatal:|\bFAILED\b|\bFAIL\b|Traceback \(most recent call last\)|"
+    r"\bAssertionError\b|\bException\b|\bpanic:|\bBUILD FAILED\b|Segmentation fault|✗|❌)",
+    re.IGNORECASE,
+)
+
+
+def _write_command_spill_log(redacted_text: str) -> Path | None:
+    """Persist redacted full command output to a private 0600 spill file and prune old logs."""
+    try:
+        _SPILL_DIR.mkdir(parents=True, exist_ok=True)
+        dir_st = os.lstat(_SPILL_DIR)
+        if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+            return None
+        try:
+            os.chmod(_SPILL_DIR, 0o700)
+        except OSError:
+            pass
+
+        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+        fname = f"cmd-{ts}-{secrets.token_hex(4)}.log"
+        target = _SPILL_DIR / fname
+        open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(target), open_flags, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as fh:
+                fh.write(redacted_text)
+        except Exception:
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+        # Best-effort prune: drop expired (>24h) and keep at most _MAX_SPILL_FILES newest logs
+        try:
+            now_ts = time.time()
+            entries: list[tuple[float, Path]] = []
+            for p in _SPILL_DIR.glob("cmd-*.log"):
+                try:
+                    st = os.lstat(p)
+                    if stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                        entries.append((st.st_mtime, p))
+                except OSError:
+                    continue
+            entries.sort(key=lambda item: item[0], reverse=True)
+            for idx, (mtime, p) in enumerate(entries):
+                if idx >= _MAX_SPILL_FILES or (now_ts - mtime) > _SPILL_TTL_SECONDS:
+                    try:
+                        p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return target
+    except OSError:
+        return None
+
+
+def _format_bounded_command_output(
+    text: str,
+    *,
+    spill_path: Path | None = None,
+    raw_total_lines: int | None = None,
+    raw_total_len: int | None = None,
+    head_chars: int = 3000,
+    error_chars: int = 6000,
+    tail_chars: int = 5000,
+    line_numbers_match_spill: bool = True,
+) -> str:
+    """Return a fixed-budget Head + Error-clusters + Tail view with spill path pointer."""
+    total_len = raw_total_len if raw_total_len is not None else len(text)
+    lines = text.splitlines()
+    total_lines = raw_total_lines if raw_total_lines is not None else len(lines)
+
+    # Fallback for single-line / ultra-long-line blobs (e.g. minified JSON) where line slicing loses tail
+    if len(lines) <= 2 and len(text) > head_chars + tail_chars:
+        omitted_chars = max(0, len(text) - head_chars - tail_chars)
+        parts = [
+            f"[输出过长（共 {total_lines} 行 / {total_len} 字符，单行超长），已按字符保留首尾]",
+            "--- 开头 ---",
+            text[:head_chars],
+            f"... [已省略中间 {omitted_chars} 字符] ...",
+            "--- 结尾 ---",
+            text[-tail_chars:],
+        ]
+        if spill_path is not None:
+            parts.append(
+                f"\n[完整输出共 {total_lines} 行 / {total_len} 字符，已脱敏保存至 {spill_path}；"
+                "可用 read_file / search_files 分段精确查看]"
+            )
+        return "\n".join(parts)
+
+    # 1. Head slice on line boundary
+    head_lines: list[str] = []
+    head_used = 0
+    head_end_idx = 0
+    for i, ln in enumerate(lines):
+        clipped = ln[:400] + ("..." if len(ln) > 400 else "")
+        if head_used + len(clipped) + 1 > head_chars and head_lines:
+            break
+        head_lines.append(clipped)
+        head_used += len(clipped) + 1
+        head_end_idx = i + 1
+
+    # 2. Tail slice on line boundary
+    tail_lines_rev: list[str] = []
+    tail_used = 0
+    tail_start_idx = len(lines)
+    for i in range(len(lines) - 1, head_end_idx - 1, -1):
+        ln = lines[i]
+        clipped = ln[:400] + ("..." if len(ln) > 400 else "")
+        if tail_used + len(clipped) + 1 > tail_chars and tail_lines_rev:
+            break
+        tail_lines_rev.append(clipped)
+        tail_used += len(clipped) + 1
+        tail_start_idx = i
+    tail_lines = list(reversed(tail_lines_rev))
+
+    # 3. Middle deduplicated error clusters (±1 context line)
+    err_indices: set[int] = set()
+    seen_err_norms: set[str] = set()
+    for i in range(head_end_idx, tail_start_idx):
+        ln = lines[i]
+        if _SPILL_ERROR_LINE_RE.search(ln):
+            norm = ln.strip()[:160]
+            if norm in seen_err_norms:
+                continue
+            seen_err_norms.add(norm)
+            for j in range(max(head_end_idx, i - 1), min(tail_start_idx, i + 2)):
+                err_indices.add(j)
+
+    err_lines: list[str] = []
+    err_used = 0
+    shown_err_count = 0
+    prev_i = -10
+    for i in sorted(err_indices):
+        clipped = lines[i][:400] + ("..." if len(lines[i]) > 400 else "")
+        entry = f"L{i + 1}: {clipped}" if line_numbers_match_spill else clipped
+        sep = ["--"] if (prev_i >= 0 and i > prev_i + 1) else []
+        add_len = len(entry) + 1 + (3 if sep else 0)
+        if err_used + add_len > error_chars:
+            err_lines.append("... (更多错误行已折叠，请读取完整落盘日志)")
+            break
+        err_lines.extend(sep)
+        err_lines.append(entry)
+        err_used += add_len
+        shown_err_count += 1
+        prev_i = i
+
+    omitted_mid = max(0, tail_start_idx - head_end_idx)
+    skipped_normal = max(0, omitted_mid - shown_err_count)
+    parts: list[str] = [
+        f"[输出过长（共 {total_lines} 行 / {total_len} 字符），已按「头部 + 关键错误簇 + 尾部」保真摘要]"
+    ]
+    if head_lines:
+        parts.append("--- 开头 ---")
+        parts.append("\n".join(head_lines))
+    if err_lines:
+        parts.append(f"--- 中间关键错误/失败行（跳过其余 {skipped_normal} 行常规输出）---")
+        parts.append("\n".join(err_lines))
+    elif omitted_mid > 0:
+        parts.append(f"... [已省略中间 {omitted_mid} 行] ...")
+    if tail_lines:
+        parts.append("--- 结尾 ---")
+        parts.append("\n".join(tail_lines))
+    if spill_path is not None:
+        parts.append(
+            f"\n[完整输出共 {total_lines} 行 / {total_len} 字符，已脱敏保存至 {spill_path}；"
+            "可用 read_file / search_files 分段精确查看]"
+        )
+    return "\n".join(parts)
+
+
 def _digest_command_output(raw_text: str, command: str) -> str:
     """折叠构建与测试噪音（xcodebuild/swift test/pytest/npm test 等），仅保留错误、警告、失败与汇总。"""
     lines = raw_text.splitlines()
@@ -4968,16 +5489,37 @@ async def run_command(
         if combined and not combined.endswith("\n"):
             combined += "\n"
         combined += f"[stderr]\n{stderr_text}"
-    combined = redact_secrets(combined)
-    if mode_clean == "digest" and combined:
-        combined = _digest_command_output(combined, command)
+    combined_redacted = redact_secrets(combined)
+    raw_total_len = len(combined_redacted)
+    raw_total_lines = combined_redacted.count("\n") + (1 if combined_redacted and not combined_redacted.endswith("\n") else 0)
+    spill_path: Path | None = None
 
-    total_len = len(combined)
-    if total_len > MAX_COMMAND_OUTPUT_CHARS:
-        combined = (
-            f"[输出过长，共 {total_len} 字符，以下保留最后 {MAX_COMMAND_OUTPUT_CHARS} 字符]\n"
-            + combined[-MAX_COMMAND_OUTPUT_CHARS:]
-        )
+    if mode_clean == "digest" and combined_redacted:
+        digested = _digest_command_output(combined_redacted, command)
+        need_spill = (raw_total_len > 16000 and len(digested) < raw_total_len) or (len(digested) > MAX_COMMAND_OUTPUT_CHARS)
+        if need_spill:
+            spill_path = await asyncio.to_thread(_write_command_spill_log, combined_redacted)
+        combined = digested
+        if len(combined) > MAX_COMMAND_OUTPUT_CHARS:
+            combined = _format_bounded_command_output(
+                combined,
+                spill_path=spill_path,
+                raw_total_lines=raw_total_lines,
+                raw_total_len=raw_total_len,
+                line_numbers_match_spill=False,
+            )
+        elif spill_path is not None:
+            combined += f"\n\n[完整原始输出共 {raw_total_lines} 行 / {raw_total_len} 字符，已脱敏保存至 {spill_path}；可用 read_file / search_files 查看细节]"
+    else:
+        combined = combined_redacted
+        if raw_total_len > MAX_COMMAND_OUTPUT_CHARS:
+            spill_path = await asyncio.to_thread(_write_command_spill_log, combined_redacted)
+            combined = _format_bounded_command_output(
+                combined_redacted,
+                spill_path=spill_path,
+                raw_total_lines=raw_total_lines,
+                raw_total_len=raw_total_len,
+            )
 
     short_cmd = _summarize_command(command, 100)
     dur_ms = max(0, int((time.monotonic() - t0) * 1000))
