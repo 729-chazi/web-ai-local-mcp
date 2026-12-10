@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Web MCP 自动续接 (Web AI Local MCP Auto-Resume)
 // @namespace    https://github.com/729-chazi/web-ai-local-mcp
-// @version      1.6.0
+// @version      1.6.1
 // @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号自动续接，支持发送前自动附带 @Web AI Local MCP 蓝标、自动点击 MCP 工具调用权限确认（优先「始终允许」，回退「允许一次」/「允许」），并支持后台标签页交由本机无头 Chrome 守护自动续接。
 // @author       web-ai-local-mcp
 // @match        https://gemini.google.com/*
@@ -26,6 +26,7 @@
     autoMentionStorageKey: 'web_ai_local_mcp_auto_mention_enabled',
     autoApproveStorageKey: 'web_ai_local_mcp_auto_approve_enabled',
     autoApproveCooldownMs: 650,
+    autoApproveButtonRetryMs: 4000,
   };
 
   let enabled = localStorage.getItem(CONFIG.storageKey) !== 'false';
@@ -45,8 +46,10 @@
   let wasGenerating = false;
   let mutationTimer = null;
   let approveMutationTimer = null;
+  let approveCooldownTimer = null;
+  let autoApproveFeedbackTimer = null;
   let autoMentionInterceptorsInstalled = false;
-  const clickedApproveButtons = new WeakSet();
+  const clickedApproveButtons = new WeakMap();
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -551,9 +554,13 @@
     'reject',
   ]);
   const APPROVE_FORBIDDEN_CONTEXT_RE =
-    /(?:删除对话|删除此对话|delete\s+chat|断开连接|移除连接|disconnect|remove\s+app|退出登录|sign\s+out|cookie|通知权限|桌面通知|browser\s+notifications?)/i;
+    /(?:删除对话|删除此对话|delete\s+chat|断开连接|移除连接|disconnect|remove\s+app|退出登录|sign\s+out|cookie|通知权限|桌面通知|browser\s+notifications?|剪贴板|clipboard|摄像头|camera|麦克风|microphone|位置信息|获取位置|geolocation)/i;
+  const APPROVE_STRONG_MCP_RE =
+    /(?:web\s*ai\s*local\s*mcp|\bmcp\b|工具调用|调用工具|扩展程序|关联应用|connected\s+app|run_command|edit_file|write_file|read_file|tool\s+call)/i;
   const APPROVE_POSITIVE_CONTEXT_RE =
-    /(?:web\s*ai\s*local\s*mcp|mcp|工具|tool|扩展|extension|关联应用|connected\s+app|是否允许|请求权限|运行|执行|调用|访问|allow\s+.+\s+to|confirm\s+action|permission)/i;
+    /(?:web\s*ai\s*local\s*mcp|\bmcp\b|工具|tool|扩展|extension|关联应用|connected\s+app|是否允许|请求权限|运行|执行|调用|访问|allow\s+.+\s+to|confirm\s+action|permission)/i;
+  const ICON_CLASS_RE =
+    /(?:^|\s)(?:mat-icon|material-icons|material-symbols|google-symbols|google-material-icons)/;
 
   function getCleanButtonText(btn) {
     if (!btn) return '';
@@ -568,15 +575,16 @@
         }
         if (node.nodeType !== 1) return;
         const el = node;
+        const tag = (el.tagName || '').toUpperCase();
+        const cls = typeof el.className === 'string' ? el.className : '';
         if (
           el.getAttribute('aria-hidden') === 'true' ||
-          el.tagName === 'MAT-ICON' ||
-          el.tagName === 'SVG' ||
-          (el.classList &&
-            (el.classList.contains('mat-icon') ||
-              el.classList.contains('material-icons') ||
-              el.classList.contains('material-symbols-outlined') ||
-              el.classList.contains('google-symbols')))
+          el.getAttribute('role') === 'img' ||
+          tag === 'MAT-ICON' ||
+          tag === 'SVG' ||
+          tag === 'STYLE' ||
+          tag === 'SCRIPT' ||
+          (cls && ICON_CLASS_RE.test(cls))
         ) {
           return;
         }
@@ -594,47 +602,89 @@
   function classifyApproveLabel(label) {
     const norm = String(label || '').replace(/\s+/g, ' ').trim().toLowerCase();
     if (!norm) return 0;
-    if (APPROVE_ALWAYS_LABELS.has(norm)) return 1;
-    if (APPROVE_ONCE_LABELS.has(norm)) return 2;
-    if (APPROVE_PLAIN_LABELS.has(norm)) return 3;
+    const compact = /[\u4e00-\u9fff]/.test(norm) ? norm.replace(/\s+/g, '') : norm;
+    if (APPROVE_ALWAYS_LABELS.has(norm) || APPROVE_ALWAYS_LABELS.has(compact)) return 1;
+    if (APPROVE_ONCE_LABELS.has(norm) || APPROVE_ONCE_LABELS.has(compact)) return 2;
+    if (APPROVE_PLAIN_LABELS.has(norm) || APPROVE_PLAIN_LABELS.has(compact)) return 3;
     return 0;
   }
 
   function findPermissionContainer(btn) {
     if (!btn || !btn.closest) return null;
-    const explicit = btn.closest(
-      'mat-dialog-container, [role="dialog"], [role="alertdialog"], .cdk-overlay-pane, model-response, [data-message-author-role="model"], .response-container'
-    );
-    if (explicit) return explicit;
-    // 兜底向上找 4 层包含多个操作按钮的卡片容器
+    // 1. 模态弹窗/浮层优先直接作为容器
+    const modal = btn.closest('mat-dialog-container, [role="dialog"], [role="alertdialog"], .cdk-overlay-pane');
+    if (modal) return modal;
+
+    // 2. 内联卡片：向上寻找最小卡片祖先（遇到 model-response/main 即止），避免被整条长回复的文本污染
+    const stopSelector = 'model-response, [data-message-author-role="model"], .response-container, main, chat-window';
     let cur = btn.parentElement;
-    for (let depth = 0; cur && depth < 5; depth += 1) {
+    for (let depth = 0; cur && depth < 6; depth += 1) {
       if (cur === document.body || cur === document.documentElement) break;
-      const btns = cur.querySelectorAll('button, [role="button"]');
-      if (btns.length >= 2 && btns.length <= 8) return cur;
+      if (cur.matches && cur.matches(stopSelector)) break;
+      const visibleBtns = Array.from(cur.querySelectorAll('button, [role="button"]')).filter((b) => isVisible(b));
+      if (visibleBtns.length >= 2 && visibleBtns.length <= 6) {
+        const textLen = String(cur.innerText || cur.textContent || '').trim().length;
+        if (textLen >= 8 && textLen <= 1500) return cur;
+      }
       cur = cur.parentElement;
     }
-    return btn.parentElement;
+
+    // 3. 兜底回退到最近的回复容器或直接父节点
+    return btn.closest('model-response, [data-message-author-role="model"], .response-container') || btn.parentElement;
+  }
+
+  function clickApproveElement(el) {
+    try {
+      if (typeof el.focus === 'function') el.focus({ preventScroll: true });
+    } catch (_) {}
+    if ((el.tagName || '').toUpperCase() !== 'BUTTON') {
+      for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
+        try {
+          el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
+        } catch (_) {}
+      }
+    }
+    el.click();
   }
 
   function tryAutoApprovePermission() {
     if (!autoApproveEnabled) return false;
-    if (Date.now() - lastAutoApproveAt < CONFIG.autoApproveCooldownMs) return false;
+    const now = Date.now();
+    const elapsed = now - lastAutoApproveAt;
+    if (elapsed < CONFIG.autoApproveCooldownMs) {
+      if (approveCooldownTimer === null) {
+        approveCooldownTimer = setTimeout(() => {
+          approveCooldownTimer = null;
+          tryAutoApprovePermission();
+        }, CONFIG.autoApproveCooldownMs - elapsed + 30);
+      }
+      return false;
+    }
 
     const controlBar = document.getElementById('web-ai-local-mcp-control-bar');
     const candidates = Array.from(
       document.querySelectorAll(
-        'mat-dialog-container button, [role="dialog"] button, [role="alertdialog"] button, .cdk-overlay-pane button, main button, chat-window button, model-response button, mat-dialog-container [role="button"], [role="dialog"] [role="button"]'
+        'mat-dialog-container button, [role="dialog"] button, [role="alertdialog"] button, .cdk-overlay-pane button, main button, chat-window button, model-response button, mat-dialog-container [role="button"], [role="dialog"] [role="button"], [role="alertdialog"] [role="button"], .cdk-overlay-pane [role="button"], model-response [role="button"]'
       )
     );
 
     const byContainer = new Map();
     for (const btn of candidates) {
-      if (!btn || clickedApproveButtons.has(btn)) continue;
+      if (!btn) continue;
+      const lastClicked = clickedApproveButtons.get(btn);
+      if (lastClicked && now - lastClicked < CONFIG.autoApproveButtonRetryMs) continue;
       if (controlBar && controlBar.contains(btn)) continue;
       if (!isVisible(btn) || btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
-      const label = getCleanButtonText(btn);
-      const priority = classifyApproveLabel(label);
+      let label = getCleanButtonText(btn);
+      let priority = classifyApproveLabel(label);
+      if (priority === 0) {
+        const aria = String(btn.getAttribute('aria-label') || '').trim();
+        const ariaPriority = classifyApproveLabel(aria);
+        if (ariaPriority > 0) {
+          label = aria;
+          priority = ariaPriority;
+        }
+      }
       if (priority === 0) continue;
       const container = findPermissionContainer(btn);
       if (!container) continue;
@@ -647,42 +697,50 @@
     }
 
     for (const [container, items] of byContainer.entries()) {
+      // 取尾部 2000 字符，确保长回复底部的确认卡片文案不会被头部截断
       const containerText = String(container.innerText || container.textContent || '')
         .replace(/\s+/g, ' ')
         .trim()
-        .slice(0, 2000);
+        .slice(-2000);
       if (!containerText || APPROVE_FORBIDDEN_CONTEXT_RE.test(containerText)) continue;
 
       const allBtns = Array.from(container.querySelectorAll('button, [role="button"]')).filter((b) => isVisible(b));
-      const hasRejectSibling = allBtns.some((b) =>
-        REJECT_SIBLING_LABELS.has(getCleanButtonText(b).toLowerCase())
-      );
-      const hasPositiveContext = APPROVE_POSITIVE_CONTEXT_RE.test(containerText);
+      const hasRejectSibling = allBtns.some((b) => {
+        const t = getCleanButtonText(b).toLowerCase();
+        const compact = /[\u4e00-\u9fff]/.test(t) ? t.replace(/\s+/g, '') : t;
+        return REJECT_SIBLING_LABELS.has(t) || REJECT_SIBLING_LABELS.has(compact);
+      });
+      const hasStrongMcpContext = APPROVE_STRONG_MCP_RE.test(containerText);
+      const hasPositiveContext = hasStrongMcpContext || APPROVE_POSITIVE_CONTEXT_RE.test(containerText);
 
       // 按优先级排序：始终允许(1) > 允许一次(2) > 允许(3)
       items.sort((a, b) => a.priority - b.priority);
       const best = items[0];
 
       // 安全护栏：
-      // - 含「始终允许」时，需有 MCP/工具上下文 或 同容器存在拒绝/取消按钮
-      // - 仅「允许一次」/「允许」时，必须同时满足存在拒绝/取消按钮 且 具备 MCP/工具上下文，严防误点无关按钮
+      // - 「始终允许」需具备强 MCP/工具特征，或同时满足正向权限上下文与拒绝/取消兄弟按钮
+      // - 「允许一次」/「允许」必须同时满足存在拒绝/取消按钮 且 具备正向权限上下文，严防误点无关按钮
       const allowed =
         best.priority === 1
-          ? hasPositiveContext || hasRejectSibling
+          ? hasStrongMcpContext || (hasPositiveContext && hasRejectSibling)
           : hasPositiveContext && hasRejectSibling;
       if (!allowed) continue;
 
-      clickedApproveButtons.add(best.btn);
-      lastAutoApproveAt = Date.now();
-      autoApproveCount += 1;
+      clickedApproveButtons.set(best.btn, now);
       try {
-        best.btn.click();
+        clickApproveElement(best.btn);
       } catch (err) {
         console.error('[web-ai-local-mcp auto-approve]', err);
         continue;
       }
+      lastAutoApproveAt = Date.now();
+      autoApproveCount += 1;
       updateAutoApproveBtn(`自动允许：已点${best.label}`);
-      setTimeout(() => updateAutoApproveBtn(), 1800);
+      if (autoApproveFeedbackTimer !== null) clearTimeout(autoApproveFeedbackTimer);
+      autoApproveFeedbackTimer = setTimeout(() => {
+        autoApproveFeedbackTimer = null;
+        updateAutoApproveBtn();
+      }, 1800);
       reportCurrentSession({ resetBackoff: true });
       return true;
     }
