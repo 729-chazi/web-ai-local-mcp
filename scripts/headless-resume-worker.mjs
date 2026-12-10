@@ -20,9 +20,33 @@ import { spawn } from 'node:child_process';
 const APP_MENTION_NAME = 'Web AI Local MCP';
 const RESUME_SUFFIX = '继续';
 const SENTINEL = '[NEED_MCP_RESUME]';
-const IDLE_SHUTDOWN_MS = 30 * 60 * 1000;
+const IDLE_SHUTDOWN_MS = Math.max(
+  30 * 1000,
+  Number(process.env.MCP_WATCHER_IDLE_EXIT_MS) || 3 * 60 * 1000
+);
+const _parsedMaxOldSpace = Number.parseInt(process.env.MCP_WATCHER_MAX_OLD_SPACE_MB || '', 10);
+const MAX_OLD_SPACE_MB = Number.isFinite(_parsedMaxOldSpace) ? Math.max(256, _parsedMaxOldSpace) : 384;
 const GEMINI_URL_RE = /^https:\/\/gemini\.google\.com\/(?:u\/\d+\/)?app\/[A-Za-z0-9_-]+(?:[?#].*)?$/;
 const ACCOUNT_ID_RE = /^[A-Za-z0-9_-]{1,32}$/;
+
+const BLOCKED_MEDIA_URL_PATTERNS = [
+  '*.png',
+  '*.jpg',
+  '*.jpeg',
+  '*.webp',
+  '*.gif',
+  '*.ico',
+  '*.woff',
+  '*.woff2',
+  '*.ttf',
+  '*.otf',
+  '*.eot',
+  '*.mp4',
+  '*.webm',
+  '*.mp3',
+  '*.wav',
+  '*.ogg',
+];
 
 const CHROME_CANDIDATES = [
   process.env.IMG_GEN_CHROME_BIN || '',
@@ -35,13 +59,106 @@ const CHROME_CANDIDATES = [
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function findChromeBinary() {
-  for (const p of CHROME_CANDIDATES) {
+function isExecutableFile(filePath) {
+  if (!filePath) return false;
+  try {
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function findChromeHeadlessShell() {
+  const explicit = String(process.env.MCP_HEADLESS_CHROME_BIN || '').trim();
+  if (explicit && isExecutableFile(explicit)) return explicit;
+
+  const home = os.homedir();
+  const staticCandidates = [
+    path.join(home, '.gemini-local-mcp', 'bin', 'chrome-headless-shell'),
+    path.join(home, '.external-ai-cli', 'bin', 'chrome-headless-shell'),
+    '/opt/homebrew/bin/chrome-headless-shell',
+    '/usr/local/bin/chrome-headless-shell',
+  ];
+  for (const p of staticCandidates) {
+    if (isExecutableFile(p)) return p;
+  }
+
+  // 自动发现 Playwright / Puppeteer / Chrome-for-Testing 缓存中的 chrome-headless-shell
+  const cacheRoots = [
+    path.join(home, 'Library', 'Caches', 'ms-playwright'),
+    path.join(home, '.cache', 'ms-playwright'),
+    path.join(home, '.cache', 'puppeteer', 'chrome-headless-shell'),
+  ];
+  for (const root of cacheRoots) {
     try {
-      if (fs.existsSync(p) && fs.statSync(p).isFile()) return p;
+      if (!fs.existsSync(root)) continue;
+      const dirs = fs.readdirSync(root).sort().reverse();
+      for (const dir of dirs) {
+        if (!dir.includes('headless_shell') && !dir.includes('mac') && !dir.includes('linux')) continue;
+        const base = path.join(root, dir);
+        const direct = path.join(base, 'chrome-headless-shell');
+        if (isExecutableFile(direct)) return direct;
+        try {
+          for (const sub of fs.readdirSync(base)) {
+            const nested = path.join(base, sub, 'chrome-headless-shell');
+            if (isExecutableFile(nested)) return nested;
+          }
+        } catch {}
+      }
     } catch {}
   }
-  throw new Error('未找到本机 Chrome 可执行文件，请设置 IMG_GEN_CHROME_BIN');
+  return '';
+}
+
+function findChromeBinary({ preferHeadlessShell = true } = {}) {
+  if (preferHeadlessShell) {
+    const shellBin = findChromeHeadlessShell();
+    if (shellBin) return shellBin;
+  }
+  for (const p of CHROME_CANDIDATES) {
+    if (isExecutableFile(p)) return p;
+  }
+  throw new Error('未找到本机 Chrome 可执行文件，请设置 MCP_HEADLESS_CHROME_BIN 或 IMG_GEN_CHROME_BIN');
+}
+
+function isChromeHeadlessShellBinary(binaryPath) {
+  const raw = String(binaryPath || '').trim();
+  if (!raw) return false;
+  let resolved = raw;
+  try {
+    resolved = fs.realpathSync(raw);
+  } catch {}
+  return /^chrome-headless-shell(\.exe)?$/i.test(path.basename(resolved));
+}
+
+function buildHeadlessLaunchArgs({ binaryPath, port, userDataDir, windowSize = '1366,900' }) {
+  const isShell = isChromeHeadlessShellBinary(binaryPath);
+  const args = [];
+  if (!isShell) {
+    args.push('--headless=new');
+  }
+  args.push(
+    `--remote-debugging-port=${port}`,
+    `--user-data-dir=${userDataDir}`,
+    '--profile-directory=Default',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-default-apps',
+    '--disable-background-networking',
+    '--disable-sync',
+    '--disable-gpu',
+    '--disable-extensions',
+    '--disable-translate',
+    '--metrics-recording-only',
+    '--mute-audio',
+    '--renderer-process-limit=2',
+    `--js-flags=--max-old-space-size=${MAX_OLD_SPACE_MB}`,
+    '--disable-blink-features=AutomationControlled',
+    `--window-size=${windowSize}`,
+    'about:blank'
+  );
+  return args;
 }
 
 function pickFreePort() {
@@ -284,26 +401,18 @@ async function extractGoogleCookiesFromProfile(accountId) {
   if (isProfileLockedByLiveProcess(profileDir)) {
     throw new Error(`账号 ${accountId} 的浏览器正在被 external-ai-cli 使用，请等生图完成后再试`);
   }
-  const chromeBin = findChromeBinary();
+  const chromeBin = findChromeBinary({ preferHeadlessShell: true });
   const freePort = await pickFreePort();
   let proc = null;
   try {
     proc = spawn(
       chromeBin,
-      [
-        '--headless=new',
-        `--remote-debugging-port=${freePort}`,
-        `--user-data-dir=${profileDir}`,
-        '--profile-directory=Default',
-        '--no-first-run',
-        '--no-default-browser-check',
-        '--disable-default-apps',
-        '--disable-background-networking',
-        '--disable-sync',
-        '--disable-blink-features=AutomationControlled',
-        '--window-size=1280,900',
-        'about:blank',
-      ],
+      buildHeadlessLaunchArgs({
+        binaryPath: chromeBin,
+        port: freePort,
+        userDataDir: profileDir,
+        windowSize: '1280,900',
+      }),
       { stdio: 'ignore', detached: true }
     );
     const target = await waitForTarget(freePort, 12000);
@@ -350,7 +459,7 @@ async function ensureWatcherBrowser(accountId, forceSyncCookies = false) {
     }
   }
 
-  const chromeBin = findChromeBinary();
+  const chromeBin = findChromeBinary({ preferHeadlessShell: true });
   const watcherDir = getWatcherProfileDir(accountId);
   if (isProfileLockedByLiveProcess(watcherDir)) {
     const lockErr = new Error(`账号 ${accountId} 正在进行登录或被其他 Chrome 窗口占用，请完成登录后关闭该窗口`);
@@ -361,20 +470,12 @@ async function ensureWatcherBrowser(accountId, forceSyncCookies = false) {
   const port = await pickFreePort();
   const proc = spawn(
     chromeBin,
-    [
-      '--headless=new',
-      `--remote-debugging-port=${port}`,
-      `--user-data-dir=${watcherDir}`,
-      '--profile-directory=Default',
-      '--no-first-run',
-      '--no-default-browser-check',
-      '--disable-default-apps',
-      '--disable-background-networking',
-      '--disable-sync',
-      '--disable-blink-features=AutomationControlled',
-      '--window-size=1366,900',
-      'about:blank',
-    ],
+    buildHeadlessLaunchArgs({
+      binaryPath: chromeBin,
+      port,
+      userDataDir: watcherDir,
+      windowSize: '1366,900',
+    }),
     { stdio: 'ignore', detached: true }
   );
   try {
@@ -564,6 +665,8 @@ async function performResumeInHeadless({ url, accountId, lastFingerprint = '', p
     try {
       await cdp.send('Page.enable');
       await cdp.send('Runtime.enable');
+      await cdp.send('Network.enable').catch(() => {});
+      await cdp.send('Network.setBlockedURLs', { urls: BLOCKED_MEDIA_URL_PATTERNS }).catch(() => {});
       await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true });
       await cdp.send('Page.bringToFront');
       await cdp.send('Page.navigate', { url });
@@ -805,16 +908,32 @@ async function closeWatcherAccount(accountId) {
   return { ok: true, closed: true };
 }
 
-// 定期回收空闲超过 30 分钟的无头 Chrome
+const activeAccounts = new Set();
+const pendingIdleCloses = new Set();
+let queue = Promise.resolve();
+
+// 定期回收空闲超过 IDLE_SHUTDOWN_MS（默认 3 分钟）的无头 Chrome，所有关闭均经串行 queue 排队避免与 resume 竞态
 setInterval(() => {
   const now = Date.now();
-  for (const [acctId, entry] of browserPool.entries()) {
+  for (const [acctId, entry] of Array.from(browserPool.entries())) {
+    if (activeAccounts.has(acctId) || pendingIdleCloses.has(acctId)) continue;
     if (now - entry.lastUsedAt > IDLE_SHUTDOWN_MS) {
-      killProcessGroup(entry.proc);
-      browserPool.delete(acctId);
+      pendingIdleCloses.add(acctId);
+      queue = queue.then(async () => {
+        try {
+          const current = browserPool.get(acctId);
+          if (!current || current !== entry || activeAccounts.has(acctId)) return;
+          if (Date.now() - current.lastUsedAt <= IDLE_SHUTDOWN_MS) return;
+          await closeWatcherAccount(acctId);
+        } catch {
+          // ignore idle cleanup errors
+        } finally {
+          pendingIdleCloses.delete(acctId);
+        }
+      });
     }
   }
-}, 60 * 1000).unref();
+}, 30 * 1000).unref();
 
 async function shutdownAllAndWait() {
   const entries = Array.from(browserPool.values());
@@ -839,7 +958,6 @@ process.on('SIGINT', () => {
   gracefulExit(0);
 });
 
-let queue = Promise.resolve();
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on('line', (line) => {
   const trimmed = line.trim();
@@ -864,13 +982,21 @@ rl.on('line', (line) => {
         return;
       }
       if (req.cmd === 'resume') {
-        const res = await performResumeInHeadless({
-          url: String(req.url || ''),
-          accountId: String(req.account_id || 'acct-1'),
-          lastFingerprint: String(req.last_fingerprint || ''),
-          pollMode: Boolean(req.poll_mode),
-        });
-        process.stdout.write(JSON.stringify({ id, ...res }) + '\n');
+        const acctId = String(req.account_id || 'acct-1');
+        activeAccounts.add(acctId);
+        try {
+          const res = await performResumeInHeadless({
+            url: String(req.url || ''),
+            accountId: acctId,
+            lastFingerprint: String(req.last_fingerprint || ''),
+            pollMode: Boolean(req.poll_mode),
+          });
+          process.stdout.write(JSON.stringify({ id, ...res }) + '\n');
+        } finally {
+          const poolEntry = browserPool.get(acctId);
+          if (poolEntry) poolEntry.lastUsedAt = Date.now();
+          activeAccounts.delete(acctId);
+        }
         return;
       }
       process.stdout.write(JSON.stringify({ id, ok: false, reason: `unknown_cmd:${req.cmd}` }) + '\n');

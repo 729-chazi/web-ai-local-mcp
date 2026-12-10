@@ -199,8 +199,25 @@ _POLL_MAX_SESSIONS_PER_TICK = 3
 _POLL_DRAFT_BACKOFF_SECONDS = 120.0
 _POLL_ERROR_BACKOFF_SECONDS = 180.0
 _POLL_LOGIN_BACKOFF_SECONDS = 15.0
+_POLL_IDLE_WARM_TICKS = 3
+_POLL_IDLE_MEDIUM_TICKS = 8
+_POLL_IDLE_MEDIUM_BACKOFF_SECONDS = 45.0
+_POLL_IDLE_LONG_BACKOFF_SECONDS = 240.0
 _POLLER_THREAD: threading.Thread | None = None
 _POLLER_STOP = threading.Event()
+
+
+def _resolve_account_id_by_email(account_email: str) -> str:
+    """Map a Google email reported by the browser page to a known watcher account_id."""
+    needle = str(account_email or "").strip().lower()
+    if not needle or "@" not in needle or len(needle) > 160:
+        return ""
+    for item in list_watcher_accounts():
+        if str(item.get("email") or "").strip().lower() == needle:
+            acct_id = str(item.get("id") or "").strip()
+            if acct_id and _ACCOUNT_ID_RE.match(acct_id):
+                return acct_id
+    return ""
 
 
 def _save_watcher_config_locked() -> None:
@@ -413,7 +430,7 @@ def _refresh_global_last_error_locked() -> None:
     global _LAST_ERROR
     for s in _WATCHED_SESSIONS.values():
         err_msg = str(s.get("last_error") or "").strip()
-        if err_msg and s.get("last_status") in ("auth_required", "wrong_account_or_missing", "failed"):
+        if err_msg and s.get("last_status") in ("auth_required", "wrong_account_or_missing", "unregistered_account", "failed"):
             _LAST_ERROR = err_msg
             return
     _LAST_ERROR = ""
@@ -508,7 +525,7 @@ def launch_watcher_login(account_id: str | None = None) -> dict[str, Any]:
         _record_event(
             "login",
             "",
-            f"已打开无头专用 Chrome 登录窗口（账号 {target_account}），登录完成并关闭该窗口后将自动恢复巡检",
+            f"已打开无头专用 Chrome 登录窗口（账号 {target_account}），登录完成后请按 Cmd+Q 彻底退出该 Chrome 进程，退出后约 12 秒自动恢复巡检",
             target_account,
         )
     return {
@@ -518,22 +535,46 @@ def launch_watcher_login(account_id: str | None = None) -> dict[str, Any]:
     }
 
 
-def register_watched_session(url: str, title: str = "", account_id: str = "") -> dict[str, Any]:
+def register_watched_session(
+    url: str,
+    title: str = "",
+    account_id: str = "",
+    account_email: str = "",
+    *,
+    reset_backoff: bool = False,
+) -> dict[str, Any]:
     norm_url = _validate_gemini_url(url)
-    acct = _validate_account_id(account_id) if account_id else ""
+    raw_acct = str(account_id or "").strip()
+    raw_email = str(account_email or "").strip().lower()
+    resolved_acct = raw_acct if raw_acct else _resolve_account_id_by_email(raw_email)
+    acct = _validate_account_id(resolved_acct) if resolved_acct else ""
+    unregistered_email = raw_email if (not raw_acct and raw_email and "@" in raw_email and not acct) else ""
     now = time.time()
     with _LOCK:
         existing = _WATCHED_SESSIONS.get(norm_url)
         changed = False
         if existing:
             existing["last_seen"] = int(now)
-            existing["next_poll_at"] = 0.0
             if title and title.strip()[:120] != existing.get("title"):
                 existing["title"] = str(title).strip()[:120]
                 changed = True
             if acct and acct != existing.get("account_id"):
                 existing["account_id"] = acct
+                existing["unregistered_email"] = ""
+                if existing.get("last_status") == "unregistered_account":
+                    existing["last_status"] = "watching"
+                    existing["last_error"] = ""
                 changed = True
+            elif unregistered_email and not existing.get("account_id"):
+                existing["unregistered_email"] = unregistered_email
+                existing["last_status"] = "unregistered_account"
+                existing["last_error"] = f"账号 {unregistered_email} 未配置无头账号，请先在设置面板添加并登录"
+                existing["next_poll_at"] = now + _POLL_ERROR_BACKOFF_SECONDS
+            # 仅在显式重置（新发消息/开始生成）或账号/标题变化时重置巡检退避，常规 60 秒心跳不打断空闲退避与错误退避
+            if existing.get("last_status") != "unregistered_account" and (reset_backoff or changed):
+                existing["next_poll_at"] = 0.0
+                existing["idle_streak"] = 0
+            _refresh_global_last_error_locked()
         else:
             changed = True
             if len(_WATCHED_SESSIONS) >= _MAX_WATCHED_SESSIONS:
@@ -542,19 +583,25 @@ def register_watched_session(url: str, title: str = "", account_id: str = "") ->
             _WATCHED_SESSIONS[norm_url] = {
                 "url": norm_url,
                 "title": str(title or "").strip()[:120] or norm_url.rsplit("/", 1)[-1],
-                "account_id": acct,  # 留空表示动态跟随 _DEFAULT_ACCOUNT_ID
+                "account_id": acct,  # 留空表示动态跟随 _DEFAULT_ACCOUNT_ID（除非识别到未配置邮箱）
+                "unregistered_email": unregistered_email,
                 "last_seen": int(now),
                 "last_resumed_at": 0,
                 "last_checked_at": 0,
                 "last_fingerprint": "",
-                "last_status": "watching",
+                "last_status": "unregistered_account" if unregistered_email else "watching",
+                "last_error": f"账号 {unregistered_email} 未配置无头账号，请先在设置面板添加并登录" if unregistered_email else "",
+                "next_poll_at": (now + _POLL_ERROR_BACKOFF_SECONDS) if unregistered_email else 0.0,
                 "resuming_started_at": 0.0,
                 "resume_count": 0,
+                "idle_streak": 0,
             }
+            if unregistered_email:
+                _refresh_global_last_error_locked()
         if changed:
             _save_watcher_config_locked()
         snap = dict(_WATCHED_SESSIONS[norm_url])
-        if not snap.get("account_id"):
+        if not snap.get("account_id") and not snap.get("unregistered_email"):
             snap["account_id"] = _DEFAULT_ACCOUNT_ID
         return snap
 
@@ -564,11 +611,17 @@ def trigger_headless_resume(
     *,
     title: str = "",
     account_id: str = "",
+    account_email: str = "",
     fingerprint: str = "",
     source: str = "trigger",
 ) -> dict[str, Any]:
     global _LAST_ERROR, _TOTAL_RESUMED
     norm_url = _validate_gemini_url(url)
+    raw_acct = str(account_id or "").strip()
+    raw_email = str(account_email or "").strip().lower()
+    resolved_acct = raw_acct if raw_acct else _resolve_account_id_by_email(raw_email)
+    acct = _validate_account_id(resolved_acct) if resolved_acct else ""
+    unregistered_email = raw_email if (not raw_acct and raw_email and "@" in raw_email and not acct) else ""
     fp = str(fingerprint or "").strip()[:320]
     is_poll = source == "poll"
 
@@ -584,7 +637,8 @@ def trigger_headless_resume(
             sess = {
                 "url": norm_url,
                 "title": str(title or "").strip()[:120] or norm_url.rsplit("/", 1)[-1],
-                "account_id": _validate_account_id(account_id) if account_id else "",
+                "account_id": acct,
+                "unregistered_email": unregistered_email,
                 "last_seen": int(now),
                 "last_resumed_at": 0,
                 "last_checked_at": 0,
@@ -592,16 +646,38 @@ def trigger_headless_resume(
                 "last_status": "watching",
                 "resuming_started_at": 0.0,
                 "resume_count": 0,
+                "idle_streak": 0,
             }
             _WATCHED_SESSIONS[norm_url] = sess
         else:
             if not is_poll:
                 sess["last_seen"] = int(now)
                 sess["next_poll_at"] = 0.0
+                sess["idle_streak"] = 0
                 if title:
                     sess["title"] = str(title).strip()[:120]
-                if account_id:
-                    sess["account_id"] = _validate_account_id(account_id)
+                if acct:
+                    sess["account_id"] = acct
+                    sess["unregistered_email"] = ""
+
+        if unregistered_email:
+            err_msg = f"账号 {unregistered_email} 未配置无头账号，请先在设置面板添加并登录"
+            if not sess.get("account_id"):
+                sess["unregistered_email"] = unregistered_email
+                sess["last_status"] = "unregistered_account"
+                sess["last_error"] = err_msg
+                sess["next_poll_at"] = now + _POLL_ERROR_BACKOFF_SECONDS
+                _refresh_global_last_error_locked()
+            return {"ok": False, "reason": "unregistered_account", "error": err_msg}
+
+        bad_email = str(sess.get("unregistered_email") or "") if not sess.get("account_id") else ""
+        if bad_email:
+            err_msg = f"账号 {bad_email} 未配置无头账号，请先在设置面板添加并登录"
+            sess["last_status"] = "unregistered_account"
+            sess["last_error"] = err_msg
+            sess["next_poll_at"] = now + _POLL_ERROR_BACKOFF_SECONDS
+            _refresh_global_last_error_locked()
+            return {"ok": False, "reason": "unregistered_account", "error": err_msg}
 
         target_account = sess.get("account_id") or _DEFAULT_ACCOUNT_ID
         last_fp = str(sess.get("last_fingerprint") or "")
@@ -661,6 +737,7 @@ def trigger_headless_resume(
             if sess is not None:
                 sess["last_resumed_at"] = int(time.time())
                 sess["next_poll_at"] = 0.0
+                sess["idle_streak"] = 0
                 final_fp = worker_fp or fp
                 if final_fp:
                     sess["last_fingerprint"] = final_fp
@@ -683,15 +760,21 @@ def trigger_headless_resume(
                 if reason_code == "still_generating":
                     sess["last_status"] = "generating"
                     sess["next_poll_at"] = 0.0
-                elif reason_code == "already_resumed":
-                    sess["last_status"] = "already_resumed"
-                    sess["next_poll_at"] = 0.0
+                    sess["idle_streak"] = 0
                 elif reason_code == "draft_present":
                     sess["last_status"] = "draft_present"
                     sess["next_poll_at"] = time.time() + _POLL_DRAFT_BACKOFF_SECONDS
+                    sess["idle_streak"] = 0
                 else:
-                    sess["last_status"] = "watching"
-                    sess["next_poll_at"] = 0.0
+                    streak = int(sess.get("idle_streak") or 0) + 1
+                    sess["idle_streak"] = streak
+                    sess["last_status"] = "already_resumed" if reason_code == "already_resumed" else "watching"
+                    if streak <= _POLL_IDLE_WARM_TICKS:
+                        sess["next_poll_at"] = 0.0
+                    elif streak <= _POLL_IDLE_MEDIUM_TICKS:
+                        sess["next_poll_at"] = time.time() + _POLL_IDLE_MEDIUM_BACKOFF_SECONDS
+                    else:
+                        sess["next_poll_at"] = time.time() + _POLL_IDLE_LONG_BACKOFF_SECONDS
             _refresh_global_last_error_locked()
         else:
             reason = redact_secrets(str(res.get("error") or reason_code or "failed"))

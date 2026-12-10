@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Web MCP 自动续接 (Web AI Local MCP Auto-Resume)
 // @namespace    https://github.com/729-chazi/web-ai-local-mcp
-// @version      1.4.0
+// @version      1.5.0
 // @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号自动续接，支持发送前自动附带 @Web AI Local MCP 蓝标，并支持后台标签页交由本机无头 Chrome 守护自动续接。
 // @author       web-ai-local-mcp
 // @match        https://gemini.google.com/*
@@ -37,6 +37,7 @@
   let pendingStableTicks = 0;
   let isTriggering = false;
   let isAutoMentionSending = false;
+  let wasGenerating = false;
   let mutationTimer = null;
   let autoMentionInterceptorsInstalled = false;
 
@@ -71,11 +72,43 @@
     });
   }
 
-  function reportCurrentSession() {
+  const EMAIL_IN_TEXT_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
+
+  function detectCurrentGoogleEmail() {
+    const selectors = [
+      'a[href*="accounts.google.com/SignOutOptions"]',
+      'a[href*="accounts.google.com"][aria-label*="@"]',
+      'header a[aria-label*="Google"][aria-label*="@"]',
+      '#gb a[aria-label*="Google"][aria-label*="@"]',
+      '[role="banner"] a[aria-label*="Google"][aria-label*="@"]',
+      'header button[aria-label*="Google"][aria-label*="@"]',
+      '#gb button[aria-label*="Google"][aria-label*="@"]',
+      '[role="banner"] button[aria-label*="Google"][aria-label*="@"]',
+    ];
+    for (const sel of selectors) {
+      const nodes = document.querySelectorAll(sel);
+      for (const n of nodes) {
+        if (n.closest && n.closest('main, [role="main"], chat-window, model-response, user-query')) {
+          continue;
+        }
+        const label = String(n.getAttribute('aria-label') || n.getAttribute('title') || '');
+        const m = label.match(EMAIL_IN_TEXT_RE);
+        if (m) return m[0].toLowerCase();
+      }
+    }
+    return '';
+  }
+
+  function reportCurrentSession(opts = {}) {
     if (!/^\/(?:u\/\d+\/)?app\/[A-Za-z0-9_-]+/.test(location.pathname)) return;
     localBridgePost(
       '/activity/watcher/register',
-      { url: location.href, title: document.title || '' },
+      {
+        url: location.href,
+        title: document.title || '',
+        account_email: detectCurrentGoogleEmail(),
+        reset_backoff: Boolean(opts && opts.resetBackoff),
+      },
       3500
     );
   }
@@ -413,6 +446,7 @@
           new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true })
         );
       }
+      reportCurrentSession({ resetBackoff: true });
     } catch (err) {
       console.error('[web-ai-local-mcp auto-mention]', err);
     } finally {
@@ -428,7 +462,7 @@
     document.addEventListener(
       'keydown',
       (ev) => {
-        if (!autoMentionEnabled || isAutoMentionSending || isTriggering) return;
+        if (isAutoMentionSending || isTriggering) return;
         if (!ev.isTrusted) return;
         if (ev.key !== 'Enter' || ev.shiftKey || ev.ctrlKey || ev.metaKey || ev.altKey) return;
         if (ev.isComposing || ev.keyCode === 229) return;
@@ -436,7 +470,10 @@
         if (!composer || !composer.contains(ev.target)) return;
         if (isMentionMenuOpen() || isGenerating()) return;
         if (getComposerText(composer).length === 0) return;
-        if (hasMentionChip(composer, CONFIG.appMentionName)) return;
+        if (!autoMentionEnabled || hasMentionChip(composer, CONFIG.appMentionName)) {
+          reportCurrentSession({ resetBackoff: true });
+          return;
+        }
 
         ev.preventDefault();
         ev.stopImmediatePropagation();
@@ -448,7 +485,7 @@
     document.addEventListener(
       'click',
       (ev) => {
-        if (!autoMentionEnabled || isAutoMentionSending || isTriggering) return;
+        if (isAutoMentionSending || isTriggering) return;
         if (!ev.isTrusted) return;
         const btn =
           ev.target && ev.target.closest
@@ -460,7 +497,10 @@
         const composer = findComposer();
         if (!composer || isGenerating()) return;
         if (getComposerText(composer).length === 0) return;
-        if (hasMentionChip(composer, CONFIG.appMentionName)) return;
+        if (!autoMentionEnabled || hasMentionChip(composer, CONFIG.appMentionName)) {
+          reportCurrentSession({ resetBackoff: true });
+          return;
+        }
 
         ev.preventDefault();
         ev.stopImmediatePropagation();
@@ -614,11 +654,17 @@
       return;
     }
     if (Date.now() - lastTriggerAt < CONFIG.cooldownMs) return;
-    if (isGenerating()) {
+    const generatingNow = isGenerating();
+    if (generatingNow) {
+      if (!wasGenerating) {
+        wasGenerating = true;
+        reportCurrentSession({ resetBackoff: true });
+      }
       pendingStableFingerprint = '';
       pendingStableTicks = 0;
       return;
     }
+    wasGenerating = false;
 
     const latest = getLatestModelResponse();
     if (!latest || !latest.text) return;
@@ -656,6 +702,7 @@
           {
             url: location.href,
             title: document.title || '',
+            account_email: detectCurrentGoogleEmail(),
             fingerprint,
           },
           50000
@@ -689,6 +736,7 @@
           {
             url: location.href,
             title: document.title || '',
+            account_email: detectCurrentGoogleEmail(),
             fingerprint,
           },
           50000
@@ -748,7 +796,7 @@
     installAutoMentionInterceptors();
     startBackgroundHeartbeat();
     reportCurrentSession();
-    setInterval(reportCurrentSession, 60000);
+    setInterval(() => reportCurrentSession(), 60000);
     if (document.body) {
       const observer = new MutationObserver(() => {
         if (enabled && !isTriggering && !isAutoMentionSending) scheduleMutationCheck();

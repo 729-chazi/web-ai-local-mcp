@@ -1028,8 +1028,17 @@ async def activity_watcher_register(request: Request) -> JSONResponse:
     url = payload.get("url") if isinstance(payload.get("url"), str) else ""
     title = payload.get("title") if isinstance(payload.get("title"), str) else ""
     acct = payload.get("account_id") if isinstance(payload.get("account_id"), str) else ""
+    acct_email = payload.get("account_email") if isinstance(payload.get("account_email"), str) else ""
+    reset_backoff = bool(payload.get("reset_backoff", False))
     try:
-        sess = await asyncio.to_thread(register_watched_session, url, title, acct)
+        sess = await asyncio.to_thread(
+            register_watched_session,
+            url,
+            title,
+            acct,
+            acct_email,
+            reset_backoff=reset_backoff,
+        )
     except ValueError as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
     return JSONResponse({"ok": True, "session": sess, "watcher_enabled": get_watcher_snapshot()["enabled"]})
@@ -1048,6 +1057,7 @@ async def activity_watcher_trigger(request: Request) -> JSONResponse:
     url = payload.get("url") if isinstance(payload.get("url"), str) else ""
     title = payload.get("title") if isinstance(payload.get("title"), str) else ""
     acct = payload.get("account_id") if isinstance(payload.get("account_id"), str) else ""
+    acct_email = payload.get("account_email") if isinstance(payload.get("account_email"), str) else ""
     fp = payload.get("fingerprint") if isinstance(payload.get("fingerprint"), str) else ""
     try:
         res = await asyncio.to_thread(
@@ -1055,6 +1065,7 @@ async def activity_watcher_trigger(request: Request) -> JSONResponse:
             url,
             title=title,
             account_id=acct,
+            account_email=acct_email,
             fingerprint=fp,
         )
     except ValueError as exc:
