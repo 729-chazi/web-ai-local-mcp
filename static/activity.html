@@ -425,6 +425,42 @@
       width: 6px; height: 6px; border-radius: 50%; display: inline-block; flex-shrink: 0;
     }
     main { max-width: 1060px; margin: 16px auto 56px; padding: 0 20px; }
+    .main-layout {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+    .main-overview-col,
+    .main-feed-col {
+      min-width: 0;
+    }
+    @media (min-width: 1180px) {
+      .header-inner {
+        max-width: 1520px;
+        padding-left: 24px;
+        padding-right: 24px;
+      }
+      main {
+        max-width: 1520px;
+        padding: 0 24px;
+      }
+      .main-layout {
+        display: grid;
+        grid-template-columns: minmax(420px, 5fr) minmax(480px, 7fr);
+        gap: 20px;
+        align-items: start;
+      }
+      .main-overview-col .metrics-grid {
+        grid-template-columns: minmax(0, 1fr);
+      }
+      .main-overview-col .filter-search-bar {
+        flex-wrap: wrap;
+      }
+      .main-overview-col .filter-search-bar .search-wrap {
+        min-width: 160px;
+        max-width: none;
+      }
+    }
     .empty {
       text-align: center;
       color: var(--muted);
@@ -1450,7 +1486,7 @@
       background: var(--red-bg);
       padding: 2px 8px;
       border-radius: 999px;
-      max-width: 340px;
+      max-width: 100%;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
@@ -1460,6 +1496,8 @@
       align-items: center;
       gap: 8px;
       flex-wrap: wrap;
+      min-width: 0;
+      max-width: 100%;
     }
     .watcher-select {
       font-size: 12px;
@@ -1469,6 +1507,8 @@
       background: var(--surface-subtle);
       color: var(--text);
       cursor: pointer;
+      min-width: 0;
+      max-width: 100%;
     }
     .watcher-toggle-btn {
       font-size: 12px;
@@ -1826,6 +1866,8 @@
     .settings-body {
       padding: 16px 18px 20px;
       overflow-y: auto;
+      overflow-x: hidden;
+      min-width: 0;
       display: flex;
       flex-direction: column;
       gap: 18px;
@@ -1838,6 +1880,8 @@
       display: flex;
       flex-direction: column;
       gap: 10px;
+      min-width: 0;
+      max-width: 100%;
     }
     .settings-section-head {
       display: flex;
@@ -1855,6 +1899,7 @@
       font-size: 12px;
       color: var(--text-secondary);
       line-height: 1.45;
+      overflow-wrap: anywhere;
     }
     .settings-section .watcher-bar {
       margin: 0;
@@ -1865,13 +1910,17 @@
       flex-direction: column;
       align-items: stretch;
       gap: 10px;
+      min-width: 0;
+      max-width: 100%;
     }
     .watcher-controls-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
+      gap: 8px 10px;
       flex-wrap: wrap;
+      min-width: 0;
+      max-width: 100%;
     }
     .watcher-session-list {
       display: flex;
@@ -1880,6 +1929,8 @@
       margin-top: 2px;
       padding-top: 8px;
       border-top: 1px dashed var(--border);
+      min-width: 0;
+      max-width: 100%;
     }
     .watcher-session-item {
       display: flex;
@@ -1892,20 +1943,56 @@
       border: 1px solid var(--border);
       border-radius: 8px;
       padding: 6px 9px;
+      width: 100%;
+      min-width: 0;
+      max-width: 100%;
     }
     .watcher-session-name {
       color: var(--text);
       font-weight: 500;
+      flex: 1 1 0;
+      min-width: 0;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
-      max-width: 62%;
     }
     .watcher-session-status {
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 11px;
       color: var(--text-tertiary);
       white-space: nowrap;
+      flex-shrink: 0;
+      max-width: 48%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    @media (max-width: 560px) {
+      .settings-backdrop {
+        padding: 10px 8px;
+      }
+      .settings-header {
+        padding: 12px 14px;
+      }
+      .settings-body {
+        padding: 12px 12px 16px;
+        gap: 14px;
+      }
+      .settings-section {
+        padding: 12px;
+      }
+      .watcher-session-item {
+        flex-wrap: wrap;
+        row-gap: 3px;
+      }
+      .watcher-session-name {
+        flex: 1 1 100%;
+        width: 100%;
+      }
+      .watcher-session-status {
+        max-width: 100%;
+        white-space: normal;
+        word-break: break-word;
+      }
     }
     .settings-section .panel-card {
       margin: 0;
@@ -2061,29 +2148,35 @@
     </div>
   </header>
   <main>
-    <div id="approvalBar" class="approval-bar" role="region" aria-label="高危命令确认队列"></div>
-    <div id="sessionBar" class="session-bar" role="region" aria-label="项目列表"></div>
-    <div id="filterSearchBar" class="filter-search-bar" role="region" aria-label="筛选与搜索">
-      <div class="seg-group" role="tablist">
-        <button id="btnAll" class="active" onclick="setMode('all')">全部</button>
-        <button id="btnMutations" onclick="setMode('mutations')">改动 &amp; 命令</button>
-        <button id="btnErrors" onclick="setMode('errors')">仅报错</button>
+    <div class="main-layout">
+      <div class="main-overview-col">
+        <div id="approvalBar" class="approval-bar" role="region" aria-label="高危命令确认队列"></div>
+        <div id="sessionBar" class="session-bar" role="region" aria-label="项目列表"></div>
+        <div id="filterSearchBar" class="filter-search-bar" role="region" aria-label="筛选与搜索">
+          <div class="seg-group" role="tablist">
+            <button id="btnAll" class="active" onclick="setMode('all')">全部</button>
+            <button id="btnMutations" onclick="setMode('mutations')">改动 &amp; 命令</button>
+            <button id="btnErrors" onclick="setMode('errors')">仅报错</button>
+          </div>
+          <div class="search-wrap">
+            <svg class="ic" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+            <input id="searchInput" class="search-input" type="search" placeholder="搜索文件名、工具或关键词..." oninput="onSearchInput(this.value)" />
+          </div>
+        </div>
+        <section id="liveSummaryCard" class="live-summary-card" aria-label="现在在做什么"></section>
+        <div id="bgBar" class="bg-bar" role="region" aria-label="运行中后台任务"></div>
+        <div id="steeringBar" class="steering-bar" role="region" aria-label="盘中便签"></div>
+        <div id="statsPanel" class="panel-card"></div>
+        <div id="metricsPanel" class="panel-card"></div>
+        <div id="artifactsPanel" class="panel-card"></div>
+        <div id="checkpointsPanel" class="panel-card"></div>
+        <div id="swarmPanel" class="panel-card"></div>
       </div>
-      <div class="search-wrap">
-        <svg class="ic" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-        <input id="searchInput" class="search-input" type="search" placeholder="搜索文件名、工具或关键词..." oninput="onSearchInput(this.value)" />
+      <div class="main-feed-col">
+        <div id="feedFoldBar" class="feed-fold-bar"></div>
+        <div id="list"></div>
       </div>
     </div>
-    <section id="liveSummaryCard" class="live-summary-card" aria-label="现在在做什么"></section>
-    <div id="bgBar" class="bg-bar" role="region" aria-label="运行中后台任务"></div>
-    <div id="steeringBar" class="steering-bar" role="region" aria-label="盘中便签"></div>
-    <div id="statsPanel" class="panel-card"></div>
-    <div id="metricsPanel" class="panel-card"></div>
-    <div id="artifactsPanel" class="panel-card"></div>
-    <div id="checkpointsPanel" class="panel-card"></div>
-    <div id="swarmPanel" class="panel-card"></div>
-    <div id="feedFoldBar" class="feed-fold-bar"></div>
-    <div id="list"></div>
   </main>
   <div id="settingsModal" class="settings-backdrop" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle" onclick="if (event.target === this) closeSettingsModal()">
     <div class="settings-dialog">
@@ -4500,12 +4593,15 @@
 
       bar.innerHTML = '';
       const row = document.createElement('div');
-      row.className = 'watcher-top';
+      row.className = 'watcher-controls-row';
 
       const info = document.createElement('div');
-      info.className = 'watcher-info';
+      info.className = 'watcher-left';
+      const dot = document.createElement('span');
+      dot.className = 'watcher-dot' + (enabled ? ' on' : '');
+      info.appendChild(dot);
       const statusTxt = document.createElement('span');
-      statusTxt.className = 'watcher-status';
+      statusTxt.className = 'watcher-meta';
       if (!supported) {
         statusTxt.textContent = '当前环境不支持 sandbox-exec';
       } else {
