@@ -72,6 +72,10 @@ function isExecutableFile(filePath) {
 function findChromeHeadlessShell() {
   const explicit = String(process.env.MCP_HEADLESS_CHROME_BIN || '').trim();
   if (explicit && isExecutableFile(explicit)) return explicit;
+  // macOS 上 Google Chrome 登录窗口使用 Chrome Safe Storage 钥匙串加密 Cookies，
+  // 而 chrome-headless-shell 使用 Chromium Safe Storage，跨钥匙串无法解密登录态，
+  // 因此 macOS 默认继续使用本机 Google Chrome --headless=new + 低内存参数 + 3 分钟空闲退出。
+  if (process.platform === 'darwin') return '';
 
   const home = os.homedir();
   const staticCandidates = [
@@ -503,6 +507,22 @@ async function ensureWatcherBrowser(accountId, forceSyncCookies = false) {
 
 async function injectCookiesIntoBrowser(port, accountId) {
   const cookies = await extractGoogleCookiesFromProfile(accountId);
+  const nowSec = Date.now() / 1000;
+  const hasAuthCookie =
+    Array.isArray(cookies) &&
+    cookies.some((c) => {
+      const name = String(c?.name || '');
+      const value = String(c?.value || '').trim();
+      const domain = String(c?.domain || '').toLowerCase();
+      const expires = Number(c?.expires ?? -1);
+      const isAuthName = name === 'SID' || name === '__Secure-1PSID' || name === '__Secure-3PSID';
+      const isGoogleDomain = domain === 'google.com' || domain.endsWith('.google.com');
+      const notExpired = !(Number.isFinite(expires) && expires > 0 && expires <= nowSec);
+      return isAuthName && value.length > 0 && isGoogleDomain && notExpired;
+    });
+  if (!hasAuthCookie) {
+    throw new Error(`账号 ${accountId} 源配置中未找到有效的 Google 登录态 Cookie，已保留现有配置不做清空`);
+  }
   const target = await waitForTarget(port, 8000);
   const cdp = new CdpClient(target.webSocketDebuggerUrl);
   await cdp.connect();
