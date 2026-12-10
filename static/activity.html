@@ -520,7 +520,9 @@
         margin-top: 10px;
         padding-top: 10px;
         border-top: 1px solid var(--border);
-        gap: 0;
+        flex-direction: column;
+        align-items: stretch;
+        gap: 8px;
       }
       .page-shell > header .panel-toggles {
         display: grid;
@@ -2184,16 +2186,6 @@
         </button>
         <div id="headerActions" class="header-actions">
           <div class="menu-section-block">
-            <div class="menu-section-label">权限控制</div>
-            <div class="perm-group" title="实时切换 AI 操作权限，无需重启服务">
-              <span class="perm-prefix"><svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>权限</span>
-              <button id="permFull" class="active-full" title="全自动放行读写与全部命令（含高危命令）" onclick="setPermissionMode('full')">全权限</button>
-              <button id="permConfirm" title="读写与常规命令自动放行，仅高危命令弹出确认" onclick="setPermissionMode('confirm')">高危确认</button>
-              <button id="permEdit" title="允许读写代码，禁止执行终端命令" onclick="setPermissionMode('edit')">仅改代码</button>
-              <button id="permReadonly" title="仅允许读取，拦截一切修改与命令" onclick="setPermissionMode('readonly')">只读锁</button>
-            </div>
-          </div>
-          <div class="menu-section-block">
             <div class="menu-section-label">快捷操作</div>
             <div class="action-btn-row">
               <button id="btnTheme" class="btn-ghost btn-icon" title="切换浅色 / 深色主题" aria-label="切换浅色或深色主题" onclick="toggleTheme()"></button>
@@ -2220,6 +2212,16 @@
       </div>
       <div id="headerControls" class="header-controls">
         <div class="toolbar">
+          <div class="menu-section-block">
+            <div class="menu-section-label">权限控制</div>
+            <div class="perm-group" title="实时切换 AI 操作权限，无需重启服务">
+              <span class="perm-prefix"><svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>权限</span>
+              <button id="permFull" class="active-full" title="全自动放行读写与全部命令（含高危命令）" onclick="setPermissionMode('full')">全权限</button>
+              <button id="permConfirm" title="读写与常规命令自动放行，仅高危命令弹出确认" onclick="setPermissionMode('confirm')">高危确认</button>
+              <button id="permEdit" title="允许读写代码，禁止执行终端命令" onclick="setPermissionMode('edit')">仅改代码</button>
+              <button id="permReadonly" title="仅允许读取，拦截一切修改与命令" onclick="setPermissionMode('readonly')">只读锁</button>
+            </div>
+          </div>
           <div class="menu-section-label">数据面板</div>
           <div class="panel-toggles">
             <button id="btnStats" class="btn-panel" onclick="toggleStats()">
