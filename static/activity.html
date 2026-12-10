@@ -425,6 +425,9 @@
       width: 6px; height: 6px; border-radius: 50%; display: inline-block; flex-shrink: 0;
     }
     main { max-width: 1060px; margin: 16px auto 56px; padding: 0 20px; }
+    .page-shell {
+      display: block;
+    }
     .main-layout {
       display: flex;
       flex-direction: column;
@@ -435,20 +438,68 @@
       min-width: 0;
     }
     @media (min-width: 1180px) {
-      .header-inner {
+      .page-shell {
         max-width: 1520px;
-        padding-left: 24px;
-        padding-right: 24px;
-      }
-      main {
-        max-width: 1520px;
-        padding: 0 24px;
-      }
-      .main-layout {
+        margin: 0 auto;
+        padding: 16px 24px 56px;
         display: grid;
-        grid-template-columns: minmax(420px, 5fr) minmax(480px, 7fr);
-        gap: 20px;
+        grid-template-columns: minmax(420px, 5fr) minmax(500px, 7fr);
+        grid-template-rows: auto 1fr;
+        gap: 0 20px;
         align-items: start;
+      }
+      .page-shell > header {
+        position: static;
+        grid-column: 1;
+        grid-row: 1;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        box-shadow: var(--shadow-card);
+        backdrop-filter: none;
+        -webkit-backdrop-filter: none;
+        margin-bottom: 12px;
+        min-width: 0;
+      }
+      .page-shell > header .header-inner {
+        max-width: none;
+        margin: 0;
+        padding: 12px 14px;
+      }
+      .page-shell > header .header-top {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 10px;
+      }
+      .page-shell > header .header-actions {
+        width: 100%;
+        flex-direction: column;
+        align-items: stretch;
+        gap: 8px;
+      }
+      .page-shell > header .perm-group {
+        width: fit-content;
+        max-width: 100%;
+      }
+      .page-shell > header .toolbar {
+        margin-top: 10px;
+        padding-top: 10px;
+        border-top: 1px solid var(--border);
+        gap: 6px;
+      }
+      .page-shell > main,
+      .page-shell > main > .main-layout {
+        display: contents;
+      }
+      .main-overview-col {
+        grid-column: 1;
+        grid-row: 2;
+        align-self: start;
+      }
+      .main-feed-col {
+        grid-column: 2;
+        grid-row: 1 / span 2;
+        align-self: start;
       }
       .main-overview-col .metrics-grid {
         grid-template-columns: minmax(0, 1fr);
@@ -2049,6 +2100,7 @@
   </style>
 </head>
 <body>
+  <div class="page-shell">
   <header id="pageHeader">
     <div class="header-inner">
       <div class="header-top">
@@ -2178,6 +2230,7 @@
       </div>
     </div>
   </main>
+  </div>
   <div id="settingsModal" class="settings-backdrop" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle" onclick="if (event.target === this) closeSettingsModal()">
     <div class="settings-dialog">
       <div class="settings-header">
