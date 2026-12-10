@@ -2,6 +2,15 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v2.0.1] - 2026-12-10
+
+### Added
+- **Tampermonkey Auto-Approve for MCP Permission Dialogs (`scripts/gemini-mcp-auto-resume.user.js` v1.6.1)**:
+  - Automatically clicks Gemini Web MCP tool-call permission prompts during active turns (including Chat mode with custom thinking levels), prioritizing **Always allow** (`始终允许` / `总是允许` / `一律允许` / `Always allow`), falling back to **Allow once** (`允许一次` / `Allow once`), and then **Allow** (`允许` / `Allow`).
+  - Adds strict safety guards: scopes to the smallest modal or inline permission card (tail-sliced to avoid long-reply contamination), blocks unrelated browser/account prompts (delete chat, disconnect app, sign out, cookies, notifications, clipboard, camera, microphone, geolocation), supports split-span CJK labels & `aria-label` fallback, retries via a 4-second `WeakMap` cooldown, and adds an independent floating toggle pill (`自动允许：开 (N)` synced across tabs).
+- **System Auto Light/Dark Theme for Activity Monitor (`static/activity.html`)**:
+  - Upgraded the `/activity` header theme button to a 3-state cycle (**Auto / 跟随系统 → Light / 浅色 → Dark / 深色**), defaulting to `system` with real-time `prefers-color-scheme` tracking, cross-tab `storage` sync (including `localStorage.clear()`), and a synchronous `<head>` pre-paint script to eliminate FOUC in dark mode.
+
 ## [v2.0.0] - 2026-12-10
 
 ### Breaking Changes — Tool Consolidation (35 → 20 Default / 21 Opt-In)
