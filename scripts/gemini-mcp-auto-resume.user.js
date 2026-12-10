@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Web MCP 自动续接 (Web AI Local MCP Auto-Resume)
 // @namespace    https://github.com/729-chazi/web-ai-local-mcp
-// @version      1.5.0
+// @version      1.5.1
 // @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号自动续接，支持发送前自动附带 @Web AI Local MCP 蓝标，并支持后台标签页交由本机无头 Chrome 守护自动续接。
 // @author       web-ai-local-mcp
 // @match        https://gemini.google.com/*
@@ -543,29 +543,41 @@
     const mentionBtn = document.createElement('button');
     mentionBtn.id = 'web-ai-local-mcp-auto-mention-btn';
     mentionBtn.type = 'button';
+    mentionBtn.tabIndex = -1;
     mentionBtn.style.cssText = baseBtnCss;
     mentionBtn.title = '开启后，发送普通消息时自动在末尾附带 @Web AI Local MCP 蓝标';
+    mentionBtn.addEventListener('mousedown', (ev) => {
+      // 防止点击悬浮胶囊抢走输入框焦点，避免随后按 Enter 误触发按钮把开关切回灰色
+      ev.preventDefault();
+    });
     mentionBtn.addEventListener('click', () => {
       autoMentionEnabled = !autoMentionEnabled;
       localStorage.setItem(CONFIG.autoMentionStorageKey, String(autoMentionEnabled));
       updateAutoMentionBtn();
+      mentionBtn.blur();
     });
 
     const pill = document.createElement('button');
     pill.id = 'web-ai-local-mcp-resume-pill';
     pill.type = 'button';
+    pill.tabIndex = -1;
     pill.style.cssText = baseBtnCss;
     pill.title = '点击切换 MCP 自动续接开关；按住 Shift 点击清零计数';
+    pill.addEventListener('mousedown', (ev) => {
+      ev.preventDefault();
+    });
     pill.addEventListener('click', (ev) => {
       if (ev.shiftKey) {
         consecutiveCount = 0;
         updatePill();
+        pill.blur();
         return;
       }
       enabled = !enabled;
       localStorage.setItem(CONFIG.storageKey, String(enabled));
       if (enabled) consecutiveCount = 0;
       updatePill();
+      pill.blur();
     });
 
     bar.appendChild(mentionBtn);
@@ -805,6 +817,15 @@
     }
     document.addEventListener('visibilitychange', () => {
       if (enabled && !isTriggering && !isAutoMentionSending) scheduleMutationCheck();
+    });
+    window.addEventListener('storage', (ev) => {
+      if (ev.key === CONFIG.autoMentionStorageKey) {
+        autoMentionEnabled = ev.newValue !== 'false';
+        updateAutoMentionBtn();
+      } else if (ev.key === CONFIG.storageKey) {
+        enabled = ev.newValue !== 'false';
+        updatePill();
+      }
     });
   }, 1500);
 })();
