@@ -71,6 +71,7 @@ from checkpoints import (
 from code_outline import SUPPORTED_EXTENSIONS, detect_language, extract_outline
 from headless_resume import (
     get_watcher_snapshot,
+    launch_watcher_login,
     register_watched_session,
     restore_watcher_config,
     toggle_watcher,
@@ -994,6 +995,24 @@ async def activity_watcher_toggle(request: Request) -> JSONResponse:
     except Exception as exc:
         return JSONResponse({"ok": False, "error": redact_secrets(str(exc))}, status_code=400)
     return JSONResponse({"ok": True, "watcher": snap})
+
+
+@mcp.custom_route("/activity/watcher/login", methods=["POST"])
+async def activity_watcher_login(request: Request) -> JSONResponse:
+    if not is_local_only_request(request, require_same_origin_post=True):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    if not isinstance(payload, dict):
+        return JSONResponse({"ok": False, "error": "invalid_json"}, status_code=400)
+    acct = payload.get("account_id") if isinstance(payload.get("account_id"), str) else ""
+    try:
+        res = await asyncio.to_thread(launch_watcher_login, acct.strip() or None)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": redact_secrets(str(exc))}, status_code=400)
+    return JSONResponse(res)
 
 
 @mcp.custom_route("/activity/watcher/register", methods=["POST"])

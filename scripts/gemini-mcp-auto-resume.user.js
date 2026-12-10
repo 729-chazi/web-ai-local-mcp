@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Web MCP 自动续接 (Web AI Local MCP Auto-Resume)
 // @namespace    https://github.com/729-chazi/web-ai-local-mcp
-// @version      1.3.0
+// @version      1.4.0
 // @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号自动续接，支持发送前自动附带 @Web AI Local MCP 蓝标，并支持后台标签页交由本机无头 Chrome 守护自动续接。
 // @author       web-ai-local-mcp
 // @match        https://gemini.google.com/*
@@ -242,8 +242,11 @@
     }
   }
 
+  const BLOCKER_PROMPT_RE = /(?:请先登录|请提供|请告诉我|需要你手动|请手动|请确认后再|请先在设置面板)/;
   const EXPLICIT_RESUME_PROMPT_RE =
-    /(?:请|麻烦|直接)[^\n。！？!?.]{0,16}(?:回复|发送|输入)[^\n。！？!?.]{0,24}(?:继续[^\n。！？!?.]{0,12}@?Web AI Local MCP|@?Web AI Local MCP[^\n。！？!?.]{0,12}继续)/i;
+    /(?:请|麻烦|直接|回复|发送|输入|等待|切回|未挂载|没有挂载|无法调用)[^。！？!?]{0,40}(?:(?:继续|续接|重新挂载|唤醒)[^。！？!?]{0,24}@?Web AI Local MCP|@?Web AI Local MCP[^。！？!?]{0,24}(?:继续|续接|重新挂载|唤醒))/i;
+  const UNMOUNTED_MCP_RE =
+    /(?:未挂载|没有挂载|无法调用|需要重新挂载|自动唤醒回合)[^。！？!?]{0,30}(?:本地工具|本地\s*MCP|Web AI Local MCP)/i;
 
   function hasStandaloneSentinel(text) {
     if (!text) return false;
@@ -252,11 +255,14 @@
       .map((line) => line.trim())
       .filter((line) => line.length > 0);
     if (lines.length === 0) return false;
-    // 检查末尾 3 条非空行，避免 Gemini 在回复底部附带「已完成 / 所有子智能体均已完成」状态条时遮住暗号
-    const tailLines = lines.slice(-3);
-    if (tailLines.some((line) => line === CONFIG.sentinel)) return true;
-    // 兼容升级前开启的旧会话：未收到新版 SERVER_INSTRUCTIONS 时可能直接写出「请回复 继续 @Web AI Local MCP」
-    return tailLines.some((line) => EXPLICIT_RESUME_PROMPT_RE.test(line));
+    // 检查末尾 5 条非空行，兼容反引号/加粗/列表符包裹的 [NEED_MCP_RESUME] 与状态条遮挡
+    const tailLines = lines.slice(-5);
+    const stripDecor = (l) => l.replace(/^[\s>*_`~•\-]+|[\s*_`~。！!.]+$/g, '').trim();
+    if (tailLines.some((line) => stripDecor(line) === CONFIG.sentinel)) return true;
+    // 兼容未带严格暗号但明确提示「未挂载本地工具 / 回复继续 @Web AI Local MCP」的回复
+    const tailBlock = tailLines.join(' ').slice(-420);
+    if (BLOCKER_PROMPT_RE.test(tailBlock)) return false;
+    return EXPLICIT_RESUME_PROMPT_RE.test(tailBlock) || UNMOUNTED_MCP_RE.test(tailBlock);
   }
 
   function getComposerText(composer) {
@@ -676,8 +682,28 @@
         lastTriggerAt = Date.now();
         updatePill(`已续接 (${consecutiveCount})`);
       } else if (outcome.reason === 'draft_present') {
-        lastHandledFingerprint = fingerprint;
-        updatePill('有草稿已跳过');
+        // 前台输入框已有用户草稿时，不覆盖草稿，改为移交无头 Chrome 独立配置代发续接
+        updatePill('保留草稿 · 移交无头续接...');
+        const remote = await localBridgePost(
+          '/activity/watcher/trigger',
+          {
+            url: location.href,
+            title: document.title || '',
+            fingerprint,
+          },
+          50000
+        );
+        if (remote && remote.ok) {
+          lastHandledFingerprint = fingerprint;
+          consecutiveCount += 1;
+          lastTriggerAt = Date.now();
+          updatePill(`无头已续接 · 草稿已保留 (${consecutiveCount})`);
+        } else if (remote && (remote.reason === 'in_progress' || remote.reason === 'cooldown')) {
+          updatePill('无头处理中 · 草稿已保留');
+        } else {
+          lastHandledFingerprint = fingerprint;
+          updatePill('有草稿已跳过');
+        }
       } else {
         updatePill('未找到输入框');
       }

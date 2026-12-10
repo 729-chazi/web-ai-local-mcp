@@ -3807,7 +3807,7 @@
       const state = w && typeof w === 'object' ? w : {
         enabled: false,
         running: false,
-        default_account_id: 'acct-1',
+        default_account_id: 'default',
         total_resumed: 0,
         last_error: '',
         sessions: [],
@@ -3817,11 +3817,7 @@
       const sessions = Array.isArray(state.sessions) ? state.sessions : [];
       const rawAccounts = Array.isArray(state.accounts) && state.accounts.length > 0
         ? state.accounts
-        : [
-            { id: 'acct-1', email: '', display_name: 'acct-1' },
-            { id: 'acct-2', email: '', display_name: 'acct-2' },
-            { id: 'acct-3', email: '', display_name: 'acct-3' }
-          ];
+        : [{ id: 'default', email: '', display_name: '默认账号' }];
       const sig = JSON.stringify({
         en: Boolean(state.enabled),
         run: Boolean(state.running),
@@ -3883,8 +3879,8 @@
       const sel = document.createElement('select');
       sel.className = 'watcher-select';
       sel.disabled = togglingWatcher;
-      sel.title = '选择复用哪个 external-ai-cli 账号登录态（独立隔离目录，不锁生图）';
-      const curAcct = String(state.default_account_id || 'acct-1');
+      sel.title = '选择无头后台续接使用的独立 Chrome 账号配置（不干扰主浏览器）';
+      const curAcct = String(state.default_account_id || (rawAccounts[0] && rawAccounts[0].id) || 'default');
       const acctOptions = rawAccounts.map(a => ({
         id: String(a.id || ''),
         label: String(a.email || a.display_name || a.id || '')
@@ -3903,6 +3899,19 @@
         toggleWatcherState(Boolean(lastWatcherState && lastWatcherState.enabled), sel.value);
       });
       right.appendChild(sel);
+
+      if (!readOnlyView) {
+        const loginBtn = document.createElement('button');
+        loginBtn.type = 'button';
+        loginBtn.className = 'watcher-toggle-btn';
+        loginBtn.disabled = togglingWatcher;
+        loginBtn.title = '打开无头专用 Chrome 窗口登录 Google 账号（独立目录，不影响主浏览器和生图）';
+        loginBtn.textContent = '登录账号';
+        loginBtn.addEventListener('click', () => {
+          openWatcherLogin(sel.value);
+        });
+        right.appendChild(loginBtn);
+      }
 
       const btn = document.createElement('button');
       btn.type = 'button';
@@ -3924,10 +3933,14 @@
         listEl.className = 'watcher-session-list';
         const statusMap = {
           watching: '巡检中',
+          checking: '正在巡检…',
           generating: '生成中',
           resumed: '已自动续接',
           already_resumed: '已续接待回应',
           draft_present: '有未发送草稿',
+          auth_required: '未登录或已失效',
+          wrong_account_or_missing: '账号不匹配',
+          login_in_progress: '等待登录关闭窗口',
           registered: '已登记',
           failed: '巡检异常'
         };
@@ -3998,6 +4011,43 @@
         }
       } catch (e) {
         showToast('无头后台续接请求失败：' + e.message, 'err', 4000);
+      } finally {
+        togglingWatcher = false;
+        lastWatcherSig = '';
+        fetchEvents();
+      }
+    }
+
+    async function openWatcherLogin(accountId) {
+      if (togglingWatcher) return;
+      togglingWatcher = true;
+      lastWatcherSig = '';
+      renderWatcher(lastWatcherState);
+      try {
+        const res = await fetch('/activity/watcher/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ account_id: String(accountId || 'acct-1') })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          showToast(data.error || '打开无头账号登录窗口失败', 'err', 4500);
+        } else {
+          if (data.watcher) {
+            lastWatcherSig = '';
+            renderWatcher(data.watcher);
+          }
+          const acctLabel = _watcherAccountLabel(accountId, data.watcher || lastWatcherState);
+          showToast(
+            data.already_open
+              ? `${acctLabel} 登录窗口已打开，请完成登录后关闭该窗口`
+              : `已弹出 ${acctLabel} 登录窗口，登录完成后关闭窗口即自动生效`,
+            'ok',
+            5000
+          );
+        }
+      } catch (e) {
+        showToast('请求无头账号登录失败：' + e.message, 'err', 4500);
       } finally {
         togglingWatcher = false;
         lastWatcherSig = '';
