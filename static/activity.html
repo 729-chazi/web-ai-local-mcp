@@ -1682,6 +1682,40 @@
     .cp-diff-ctx {
       color: var(--text-secondary);
     }
+    .art-thumb-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(136px, 1fr));
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .art-thumb-card {
+      display: flex;
+      flex-direction: column;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+      background: var(--bg);
+      text-decoration: none;
+      color: var(--text-secondary);
+    }
+    .art-thumb-card:hover {
+      border-color: var(--accent);
+    }
+    .art-thumb-img {
+      width: 100%;
+      height: 92px;
+      object-fit: cover;
+      background: var(--surface);
+      display: block;
+    }
+    .art-thumb-cap {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      padding: 4px 6px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
     .settings-dot {
       width: 7px;
       height: 7px;
@@ -3212,6 +3246,36 @@
         grid.appendChild(empty);
       } else {
         const visibleArt = isArtExp ? artifacts : artifacts.slice(0, SECTION_LIMITS.artifacts);
+        const imgRe = /\.(png|jpe?g|webp|gif)$/i;
+        const imgArts = visibleArt.filter(f => imgRe.test(String(f.full_target || '')));
+        if (imgArts.length > 0) {
+          const thumbGrid = document.createElement('div');
+          thumbGrid.className = 'art-thumb-grid';
+          for (const f of imgArts) {
+            const url = '/activity/artifact-preview?path=' + encodeURIComponent(f.full_target);
+            const card = document.createElement('a');
+            card.className = 'art-thumb-card';
+            card.href = url;
+            card.target = '_blank';
+            card.rel = 'noopener noreferrer';
+            card.title = f.full_target || '';
+
+            const img = document.createElement('img');
+            img.className = 'art-thumb-img';
+            img.loading = 'lazy';
+            img.src = url;
+            img.alt = f.name || '产物预览';
+            card.appendChild(img);
+
+            const cap = document.createElement('span');
+            cap.className = 'art-thumb-cap';
+            cap.textContent = f.name || f.full_target;
+            card.appendChild(cap);
+
+            thumbGrid.appendChild(card);
+          }
+          panel.appendChild(thumbGrid);
+        }
         for (const f of visibleArt) {
           const chip = buildFileChip(f, false);
           if (chip) grid.appendChild(chip);
