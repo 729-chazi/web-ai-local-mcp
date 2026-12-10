@@ -11,7 +11,7 @@ A lightweight, **zero-domain, zero-OAuth, on-demand** **Streamable HTTP MCP brid
 
 Don't want to configure anything manually? Copy and paste one of the prompts below into **Antigravity, Claude Code, Codex, or Cursor**:
 
-### Option A — Fresh Install (v2.0.0)
+### Option A — Fresh Install (v2.0.1)
 
 ```text
 Please install and set up https://github.com/729-chazi/web-ai-local-mcp on my Mac so I can connect Web AI (such as Gemini Web Custom MCP) to my local projects:
@@ -22,17 +22,17 @@ Please install and set up https://github.com/729-chazi/web-ai-local-mcp on my Ma
 5. Test launching it and walk me through:
    - pasting the generated https://...trycloudflare.com/mcp/<secret> URL into Gemini Web (+ Custom) and setting permissions to "Always allow";
    - opening http://127.0.0.1:8765/activity in my browser;
-   - optionally installing the v1.5.1 Tampermonkey auto-resume script via http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js and turning on macOS Seatbelt sandbox / Headless Multi-Account Auto-Resume in the /activity Settings panel.
+   - optionally installing the v1.6.1 Tampermonkey auto-resume & auto-approve script via http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js and turning on macOS Seatbelt sandbox / Headless Multi-Account Auto-Resume in the /activity Settings panel.
 ```
 
 ### Option B — Upgrade Existing Setup & Enable Multi-Account Headless Auto-Resume
 
 ```text
-Please upgrade my local web-ai-local-mcp installation to the latest v2.0.0 release and help me enable the new features:
+Please upgrade my local web-ai-local-mcp installation to the latest v2.0.1 release and help me enable the new features:
 1. Pull the latest main branch (or sync my runtime directory), verify Python dependencies, and restart the local server cleanly once no background jobs are running.
-2. Confirm http://127.0.0.1:8765/activity shows v2.0.0 and http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js serves v1.5.1.
+2. Confirm http://127.0.0.1:8765/activity shows v2.0.1 and http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js serves v1.6.1.
 3. Walk me step-by-step through:
-   - opening http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js in EACH Chrome profile window I use for Gemini Web to update Tampermonkey to v1.5.1 (so each chat auto-routes by Google email);
+   - opening http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js in EACH Chrome profile window I use for Gemini Web to update Tampermonkey to v1.6.1 (auto-routes by Google email + auto-approves MCP tool permission prompts);
    - logging into each headless watcher account one by one in /activity Settings and pressing Cmd+Q to fully quit each dedicated login Chrome window on macOS;
    - optionally enabling the macOS Seatbelt sandbox toggle and generating a mobile read-only monitor link / QR code in /activity Settings.
 ```
