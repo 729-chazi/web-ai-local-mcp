@@ -431,7 +431,7 @@ def _build_server_icons() -> list[Icon]:
     return icons
 
 
-SERVER_VERSION = "1.16.0"
+SERVER_VERSION = "1.17.0"
 
 mcp = MCPServer(
     name="web-ai-local-mcp",
@@ -3507,6 +3507,409 @@ async def batch_search_files(
     return res + _collect_bg_job_notifications(sid)
 
 
+_MAX_SEARCH_AND_READ_SYMBOLS = 10
+_MAX_SEARCH_AND_READ_BYTES = 32 * 1024
+
+
+def _search_and_read_sync(
+    query: str,
+    path: str = "",
+    is_regex: bool = False,
+    case_sensitive: bool = False,
+    file_glob: str = "",
+    max_symbols: int = 5,
+    max_chars_per_symbol: int = 4000,
+    fallback_window: int = 20,
+    sid: str = "",
+    cname: str = "",
+) -> str:
+    t0 = time.monotonic()
+    target = _resolve_path(path)
+    if not query:
+        err = "错误：query 不能为空。"
+        record_activity(
+            "search_and_read",
+            str(target),
+            "关键词为空",
+            category="read",
+            detail=err,
+            status="error",
+            print_to_terminal=False,
+            session_id=sid,
+            client_name=cname,
+            duration_ms=max(0, int((time.monotonic() - t0) * 1000)),
+        )
+        return err
+
+    if not target.exists():
+        err = f"错误：路径不存在：{target}"
+        record_activity(
+            "search_and_read",
+            str(target),
+            "路径不存在",
+            category="read",
+            detail=err,
+            status="error",
+            print_to_terminal=False,
+            session_id=sid,
+            client_name=cname,
+            duration_ms=max(0, int((time.monotonic() - t0) * 1000)),
+        )
+        return err
+
+    flags = 0 if case_sensitive else re.IGNORECASE
+    try:
+        pattern = re.compile(query if is_regex else re.escape(query), flags)
+    except re.error as exc:
+        err = f"错误：正则表达式无效：{exc}"
+        record_activity(
+            "search_and_read",
+            str(target),
+            "正则无效",
+            category="read",
+            detail=err,
+            status="error",
+            print_to_terminal=False,
+            session_id=sid,
+            client_name=cname,
+            duration_ms=max(0, int((time.monotonic() - t0) * 1000)),
+        )
+        return err
+
+    eff_max_symbols = max(1, min(_safe_int(max_symbols, 5), _MAX_SEARCH_AND_READ_SYMBOLS))
+    eff_max_chars = max(500, min(_safe_int(max_chars_per_symbol, 4000), 8000))
+    eff_window = max(5, min(_safe_int(fallback_window, 20), 60))
+    raw_hit_cap = eff_max_symbols * 12
+
+    if target.is_file():
+        try:
+            if target.stat().st_size > MAX_SEARCH_FILE_BYTES:
+                err = f"错误：文件超过搜索体积上限（{_human_size(MAX_SEARCH_FILE_BYTES)}）：{target}"
+                record_activity(
+                    "search_and_read",
+                    str(target),
+                    "文件超限",
+                    category="read",
+                    detail=err,
+                    status="error",
+                    print_to_terminal=False,
+                    session_id=sid,
+                    client_name=cname,
+                    duration_ms=max(0, int((time.monotonic() - t0) * 1000)),
+                )
+                return err
+        except OSError as exc:
+            return f"错误：读取文件信息失败：{exc}"
+
+    def _iter_candidate_files():
+        if target.is_file():
+            if not is_protected_secret_file(target):
+                yield target
+            return
+        for root_str, dirnames, filenames in os.walk(target):
+            root_path = Path(root_str)
+            dirnames[:] = sorted(
+                d for d in dirnames if not _should_skip_dir(root_path / d, target)
+            )
+            for fname in sorted(filenames):
+                if fname.startswith("._") or fname == ".DS_Store":
+                    continue
+                if file_glob and not fnmatch.fnmatch(fname, file_glob):
+                    continue
+                fpath = root_path / fname
+                if is_protected_secret_file(fpath):
+                    continue
+                try:
+                    if fpath.stat().st_size > MAX_SEARCH_FILE_BYTES:
+                        continue
+                except OSError:
+                    continue
+                yield fpath
+
+    # Phase 1: Collect matching line numbers grouped by file
+    file_hits: list[tuple[Path, list[int]]] = []
+    total_raw_hits = 0
+    raw_cap_reached = False
+    max_search_line_chars = 8192
+    for fpath in _iter_candidate_files():
+        if total_raw_hits >= raw_hit_cap:
+            raw_cap_reached = True
+            break
+        try:
+            with fpath.open("rb") as fb:
+                if _is_binary_bytes(fb.read(4096)):
+                    continue
+            hit_lines: list[int] = []
+            with fpath.open("r", encoding="utf-8", errors="replace") as ft:
+                idx = 0
+                while True:
+                    raw_line = ft.readline(max_search_line_chars)
+                    if not raw_line:
+                        break
+                    idx += 1
+                    if not (raw_line.endswith("\n") or raw_line.endswith("\r")):
+                        while True:
+                            extra = ft.readline(65536)
+                            if not extra or extra.endswith("\n") or extra.endswith("\r"):
+                                break
+                    line = raw_line.rstrip("\r\n")
+                    if pattern.search(line):
+                        hit_lines.append(idx)
+                        total_raw_hits += 1
+                        if total_raw_hits >= raw_hit_cap:
+                            raw_cap_reached = True
+                            break
+            if hit_lines:
+                file_hits.append((fpath, hit_lines))
+        except OSError:
+            continue
+
+    if not file_hits:
+        res = f"未找到匹配内容：{query}（目录：{target}）"
+        record_activity(
+            "search_and_read",
+            str(target),
+            f"未命中：{query[:60]}",
+            category="read",
+            status="ok",
+            print_to_terminal=False,
+            session_id=sid,
+            client_name=cname,
+            duration_ms=max(0, int((time.monotonic() - t0) * 1000)),
+        )
+        return res
+
+    # Phase 2: Map hit lines to innermost enclosing AST/outline symbols (or non-overlapping fallback windows)
+    blocks: list[dict[str, Any]] = []
+    total_unique_blocks = 0
+    is_target_dir = target.is_dir()
+
+    for fpath, hit_lines in file_hits:
+        try:
+            raw_source = fpath.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        lines = raw_source.splitlines()
+        total_lines = len(lines)
+        if total_lines == 0:
+            continue
+
+        display_path = str(fpath)
+        if is_target_dir:
+            try:
+                display_path = str(fpath.relative_to(target))
+            except ValueError:
+                pass
+
+        _lang, symbols, _sym_total = extract_outline(fpath, raw_source, max_symbols=500)
+        sym_groups: dict[tuple[int, int], dict[str, Any]] = {}
+        fallback_hits: list[int] = []
+
+        for hline in hit_lines:
+            enclosing = None
+            for sym in symbols:
+                if sym.start_line <= hline <= sym.end_line:
+                    if enclosing is None:
+                        enclosing = sym
+                    else:
+                        cur_span = sym.end_line - sym.start_line
+                        best_span = enclosing.end_line - enclosing.start_line
+                        if cur_span < best_span or (cur_span == best_span and sym.depth > enclosing.depth):
+                            enclosing = sym
+            if enclosing is not None:
+                key = (enclosing.start_line, enclosing.end_line)
+                grp = sym_groups.get(key)
+                if grp is None:
+                    sym_groups[key] = {
+                        "path": display_path,
+                        "abs_path": str(fpath),
+                        "title": f"{enclosing.kind} {enclosing.name}",
+                        "start_line": enclosing.start_line,
+                        "end_line": min(total_lines, enclosing.end_line),
+                        "hit_lines": [hline],
+                        "lines": lines,
+                    }
+                else:
+                    grp["hit_lines"].append(hline)
+            else:
+                fallback_hits.append(hline)
+
+        # Merge overlapping fallback windows and clamp away intervals already covered by sym_groups
+        sym_intervals = sorted((g["start_line"], g["end_line"]) for g in sym_groups.values())
+        merged_fallbacks: list[dict[str, Any]] = []
+        for hline in sorted(fallback_hits):
+            w_start = max(1, hline - eff_window)
+            w_end = min(total_lines, hline + eff_window)
+            for s_s, s_e in sym_intervals:
+                if s_e < hline and s_e >= w_start:
+                    w_start = max(w_start, s_e + 1)
+                if s_s > hline and s_s <= w_end:
+                    w_end = min(w_end, s_s - 1)
+            w_start = min(w_start, hline)
+            w_end = max(w_end, hline)
+            if merged_fallbacks and w_start <= merged_fallbacks[-1]["end_line"] + 1:
+                merged_fallbacks[-1]["end_line"] = max(merged_fallbacks[-1]["end_line"], w_end)
+                merged_fallbacks[-1]["hit_lines"].append(hline)
+            else:
+                merged_fallbacks.append(
+                    {
+                        "path": display_path,
+                        "abs_path": str(fpath),
+                        "title": "",
+                        "start_line": w_start,
+                        "end_line": w_end,
+                        "hit_lines": [hline],
+                        "lines": lines,
+                    }
+                )
+        for fb in merged_fallbacks:
+            fb["title"] = f"上下文窗口（第 {fb['start_line']}-{fb['end_line']} 行）"
+
+        file_blocks = list(sym_groups.values()) + merged_fallbacks
+        file_blocks.sort(key=lambda b: b["hit_lines"][0])
+        for blk in file_blocks:
+            total_unique_blocks += 1
+            if len(blocks) < eff_max_symbols:
+                blocks.append(blk)
+
+    # Phase 3: Render blocks with line numbers, hit markers ('>'), per-line cap, hit-centered fallback, and 32KB total cap
+    max_line_chars = max(120, min(1000, eff_max_chars - 64))
+    section_parts: list[str] = []
+    used_bytes = 256  # reserve bytes for header
+    omitted_by_budget = 0
+
+    def _fmt_row(ln_no: int, raw_text: str, hit_set: set[int]) -> str:
+        marker = ">" if ln_no in hit_set else "|"
+        text = redact_secrets(raw_text)
+        if len(text) > max_line_chars:
+            text = text[:max_line_chars] + "..."
+        return f"{ln_no:5d} {marker} {text}"
+
+    for idx, blk in enumerate(blocks, start=1):
+        hit_set = set(blk["hit_lines"])
+        s_ln = blk["start_line"]
+        e_ln = blk["end_line"]
+        first_hit = min(blk["hit_lines"])
+        hits_str = ", ".join(str(x) for x in blk["hit_lines"][:12])
+        if len(blk["hit_lines"]) > 12:
+            hits_str += f" 等 {len(blk['hit_lines'])} 处"
+        header = f"\n### [{idx}] {blk['path']} · {blk['title']}（L{s_ln}-L{e_ln}，命中行：{hits_str}）"
+
+        # Check if rendering sequentially from s_ln would cut off first_hit
+        rendered_lines: list[str] = []
+        char_count = 0
+        truncated_block = False
+        reached_first_hit = False
+        for ln_no in range(s_ln, e_ln + 1):
+            row = _fmt_row(ln_no, blk["lines"][ln_no - 1], hit_set)
+            if char_count + len(row) + 1 > eff_max_chars and rendered_lines:
+                truncated_block = True
+                break
+            rendered_lines.append(row)
+            char_count += len(row) + 1
+            if ln_no >= first_hit:
+                reached_first_hit = True
+
+        # If first_hit was cut off in a huge symbol, show signature + window centered on first_hit
+        if truncated_block and not reached_first_hit:
+            rendered_lines = []
+            char_count = 0
+            sig_end = min(s_ln + 2, first_hit - 1)
+            for ln_no in range(s_ln, sig_end + 1):
+                row = _fmt_row(ln_no, blk["lines"][ln_no - 1], hit_set)
+                rendered_lines.append(row)
+                char_count += len(row) + 1
+            win_start = max(sig_end + 1, first_hit - 8)
+            if win_start > sig_end + 1:
+                rendered_lines.append(f"      ... [省略 L{sig_end + 1}-L{win_start - 1} 以聚焦命中行] ...")
+            for ln_no in range(win_start, e_ln + 1):
+                row = _fmt_row(ln_no, blk["lines"][ln_no - 1], hit_set)
+                if char_count + len(row) + 1 > eff_max_chars and ln_no > first_hit:
+                    break
+                rendered_lines.append(row)
+                char_count += len(row) + 1
+
+        if truncated_block:
+            rendered_lines.append(
+                f"      ... [已达单块 {eff_max_chars} 字符上限，完整范围 L{s_ln}-L{e_ln} 可用 read_file 查看]"
+            )
+
+        section = header + "\n" + "\n".join(rendered_lines)
+        sec_bytes = len(section.encode("utf-8"))
+        if used_bytes + sec_bytes > _MAX_SEARCH_AND_READ_BYTES:
+            if idx == 1:
+                # Clip block 1 cleanly to stay strictly within _MAX_SEARCH_AND_READ_BYTES
+                avail = max(512, _MAX_SEARCH_AND_READ_BYTES - used_bytes - 128)
+                clipped = section.encode("utf-8")[:avail].decode("utf-8", errors="ignore")
+                section_parts.append(clipped + "\n      ... [已达总输出字节上限]")
+                omitted_by_budget = len(blocks) - 1
+                break
+            omitted_by_budget = len(blocks) - idx + 1
+            break
+        section_parts.append(section)
+        used_bytes += sec_bytes
+
+    shown_count = len(section_parts)
+    header_line = (
+        f"搜索并直读：{query}（目录：{target}，展示 {shown_count}/{total_unique_blocks} 个去重代码块，"
+        f"命中 {total_raw_hits}{'＋' if raw_cap_reached else ''} 处）"
+    )
+    out_parts: list[str] = [header_line, *section_parts]
+
+    if omitted_by_budget > 0:
+        out_parts.append(
+            f"\n[总输出已达 {_human_size(_MAX_SEARCH_AND_READ_BYTES)} 上限，另有 {omitted_by_budget} 个块已省略；可缩小 path/file_glob 或调低 max_chars_per_symbol]"
+        )
+    elif total_unique_blocks > shown_count:
+        out_parts.append(
+            f"\n[另有 {total_unique_blocks - shown_count} 个匹配代码块未展开；可调大 max_symbols（上限 {_MAX_SEARCH_AND_READ_SYMBOLS}）或缩小范围]"
+        )
+
+    res = "\n".join(out_parts)
+    record_activity(
+        "search_and_read",
+        str(target),
+        f"关键词：{query[:50]}（{shown_count} 块 / {total_raw_hits} 命中）",
+        category="read",
+        status="ok",
+        print_to_terminal=False,
+        session_id=sid,
+        client_name=cname,
+        duration_ms=max(0, int((time.monotonic() - t0) * 1000)),
+    )
+    return res
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def search_and_read(
+    query: str,
+    path: str = "",
+    is_regex: bool = False,
+    case_sensitive: bool = False,
+    file_glob: str = "",
+    max_symbols: int = 5,
+    max_chars_per_symbol: int = 4000,
+    fallback_window: int = 20,
+    ctx: Context | None = None,
+) -> str:
+    """Search text or regex and directly return the complete enclosing AST/outline symbol bodies (functions, classes, methods) for top deduplicated matches in a single round-trip."""
+    sid, cname = _extract_session_info(ctx)
+    res = await asyncio.to_thread(
+        _search_and_read_sync,
+        query,
+        path,
+        is_regex,
+        case_sensitive,
+        file_glob,
+        max_symbols,
+        max_chars_per_symbol,
+        fallback_window,
+        sid,
+        cname,
+    )
+    return res + _collect_bg_job_notifications(sid)
+
+
 def _allocate_water_filling_budgets(estimates: list[int], total_budget: int, min_slot: int = 1024) -> list[int]:
     """Allocate `total_budget` across items via water-filling so small files don't waste quota."""
     n = len(estimates)
@@ -4046,6 +4449,7 @@ def _batch_edit_files_sync(
     edits: list[dict[str, Any]],
     sid: str,
     cname: str,
+    state_out: dict[str, Any] | None = None,
 ) -> str:
     t0 = time.monotonic()
     if not isinstance(edits, list) or not edits:
@@ -4289,7 +4693,64 @@ def _batch_edit_files_sync(
                 + run_post_edit_hooks(target, updated, sid)
             )
 
+    if state_out is not None:
+        state_out["ok"] = True
+        state_out["written"] = list(written)
+
     return "\n".join(out_parts)
+
+
+def _rollback_written_snapshots_sync(
+    written: list[tuple[Path, bytes]],
+    sid: str,
+    cname: str,
+) -> str:
+    """Restore pre-edit bytes under canonical sorted per-file locks with full path security re-checks."""
+    if not written:
+        return "（本次修改未改动任何文件，无需回滚）"
+    resolved_items: list[tuple[str, Path, Path, bytes]] = []
+    for fpath, orig_bytes in written:
+        try:
+            res_path = fpath.resolve()
+        except OSError:
+            res_path = fpath
+        canon = os.path.normcase(str(res_path))
+        resolved_items.append((canon, fpath, res_path, orig_bytes))
+    resolved_items.sort(key=lambda t: t[0])
+
+    rb_errors: list[str] = []
+    restored = 0
+    with ExitStack() as stack:
+        for _canon, _fpath, res_path, _orig in resolved_items:
+            stack.enter_context(_get_file_lock(res_path))
+        for _canon, fpath, _res_path, orig_bytes in resolved_items:
+            try:
+                cur_resolved = fpath.resolve()
+            except OSError:
+                cur_resolved = fpath
+            if is_protected_write_path(fpath) or is_protected_write_path(cur_resolved):
+                rb_errors.append(f"{fpath}: 安全拦截（系统保护目录）")
+                continue
+            if is_protected_secret_file(fpath) or is_protected_secret_file(cur_resolved):
+                rb_errors.append(f"{fpath}: 安全拦截（隔离密钥文件）")
+                continue
+            try:
+                _atomic_write_bytes(fpath, orig_bytes)
+                restored += 1
+                record_activity(
+                    "rollback_file",
+                    str(fpath),
+                    "验证失败自动回滚",
+                    category="mutation",
+                    status="ok",
+                    session_id=sid,
+                    client_name=cname,
+                )
+            except Exception as exc:
+                rb_errors.append(f"{fpath}: {exc}")
+    if rb_errors:
+        return f"已回滚 {restored}/{len(resolved_items)} 个文件，部分回滚失败：" + "; ".join(rb_errors)
+    return f"已按 rollback_on_verify_fail=True 自动回滚全部 {restored} 个文件。"
 
 
 @mcp.tool(annotations=EDIT_ANNOTATIONS)
@@ -4301,6 +4762,121 @@ async def batch_edit_files(
     sid, cname = _extract_session_info(ctx)
     res = await asyncio.to_thread(_batch_edit_files_sync, edits, sid, cname)
     return res + _collect_bg_job_notifications(sid)
+
+
+@mcp.tool(annotations=COMMAND_ANNOTATIONS)
+async def batch_edit_and_verify(
+    edits: list[dict[str, Any]],
+    verify_command: str,
+    verify_cwd: str = "",
+    verify_timeout_seconds: int = 60,
+    verify_output_mode: str = "digest",
+    rollback_on_verify_fail: bool = False,
+    ctx: Context | None = None,
+) -> str:
+    """Atomically apply up to 8 file edits and immediately run a verification command (e.g. py_compile, pytest, swift build) in a single round-trip. Pre-validates edit structure and command safety before touching files; optionally rolls back edited files if verification fails."""
+    sid, cname = _extract_session_info(ctx)
+    if not isinstance(edits, list) or not edits:
+        return "错误：edits 必须是非空数组，每项包含 path、old_text、new_text。"
+    if len(edits) > _MAX_BATCH_EDITS:
+        return f"错误：单次 batch_edit_and_verify 最多支持 {_MAX_BATCH_EDITS} 条修改，当前传入 {len(edits)} 条。"
+    for idx, item in enumerate(edits, start=1):
+        if not isinstance(item, dict) or not str(item.get("path") or "").strip():
+            return f"错误：第 {idx} 项必须为包含非空 path 的对象。"
+        if not isinstance(item.get("old_text"), str) or not item.get("old_text"):
+            return f"错误：第 {idx} 项的 old_text 必须是非空字符串。"
+        if not isinstance(item.get("new_text"), str):
+            return f"错误：第 {idx} 项的 new_text 必须是字符串。"
+
+    cmd_clean = str(verify_command or "").strip()
+    if not cmd_clean:
+        return "错误：verify_command 不能为空。"
+
+    verify_workdir = _resolve_path(verify_cwd)
+    if not verify_workdir.exists() or not verify_workdir.is_dir():
+        return f"错误：验证工作目录不存在或不是文件夹：{verify_workdir}"
+
+    mode_clean = str(verify_output_mode or "digest").strip().lower()
+    if mode_clean not in {"raw", "digest"}:
+        return f"错误：不支持的 verify_output_mode='{verify_output_mode}'，仅支持 'raw' 或 'digest'。"
+
+    # Pre-flight command permission & safety validation BEFORE mutating any files
+    cmd_perm_err = _check_permission(
+        "batch_edit_and_verify",
+        _summarize_command(cmd_clean, 100),
+        required="command",
+        sid=sid,
+        cname=cname,
+        detail=f"$ {cmd_clean}\n(cwd: {verify_workdir})",
+        project_hint=str(verify_workdir),
+    )
+    if cmd_perm_err:
+        return cmd_perm_err
+
+    blocked_reason = validate_command(cmd_clean, verify_workdir)
+    if blocked_reason:
+        return blocked_reason
+
+    approval_err = await _wait_high_risk_approval_if_needed(
+        "batch_edit_and_verify", cmd_clean, verify_workdir, sid, cname
+    )
+    if approval_err:
+        return approval_err
+
+    # Phase 1: Apply atomic edits
+    edit_state: dict[str, Any] = {"ok": False, "written": []}
+    edit_res = await asyncio.to_thread(_batch_edit_files_sync, edits, sid, cname, edit_state)
+    if not edit_state.get("ok"):
+        return edit_res + _collect_bg_job_notifications(sid)
+
+    # Phase 2: Execute verification command (capped at 80s for Cloudflare Tunnel safety)
+    eff_timeout = max(1, min(_safe_int(verify_timeout_seconds, 60), _MAX_BATCH_CMD_TIMEOUT_SECONDS))
+    v_res = await _execute_command_structured(
+        command=cmd_clean,
+        workdir=verify_workdir,
+        timeout_seconds=eff_timeout,
+        output_mode=mode_clean,
+        max_output_chars=MAX_COMMAND_OUTPUT_CHARS,
+    )
+    v_ok = (v_res["returncode"] == 0) and (not v_res["timed_out"]) and (not v_res["spawn_error"])
+
+    rollback_note = ""
+    if (not v_ok) and rollback_on_verify_fail:
+        written_snaps = edit_state.get("written") or []
+        rollback_note = "\n\n### 自动回滚\n" + await asyncio.to_thread(
+            _rollback_written_snapshots_sync, written_snaps, sid, cname
+        )
+
+    await asyncio.to_thread(
+        record_activity,
+        "batch_edit_and_verify",
+        _summarize_command(cmd_clean, 100),
+        (
+            f"修改 {len(edit_state.get('written') or [])} 个文件 · 验证通过 (退出码 0)"
+            if v_ok
+            else f"修改 {len(edit_state.get('written') or [])} 个文件 · 验证失败 (退出码 {v_res['returncode']})"
+            + (" · 已回滚" if rollback_on_verify_fail else "")
+        ),
+        category="mutation",
+        detail=f"$ {cmd_clean}\n(cwd: {verify_workdir})\n\n{v_res['output'][:5000]}",
+        status="ok" if v_ok else "error",
+        session_id=sid,
+        client_name=cname,
+        project_hint=str(verify_workdir),
+        duration_ms=v_res["duration_ms"],
+    )
+
+    status_banner = "✅ 验证通过（退出码 0）" if v_ok else (
+        f"❌ 验证超时（>{eff_timeout}s）" if v_res["timed_out"] else f"❌ 验证失败（退出码 {v_res['returncode']}）"
+    )
+    return (
+        f"## 1. 批量修改结果\n{edit_res}\n\n"
+        f"## 2. 验证命令结果（{status_banner}，耗时 {v_res['duration_ms']}ms）\n"
+        f"工作目录：{verify_workdir}\n"
+        f"{v_res['output']}"
+        f"{rollback_note}"
+        + _collect_bg_job_notifications(sid)
+    )
 
 
 _WORKTREE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
@@ -5544,6 +6120,349 @@ async def run_command(
     )
 
 
+_MAX_BATCH_COMMANDS = 6
+_MAX_BATCH_CMD_CONCURRENCY = 4
+_MAX_BATCH_CMD_OUTPUT_CHARS = 36000
+_MAX_BATCH_CMD_TIMEOUT_SECONDS = 80
+_BATCH_CMD_OVERALL_DEADLINE = 85.0
+
+
+async def _cleanup_subprocess_and_tasks(
+    proc: asyncio.subprocess.Process,
+    stdout_task: asyncio.Task[Any],
+    stderr_task: asyncio.Task[Any],
+    wait_task: asyncio.Task[Any],
+) -> None:
+    """Kill process tree, reap child, and cleanly cancel/await stream drain tasks."""
+    if not wait_task.done():
+        wait_task.cancel()
+        try:
+            await wait_task
+        except asyncio.CancelledError:
+            pass
+    await asyncio.to_thread(_kill_process_tree, proc.pid, proc, force=True)
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=2.0)
+    except Exception:
+        pass
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(stdout_task, stderr_task, return_exceptions=True),
+            timeout=5.0,
+        )
+    except Exception:
+        for t in (stdout_task, stderr_task):
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+
+
+async def _execute_command_structured(
+    *,
+    command: str,
+    workdir: Path,
+    timeout_seconds: int,
+    output_mode: str = "digest",
+    max_output_chars: int = MAX_COMMAND_OUTPUT_CHARS,
+) -> dict[str, Any]:
+    """Execute a pre-validated command and return structured status, redacted/digested output, and timing."""
+    env = _build_dev_env()
+    t0 = time.monotonic()
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *_shell_argv(command),
+            cwd=str(workdir),
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            **_subprocess_group_kwargs(),
+        )
+    except OSError as exc:
+        return {
+            "returncode": -1,
+            "timed_out": False,
+            "spawn_error": True,
+            "duration_ms": max(0, int((time.monotonic() - t0) * 1000)),
+            "output": f"错误：执行命令失败：{exc}",
+        }
+
+    out_sink = _BoundedStreamSink()
+    err_sink = _BoundedStreamSink()
+    stdout_task = asyncio.create_task(_drain_stream_to_sink(proc.stdout, out_sink))
+    stderr_task = asyncio.create_task(_drain_stream_to_sink(proc.stderr, err_sink))
+    wait_task = asyncio.create_task(proc.wait())
+
+    try:
+        _done, pending = await asyncio.wait(
+            {stdout_task, stderr_task, wait_task},
+            timeout=timeout_seconds,
+            return_when=asyncio.ALL_COMPLETED,
+        )
+    except asyncio.CancelledError:
+        await _cleanup_subprocess_and_tasks(proc, stdout_task, stderr_task, wait_task)
+        raise
+
+    if pending:
+        await _cleanup_subprocess_and_tasks(proc, stdout_task, stderr_task, wait_task)
+        stdout_bytes = out_sink.snapshot_bytes()
+        stderr_bytes = err_sink.snapshot_bytes()
+        partial_out = redact_secrets(
+            stdout_bytes.decode("utf-8", errors="replace")
+            + ("\n" + stderr_bytes.decode("utf-8", errors="replace") if stderr_bytes else "")
+        )
+        cap = min(4000, max_output_chars)
+        if len(partial_out) > cap:
+            partial_out = partial_out[-cap:]
+        return {
+            "returncode": -1,
+            "timed_out": True,
+            "spawn_error": False,
+            "duration_ms": max(0, int((time.monotonic() - t0) * 1000)),
+            "output": f"命令超时（超过 {timeout_seconds} 秒被终止）。\n最后输出：\n{partial_out or '(无输出)'}",
+        }
+
+    stdout_bytes = out_sink.snapshot_bytes()
+    stderr_bytes = err_sink.snapshot_bytes()
+    stdout_text = stdout_bytes.decode("utf-8", errors="replace")
+    stderr_text = stderr_bytes.decode("utf-8", errors="replace")
+    if out_sink.truncated:
+        stdout_text = f"[stdout 总计 {_human_size(out_sink.total_bytes)}，内存缓冲仅保留末尾 {_human_size(len(stdout_bytes))}]\n" + stdout_text
+    if err_sink.truncated:
+        stderr_text = f"[stderr 总计 {_human_size(err_sink.total_bytes)}，内存缓冲仅保留末尾 {_human_size(len(stderr_bytes))}]\n" + stderr_text
+
+    combined = stdout_text
+    if stderr_text:
+        if combined and not combined.endswith("\n"):
+            combined += "\n"
+        combined += f"[stderr]\n{stderr_text}"
+    combined_redacted = redact_secrets(combined)
+    raw_total_len = len(combined_redacted)
+    raw_total_lines = combined_redacted.count("\n") + (1 if combined_redacted and not combined_redacted.endswith("\n") else 0)
+    spill_path: Path | None = None
+    eff_cap = max(2000, min(max_output_chars, MAX_COMMAND_OUTPUT_CHARS))
+    head_c = max(600, int(eff_cap * 0.22))
+    err_c = max(800, int(eff_cap * 0.42))
+    tail_c = max(600, int(eff_cap * 0.36))
+
+    if output_mode == "digest" and combined_redacted:
+        digested = _digest_command_output(combined_redacted, command)
+        need_spill = (raw_total_len > 16000 and len(digested) < raw_total_len) or (len(digested) > eff_cap)
+        if need_spill:
+            spill_path = await asyncio.to_thread(_write_command_spill_log, combined_redacted)
+        out_text = digested
+        if len(out_text) > eff_cap:
+            out_text = _format_bounded_command_output(
+                out_text,
+                spill_path=spill_path,
+                raw_total_lines=raw_total_lines,
+                raw_total_len=raw_total_len,
+                head_chars=head_c,
+                error_chars=err_c,
+                tail_chars=tail_c,
+                line_numbers_match_spill=False,
+            )
+        elif spill_path is not None:
+            out_text += f"\n\n[完整原始输出共 {raw_total_lines} 行 / {raw_total_len} 字符，已脱敏保存至 {spill_path}；可用 read_file / search_files 查看细节]"
+    else:
+        out_text = combined_redacted
+        if raw_total_len > eff_cap:
+            spill_path = await asyncio.to_thread(_write_command_spill_log, combined_redacted)
+            out_text = _format_bounded_command_output(
+                combined_redacted,
+                spill_path=spill_path,
+                raw_total_lines=raw_total_lines,
+                raw_total_len=raw_total_len,
+                head_chars=head_c,
+                error_chars=err_c,
+                tail_chars=tail_c,
+            )
+
+    return {
+        "returncode": int(proc.returncode if proc.returncode is not None else -1),
+        "timed_out": False,
+        "spawn_error": False,
+        "duration_ms": max(0, int((time.monotonic() - t0) * 1000)),
+        "output": out_text.strip() if out_text.strip() else "(无输出)",
+    }
+
+
+@mcp.tool(annotations=COMMAND_ANNOTATIONS)
+async def batch_run_commands(
+    commands: list[dict[str, Any] | str],
+    max_concurrency: int = 4,
+    default_cwd: str = "",
+    default_timeout_seconds: int = 60,
+    output_mode: str = "digest",
+    ctx: Context | None = None,
+) -> str:
+    """Run up to 6 independent local terminal commands concurrently in a single call to cut round-trips and wall-clock time. Each entry may be a command string or `{command, cwd?, timeout_seconds?, output_mode?, label?}`. Applies full permission, safety, and high-risk approval checks before launching, with an overall 85s batch deadline to stay under Cloudflare Tunnel limits."""
+    t0 = time.monotonic()
+    sid, cname = _extract_session_info(ctx)
+    if not isinstance(commands, list) or not commands:
+        return "错误：commands 必须是非空数组（最多 6 条命令）。"
+    if len(commands) > _MAX_BATCH_COMMANDS:
+        return f"错误：单次 batch_run_commands 最多支持 {_MAX_BATCH_COMMANDS} 条命令，当前传入 {len(commands)} 条。"
+
+    default_mode = str(output_mode or "digest").strip().lower()
+    if default_mode not in {"raw", "digest"}:
+        return f"错误：不支持的 output_mode='{output_mode}'，仅支持 'raw' 或 'digest'。"
+
+    eff_conc = max(1, min(_safe_int(max_concurrency, _MAX_BATCH_CMD_CONCURRENCY), _MAX_BATCH_CMD_CONCURRENCY))
+    eff_default_timeout = max(1, min(_safe_int(default_timeout_seconds, 60), _MAX_BATCH_CMD_TIMEOUT_SECONDS))
+
+    specs: list[dict[str, Any]] = []
+    for idx, item in enumerate(commands, start=1):
+        if isinstance(item, str):
+            cmd_str = item.strip()
+            item_cwd = default_cwd
+            item_timeout = eff_default_timeout
+            item_mode = default_mode
+            item_label = ""
+        elif isinstance(item, dict):
+            cmd_str = str(item.get("command") or "").strip()
+            item_cwd = str(item.get("cwd") or default_cwd)
+            item_timeout = max(1, min(_safe_int(item.get("timeout_seconds"), eff_default_timeout), _MAX_BATCH_CMD_TIMEOUT_SECONDS))
+            item_mode = str(item.get("output_mode") or default_mode).strip().lower()
+            item_label = str(item.get("label") or "").strip()
+        else:
+            return f"错误：第 {idx} 项不是字符串或对象。"
+        if not cmd_str:
+            return f"错误：第 {idx} 项缺少非空 command。"
+        if item_mode not in {"raw", "digest"}:
+            return f"错误：第 {idx} 项的 output_mode='{item_mode}' 无效，仅支持 'raw' 或 'digest'。"
+        workdir = _resolve_path(item_cwd)
+        if not workdir.exists() or not workdir.is_dir():
+            return f"错误：第 {idx} 项的工作目录不存在或不是文件夹：{workdir}"
+        specs.append(
+            {
+                "idx": idx,
+                "command": cmd_str,
+                "workdir": workdir,
+                "timeout_seconds": item_timeout,
+                "output_mode": item_mode,
+                "label": item_label or _summarize_command(cmd_str, 70),
+            }
+        )
+
+    # Pre-flight permission, safety, and sequential high-risk approval checks before spawning any subprocess
+    summary_targets = " ; ".join(_summarize_command(s["command"], 40) for s in specs)
+    detail_lines = "\n".join(f"[{s['idx']}] $ {s['command']} (cwd: {s['workdir']})" for s in specs)
+    perm_err = _check_permission(
+        "batch_run_commands",
+        summary_targets[:120],
+        required="command",
+        sid=sid,
+        cname=cname,
+        detail=detail_lines,
+        project_hint=str(specs[0]["workdir"]),
+    )
+    if perm_err:
+        return perm_err
+
+    for s in specs:
+        blocked = validate_command(s["command"], s["workdir"])
+        if blocked:
+            return f"第 {s['idx']} 项（{s['label']}）{blocked}"
+
+    for s in specs:
+        approval_err = await _wait_high_risk_approval_if_needed(
+            "batch_run_commands", s["command"], s["workdir"], sid, cname
+        )
+        if approval_err:
+            return f"第 {s['idx']} 项（{s['label']}）{approval_err}"
+
+    per_cmd_budget = max(3000, min(MAX_COMMAND_OUTPUT_CHARS, _MAX_BATCH_CMD_OUTPUT_CHARS // len(specs)))
+    sem = asyncio.Semaphore(eff_conc)
+    batch_deadline = time.monotonic() + _BATCH_CMD_OVERALL_DEADLINE
+
+    async def _run_one(spec: dict[str, Any]) -> dict[str, Any]:
+        async with sem:
+            remaining = batch_deadline - time.monotonic()
+            if remaining < 1.0:
+                return {
+                    **spec,
+                    "returncode": -1,
+                    "timed_out": True,
+                    "batch_deadline_exceeded": True,
+                    "effective_timeout": int(_BATCH_CMD_OVERALL_DEADLINE),
+                    "spawn_error": False,
+                    "duration_ms": 0,
+                    "output": f"批次总超时（>{int(_BATCH_CMD_OVERALL_DEADLINE)}s），未启动该命令。",
+                }
+            eff_item_timeout = max(1, min(spec["timeout_seconds"], int(remaining)))
+            try:
+                res = await _execute_command_structured(
+                    command=spec["command"],
+                    workdir=spec["workdir"],
+                    timeout_seconds=eff_item_timeout,
+                    output_mode=spec["output_mode"],
+                    max_output_chars=per_cmd_budget,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                res = {
+                    "returncode": -1,
+                    "timed_out": False,
+                    "spawn_error": True,
+                    "duration_ms": 0,
+                    "output": f"错误：内部执行异常：{exc}",
+                }
+            return {
+                **spec,
+                **res,
+                "effective_timeout": eff_item_timeout,
+                "batch_deadline_exceeded": False,
+            }
+
+    tasks = [asyncio.create_task(_run_one(s)) for s in specs]
+    try:
+        results = await asyncio.gather(*tasks)
+    except BaseException:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+    total_ms = max(0, int((time.monotonic() - t0) * 1000))
+    ok_count = sum(1 for r in results if r["returncode"] == 0 and not r["timed_out"] and not r["spawn_error"])
+    fail_count = len(results) - ok_count
+
+    sections: list[str] = [
+        f"批量并行命令完成：共 {len(results)} 条，成功 {ok_count} / 失败 {fail_count}（并发度 {min(eff_conc, len(results))}，总耗时 {total_ms}ms）"
+    ]
+    for r in results:
+        if r["returncode"] == 0 and not r["timed_out"] and not r["spawn_error"]:
+            status_tag = "退出码 0"
+        elif r.get("batch_deadline_exceeded"):
+            status_tag = f"批次总超时 >{int(_BATCH_CMD_OVERALL_DEADLINE)}s（未启动）"
+        elif r["timed_out"]:
+            status_tag = f"超时 >{r.get('effective_timeout', r['timeout_seconds'])}s"
+        else:
+            status_tag = f"退出码 {r['returncode']}"
+        sections.append(
+            f"\n### [{r['idx']}] {r['label']}（{status_tag}，耗时 {r['duration_ms']}ms）\n"
+            f"工作目录：{r['workdir']}\n"
+            f"{r['output']}"
+        )
+
+    await asyncio.to_thread(
+        record_activity,
+        "batch_run_commands",
+        summary_targets[:100],
+        f"{len(results)} 条并行（成功 {ok_count} / 失败 {fail_count}，{total_ms}ms）",
+        category="mutation",
+        detail=detail_lines + "\n\n" + "\n".join(sections[1:])[:5000],
+        status="ok" if fail_count == 0 else "error",
+        session_id=sid,
+        client_name=cname,
+        project_hint=str(specs[0]["workdir"]),
+        duration_ms=total_ms,
+    )
+    return "\n".join(sections) + _collect_bg_job_notifications(sid)
+
+
 _BG_JOBS: dict[str, dict[str, Any]] = {}
 _BG_TASKS: set[asyncio.Task[Any]] = set()
 _MAX_BG_JOBS = 30
@@ -5608,17 +6527,24 @@ def _classify_bg_job_profile(command: str) -> dict[str, Any]:
     }
 
 
-def _collect_bg_job_notifications(session_id: str = "", exclude_job_id: str = "") -> str:
+def _collect_bg_job_notifications(
+    session_id: str = "",
+    exclude_job_id: str = "",
+    exclude_job_ids: set[str] | None = None,
+) -> str:
     """Build piggyback completion/stall notices for background jobs + unread mid-turn steering notes."""
     steering_notice = consume_steering_notes(session_id)
     if not _BG_JOBS:
         return steering_notice
+    excluded = set(exclude_job_ids) if exclude_job_ids else set()
+    if exclude_job_id:
+        excluded.add(exclude_job_id)
     now_wall = time.time()
     now_mono = time.monotonic()
     notices: list[str] = []
     for job in list(_BG_JOBS.values()):
         jid = str(job.get("job_id") or "")
-        if not jid or jid == exclude_job_id:
+        if not jid or jid in excluded:
             continue
         job_sid = str(job.get("session_id") or "default")
         req_sid = session_id or "default"
@@ -6150,6 +7076,234 @@ async def get_background_job(
 
     extra = _collect_bg_job_notifications(sid, exclude_job_id=key)
     return "\n".join(header) + "\n\n" + (log_tail.strip() if log_tail.strip() else "(暂无输出)") + extra
+
+
+_MAX_WAIT_BG_JOBS = 6
+
+
+def _read_bg_job_output_sync(
+    job: dict[str, Any],
+    *,
+    is_finished: bool,
+    eff_tail: int,
+    output_mode: str,
+    max_chars: int,
+) -> tuple[str, float]:
+    """Read background job log safely (tail for running jobs; digest/bounded view for finished jobs) and compute idle seconds off the event loop."""
+    idle_secs = 0.0 if is_finished else _refresh_bg_job_output_activity(job, time.monotonic())
+    log_path = Path(job["log_path"])
+    was_seeked = False
+    try:
+        max_seek_bytes = 512 * 1024 if is_finished else 256 * 1024
+        with log_path.open("rb") as lf:
+            lf.seek(0, 2)
+            size = lf.tell()
+            if size > max_seek_bytes:
+                was_seeked = True
+                lf.seek(size - max_seek_bytes)
+                lf.readline()
+            else:
+                lf.seek(0)
+            raw = lf.read().decode("utf-8", errors="replace")
+    except OSError:
+        return "(暂无日志输出)", idle_secs
+
+    redacted = redact_secrets(raw)
+    if not redacted.strip():
+        return "(暂无输出)", idle_secs
+
+    if not is_finished:
+        lines = redacted.splitlines()
+        tail = "\n".join(lines[-eff_tail:])
+        if len(tail) > max_chars:
+            tail = tail[-max_chars:]
+        return tail, idle_secs
+
+    raw_total_len = len(redacted)
+    raw_total_lines = redacted.count("\n") + (1 if not redacted.endswith("\n") else 0)
+    head_c = max(600, int(max_chars * 0.22))
+    err_c = max(800, int(max_chars * 0.42))
+    tail_c = max(600, int(max_chars * 0.36))
+    slice_label = "尾部 512KB 日志片段" if was_seeked else "完整后台日志"
+
+    if output_mode == "digest":
+        digested = _digest_command_output(redacted, str(job.get("command") or ""))
+        if len(digested) > max_chars:
+            return (
+                _format_bounded_command_output(
+                    digested,
+                    spill_path=log_path,
+                    raw_total_lines=raw_total_lines,
+                    raw_total_len=raw_total_len,
+                    head_chars=head_c,
+                    error_chars=err_c,
+                    tail_chars=tail_c,
+                    line_numbers_match_spill=False,
+                ),
+                idle_secs,
+            )
+        suffix = (
+            f"\n\n[{slice_label}共 {raw_total_lines} 行 / {raw_total_len} 字符，完整文件位于 {log_path}]"
+            if (was_seeked or (raw_total_len > 16000 and len(digested) < raw_total_len))
+            else ""
+        )
+        return digested + suffix, idle_secs
+
+    if raw_total_len > max_chars:
+        return (
+            _format_bounded_command_output(
+                redacted,
+                spill_path=log_path,
+                raw_total_lines=raw_total_lines,
+                raw_total_len=raw_total_len,
+                head_chars=head_c,
+                error_chars=err_c,
+                tail_chars=tail_c,
+                line_numbers_match_spill=not was_seeked,
+            ),
+            idle_secs,
+        )
+    if was_seeked:
+        return redacted + f"\n\n[仅展示尾部 512KB 日志片段，完整文件位于 {log_path}]", idle_secs
+    return redacted, idle_secs
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def wait_background_job(
+    job_id: str = "",
+    job_ids: list[str] | str | None = None,
+    timeout_seconds: int = 55,
+    wait_for: str = "any",
+    tail_lines: int = 80,
+    output_mode: str = "digest",
+    ctx: Context | None = None,
+) -> str:
+    """Long-poll wait for 1 to 6 background jobs without interfering with execution or burning polling round-trips. Wakes immediately when ANY (or ALL) watched running jobs finish, or returns live progress on timeout (capped at 80s to stay safely under Cloudflare Tunnel limits). Finished jobs automatically return digested/error-clustered output."""
+    sid, cname = _extract_session_info(ctx)
+    raw_ids: list[str] = []
+    if job_id and str(job_id).strip():
+        raw_ids.append(str(job_id).strip())
+    if isinstance(job_ids, str):
+        for part in job_ids.split(","):
+            s = part.strip()
+            if s:
+                raw_ids.append(s)
+    elif isinstance(job_ids, list):
+        for jid in job_ids:
+            s = str(jid or "").strip()
+            if s:
+                raw_ids.append(s)
+
+    seen: set[str] = set()
+    unique_ids: list[str] = []
+    for jid in raw_ids:
+        if jid not in seen:
+            seen.add(jid)
+            unique_ids.append(jid)
+
+    if not unique_ids:
+        active_ids = ", ".join(list(_BG_JOBS.keys())[-10:]) or "无"
+        return f"错误：请提供 job_id 或 job_ids。最近后台任务：{active_ids}"
+    if len(unique_ids) > _MAX_WAIT_BG_JOBS:
+        return f"错误：单次最多同时等待 {_MAX_WAIT_BG_JOBS} 个后台任务，当前传入 {len(unique_ids)} 个。"
+
+    wait_mode = str(wait_for or "any").strip().lower()
+    if wait_mode not in {"any", "all"}:
+        return f"错误：不支持的 wait_for='{wait_for}'，仅支持 'any' 或 'all'。"
+
+    out_mode = str(output_mode or "digest").strip().lower()
+    if out_mode not in {"raw", "digest"}:
+        return f"错误：不支持的 output_mode='{output_mode}'，仅支持 'raw' 或 'digest'。"
+
+    missing = [jid for jid in unique_ids if jid not in _BG_JOBS]
+    if missing:
+        active_ids = ", ".join(list(_BG_JOBS.keys())[-10:]) or "无"
+        return f"错误：未找到后台任务 {', '.join(missing)}。最近任务：{active_ids}"
+
+    eff_timeout = max(1, min(_safe_int(timeout_seconds, 55), 80))
+    eff_tail = max(10, min(_safe_int(tail_lines, 80), 300))
+
+    jobs = [_BG_JOBS[jid] for jid in unique_ids]
+    running_before = [j for j in jobs if j.get("finished_at") is None]
+    # For wait_for="any", return immediately if at least one watched job is already finished
+    should_wait = (len(running_before) == len(jobs)) if wait_mode == "any" else bool(running_before)
+    waited_s = 0.0
+    if should_wait:
+        t_wait = time.monotonic()
+        wait_tasks = [asyncio.create_task(j["done_event"].wait()) for j in running_before]
+        try:
+            await asyncio.wait(
+                wait_tasks,
+                timeout=eff_timeout,
+                return_when=asyncio.FIRST_COMPLETED if wait_mode == "any" else asyncio.ALL_COMPLETED,
+            )
+        finally:
+            for wt in wait_tasks:
+                if not wt.done():
+                    wt.cancel()
+            await asyncio.gather(*wait_tasks, return_exceptions=True)
+        waited_s = round(time.monotonic() - t_wait, 1)
+
+    per_job_chars = max(3000, min(MAX_COMMAND_OUTPUT_CHARS, MAX_COMMAND_OUTPUT_CHARS // len(jobs)))
+    finished_count = 0
+    sections: list[str] = []
+
+    for job in jobs:
+        jid = job["job_id"]
+        elapsed = int((job["finished_at"] or time.time()) - job["started_at"])
+        is_fin = job["finished_at"] is not None
+        if is_fin:
+            finished_count += 1
+            job["notified_finished"] = True
+
+        body, idle_secs = await asyncio.to_thread(
+            _read_bg_job_output_sync,
+            job,
+            is_finished=is_fin,
+            eff_tail=eff_tail if is_fin else min(eff_tail, 40),
+            output_mode=out_mode,
+            max_chars=per_job_chars,
+        )
+        profile_label = str(job.get("profile_label") or "常规后台任务")
+        stall_limit = int(job.get("stall_seconds") or _BG_STALL_SECONDS)
+        lines = [
+            f"### {jid}（状态：{'finished' if is_fin else 'running'}，类型：{profile_label}，耗时：{elapsed} 秒）",
+            f"工作目录：{job['cwd']}",
+        ]
+        if is_fin:
+            lines.append(f"退出码：{job['returncode']}")
+        elif idle_secs >= stall_limit:
+            job["last_stall_warn_mono"] = time.monotonic()
+            lines.append(
+                f"⚠️ 警告：已连续 {int(idle_secs)} 秒无新日志输出（阈值 {stall_limit} 秒），可能卡住或等待输入；"
+                f"可用 send_job_input 或 stop_background_job(job_id=\"{jid}\") 干预。"
+            )
+        else:
+            lines.append(
+                f"运行中（距上次输出约 {int(idle_secs)} 秒；继续等待可再次调用 wait_background_job）。"
+            )
+        lines.append("")
+        lines.append(body)
+        sections.append("\n".join(lines))
+
+    summary_head = (
+        f"后台等待返回（监听 {len(jobs)} 个任务，已完成 {finished_count}/{len(jobs)}，本次等待 {waited_s}s，模式：{wait_mode}）"
+    )
+    await asyncio.to_thread(
+        record_activity,
+        "wait_background_job",
+        ", ".join(unique_ids)[:100],
+        f"完成 {finished_count}/{len(jobs)}（等待 {waited_s}s）",
+        category="read",
+        print_to_terminal=False,
+        session_id=sid,
+        client_name=cname,
+        project_hint=jobs[0]["cwd"],
+        duration_ms=int(waited_s * 1000),
+    )
+
+    extra = _collect_bg_job_notifications(sid, exclude_job_ids=seen)
+    return summary_head + "\n\n" + "\n\n".join(sections) + extra
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)

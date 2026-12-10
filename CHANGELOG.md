@@ -2,6 +2,19 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.17.0] - 2026-12-10
+
+### Added — Task Efficiency & Parallel Execution Pack
+- **`wait_background_job`（多任务长轮询等待，`server.py`）**：
+  - 支持单次静默阻塞等待 1–6 个后台任务（`wait_for="any"` 任一完成立即唤醒，`wait_for="all"` 全部完成或超时返回；已完成的任务在 `any` 模式下 0s 立即返回），超时上限 80s 严格避开 Cloudflare Tunnel 100s 断连；完成后自动按 `digest` + 错误簇保真摘要返回，并复用 `_collect_bg_job_notifications` 透传盘中便签与其他后台卡死提醒。
+- **`batch_run_commands`（并行命令池，`server.py`）**：
+  - 单次调用可并发执行最多 6 条互不依赖的终端命令（`max_concurrency` 1–4，共享 85s 批次总截止时间与 36 KB 总预算），启动前统一完成权限、安全规则与串行高危审批校验，取消/超时自动终止进程组并回收子进程。
+- **`search_and_read`（搜索并直读完整符号体，`server.py`）**：
+  - 将「搜索 → 查大纲 → 读函数/类体」3 轮往返合并为 1 轮：按 AST/大纲自动映射命中行到最内层完整函数/类并去重，标注 `>` 命中行；大符号自动聚焦命中行窗口，非符号上下文窗口自动裁剪防重叠，严格执行单文件上限、单行截断与 32 KB 总字节硬帽。
+- **`batch_edit_and_verify`（原子批量修改 + 立即校验，`server.py`）**：
+  - 改文件前先预检编辑结构、命令权限、安全规则与高危审批，原子写入后立刻执行验证命令（如 `py_compile`/`pytest`/`swift build`）；支持 `rollback_on_verify_fail=True`，验证失败时按规范路径加锁并二次安全校验后自动回滚全部修改文件。
+- **监控分类同步 (`activity_monitor.py`)**：为 4 个新工具补齐图标、中文标签与统计分类，避免 `batch_edit_and_verify` 重复计入文件编辑次数。
+
 ## [v1.16.0] - 2026-12-10
 
 ### Added & Improved
