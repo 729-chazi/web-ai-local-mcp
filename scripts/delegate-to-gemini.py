@@ -2,14 +2,23 @@
 """
 delegate-to-gemini.py — Zero-token blocking CLI for web-ai-local-mcp Delegate Mode.
 
-Dispatches a verification, code-review, or visual-acceptance task (optionally with
-local screenshots/PDFs via --attach) to Gemini Web through the local MCP control plane,
-waits via HTTP long-polling with zero external LLM tokens consumed while waiting, and
-prints the compact (<= 3 KiB) structured JSON report to stdout.
+Supports two backends with automatic priority routing (`--backend auto`, default):
+  1. Google AI Studio (`ai-studio`, prioritized when an API key is configured):
+     - Runs `--test-cmd` locally, captures bounded `git diff` + changed files +
+       optional `--context-file`s, encodes `--attach` images/PDFs as inlineData,
+       and calls Gemini (default `gemini-2.5-pro` with `high` thinking level) for a
+       strict <= 3 KiB structured JSON report.
+     - Automatically falls back to Gemini Web CDP if AI Studio has no key, hits
+       quota/rate limits (HTTP 402/403/429/5xx), exceeds inline payload limits, or
+       encounters network errors.
+  2. Gemini Web via local MCP (`gemini-web`):
+     - Dispatches the task + native CDP `--attach` files to Gemini Web through the
+       local MCP control plane, waits via HTTP long-polling with zero external LLM
+       tokens consumed while waiting, and prints the compact JSON report.
 
 Exit codes:
-  0 — Task completed with verdict == "passed"
-  1 — Task completed with verdict != "passed" (e.g., "failed" or "blocked")
+  0 — Task completed with status == "passed"
+  1 — Task completed with status != "passed" (e.g., "failed")
   4 — Human intervention required (e.g., Gemini Web login / CAPTCHA / 2FA)
   2 — Configuration, network, HTTP, timeout, or cancellation error
 """
@@ -17,23 +26,124 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
+import re
 import signal
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 from typing import Any
 
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+try:
+    from secrets_guard import redact_secrets as _repo_redact_secrets
+except Exception:  # pragma: no cover - standalone fallback
+    _repo_redact_secrets = None
+
+try:
+    import task_bus as _task_bus
+except Exception:  # pragma: no cover - standalone fallback
+    _task_bus = None
+
 VALID_MODES = ("verify", "review", "verify-and-review", "visual-acceptance", "custom")
+VALID_BACKENDS = ("auto", "ai-studio", "gemini-web")
+VALID_THINKING_LEVELS = ("low", "medium", "high", "xhigh")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+DEFAULT_AI_STUDIO_MODEL = "gemini-2.5-pro"
+MAX_REPORT_BYTES = 3072
+MAX_CONTEXT_FILES = 8
+MAX_CONTEXT_FILE_BYTES = 256 * 1024
+MAX_DIFF_CHARS = 64 * 1024
+MAX_CHANGED_FILES_BUDGET_CHARS = 64 * 1024
+MAX_TEST_OUTPUT_CHARS = 12 * 1024
+MAX_AI_STUDIO_INLINE_BYTES = 15 * 1024 * 1024
+AI_STUDIO_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 
 EXIT_PASSED = 0
 EXIT_FAILED = 1
 EXIT_ERROR = 2
 EXIT_NEEDS_HUMAN = 4
+
+_BINARY_MIME_MAP = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".heic": "image/heic",
+    ".heif": "image/heif",
+    ".pdf": "application/pdf",
+}
+
+_TEXT_ATTACHMENT_EXTS = frozenset({".txt", ".md", ".json", ".csv", ".log"})
+_ALLOWED_ATTACHMENT_EXTS = frozenset(_BINARY_MIME_MAP.keys()) | _TEXT_ATTACHMENT_EXTS
+
+_SENSITIVE_NAME_TOKENS = (
+    "secret",
+    "credential",
+    "token",
+    "private_key",
+    "keystore",
+    "apikey",
+    "api_key",
+)
+_SENSITIVE_EXTS = frozenset({".pem", ".key", ".p12", ".pfx"})
+
+_SENSITIVE_HOME_DIRS = (
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".config",
+    ".claude",
+    ".gemini-local-mcp",
+    ".docker",
+    ".gcloud",
+    ".azure",
+    ".gemini",
+    ".cursor",
+    "Library/Keychains",
+    "Library/Application Support",
+)
+
+_FALLBACK_TOKEN_PATTERNS = (
+    (re.compile(r"AIza[0-9A-Za-z_-]{20,}"), "[REDACTED:GOOGLE_API_KEY]"),
+    (re.compile(r"sk-[A-Za-z0-9_-]{20,}"), "[REDACTED:API_KEY]"),
+    (re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"), "[REDACTED:GITHUB_TOKEN]"),
+)
+
+_KEY_ENV_NAMES = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "AI_STUDIO_API_KEY")
+
+
+class AiStudioFallbackError(Exception):
+    """Raised when AI Studio fails in a way that auto mode can safely fall back from."""
+
+    def __init__(self, reason: str, message: str, http_status: int | None = None):
+        super().__init__(message)
+        self.reason = reason
+        self.message = message
+        self.http_status = http_status
+
+
+class AiStudioFatalError(Exception):
+    """Raised when AI Studio fails due to client/config error that should not silently fall back."""
+
+    def __init__(self, reason: str, message: str, http_status: int | None = None):
+        super().__init__(message)
+        self.reason = reason
+        self.message = message
+        self.http_status = http_status
 
 
 def _build_opener() -> urllib.request.OpenerDirector:
@@ -41,10 +151,74 @@ def _build_opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
+def _build_external_opener() -> urllib.request.OpenerDirector:
+    """Use default urllib opener (respecting system proxy if configured) for external HTTPS."""
+    return urllib.request.build_opener()
+
+
 def _format_host_port(host: str, port: int) -> str:
     if ":" in host and not host.startswith("["):
         return f"[{host}]:{port}"
     return f"{host}:{port}"
+
+
+def _redact_text(text: str, extra_secrets: list[tuple[str, str]] | None = None) -> str:
+    if not text:
+        return text
+    out = text
+    if _repo_redact_secrets is not None:
+        try:
+            out = _repo_redact_secrets(out)
+        except Exception:
+            pass
+    if extra_secrets:
+        for label, val in extra_secrets:
+            clean_val = str(val or "").strip()
+            if len(clean_val) >= 6:
+                out = out.replace(clean_val, f"[REDACTED:{label}]")
+    for pat, repl in _FALLBACK_TOKEN_PATTERNS:
+        out = pat.sub(repl, out)
+    return out
+
+
+def _parse_env_file_map(path: Path) -> dict[str, str]:
+    result: dict[str, str] = {}
+    try:
+        if not path.is_file():
+            return result
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return result
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("export "):
+            s = s[len("export ") :].strip()
+        if "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in {"'", '"'}:
+            v = v[1:-1]
+        else:
+            v = re.split(r"\s+#", v, maxsplit=1)[0].strip()
+        if k and v:
+            result[k] = v
+    return result
+
+
+def _read_key_file(path_str: str) -> str:
+    if not path_str or not path_str.strip():
+        return ""
+    p = Path(os.path.expanduser(path_str.strip()))
+    try:
+        if p.is_file():
+            return p.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        pass
+    return ""
 
 
 def _resolve_secret(explicit: str = "") -> str:
@@ -54,19 +228,74 @@ def _resolve_secret(explicit: str = "") -> str:
     if env_val:
         return env_val
     candidates = [
-        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".mcp_secret"),
-        os.path.expanduser("/path/to/web-ai-local-mcp/.mcp_secret"),
+        _REPO_ROOT / ".mcp_secret",
+        Path.home() / "gemini-local-mcp" / ".mcp_secret",
     ]
     for path in candidates:
         try:
-            if os.path.isfile(path):
-                with open(path, "r", encoding="utf-8") as fh:
-                    val = fh.read().strip()
+            if path.is_file():
+                val = path.read_text(encoding="utf-8").strip()
                 if val:
                     return val
         except OSError:
             continue
     return ""
+
+
+def _resolve_ai_studio_api_key(explicit: str = "") -> str:
+    if explicit and explicit.strip():
+        return explicit.strip()
+
+    for env_key in _KEY_ENV_NAMES:
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return val
+
+    key_file_env = os.environ.get("AI_STUDIO_API_KEY_FILE", "").strip()
+    if key_file_env:
+        val = _read_key_file(key_file_env)
+        if val:
+            return val
+
+    env_files = [
+        _REPO_ROOT / ".env.secrets",
+        _REPO_ROOT / ".env",
+        Path.home() / "gemini-local-mcp" / ".env.secrets",
+        Path.home() / "gemini-local-mcp" / ".env",
+    ]
+    for ef in env_files:
+        parsed = _parse_env_file_map(ef)
+        for env_key in _KEY_ENV_NAMES:
+            if parsed.get(env_key):
+                return parsed[env_key]
+        if parsed.get("AI_STUDIO_API_KEY_FILE"):
+            val = _read_key_file(parsed["AI_STUDIO_API_KEY_FILE"])
+            if val:
+                return val
+
+    return ""
+
+
+def _normalize_model_id(raw_model: str) -> str:
+    m = str(raw_model or "").strip()
+    if m.lower().startswith("models/"):
+        m = m[len("models/") :].strip()
+    return m or DEFAULT_AI_STUDIO_MODEL
+
+
+def _resolve_ai_studio_model(explicit_model: str = "") -> str:
+    if explicit_model and explicit_model.strip():
+        return _normalize_model_id(explicit_model)
+    for key in ("AI_STUDIO_MODEL", "GEMINI_MODEL"):
+        val = os.environ.get(key, "").strip()
+        if val:
+            return _normalize_model_id(val)
+    for ef in (_REPO_ROOT / ".env", Path.home() / "gemini-local-mcp" / ".env"):
+        parsed = _parse_env_file_map(ef)
+        for key in ("AI_STUDIO_MODEL", "GEMINI_MODEL"):
+            if parsed.get(key):
+                return _normalize_model_id(parsed[key])
+    return DEFAULT_AI_STUDIO_MODEL
 
 
 def _http_json(
@@ -77,15 +306,17 @@ def _http_json(
     payload: dict[str, Any] | None = None,
     timeout: float = 30.0,
     secret: str = "",
+    extra_headers: dict[str, str] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     data: bytes | None = None
-    headers = {
-        "Origin": origin,
-        "Sec-Fetch-Site": "same-origin",
-        "Accept": "application/json",
-    }
+    headers: dict[str, str] = {"Accept": "application/json"}
+    if origin:
+        headers["Origin"] = origin
+        headers["Sec-Fetch-Site"] = "same-origin"
     if secret:
         headers["X-MCP-Secret"] = secret
+    if extra_headers:
+        headers.update(extra_headers)
     if payload is not None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json"
@@ -141,11 +372,17 @@ def _emit_output(data: dict[str, Any], fmt: str) -> None:
         state = data.get("state") or data.get("status") or ("ok" if data.get("ok") else "error")
         summary = data.get("summary") or data.get("message") or ""
         header = f"[{state}]"
+        if data.get("backend"):
+            header += f" backend={data['backend']}"
+        if data.get("model"):
+            header += f" model={data['model']}"
         if data.get("task_id"):
             header += f" task_id={data['task_id']}"
         if data.get("tests_passed") is not None:
             header += f" tests_passed={data['tests_passed']}"
         print(header)
+        if data.get("fallback_reason"):
+            print(f"fallback_reason={data['fallback_reason']}")
         if summary:
             print(summary)
         for label, key in (
@@ -178,6 +415,789 @@ def _resolve_prompt(args: argparse.Namespace) -> str:
     return "\n\n".join(p for p in parts if p)
 
 
+def _norm_path_str(p: Path) -> str:
+    s = os.path.normcase(str(p))
+    if sys.platform == "darwin":
+        s = s.lower()
+    return s.rstrip(os.sep) or os.sep
+
+
+def _is_within_dir(child: Path, parent: Path) -> bool:
+    c = _norm_path_str(child)
+    p = _norm_path_str(parent)
+    if c == p:
+        return True
+    prefix = p if p == os.sep else p + os.sep
+    return c.startswith(prefix)
+
+
+def _is_sensitive_path_local(resolved: Path) -> bool:
+    if _task_bus is not None:
+        try:
+            if _task_bus._is_sensitive_attachment_path(resolved):
+                return True
+        except Exception:
+            pass
+    home = Path.home()
+    for rel in _SENSITIVE_HOME_DIRS:
+        try:
+            if _is_within_dir(resolved, (home / rel).resolve()):
+                return True
+        except OSError:
+            pass
+    name_low = resolved.name.lower()
+    if (
+        name_low == ".env"
+        or name_low.startswith(".env.")
+        or name_low in {".mcp_secret", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "web_fallback_cookies.json"}
+        or name_low.startswith(("id_rsa.", "id_ed25519."))
+        or resolved.suffix.lower() in _SENSITIVE_EXTS
+    ):
+        return True
+    return any(tok in name_low for tok in _SENSITIVE_NAME_TOKENS)
+
+
+def _allowed_roots(base_cwd: Path) -> list[Path]:
+    roots: list[Path] = [base_cwd.resolve()]
+    tmp_cands = [Path(tempfile.gettempdir())]
+    if sys.platform == "darwin":
+        tmp_cands.extend([Path("/tmp"), Path("/private/tmp"), Path("/var/folders"), Path("/private/var/folders")])
+    for cand in tmp_cands:
+        try:
+            res = cand.resolve()
+            if res not in roots:
+                roots.append(res)
+        except OSError:
+            pass
+    return roots
+
+
+def _validate_attachments_local(raw_paths: list[str], cwd: Path) -> list[str]:
+    if not raw_paths:
+        return []
+    if _task_bus is not None:
+        return _task_bus.validate_attachment_paths(raw_paths, cwd)
+
+    if len(raw_paths) > 6:
+        raise ValueError(f"Too many attachments (max 6, got {len(raw_paths)}).")
+    roots = _allowed_roots(cwd)
+    validated: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_paths:
+        p = Path(os.path.expanduser(str(raw).strip()))
+        if not p.is_absolute():
+            p = cwd / p
+        resolved = p.resolve()
+        if not resolved.is_file():
+            raise ValueError(f"Attachment not found: {raw}")
+        if resolved.suffix.lower() not in _ALLOWED_ATTACHMENT_EXTS:
+            raise ValueError(f"Unsupported attachment extension: {resolved.name}")
+        if _is_sensitive_path_local(resolved):
+            raise ValueError(f"Refusing sensitive attachment: {resolved.name}")
+        if not any(_is_within_dir(resolved, r) for r in roots):
+            raise ValueError(f"Attachment outside allowed workspace/temp roots: {resolved}")
+        if resolved.stat().st_size > 20 * 1024 * 1024:
+            raise ValueError(f"Attachment exceeds 20 MiB limit: {resolved.name}")
+        key = _norm_path_str(resolved)
+        if key not in seen:
+            seen.add(key)
+            validated.append(str(resolved))
+    return validated
+
+
+def _validate_context_files(raw_paths: list[str], cwd: Path) -> list[Path]:
+    if not raw_paths:
+        return []
+    if len(raw_paths) > MAX_CONTEXT_FILES:
+        raise ValueError(f"Too many --context-file arguments (max {MAX_CONTEXT_FILES}, got {len(raw_paths)}).")
+    roots = _allowed_roots(cwd)
+    out: list[Path] = []
+    seen: set[str] = set()
+    for raw in raw_paths:
+        p = Path(os.path.expanduser(str(raw).strip()))
+        if not p.is_absolute():
+            p = cwd / p
+        resolved = p.resolve()
+        if not resolved.is_file():
+            raise ValueError(f"Context file not found: {raw}")
+        if _is_sensitive_path_local(resolved):
+            raise ValueError(f"Refusing sensitive context file: {resolved.name}")
+        if not any(_is_within_dir(resolved, r) for r in roots):
+            raise ValueError(f"Context file outside allowed workspace/temp roots: {resolved}")
+        key = _norm_path_str(resolved)
+        if key not in seen:
+            seen.add(key)
+            out.append(resolved)
+    return out
+
+
+def _run_local_test_cmd(test_cmd: str, cwd: Path, timeout_sec: float) -> tuple[bool | None, int | None, str]:
+    cmd = str(test_cmd or "").strip()
+    if not cmd:
+        return None, None, ""
+    effective_timeout = max(5.0, min(float(timeout_sec), 300.0))
+    try:
+        proc = subprocess.run(
+            cmd,
+            shell=True,
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=effective_timeout,
+        )
+        combined = ""
+        if proc.stdout:
+            combined += proc.stdout
+        if proc.stderr:
+            if combined and not combined.endswith("\n"):
+                combined += "\n"
+            combined += "[stderr]\n" + proc.stderr
+        if len(combined) > MAX_TEST_OUTPUT_CHARS:
+            combined = "...[truncated head]...\n" + combined[-MAX_TEST_OUTPUT_CHARS:]
+        return proc.returncode == 0, proc.returncode, combined.strip()
+    except subprocess.TimeoutExpired as exc:
+        out = ""
+        if exc.stdout:
+            out += exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else str(exc.stdout)
+        if exc.stderr:
+            err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else str(exc.stderr)
+            out += ("\n[stderr]\n" if out else "[stderr]\n") + err
+        if len(out) > MAX_TEST_OUTPUT_CHARS:
+            out = "...[truncated head]...\n" + out[-MAX_TEST_OUTPUT_CHARS:]
+        msg = f"Command timed out after {int(effective_timeout)}s.\n{out}".strip()
+        return False, -1, msg
+    except OSError as exc:
+        return False, -1, f"Failed to execute test command: {exc}"
+
+
+def _run_git_text(cwd: Path, git_args: list[str], timeout: float = 10.0) -> tuple[int, str]:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(cwd), *git_args],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+        )
+        return proc.returncode, proc.stdout
+    except Exception:
+        return 1, ""
+
+
+def _is_probably_binary(raw: bytes) -> bool:
+    return b"\x00" in raw[:4096]
+
+
+def _collect_git_and_file_context(
+    cwd: Path,
+    context_files: list[Path],
+) -> str:
+    sections: list[str] = []
+    rc, inside = _run_git_text(cwd, ["rev-parse", "--is-inside-work-tree"])
+    changed_rel_paths: list[str] = []
+
+    if rc == 0 and inside.strip() == "true":
+        _, status_out = _run_git_text(cwd, ["status", "--short"])
+        if status_out.strip():
+            sections.append(f"### git status --short\n```text\n{status_out.strip()[:8000]}\n```")
+        else:
+            sections.append("### git status --short\n(working tree clean)")
+
+        rc_head, _ = _run_git_text(cwd, ["rev-parse", "--verify", "HEAD"])
+        if rc_head == 0:
+            _, diff_out = _run_git_text(cwd, ["diff", "HEAD"])
+        else:
+            _, diff_unstaged = _run_git_text(cwd, ["diff"])
+            _, diff_staged = _run_git_text(cwd, ["diff", "--cached"])
+            diff_out = (diff_unstaged + "\n" + diff_staged).strip()
+
+        if diff_out.strip():
+            if len(diff_out) > MAX_DIFF_CHARS:
+                diff_out = diff_out[:MAX_DIFF_CHARS] + "\n...[git diff truncated]..."
+            sections.append(f"### git diff\n```diff\n{diff_out.strip()}\n```")
+
+        _, porcelain = _run_git_text(cwd, ["status", "--porcelain"])
+        for line in porcelain.splitlines():
+            if len(line) < 4:
+                continue
+            code = line[:2]
+            if "D" in code:
+                continue
+            rel = line[3:].strip()
+            if " -> " in rel:
+                rel = rel.split(" -> ", 1)[1].strip()
+            if rel.startswith('"') and rel.endswith('"'):
+                rel = rel[1:-1]
+            if rel and rel not in changed_rel_paths:
+                changed_rel_paths.append(rel)
+
+        # Include full source of changed/untracked text files within budget for deeper review accuracy
+        budget = MAX_CHANGED_FILES_BUDGET_CHARS
+        included_files: list[str] = []
+        for rel in changed_rel_paths:
+            if budget <= 0:
+                break
+            cand = (cwd / rel).resolve()
+            if not cand.is_file() or not _is_within_dir(cand, cwd.resolve()):
+                continue
+            if _is_sensitive_path_local(cand):
+                continue
+            try:
+                raw = cand.read_bytes()
+            except OSError:
+                continue
+            if len(raw) > 128 * 1024 or _is_probably_binary(raw):
+                continue
+            text = raw.decode("utf-8", errors="replace")
+            if len(text) > budget:
+                text = text[:budget] + "\n...[file truncated]..."
+            budget -= len(text)
+            included_files.append(f"#### {rel}\n```\n{text}\n```")
+        if included_files:
+            sections.append("### Changed Files (Full Source Within Budget)\n" + "\n\n".join(included_files))
+    else:
+        sections.append("### git status\n(not a git repository)")
+
+    if context_files:
+        ctx_blocks: list[str] = []
+        for cf in context_files:
+            try:
+                raw = cf.read_bytes()
+                if _is_probably_binary(raw):
+                    continue
+                txt = raw[:MAX_CONTEXT_FILE_BYTES].decode("utf-8", errors="replace")
+                if len(raw) > MAX_CONTEXT_FILE_BYTES:
+                    txt += "\n...[context file truncated]..."
+                try:
+                    display_name = str(cf.relative_to(cwd.resolve()))
+                except ValueError:
+                    display_name = cf.name
+                ctx_blocks.append(f"#### {display_name}\n```\n{txt}\n```")
+            except OSError:
+                continue
+        if ctx_blocks:
+            sections.append("### Explicit Context Files\n" + "\n\n".join(ctx_blocks))
+
+    return "\n\n".join(sections)
+
+
+def _fit_report_to_budget(report: dict[str, Any], max_bytes: int = MAX_REPORT_BYTES) -> dict[str, Any]:
+    """Ensure structured report fits strictly within <= 3 KiB UTF-8 JSON."""
+
+    def _encode_len(obj: dict[str, Any]) -> int:
+        return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+    if _encode_len(report) <= max_bytes:
+        return report
+
+    trimmed = dict(report)
+    for key in ("minors", "artifacts", "next_actions", "mediums", "blockers"):
+        items = list(trimmed.get(key) or [])
+        min_keep = 1 if (key == "blockers" and items) else 0
+        while len(items) > min_keep and _encode_len(trimmed) > max_bytes:
+            items.pop()
+            trimmed[key] = items
+        if key == "blockers" and len(items) == 1 and _encode_len(trimmed) > max_bytes:
+            b0 = str(items[0])
+            while len(b0) > 40 and _encode_len(trimmed) > max_bytes:
+                next_len = min(len(b0) - 1, max(40, int(len(b0) * 0.7)))
+                b0 = b0[:next_len].rstrip() + "..."
+                if len(b0) >= len(items[0]):
+                    b0 = items[0][: max(1, len(items[0]) - 4)] + "..."
+                items[0] = b0
+                trimmed[key] = items
+                if len(b0) <= 43:
+                    break
+        if _encode_len(trimmed) <= max_bytes:
+            return trimmed
+
+    summary = str(trimmed.get("summary") or "")
+    while len(summary) > 40 and _encode_len(trimmed) > max_bytes:
+        next_len = min(len(summary) - 4, max(40, int(len(summary) * 0.75)))
+        if next_len <= 40:
+            trimmed["summary"] = summary[:40].rstrip() + "..."
+            break
+        summary = summary[:next_len].rstrip() + "..."
+        trimmed["summary"] = summary
+
+    return trimmed
+
+
+def _normalize_ai_studio_report(
+    raw_obj: dict[str, Any],
+    *,
+    has_test_cmd: bool,
+    local_tests_passed: bool | None,
+    test_cmd: str,
+    extra_secrets: list[tuple[str, str]],
+) -> dict[str, Any]:
+    status = str(raw_obj.get("status") or "failed").strip().lower()
+    if status not in ("passed", "failed", "needs_human"):
+        status = "failed"
+
+    def _norm_list(val: Any) -> list[str]:
+        if isinstance(val, str):
+            val = [val] if val.strip() else []
+        if not isinstance(val, list):
+            return []
+        out: list[str] = []
+        for item in val[:15]:
+            s = _redact_text(str(item or "").strip(), extra_secrets)
+            if s:
+                out.append(s)
+        return out
+
+    blockers = _norm_list(raw_obj.get("blockers"))
+    mediums = _norm_list(raw_obj.get("mediums"))
+    minors = _norm_list(raw_obj.get("minors"))
+    next_actions = _norm_list(raw_obj.get("next_actions"))
+    artifacts = _norm_list(raw_obj.get("artifacts"))
+    summary = _redact_text(str(raw_obj.get("summary") or "").strip(), extra_secrets) or "Review completed."
+
+    if has_test_cmd:
+        tests_passed = bool(local_tests_passed)
+        if not tests_passed:
+            status = "failed"
+            if not blockers:
+                redacted_cmd = _redact_text(test_cmd, extra_secrets)
+                blockers.append(f"Local test command failed: {redacted_cmd}")
+    else:
+        raw_tp = raw_obj.get("tests_passed")
+        tests_passed = raw_tp if isinstance(raw_tp, bool) else None
+
+    if blockers and status == "passed":
+        status = "failed"
+
+    report = {
+        "status": status,
+        "summary": summary,
+        "tests_passed": tests_passed,
+        "blockers": blockers,
+        "mediums": mediums,
+        "minors": minors,
+        "next_actions": next_actions,
+        "artifacts": artifacts,
+    }
+    return _fit_report_to_budget(report, MAX_REPORT_BYTES)
+
+
+def _extract_ai_studio_text(resp_json: dict[str, Any]) -> str:
+    candidates = resp_json.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
+        return ""
+    first = candidates[0] if isinstance(candidates[0], dict) else {}
+    content = first.get("content") if isinstance(first.get("content"), dict) else {}
+    parts = content.get("parts") if isinstance(content.get("parts"), list) else []
+    text_chunks: list[str] = []
+    for part in parts:
+        if not isinstance(part, dict):
+            continue
+        if part.get("thought") is True:
+            continue
+        if isinstance(part.get("text"), str) and part["text"]:
+            text_chunks.append(part["text"])
+    return "\n".join(text_chunks).strip()
+
+
+def _build_thinking_config(model: str, thinking: str) -> dict[str, Any]:
+    m = model.lower()
+    if m.startswith(("gemini-2.5", "gemini-2.0")):
+        budget_map = {"low": 1024, "medium": 4096, "high": 8192, "xhigh": 16384}
+        return {"thinkingBudget": budget_map.get(thinking, 8192)}
+    return {"thinkingLevel": thinking.upper()}
+
+
+def _run_ai_studio(
+    *,
+    args: argparse.Namespace,
+    prompt_text: str,
+    cwd: Path,
+    validated_attachments: list[str],
+    context_files: list[Path],
+    api_key: str,
+    model: str,
+    opener: urllib.request.OpenerDirector,
+    extra_secrets: list[tuple[str, str]],
+) -> tuple[int, dict[str, Any]]:
+    # Encode/size-check attachments BEFORE running --test-cmd so oversized payloads fall back immediately
+    parts: list[dict[str, Any]] = []
+    total_inline_bytes = 0
+    for att_str in validated_attachments:
+        att_path = Path(att_str)
+        ext = att_path.suffix.lower()
+        if ext in _BINARY_MIME_MAP:
+            try:
+                raw_bytes = att_path.read_bytes()
+            except OSError as exc:
+                raise AiStudioFallbackError("attachment_read_failed", str(exc))
+            total_inline_bytes += len(raw_bytes)
+            if total_inline_bytes > MAX_AI_STUDIO_INLINE_BYTES:
+                raise AiStudioFallbackError(
+                    "payload_too_large",
+                    "Attachments exceed AI Studio inline payload budget; falling back to Gemini Web CDP.",
+                )
+            parts.append(
+                {
+                    "inlineData": {
+                        "mimeType": _BINARY_MIME_MAP[ext],
+                        "data": base64.b64encode(raw_bytes).decode("ascii"),
+                    }
+                }
+            )
+        else:
+            try:
+                txt = att_path.read_text(encoding="utf-8", errors="replace")[:64000]
+            except OSError as exc:
+                raise AiStudioFallbackError("attachment_read_failed", str(exc))
+            parts.append({"text": f"### Attached file: {att_path.name}\n```\n{_redact_text(txt, extra_secrets)}\n```"})
+
+    local_tests_passed: bool | None = None
+    test_exit_code: int | None = None
+    test_output = ""
+    if args.test_cmd:
+        local_tests_passed, test_exit_code, test_output = _run_local_test_cmd(
+            args.test_cmd, cwd, float(args.timeout)
+        )
+
+    git_context = _collect_git_and_file_context(cwd, context_files)
+
+    redacted_prompt = _redact_text(prompt_text, extra_secrets)
+    redacted_test_cmd = _redact_text(args.test_cmd, extra_secrets)
+
+    test_section = ""
+    if args.test_cmd:
+        redacted_test_out = _redact_text(test_output, extra_secrets)
+        test_section = (
+            f"## Local Test Execution\n"
+            f"- Command: `{redacted_test_cmd}`\n"
+            f"- Exit code: {test_exit_code} (passed={local_tests_passed})\n"
+            f"```text\n{redacted_test_out or '(no output)'}\n```"
+        )
+
+    user_prompt = (
+        f"# Delegated Task ({args.mode})\n"
+        f"- Working directory: `{cwd}`\n"
+        f"- Task instructions:\n{redacted_prompt or '(none provided)'}\n\n"
+        f"{test_section}\n\n"
+        f"## Repository Context\n{_redact_text(git_context, extra_secrets)}\n"
+    ).strip()
+    parts.insert(0, {"text": user_prompt})
+
+    system_instruction = (
+        "You are an independent, strict senior software engineer performing code review, test verification, "
+        "and/or visual acceptance. Note: you do NOT have local MCP file tools in this mode; rely strictly on "
+        "the provided test output, git diff, full changed files, context files, and attached images/PDFs. "
+        "Never fabricate test results or file paths. Cite exact file:line for every blocker/medium/minor. "
+        "Return ONLY valid JSON matching the schema and keep the total report concise (<= 3 KiB)."
+    )
+
+    request_body: dict[str, Any] = {
+        "systemInstruction": {"parts": [{"text": system_instruction}]},
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": {
+            "thinkingConfig": _build_thinking_config(model, args.thinking),
+            "responseMimeType": "application/json",
+            "responseSchema": {
+                "type": "OBJECT",
+                "properties": {
+                    "status": {"type": "STRING", "enum": ["passed", "failed", "needs_human"]},
+                    "summary": {"type": "STRING"},
+                    "tests_passed": {"type": "BOOLEAN"},
+                    "blockers": {"type": "ARRAY", "items": {"type": "STRING"}},
+                    "mediums": {"type": "ARRAY", "items": {"type": "STRING"}},
+                    "minors": {"type": "ARRAY", "items": {"type": "STRING"}},
+                    "next_actions": {"type": "ARRAY", "items": {"type": "STRING"}},
+                    "artifacts": {"type": "ARRAY", "items": {"type": "STRING"}},
+                },
+                "required": ["status", "summary", "blockers", "mediums", "minors", "next_actions", "artifacts"],
+            },
+        },
+    }
+
+    url = f"{AI_STUDIO_BASE_URL}/{urllib.parse.quote(model, safe='')}:generateContent"
+    try:
+        http_status, resp_json = _http_json(
+            opener,
+            "POST",
+            url,
+            origin="",
+            payload=request_body,
+            timeout=max(30.0, min(float(args.timeout), 300.0)),
+            extra_headers={"x-goog-api-key": api_key},
+        )
+    except urllib.error.URLError as exc:
+        raise AiStudioFallbackError("ai_studio_network_error", f"AI Studio network error: {exc.reason}")
+    except TimeoutError:
+        raise AiStudioFallbackError("ai_studio_timeout", "AI Studio request timed out.")
+    except Exception as exc:
+        raise AiStudioFallbackError("ai_studio_request_error", _redact_text(str(exc), extra_secrets))
+
+    if http_status != 200:
+        err_msg = ""
+        if isinstance(resp_json.get("error"), dict):
+            err_msg = str(resp_json["error"].get("message") or "")
+        else:
+            err_msg = str(resp_json.get("message") or resp_json.get("error") or "")
+        redacted_msg = _redact_text(err_msg or f"AI Studio returned HTTP {http_status}", extra_secrets)
+        if http_status in (402, 403, 429, 500, 502, 503, 504):
+            raise AiStudioFallbackError(
+                f"ai_studio_http_{http_status}",
+                redacted_msg,
+                http_status=http_status,
+            )
+        raise AiStudioFatalError(
+            f"ai_studio_http_{http_status}",
+            redacted_msg,
+            http_status=http_status,
+        )
+
+    raw_text = _extract_ai_studio_text(resp_json)
+    if not raw_text:
+        raise AiStudioFallbackError("ai_studio_empty_response", "AI Studio returned empty candidate content.")
+
+    cleaned_text = raw_text.strip()
+    if cleaned_text.startswith("```"):
+        cleaned_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned_text, flags=re.DOTALL).strip()
+
+    try:
+        parsed_report = json.loads(cleaned_text)
+    except json.JSONDecodeError as exc:
+        raise AiStudioFallbackError("ai_studio_invalid_json", f"AI Studio returned non-JSON output: {exc}")
+
+    if not isinstance(parsed_report, dict):
+        raise AiStudioFallbackError("ai_studio_invalid_schema", "AI Studio JSON output is not an object.")
+
+    normalized = _normalize_ai_studio_report(
+        parsed_report,
+        has_test_cmd=bool(args.test_cmd),
+        local_tests_passed=local_tests_passed,
+        test_cmd=args.test_cmd,
+        extra_secrets=extra_secrets,
+    )
+    state = normalized["status"]
+    out = {
+        "ok": state == "passed",
+        "backend": "ai-studio",
+        "model": model,
+        "thinking": args.thinking,
+        "state": state,
+        **normalized,
+    }
+    if state == "needs_human":
+        return EXIT_NEEDS_HUMAN, out
+    return (EXIT_PASSED if state == "passed" else EXIT_FAILED), out
+
+
+def _run_gemini_web(
+    *,
+    args: argparse.Namespace,
+    prompt_text: str,
+    cwd: str,
+    attachments: list[str],
+    http_opener: urllib.request.OpenerDirector,
+    secret: str,
+    fallback_reason: str = "",
+) -> tuple[int, dict[str, Any]]:
+    host = str(args.host or "127.0.0.1").strip().lower()
+    host_port = _format_host_port(host, int(args.port))
+    origin = f"http://{host_port}"
+    base_url = origin
+    timeout_sec = max(5.0, float(args.timeout))
+    poll_wait = max(1.0, min(60.0, float(args.poll_wait)))
+
+    create_payload: dict[str, Any] = {
+        "mode": args.mode,
+        "prompt": prompt_text,
+        "cwd": cwd,
+        "test_cmd": args.test_cmd,
+        "attachments": attachments,
+        "mention": args.mention,
+        "account_id": args.account,
+        "dispatch": not bool(args.no_cdp),
+    }
+
+    def _with_meta(obj: dict[str, Any]) -> dict[str, Any]:
+        enriched = {"backend": "gemini-web", **obj}
+        if fallback_reason:
+            enriched["fallback_reason"] = fallback_reason
+        return enriched
+
+    try:
+        status_code, resp = _http_json(
+            http_opener,
+            "POST",
+            f"{base_url}/activity/delegate/tasks",
+            origin,
+            payload=create_payload,
+            timeout=100.0 if create_payload["dispatch"] else 15.0,
+            secret=secret,
+        )
+    except urllib.error.URLError as exc:
+        return EXIT_ERROR, _with_meta(
+            {
+                "ok": False,
+                "error": "connection_failed",
+                "message": f"Cannot reach local MCP server at {base_url}: {exc.reason}",
+            }
+        )
+    except Exception as exc:
+        return EXIT_ERROR, _with_meta({"ok": False, "error": "dispatch_error", "message": str(exc)})
+
+    task = resp.get("task") if isinstance(resp.get("task"), dict) else {}
+    task_id = str(task.get("task_id") or "")
+
+    if resp.get("needs_human") or task.get("state") == "needs_human":
+        return EXIT_NEEDS_HUMAN, _with_meta(
+            {
+                "ok": False,
+                "task_id": task_id,
+                "state": "needs_human",
+                "needs_human": True,
+                "message": resp.get("message")
+                or task.get("cancel_reason")
+                or "Gemini Web requires human sign-in or verification.",
+            }
+        )
+
+    if status_code not in (200, 201) or not resp.get("ok") or not task_id:
+        return EXIT_ERROR, _with_meta(
+            {
+                "ok": False,
+                "task_id": task_id,
+                "http_status": status_code,
+                "error": resp.get("error") or "create_task_failed",
+                "message": resp.get("message") or "Failed to create or dispatch delegated task.",
+            }
+        )
+
+    interrupted = False
+
+    def _on_signal(_signum: int, _frame: Any) -> None:
+        nonlocal interrupted
+        interrupted = True
+
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    try:
+        signal.signal(signal.SIGINT, _on_signal)
+        signal.signal(signal.SIGTERM, _on_signal)
+    except ValueError:
+        prev_sigint = None
+        prev_sigterm = None
+
+    deadline = time.monotonic() + timeout_sec
+    poll_url_base = f"{base_url}/activity/delegate/tasks/{urllib.parse.quote(task_id, safe='')}"
+
+    try:
+        while True:
+            if interrupted:
+                _cancel_task_best_effort(http_opener, base_url, origin, task_id, "cancelled by signal", secret=secret)
+                return EXIT_ERROR, _with_meta(
+                    {
+                        "ok": False,
+                        "task_id": task_id,
+                        "state": "cancelled",
+                        "error": "interrupted",
+                        "message": "Delegated task cancelled due to interrupt signal.",
+                    }
+                )
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _cancel_task_best_effort(
+                    http_opener, base_url, origin, task_id, f"timed out after {int(timeout_sec)}s", secret=secret
+                )
+                return EXIT_ERROR, _with_meta(
+                    {
+                        "ok": False,
+                        "task_id": task_id,
+                        "state": "cancelled",
+                        "error": "timeout",
+                        "message": f"Delegated task timed out after {int(timeout_sec)}s.",
+                    }
+                )
+
+            wait_this = max(0.5, min(poll_wait, remaining))
+            try:
+                poll_code, poll_resp = _http_json(
+                    http_opener,
+                    "GET",
+                    f"{poll_url_base}?wait={wait_this:.1f}",
+                    origin,
+                    timeout=wait_this + 15.0,
+                    secret=secret,
+                )
+            except urllib.error.URLError as exc:
+                return EXIT_ERROR, _with_meta(
+                    {
+                        "ok": False,
+                        "task_id": task_id,
+                        "error": "poll_connection_failed",
+                        "message": f"Lost connection to local MCP server: {exc.reason}",
+                    }
+                )
+
+            if poll_code != 200 or not isinstance(poll_resp.get("task"), dict):
+                return EXIT_ERROR, _with_meta(
+                    {
+                        "ok": False,
+                        "task_id": task_id,
+                        "http_status": poll_code,
+                        "error": poll_resp.get("error") or "poll_failed",
+                        "message": poll_resp.get("message") or "Unexpected response while polling task.",
+                    }
+                )
+
+            cur_task = poll_resp["task"]
+            state = str(cur_task.get("state") or "")
+
+            if state in ("passed", "failed"):
+                report = cur_task.get("report")
+                if not isinstance(report, dict):
+                    report = {"status": state, "summary": "Task finished without structured report."}
+                out = _with_meta(
+                    {
+                        "ok": state == "passed",
+                        "task_id": task_id,
+                        "state": state,
+                        **report,
+                    }
+                )
+                return (EXIT_PASSED if state == "passed" else EXIT_FAILED), out
+
+            if state == "needs_human":
+                report = cur_task.get("report") if isinstance(cur_task.get("report"), dict) else {}
+                return EXIT_NEEDS_HUMAN, _with_meta(
+                    {
+                        "ok": False,
+                        "task_id": task_id,
+                        "state": "needs_human",
+                        "needs_human": True,
+                        "message": cur_task.get("cancel_reason")
+                        or report.get("summary")
+                        or "Gemini Web requires human action.",
+                        **({k: v for k, v in report.items() if k not in ("ok", "task_id", "state", "needs_human", "backend")}),
+                    }
+                )
+
+            if state == "cancelled":
+                return EXIT_ERROR, _with_meta(
+                    {
+                        "ok": False,
+                        "task_id": task_id,
+                        "state": "cancelled",
+                        "error": "cancelled",
+                        "message": cur_task.get("cancel_reason") or "Delegated task was cancelled.",
+                    }
+                )
+    finally:
+        if prev_sigint is not None:
+            signal.signal(signal.SIGINT, prev_sigint)
+        if prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+
+
 def build_parser() -> argparse.ArgumentParser:
     default_port = 8765
     try:
@@ -187,7 +1207,35 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(
         prog="delegate-to-gemini",
-        description="Delegate verification, code review, or visual acceptance to Gemini Web via web-ai-local-mcp.",
+        description="Delegate verification, code review, or visual acceptance to Google AI Studio (priority) or Gemini Web.",
+    )
+    parser.add_argument(
+        "--backend",
+        choices=VALID_BACKENDS,
+        default="auto",
+        help="Execution backend: 'auto' (AI Studio first, fallback to Gemini Web), 'ai-studio', or 'gemini-web' (default: auto)",
+    )
+    parser.add_argument(
+        "--model",
+        default="",
+        help=f"Google AI Studio model ID (default: AI_STUDIO_MODEL/GEMINI_MODEL env or {DEFAULT_AI_STUDIO_MODEL})",
+    )
+    parser.add_argument(
+        "--thinking",
+        choices=VALID_THINKING_LEVELS,
+        default="high",
+        help="AI Studio thinking level (default: high)",
+    )
+    parser.add_argument(
+        "--context-file",
+        action="append",
+        default=[],
+        help="Additional local text/code file to include in AI Studio context (repeatable, max 8)",
+    )
+    parser.add_argument(
+        "--api-key",
+        default="",
+        help="Optional Google AI Studio API key (prefer GEMINI_API_KEY / GOOGLE_API_KEY / AI_STUDIO_API_KEY_FILE)",
     )
     parser.add_argument(
         "--mode",
@@ -198,12 +1246,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--cwd",
         default="",
-        help="Project working directory for Gemini Web (default: current directory)",
+        help="Project working directory (default: current directory)",
     )
     parser.add_argument(
         "--test-cmd",
         default="",
-        help="Verification/test command for Gemini Web to execute (e.g. 'pytest -q')",
+        help="Verification/test command to execute (e.g. 'pytest -q')",
     )
     parser.add_argument(
         "--prompt",
@@ -219,7 +1267,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--attach",
         action="append",
         default=[],
-        help="Local image/PDF/text file to attach natively into Gemini Web via CDP (repeatable, max 6)",
+        help="Local image/PDF/text file to attach (repeatable, max 6)",
     )
     parser.add_argument(
         "--mention",
@@ -246,7 +1294,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--timeout",
         type=float,
         default=600.0,
-        help="Max seconds to wait for Gemini Web completion (default: 600)",
+        help="Max seconds to wait for completion (default: 600)",
     )
     parser.add_argument(
         "--poll-wait",
@@ -257,7 +1305,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-cdp",
         action="store_true",
-        help="Enqueue task on the local task bus without auto-dispatching via headless Chrome CDP",
+        help="Enqueue task on the local task bus without auto-dispatching via headless Chrome CDP (implies gemini-web in auto mode)",
     )
     parser.add_argument(
         "--format",
@@ -277,6 +1325,7 @@ def main(
     argv: list[str] | None = None,
     *,
     opener: urllib.request.OpenerDirector | None = None,
+    external_opener: urllib.request.OpenerDirector | None = None,
 ) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -300,217 +1349,101 @@ def main(
         return EXIT_ERROR
 
     cwd = os.path.abspath(args.cwd) if args.cwd else os.getcwd()
-    attachments = [os.path.abspath(p) for p in (args.attach or []) if str(p).strip()]
-    timeout_sec = max(5.0, float(args.timeout))
-    poll_wait = max(1.0, min(60.0, float(args.poll_wait)))
+    cwd_path = Path(cwd)
+    raw_attachments = [str(p).strip() for p in (args.attach or []) if str(p).strip()]
+    raw_context_files = [str(p).strip() for p in (args.context_file or []) if str(p).strip()]
 
-    host_port = _format_host_port(host, int(args.port))
-    origin = f"http://{host_port}"
-    base_url = origin
+    try:
+        validated_attachments = _validate_attachments_local(raw_attachments, cwd_path)
+        validated_context_files = _validate_context_files(raw_context_files, cwd_path)
+    except ValueError as exc:
+        _emit_output({"ok": False, "error": "invalid_attachment", "message": str(exc)}, args.format)
+        return EXIT_ERROR
+
     http_opener = opener or _build_opener()
+    ext_opener = external_opener or _build_external_opener()
     secret = _resolve_secret(args.secret)
+    api_key = _resolve_ai_studio_api_key(args.api_key)
+    model = _resolve_ai_studio_model(args.model)
 
-    create_payload: dict[str, Any] = {
-        "mode": args.mode,
-        "prompt": prompt_text,
-        "cwd": cwd,
-        "test_cmd": args.test_cmd,
-        "attachments": attachments,
-        "mention": args.mention,
-        "account_id": args.account,
-        "dispatch": not bool(args.no_cdp),
-    }
+    extra_secrets: list[tuple[str, str]] = []
+    if secret:
+        extra_secrets.append(("MCP_SECRET", secret))
+    if api_key:
+        extra_secrets.append(("AI_STUDIO_API_KEY", api_key))
 
-    try:
-        status_code, resp = _http_json(
-            http_opener,
-            "POST",
-            f"{base_url}/activity/delegate/tasks",
-            origin,
-            payload=create_payload,
-            timeout=100.0 if create_payload["dispatch"] else 15.0,
-            secret=secret,
-        )
-    except urllib.error.URLError as exc:
-        _emit_output(
-            {
-                "ok": False,
-                "error": "connection_failed",
-                "message": f"Cannot reach local MCP server at {base_url}: {exc.reason}",
-            },
-            args.format,
-        )
-        return EXIT_ERROR
-    except Exception as exc:
-        _emit_output({"ok": False, "error": "dispatch_error", "message": str(exc)}, args.format)
-        return EXIT_ERROR
+    backend = str(args.backend or "auto").strip().lower()
+    if backend == "auto" and args.no_cdp:
+        backend = "gemini-web"
 
-    task = resp.get("task") if isinstance(resp.get("task"), dict) else {}
-    task_id = str(task.get("task_id") or "")
-
-    if resp.get("needs_human") or task.get("state") == "needs_human":
-        _emit_output(
-            {
-                "ok": False,
-                "task_id": task_id,
-                "state": "needs_human",
-                "needs_human": True,
-                "message": resp.get("message") or task.get("cancel_reason") or "Gemini Web requires human sign-in or verification.",
-            },
-            args.format,
-        )
-        return EXIT_NEEDS_HUMAN
-
-    if status_code not in (200, 201) or not resp.get("ok") or not task_id:
-        _emit_output(
-            {
-                "ok": False,
-                "task_id": task_id,
-                "http_status": status_code,
-                "error": resp.get("error") or "create_task_failed",
-                "message": resp.get("message") or "Failed to create or dispatch delegated task.",
-            },
-            args.format,
-        )
-        return EXIT_ERROR
-
-    interrupted = False
-
-    def _on_signal(_signum: int, _frame: Any) -> None:
-        nonlocal interrupted
-        interrupted = True
-
-    prev_sigint = signal.getsignal(signal.SIGINT)
-    prev_sigterm = signal.getsignal(signal.SIGTERM)
-    try:
-        signal.signal(signal.SIGINT, _on_signal)
-        signal.signal(signal.SIGTERM, _on_signal)
-    except ValueError:
-        # Running inside a non-main thread (e.g. unit tests)
-        prev_sigint = None
-        prev_sigterm = None
-
-    deadline = time.monotonic() + timeout_sec
-    poll_url_base = f"{base_url}/activity/delegate/tasks/{urllib.parse.quote(task_id, safe='')}"
-
-    try:
-        while True:
-            if interrupted:
-                _cancel_task_best_effort(http_opener, base_url, origin, task_id, "cancelled by signal", secret=secret)
+    fallback_reason = ""
+    if backend in ("auto", "ai-studio"):
+        if not api_key:
+            if backend == "ai-studio":
                 _emit_output(
                     {
                         "ok": False,
-                        "task_id": task_id,
-                        "state": "cancelled",
-                        "error": "interrupted",
-                        "message": "Delegated task cancelled due to interrupt signal.",
+                        "backend": "ai-studio",
+                        "error": "missing_api_key",
+                        "message": "No Google AI Studio API key found (set GEMINI_API_KEY, GOOGLE_API_KEY, or AI_STUDIO_API_KEY_FILE).",
                     },
                     args.format,
                 )
                 return EXIT_ERROR
-
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                _cancel_task_best_effort(
-                    http_opener, base_url, origin, task_id, f"timed out after {int(timeout_sec)}s", secret=secret
-                )
-                _emit_output(
-                    {
-                        "ok": False,
-                        "task_id": task_id,
-                        "state": "cancelled",
-                        "error": "timeout",
-                        "message": f"Delegated task timed out after {int(timeout_sec)}s.",
-                    },
-                    args.format,
-                )
-                return EXIT_ERROR
-
-            wait_this = max(0.5, min(poll_wait, remaining))
+            fallback_reason = "no_ai_studio_api_key"
+        else:
             try:
-                poll_code, poll_resp = _http_json(
-                    http_opener,
-                    "GET",
-                    f"{poll_url_base}?wait={wait_this:.1f}",
-                    origin,
-                    timeout=wait_this + 15.0,
-                    secret=secret,
+                code, out = _run_ai_studio(
+                    args=args,
+                    prompt_text=prompt_text,
+                    cwd=cwd_path,
+                    validated_attachments=validated_attachments,
+                    context_files=validated_context_files,
+                    api_key=api_key,
+                    model=model,
+                    opener=ext_opener,
+                    extra_secrets=extra_secrets,
                 )
-            except urllib.error.URLError as exc:
-                _emit_output(
-                    {
-                        "ok": False,
-                        "task_id": task_id,
-                        "error": "poll_connection_failed",
-                        "message": f"Lost connection to local MCP server: {exc.reason}",
-                    },
-                    args.format,
-                )
-                return EXIT_ERROR
-
-            if poll_code != 200 or not isinstance(poll_resp.get("task"), dict):
-                _emit_output(
-                    {
-                        "ok": False,
-                        "task_id": task_id,
-                        "http_status": poll_code,
-                        "error": poll_resp.get("error") or "poll_failed",
-                        "message": poll_resp.get("message") or "Unexpected response while polling task.",
-                    },
-                    args.format,
-                )
-                return EXIT_ERROR
-
-            cur_task = poll_resp["task"]
-            state = str(cur_task.get("state") or "")
-
-            if state in ("passed", "failed"):
-                report = cur_task.get("report")
-                if not isinstance(report, dict):
-                    report = {"status": state, "summary": "Task finished without structured report."}
-                out = {
-                    "ok": state == "passed",
-                    "task_id": task_id,
-                    "state": state,
-                    **report,
-                }
                 _emit_output(out, args.format)
-                return EXIT_PASSED if state == "passed" else EXIT_FAILED
-
-            if state == "needs_human":
-                report = cur_task.get("report") if isinstance(cur_task.get("report"), dict) else {}
+                return code
+            except AiStudioFatalError as exc:
                 _emit_output(
                     {
                         "ok": False,
-                        "task_id": task_id,
-                        "state": "needs_human",
-                        "needs_human": True,
-                        "message": cur_task.get("cancel_reason")
-                        or report.get("summary")
-                        or "Gemini Web requires human action.",
-                        **({k: v for k, v in report.items() if k not in ("ok", "task_id", "state", "needs_human")}),
-                    },
-                    args.format,
-                )
-                return EXIT_NEEDS_HUMAN
-
-            if state == "cancelled":
-                _emit_output(
-                    {
-                        "ok": False,
-                        "task_id": task_id,
-                        "state": "cancelled",
-                        "error": "cancelled",
-                        "message": cur_task.get("cancel_reason") or "Delegated task was cancelled.",
+                        "backend": "ai-studio",
+                        "model": model,
+                        "error": exc.reason,
+                        "message": exc.message,
                     },
                     args.format,
                 )
                 return EXIT_ERROR
-    finally:
-        if prev_sigint is not None:
-            signal.signal(signal.SIGINT, prev_sigint)
-        if prev_sigterm is not None:
-            signal.signal(signal.SIGTERM, prev_sigterm)
+            except AiStudioFallbackError as exc:
+                if backend == "ai-studio":
+                    _emit_output(
+                        {
+                            "ok": False,
+                            "backend": "ai-studio",
+                            "model": model,
+                            "error": exc.reason,
+                            "message": exc.message,
+                        },
+                        args.format,
+                    )
+                    return EXIT_ERROR
+                fallback_reason = exc.reason
+
+    code, out = _run_gemini_web(
+        args=args,
+        prompt_text=prompt_text,
+        cwd=cwd,
+        attachments=validated_attachments,
+        http_opener=http_opener,
+        secret=secret,
+        fallback_reason=fallback_reason,
+    )
+    _emit_output(out, args.format)
+    return code
 
 
 if __name__ == "__main__":

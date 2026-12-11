@@ -88,7 +88,10 @@ _SENSITIVE_NAME_TOKENS = (
     "token",
     "private_key",
     "keystore",
+    "apikey",
+    "api_key",
 )
+_SENSITIVE_EXTS = frozenset({".pem", ".key", ".p12", ".pfx"})
 
 _LOCK = threading.Lock()
 _TASKS: dict[str, _TaskRecord] = {}
@@ -181,6 +184,7 @@ def _is_sensitive_attachment_path(resolved: Path) -> bool:
         or name_low.startswith(".env.")
         or name_low in {".mcp_secret", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"}
         or name_low.startswith(("id_rsa.", "id_ed25519."))
+        or resolved.suffix.lower() in _SENSITIVE_EXTS
     ):
         return True
     if any(tok in name_low for tok in _SENSITIVE_NAME_TOKENS):
