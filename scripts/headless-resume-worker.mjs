@@ -1644,7 +1644,7 @@ async function runAiStudioWebInHeadless({
     }
   }
 
-  const clampedTimeout = Math.max(30000, Math.min(Number(timeoutMs) || 180000, 420000));
+  const clampedTimeout = Math.max(15000, Math.min(Number(timeoutMs) || 180000, 420000));
   const totalDeadline = Date.now() + clampedTimeout;
   const isTimedOut = () => Date.now() >= totalDeadline;
 
@@ -1668,13 +1668,17 @@ async function runAiStudioWebInHeadless({
       .map((el) => (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim())
       .filter(Boolean);
     const quotaHit = errorBanners.find((t) => quotaRe.test(t)) || '';
+    const permRe = /(?:permission\\s*denied|权限遭拒|failed\\s*to\\s*generate\\s*content)/i;
+    const permHit = errorBanners.find((t) => permRe.test(t)) || '';
 
     const composerSels = [
+      'textarea[aria-label="Enter a prompt"]',
       'ms-autosize-textarea textarea',
       'textarea[aria-label*="Type something" i]',
       'textarea[aria-label*="prompt" i]',
       'textarea[placeholder*="Type something" i]',
       'textarea[placeholder*="Start typing" i]',
+      'main textarea',
       'footer textarea',
       'ms-prompt-input-wrapper textarea',
       '[contenteditable="true"][role="textbox"]',
@@ -1701,8 +1705,11 @@ async function runAiStudioWebInHeadless({
     let generating = false;
     for (const sel of stopSels) {
       for (const btn of document.querySelectorAll(sel)) {
+        if (btn.closest('aside, ms-run-settings, [data-test-id*="settings" i]')) continue;
+        const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+        if (aria.includes('sequence')) continue;
         const r = btn.getBoundingClientRect();
-        if (r.width > 0 && r.height > 0 && !btn.disabled) {
+        if (r.width > 0 && r.height > 0 && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
           generating = true;
           break;
         }
@@ -1710,11 +1717,23 @@ async function runAiStudioWebInHeadless({
       if (generating) break;
     }
     if (!generating) {
-      for (const btn of document.querySelectorAll('run-button button, button.run-button, button[type="submit"]')) {
-        const r = btn.getBoundingClientRect();
+      for (const el of document.querySelectorAll('run-button, button.run-button, [role="status"]')) {
+        if (el.closest('ms-chat-turn, ms-prompt-input-wrapper, aside, ms-run-settings')) continue;
+        const r = el.getBoundingClientRect();
         if (r.width <= 0 || r.height <= 0) continue;
-        const txt = ((btn.innerText || btn.textContent || '') + ' ' + (btn.getAttribute('aria-label') || '')).toLowerCase();
-        if (txt.includes('stop') || txt.includes('停止')) {
+        if (/Running\\.\\.\\./.test(el.innerText || el.textContent || '')) {
+          generating = true;
+          break;
+        }
+      }
+    }
+    if (!generating) {
+      for (const btn of document.querySelectorAll('run-button button, button.run-button, button[type="submit"], button')) {
+        if (btn.closest('aside, ms-run-settings, [data-test-id*="settings" i]')) continue;
+        const r = btn.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0 || btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
+        const rawTxt = (btn.innerText || btn.textContent || '').trim();
+        if (/^(?:progress_activity\\s*)?stop$/i.test(rawTxt) || rawTxt === '停止') {
           generating = true;
           break;
         }
@@ -1737,8 +1756,10 @@ async function runAiStudioWebInHeadless({
     };
 
     const modelTurnSels = [
+      'ms-chat-turn[data-turn-role="Model"]',
       'ms-chat-turn [data-turn-role="Model"]',
       '[data-turn-role="Model"]',
+      '[data-response-author="model"]',
       'ms-chat-turn.model',
       '.chat-turn-container.model',
       '.model-prompt-container',
@@ -1754,11 +1775,31 @@ async function runAiStudioWebInHeadless({
         break;
       }
     }
-    const latestTurnText = modelTurns.length > 0 ? extractModelTurnText(modelTurns[modelTurns.length - 1]) : '';
+    const latestTurnEl = modelTurns.length > 0 ? modelTurns[modelTurns.length - 1] : null;
+    const latestTurnText = latestTurnEl ? extractModelTurnText(latestTurnEl) : '';
+    const hasTurnErrorDom = Boolean(
+      latestTurnEl &&
+        (latestTurnEl.querySelector('.error-message, .turn-error, ms-error-banner, [role="alert"]') ||
+          Array.from(latestTurnEl.querySelectorAll('mat-icon')).some((ic) =>
+            /^(?:error|error_outline|warning)$/i.test((ic.innerText || ic.textContent || '').trim())
+          ))
+    );
+    const trimmedTurn = latestTurnText.trim();
+    const turnPermHit =
+      !generating &&
+      hasTurnErrorDom &&
+      trimmedTurn &&
+      trimmedTurn.length < 240 &&
+      !trimmedTurn.startsWith('{') &&
+      !trimmedTurn.startsWith('\`\`\`') &&
+      permRe.test(trimmedTurn)
+        ? trimmedTurn
+        : '';
     return {
       href,
       isLogin,
       quotaHit,
+      permHit: permHit || turnPermHit,
       errorBanners: errorBanners.slice(0, 3),
       composerFound: Boolean(composer),
       composerTag: composer ? composer.tagName : '',
@@ -2038,17 +2079,18 @@ async function runAiStudioWebInHeadless({
         await sleep(1400);
       }
 
-      // 4. Insert prompt into AI Studio composer
+      // 4. Focus composer and insert prompt via native CDP Input.insertText (triggers Angular change detection)
       const preCount = (await cdp.evalJs(inspectExpr).catch(() => ({ modelTurnCount: 0 })))?.modelTurnCount || 0;
-      const insertedViaDom = await cdp
+      const focusedComposer = await cdp
         .evalJs(`(() => {
-          const text = ${JSON.stringify(cleanPrompt)};
           const sels = [
+            'textarea[aria-label="Enter a prompt"]',
             'ms-autosize-textarea textarea',
             'textarea[aria-label*="Type something" i]',
             'textarea[aria-label*="prompt" i]',
             'textarea[placeholder*="Type something" i]',
             'textarea[placeholder*="Start typing" i]',
+            'main textarea',
             'footer textarea',
             'ms-prompt-input-wrapper textarea',
             '[contenteditable="true"][role="textbox"]',
@@ -2058,51 +2100,63 @@ async function runAiStudioWebInHeadless({
               const r = el.getBoundingClientRect();
               if (r.width <= 0 || r.height <= 0 || el.closest('mat-dialog-container, [role="dialog"]')) continue;
               el.focus();
+              el.click();
               if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
-                const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-                const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-                if (setter) setter.call(el, text);
-                else el.value = text;
-                el.dispatchEvent(new Event('input', { bubbles: true }));
-                el.dispatchEvent(new Event('change', { bubbles: true }));
-                return 'textarea_set';
+                if (typeof el.select === 'function') el.select();
               }
-              return 'focus_only';
-            }
-          }
-          return 'not_found';
-        })()`)
-        .catch(() => 'not_found');
-
-      if (insertedViaDom === 'not_found') {
-        return { ok: false, reason: 'composer_lost', error: 'AI Studio 输入框定位失败' };
-      }
-      if (insertedViaDom === 'focus_only') {
-        await cdp.send('Input.insertText', { text: cleanPrompt }, 20000);
-      }
-      await sleep(400);
-
-      // 5. Click Run button (or Cmd+Enter fallback)
-      const clickedRun = await cdp
-        .evalJs(`(() => {
-          const sels = [
-            'run-button button',
-            'button.run-button',
-            'button[aria-label*="Run" i]',
-            'button[aria-label*="运行"]',
-          ];
-          for (const sel of sels) {
-            for (const btn of document.querySelectorAll(sel)) {
-              const r = btn.getBoundingClientRect();
-              if (r.width > 0 && r.height > 0 && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
-                btn.click();
-                return true;
-              }
+              return true;
             }
           }
           return false;
         })()`)
         .catch(() => false);
+
+      if (!focusedComposer) {
+        return { ok: false, reason: 'composer_lost', error: 'AI Studio 输入框定位失败' };
+      }
+      await sleep(150);
+      await cdp.send('Input.insertText', { text: cleanPrompt }, 25000);
+      await sleep(450);
+
+      // 5. Click Run button (poll briefly for Angular to enable it, then Cmd+Enter fallback)
+      let clickedRun = false;
+      const runBtnDeadline = Math.min(totalDeadline, Date.now() + 2500);
+      while (Date.now() < runBtnDeadline) {
+        clickedRun = await cdp
+          .evalJs(`(() => {
+            const sels = [
+              'run-button button',
+              'button.run-button',
+              'button[aria-label="Run"]',
+              'button[aria-label="Run prompt"]',
+              'button[aria-label="运行"]',
+            ];
+            for (const sel of sels) {
+              for (const btn of document.querySelectorAll(sel)) {
+                const r = btn.getBoundingClientRect();
+                if (r.width > 0 && r.height > 0 && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
+                  btn.click();
+                  return true;
+                }
+              }
+            }
+            for (const btn of document.querySelectorAll('button')) {
+              const r = btn.getBoundingClientRect();
+              if (r.width <= 0 || r.height <= 0 || btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
+              const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+              if (aria.includes('close') || aria.includes('settings') || aria.includes('panel')) continue;
+              const txt = (btn.innerText || btn.textContent || '').trim();
+              if (/^Run\\b/i.test(txt) || /^运行/.test(txt)) {
+                btn.click();
+                return true;
+              }
+            }
+            return false;
+          })()`)
+          .catch(() => false);
+        if (clickedRun) break;
+        await sleep(250);
+      }
 
       if (!clickedRun) {
         await cdp.send('Input.dispatchKeyEvent', {
@@ -2140,6 +2194,9 @@ async function runAiStudioWebInHeadless({
         }
         if (cur.quotaHit) {
           return { ok: false, reason: 'quota_exceeded', error: `AI Studio 网页端配额受限：${cur.quotaHit}` };
+        }
+        if (cur.permHit) {
+          return { ok: false, reason: 'permission_denied', error: `AI Studio 账号 ${accountId} 权限遭拒：${cur.permHit}` };
         }
         if (cur.generating || cur.modelTurnCount > preCount) {
           sawActivity = true;
@@ -2185,14 +2242,14 @@ async function runAiStudioWebInHeadless({
   };
 
   const first = await runAttempt(false);
-  if (!first.ok && first.reason === 'auth_required' && !isTimedOut()) {
+  if (!first.ok && (first.reason === 'auth_required' || first.reason === 'permission_denied') && !isTimedOut()) {
     try {
       return await runAttempt(true);
     } catch (syncErr) {
       return {
         ok: false,
-        needs_human: true,
-        reason: 'auth_required',
+        needs_human: first.reason === 'auth_required',
+        reason: first.reason,
         error: String(syncErr?.message || first.error || '无头浏览器未登录'),
       };
     }
