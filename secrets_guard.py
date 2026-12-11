@@ -54,10 +54,35 @@ _BLOCKED_SECRET_ENV_PREFIXES = ("DYLD_", "LD_")
 _LOCK = threading.Lock()
 _CACHED_PATH: Path | None = None
 _CACHED_SIG: tuple[int, int, int] | None = None
-_CACHED_MCP_SIG: tuple[int, int, int, str] | None = None
+_CACHED_MCP_SIG: tuple[int, int, int, str, str] | None = None
 _CACHED_SECRETS: dict[str, str] = {}
 _CACHED_REGEX: re.Pattern[str] | None = None
 _CACHED_LOOKUP: dict[str, str] = {}
+_RUNTIME_MCP_SECRET: str = ""
+
+_REDACTED_MARKER_RE = re.compile(r"\[REDACTED(?::[A-Za-z0-9_]+)?\]?")
+REDACTED_WRITE_ERROR = (
+    "安全拦截：拒绝写入新增的 [REDACTED 脱敏占位符，防止将脱敏输出回写覆盖真实密钥或配置。"
+)
+
+
+def register_runtime_mcp_secret(secret: str) -> None:
+    """Register the active runtime /mcp/<secret> value so redact_secrets() always masks it."""
+    global _RUNTIME_MCP_SECRET
+    cleaned = str(secret or "").strip()
+    with _LOCK:
+        _RUNTIME_MCP_SECRET = cleaned
+
+
+def has_new_redacted_placeholder(new_text: str, old_text: str = "") -> bool:
+    """Return True if new_text introduces more `[REDACTED` placeholder tokens than old_text."""
+    if not new_text:
+        return False
+    new_cnt = len(_REDACTED_MARKER_RE.findall(new_text))
+    if new_cnt == 0:
+        return False
+    old_cnt = len(_REDACTED_MARKER_RE.findall(old_text)) if old_text else 0
+    return new_cnt > old_cnt
 
 
 def get_secrets_file_path() -> Path:
@@ -219,11 +244,19 @@ def _parse_env_secrets_text(text: str) -> dict[str, str]:
     return secrets_map
 
 
-def _build_redactor(secrets_map: dict[str, str], mcp_secret: str) -> tuple[re.Pattern[str] | None, dict[str, str]]:
+def _build_redactor(
+    secrets_map: dict[str, str],
+    mcp_secrets: str | list[str],
+) -> tuple[re.Pattern[str] | None, dict[str, str]]:
     lookup: dict[str, str] = {}
     all_items: list[tuple[str, str]] = list(secrets_map.items())
-    if mcp_secret and len(mcp_secret) >= _MIN_REDACT_LEN:
-        all_items.append(("MCP_SECRET", mcp_secret))
+    mcp_list = [mcp_secrets] if isinstance(mcp_secrets, str) else list(mcp_secrets)
+    seen_mcp: set[str] = set()
+    for ms in mcp_list:
+        ms_clean = str(ms or "").strip()
+        if ms_clean and len(ms_clean) >= _MIN_REDACT_LEN and ms_clean not in seen_mcp:
+            seen_mcp.add(ms_clean)
+            all_items.append(("MCP_SECRET", ms_clean))
 
     for key, val in sorted(all_items, key=lambda kv: len(kv[1]), reverse=True):
         if len(val) < _MIN_REDACT_LEN:
@@ -270,7 +303,8 @@ def _refresh_cache_locked() -> None:
     sig = _stat_sig_nofollow(path)
     env_mcp = os.environ.get("MCP_SECRET", "").strip()
     mcp_file_sig = _stat_sig_nofollow(_MCP_SECRET_FILE)
-    mcp_sig = (*(mcp_file_sig or (-1, -1, -1)), env_mcp)
+    runtime_mcp = _RUNTIME_MCP_SECRET
+    mcp_sig = (*(mcp_file_sig or (-1, -1, -1)), env_mcp, runtime_mcp)
 
     if _CACHED_PATH == path and _CACHED_SIG == sig and _CACHED_MCP_SIG == mcp_sig:
         return
@@ -286,16 +320,22 @@ def _refresh_cache_locked() -> None:
             # Preserve existing cache on transient read error
             return
 
-    mcp_secret_val = env_mcp
-    if not mcp_secret_val and mcp_file_sig is not None:
+    mcp_secret_vals: list[str] = []
+    if env_mcp:
+        mcp_secret_vals.append(env_mcp)
+    if runtime_mcp and runtime_mcp not in mcp_secret_vals:
+        mcp_secret_vals.append(runtime_mcp)
+    if mcp_file_sig is not None:
         try:
             mtxt, _ = _read_regular_file_nofollow(_MCP_SECRET_FILE, max_bytes=4096)
             if mtxt:
-                mcp_secret_val = mtxt.strip()
+                f_secret = mtxt.strip()
+                if f_secret and f_secret not in mcp_secret_vals:
+                    mcp_secret_vals.append(f_secret)
         except OSError:
             pass
 
-    regex, lookup = _build_redactor(new_secrets, mcp_secret_val)
+    regex, lookup = _build_redactor(new_secrets, mcp_secret_vals)
     _CACHED_PATH = path
     _CACHED_SIG = sig
     _CACHED_MCP_SIG = mcp_sig

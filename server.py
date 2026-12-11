@@ -13,6 +13,7 @@ from datetime import datetime
 import difflib
 import fnmatch
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -69,7 +70,13 @@ from checkpoints import (
     record_checkpoint_file,
     rollback_checkpoint,
 )
-from code_outline import SUPPORTED_EXTENSIONS, detect_language, extract_outline
+from code_outline import (
+    SUPPORTED_EXTENSIONS,
+    detect_language,
+    extract_outline,
+    format_outline_lines,
+    summarize_diff_symbols,
+)
 from headless_resume import (
     get_watcher_snapshot,
     launch_watcher_login,
@@ -121,7 +128,14 @@ from safety import (
     match_high_risk_command,
     validate_command,
 )
-from secrets_guard import get_secret_env, is_protected_secret_file, redact_secrets
+from secrets_guard import (
+    REDACTED_WRITE_ERROR,
+    get_secret_env,
+    has_new_redacted_placeholder,
+    is_protected_secret_file,
+    redact_secrets,
+    register_runtime_mcp_secret,
+)
 from skills_scanner import (
     SKIP_DIR_NAMES,
     discover_all,
@@ -172,17 +186,20 @@ def get_or_create_secret(rotate: bool = False) -> str:
     """Return a persisted 32-character random secret key for the /mcp/<secret> path."""
     env_secret = os.environ.get("MCP_SECRET", "").strip()
     if env_secret and not rotate:
+        register_runtime_mcp_secret(env_secret)
         return env_secret
 
     if not rotate and SECRET_FILE.is_file():
         existing = SECRET_FILE.read_text(encoding="utf-8").strip()
         if len(existing) == SECRET_LENGTH and existing.isalnum():
+            register_runtime_mcp_secret(existing)
             return existing
 
     new_secret = "".join(secrets.choice(SECRET_ALPHABET) for _ in range(SECRET_LENGTH))
     fd = os.open(SECRET_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as sf:
         sf.write(new_secret + "\n")
+    register_runtime_mcp_secret(new_secret)
     return new_secret
 
 
@@ -1984,6 +2001,70 @@ def _read_file_sync(
         )
 
 
+_MAX_SHA256_READ_BYTES = 32 * 1024 * 1024
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{16,64}$")
+
+
+def _compute_file_sha256_prefix(target: Path, max_bytes: int = _MAX_SHA256_READ_BYTES) -> str | None:
+    """Stream-hash raw file bytes and return the first 16 hex chars, or None if oversized/unreadable."""
+    try:
+        if target.stat().st_size > max_bytes:
+            return None
+        h = hashlib.sha256()
+        total_read = 0
+        with target.open("rb") as fb:
+            while True:
+                chunk = fb.read(65536)
+                if not chunk:
+                    break
+                total_read += len(chunk)
+                if total_read > max_bytes:
+                    return None
+                h.update(chunk)
+        return h.hexdigest()[:16]
+    except OSError:
+        return None
+
+
+def _normalize_expected_sha256(raw: Any, item_prefix: str = "") -> tuple[str | None, str]:
+    """Validate optional expected_sha256 (accepts `sha256:<hex>` or bare 16..64 hex chars)."""
+    if raw is None or raw == "":
+        return None, ""
+    if not isinstance(raw, str):
+        return None, f"错误：{item_prefix}expected_sha256 必须是字符串（如 sha256:<16hex>）。"
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return None, ""
+    if cleaned.startswith("sha256:"):
+        cleaned = cleaned[len("sha256:") :].strip()
+    if not _SHA256_HEX_RE.match(cleaned):
+        return (
+            None,
+            f"错误：{item_prefix}expected_sha256 格式无效（需 16-64 位十六进制，可选 sha256: 前缀）：{raw}",
+        )
+    return cleaned, ""
+
+
+def _verify_expected_sha256(
+    raw_bytes: bytes,
+    expected_hex: str | None,
+    target: Path,
+    item_prefix: str = "",
+) -> str:
+    """Compare raw_bytes SHA-256 against expected_hex using constant-time prefix match."""
+    if not expected_hex:
+        return ""
+    actual_full = hashlib.sha256(raw_bytes).hexdigest()
+    cmp_len = len(expected_hex)
+    if not hmac.compare_digest(actual_full[:cmp_len], expected_hex):
+        return (
+            f"错误：{item_prefix}文件 {target} 已被外部修改（乐观锁 CAS 校验失败："
+            f"期望 sha256:{expected_hex}，当前 sha256:{actual_full[:cmp_len]}）。"
+            "请先重新 read_file 后再编辑。"
+        )
+    return ""
+
+
 def _read_file_body(
     target: Path,
     start_line: int = 1,
@@ -2007,6 +2088,10 @@ def _read_file_body(
                 return f"错误：检测到二进制文件，无法作为文本读取：{target} ({_human_size(size)})"
     except OSError as exc:
         return f"错误：读取文件失败 {target}：{exc}"
+
+    sha16 = _compute_file_sha256_prefix(target)
+    sha_meta = f"sha256:{sha16}" if sha16 else ""
+    sha_suffix = f"，{sha_meta}" if sha_meta else ""
 
     max_line_chars = max(4096, max_bytes)
 
@@ -2047,7 +2132,7 @@ def _read_file_body(
             return f"错误：读取文件失败 {target}：{exc}"
 
         if line_count == 0:
-            return f"文件：{target} (空文件，0 行)"
+            return f"文件：{target} (空文件，0 行{sha_suffix})"
 
         # 从末尾向前装填，确保在 max_bytes 内优先保留最靠后的行
         kept_rev: list[tuple[int, str]] = []
@@ -2073,12 +2158,33 @@ def _read_file_body(
         kept = list(reversed(kept_rev))
         first_shown = kept[0][0]
         last_shown = kept[-1][0]
-        header = f"文件：{target} (末尾倒序：显示第 {first_shown}-{last_shown} 行，共 {line_count} 行)"
+        header = f"文件：{target} (末尾倒序：显示第 {first_shown}-{last_shown} 行，共 {line_count} 行{sha_suffix})"
         result_lines = [header] + [item[1] for item in kept]
         if truncated_tail:
+            if first_shown > 1:
+                prev_start: int | None = max(1, first_shown - 80)
+                prev_end: int | None = first_shown - 1
+                result_lines.append(
+                    f"\n[已按字节上限截断：仅保留末尾第 {first_shown}-{last_shown} 行；"
+                    f"如需向前查看请传 start_line={prev_start}, end_line={prev_end}]"
+                )
+            else:
+                prev_start = None
+                prev_end = None
+                result_lines.append(
+                    f"\n[已按字节上限截断：已到达第 1 行（单行超长被截断），当前显示第 {first_shown}-{last_shown} 行]"
+                )
+            cont_payload = {
+                "truncated": True,
+                "direction": "tail",
+                "first_output_line": first_shown,
+                "last_output_line": last_shown,
+                "remaining_start_line": prev_start,
+                "remaining_end_line": prev_end,
+                "total_lines": line_count,
+            }
             result_lines.append(
-                f"\n[已按字节上限截断：仅保留末尾第 {first_shown}-{last_shown} 行；"
-                f"如需向前查看请传 start_line={max(1, first_shown - 80)}, end_line={max(1, first_shown - 1)}]"
+                f"[CONTINUATION] {json.dumps(cont_payload, ensure_ascii=False, separators=(',', ':'))}"
             )
         return redact_secrets("\n".join(result_lines)) + _build_rule_reminder_if_needed(target)
 
@@ -2130,10 +2236,11 @@ def _read_file_body(
         return f"错误：读取文件失败 {target}：{exc}"
 
     if line_count == 0:
-        return f"文件：{target} (空文件，0 行)"
+        return f"文件：{target} (空文件，0 行{sha_suffix})"
 
     if not out_lines and start_line > line_count:
-        return f"文件：{target} 共 {line_count} 行，请求的起始行 {start_line} 超出范围。"
+        sha_paren = f"（{sha_meta}）" if sha_meta else ""
+        return f"文件：{target} 共 {line_count} 行{sha_paren}，请求的起始行 {start_line} 超出范围。"
 
     total_lines_known: int | None = None
     total_bytes_known: int | None = None
@@ -2164,19 +2271,40 @@ def _read_file_body(
             meta_parts.append(_human_size(total_bytes_known))
         else:
             meta_parts.append("文件仍有后续内容")
+        if sha_meta:
+            meta_parts.append(sha_meta)
         header = f"文件：{target} ({'，'.join(meta_parts)})"
     else:
-        header = f"文件：{target} (共 {line_count} 行)"
+        header = f"文件：{target} (共 {line_count} 行{sha_suffix})"
     result_lines = [header] + out_lines
     if truncated:
         total_desc = f" / 共 {total_lines_known} 行" if total_lines_known is not None else ""
-        result_lines.append(
-            f"\n[已截断：显示第 {start_line}-{last_shown} 行{total_desc}。"
-            f"继续读取请传 start_line={last_shown + 1}]"
+        next_start: int | None = (
+            None
+            if (total_lines_known is not None and last_shown >= total_lines_known)
+            else (last_shown + 1)
         )
+        if next_start is not None:
+            result_lines.append(
+                f"\n[已截断：显示第 {start_line}-{last_shown} 行{total_desc}。"
+                f"继续读取请传 start_line={next_start}]"
+            )
+        else:
+            result_lines.append(
+                f"\n[已截断：显示第 {start_line}-{last_shown} 行{total_desc}（已在末行内截断）]"
+            )
         outline_hint = _format_unread_outline_hint(target, last_shown)
         if outline_hint:
             result_lines.append(outline_hint)
+        cont_payload = {
+            "truncated": True,
+            "last_output_line": last_shown,
+            "remaining_start_line": next_start,
+            "total_lines": total_lines_known,
+        }
+        result_lines.append(
+            f"[CONTINUATION] {json.dumps(cont_payload, ensure_ascii=False, separators=(',', ':'))}"
+        )
     return redact_secrets("\n".join(result_lines)) + _build_rule_reminder_if_needed(target)
 
 
@@ -2321,6 +2449,8 @@ def _get_file_info_sync(path: str, sid: str = "", cname: str = "") -> str:
                 else:
                     newline_style = f"混合 ({', '.join(styles)})"
         status = "ok"
+        sha16 = _compute_file_sha256_prefix(target)
+        sha_line = f"\nSHA-256：sha256:{sha16}" if sha16 else ""
         return (
             f"文件：{target}\n"
             f"类型：{'二进制文件' if is_binary else '文本文件'}{'（符号链接）' if is_link else ''}\n"
@@ -2329,7 +2459,7 @@ def _get_file_info_sync(path: str, sid: str = "", cname: str = "") -> str:
             f"总行数：{line_count_str}\n"
             f"换行符风格：{newline_style}\n"
             f"编码判定：{encoding_label}\n"
-            f"二进制判定：{'是' if is_binary else '否'}"
+            f"二进制判定：{'是' if is_binary else '否'}{sha_line}"
         )
     except OSError as exc:
         res = f"错误：读取文件信息失败 {target}：{exc}"
@@ -2420,6 +2550,8 @@ def _get_file_info_body(target: Path) -> str:
                 newline_style = styles[0]
             else:
                 newline_style = f"混合 ({', '.join(styles)})"
+    sha16 = _compute_file_sha256_prefix(target)
+    sha_line = f"\nSHA-256：sha256:{sha16}" if sha16 else ""
     return (
         f"文件：{target}\n"
         f"类型：{'二进制文件' if is_binary else '文本文件'}{'（符号链接）' if is_link else ''}\n"
@@ -2428,7 +2560,7 @@ def _get_file_info_body(target: Path) -> str:
         f"总行数：{line_count_str}\n"
         f"换行符风格：{newline_style}\n"
         f"编码判定：{encoding_label}\n"
-        f"二进制判定：{'是' if is_binary else '否'}"
+        f"二进制判定：{'是' if is_binary else '否'}{sha_line}"
     )
 
 
@@ -2458,12 +2590,7 @@ def _get_file_outline_body(target: Path, max_symbols: int = 120) -> str:
     header = f"文件大纲：{target}（语言：{lang}，共 {total_lines} 行，识别 {total} 个符号）"
     if not symbols:
         return header + "\n（未提取到顶层类/函数/标题符号）"
-    out_lines = [header]
-    for sym in symbols:
-        indent = "  " * sym.depth
-        rng = f"L{sym.start_line}" if sym.start_line == sym.end_line else f"L{sym.start_line}-L{sym.end_line}"
-        sig = f" {sym.signature}" if sym.signature else ""
-        out_lines.append(f"{indent}- [{sym.kind}] {sym.name}{sig} ({rng})")
+    out_lines = [header] + format_outline_lines(symbols)
     if total > len(symbols):
         out_lines.append(f"\n[已截断：显示前 {len(symbols)} / {total} 个符号]")
     return redact_secrets("\n".join(out_lines))
@@ -2523,12 +2650,7 @@ def _get_file_outline_sync(path: str, max_symbols: int = 120, sid: str = "", cna
         header = f"文件大纲：{target}（语言：{lang}，共 {total_lines} 行，识别 {total} 个符号）"
         if not symbols:
             return header + "\n（未提取到顶层类/函数/标题符号）"
-        out_lines = [header]
-        for sym in symbols:
-            indent = "  " * sym.depth
-            rng = f"L{sym.start_line}" if sym.start_line == sym.end_line else f"L{sym.start_line}-L{sym.end_line}"
-            sig = f" {sym.signature}" if sym.signature else ""
-            out_lines.append(f"{indent}- [{sym.kind}] {sym.name}{sig} ({rng})")
+        out_lines = [header] + format_outline_lines(symbols)
         if total > len(symbols):
             out_lines.append(f"\n[已截断：显示前 {len(symbols)} / {total} 个符号，可调大 max_symbols 查看更多]")
         return redact_secrets("\n".join(out_lines))
@@ -3484,7 +3606,7 @@ def _safe_int(val: Any, default: int) -> int:
         return default
 
 
-def _run_git_probe(cwd: Path, args: list[str]) -> str:
+def _run_git_probe(cwd: Path, args: list[str], *, strip_leading: bool = True) -> str:
     try:
         proc = subprocess.run(
             ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", *args],
@@ -3495,10 +3617,170 @@ def _run_git_probe(cwd: Path, args: list[str]) -> str:
             shell=False,
         )
         if proc.returncode == 0:
-            return redact_secrets((proc.stdout or "")[:16384].strip())
+            raw = (proc.stdout or "")[:16384]
+            cleaned = raw.strip() if strip_leading else raw.rstrip("\r\n")
+            return redact_secrets(cleaned)
     except (OSError, subprocess.TimeoutExpired):
         pass
     return ""
+
+
+_PREFLIGHT_LOCKFILES = frozenset(
+    {
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "bun.lockb",
+        "bun.lock",
+        "poetry.lock",
+        "uv.lock",
+        "Pipfile.lock",
+        "Cargo.lock",
+        "go.sum",
+        "Package.resolved",
+        "Podfile.lock",
+        "Gemfile.lock",
+        "composer.lock",
+        "flake.lock",
+    }
+)
+_PREFLIGHT_MANIFESTS = frozenset(
+    {
+        "package.json",
+        "pyproject.toml",
+        "requirements.txt",
+        "setup.py",
+        "setup.cfg",
+        "Cargo.toml",
+        "go.mod",
+        "Package.swift",
+        "Podfile",
+        "Gemfile",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "CMakeLists.txt",
+        "Makefile",
+        "Dockerfile",
+        "docker-compose.yml",
+        "docker-compose.yaml",
+    }
+)
+
+
+def _resolve_git_dir_no_shell(target: Path) -> Path | None:
+    """Resolve .git directory for normal repos and git worktrees/submodules without invoking a shell."""
+    dot_git = target / ".git"
+    try:
+        if dot_git.is_symlink():
+            return None
+        if dot_git.is_dir():
+            return dot_git
+        if dot_git.is_file():
+            with dot_git.open("rb") as fb:
+                raw = fb.read(4096).decode("utf-8", errors="ignore").strip()
+            if raw.lower().startswith("gitdir:"):
+                rel = raw[len("gitdir:") :].strip()
+                if rel:
+                    cand = Path(rel)
+                    if not cand.is_absolute():
+                        cand = (target / cand).resolve()
+                    if cand.is_dir() and not cand.is_symlink():
+                        return cand
+    except OSError:
+        return None
+    return None
+
+
+def _collect_deterministic_preflight(
+    target: Path,
+    root_children: list[Path],
+    git_branch: str,
+    git_status_rows: list[str],
+) -> list[str]:
+    """零 Shell 确定性预检：锁文件/清单、.github/workflows、Git 脏状态。"""
+    manifests: list[str] = []
+    lockfiles: list[str] = []
+    for child in root_children:
+        if child.is_symlink() or not child.is_file():
+            continue
+        if child.name in _PREFLIGHT_LOCKFILES:
+            lockfiles.append(child.name)
+        elif child.name in _PREFLIGHT_MANIFESTS:
+            manifests.append(child.name)
+
+    workflows: list[str] = []
+    gh_dir = target / ".github"
+    wf_dir = gh_dir / "workflows"
+    try:
+        if gh_dir.is_dir() and not gh_dir.is_symlink() and wf_dir.is_dir() and not wf_dir.is_symlink():
+            for wf in sorted(wf_dir.iterdir(), key=lambda p: p.name.lower()):
+                if wf.is_symlink() or not wf.is_file():
+                    continue
+                if wf.suffix.lower() in {".yml", ".yaml"}:
+                    workflows.append(wf.name)
+                    if len(workflows) >= 20:
+                        break
+    except OSError:
+        pass
+
+    lines: list[str] = []
+    if manifests or lockfiles:
+        m_txt = ", ".join(manifests) if manifests else "无"
+        l_txt = ", ".join(lockfiles) if lockfiles else "无"
+        lines.append(f"- 清单/锁文件：清单 [{m_txt}] · 锁文件 [{l_txt}]")
+    else:
+        lines.append("- 清单/锁文件：未检测到常见清单或锁文件")
+
+    if workflows:
+        lines.append(f"- CI 工作流（.github/workflows）：{', '.join(workflows)}")
+    else:
+        lines.append("- CI 工作流（.github/workflows）：无")
+
+    git_dir = _resolve_git_dir_no_shell(target)
+    if git_branch:
+        staged = 0
+        unstaged = 0
+        untracked = 0
+        conflicts = 0
+        for row in git_status_rows:
+            if len(row) < 2:
+                continue
+            x, y = row[0], row[1]
+            if x == "?" and y == "?":
+                untracked += 1
+            elif x == "U" or y == "U" or (x, y) in {("A", "A"), ("D", "D")}:
+                conflicts += 1
+            else:
+                if x not in (" ", "?"):
+                    staged += 1
+                if y not in (" ", "?"):
+                    unstaged += 1
+        git_ops: list[str] = []
+        if git_dir is not None:
+            for marker, label in (
+                ("MERGE_HEAD", "MERGE"),
+                ("REBASE_HEAD", "REBASE"),
+                ("rebase-merge", "REBASE"),
+                ("rebase-apply", "REBASE"),
+                ("CHERRY_PICK_HEAD", "CHERRY-PICK"),
+                ("REVERT_HEAD", "REVERT"),
+            ):
+                if (git_dir / marker).exists() and label not in git_ops:
+                    git_ops.append(label)
+        op_note = f" · 进行中：{'/'.join(git_ops)}" if git_ops else ""
+        conflict_note = f" / 冲突 {conflicts}" if conflicts else ""
+        if git_status_rows:
+            lines.append(
+                f"- Git 脏状态：脏（共 {len(git_status_rows)} 项：暂存 {staged} / 未暂存 {unstaged} / 未跟踪 {untracked}{conflict_note}{op_note}）"
+            )
+        else:
+            lines.append(f"- Git 脏状态：干净（0 暂存 / 0 未暂存 / 0 未跟踪{op_note}）")
+    elif git_dir is not None:
+        lines.append("- Git 脏状态：空 Git 仓库（尚无提交）")
+    else:
+        lines.append("- Git 脏状态：非 Git 仓库")
+    return lines
 
 
 def _inspect_project_sync(path: str, max_depth: int, max_entries: int, sid: str, cname: str) -> str:
@@ -3527,21 +3809,24 @@ def _inspect_project_sync(path: str, max_depth: int, max_entries: int, sid: str,
 
     # 2. Git summary (branch, recent commits, short status)
     git_lines: list[str] = []
+    git_status_rows: list[str] = []
     branch = _run_git_probe(target, ["rev-parse", "--abbrev-ref", "HEAD"])
     if branch:
         git_lines.append(f"分支：{branch}")
         log_out = _run_git_probe(target, ["log", "-n", "3", "--oneline"])
         if log_out:
             git_lines.append("最近提交：\n" + "\n".join(f"  {ln}" for ln in log_out.splitlines()[:3]))
-        st_out = _run_git_probe(target, ["status", "--short"])
+        st_out = _run_git_probe(target, ["status", "--short"], strip_leading=False)
         if st_out:
-            st_rows = st_out.splitlines()
-            shown = st_rows[:30]
-            git_lines.append(f"未提交改动（共 {len(st_rows)} 项）：\n" + "\n".join(f"  {ln}" for ln in shown))
-            if len(st_rows) > 30:
-                git_lines.append(f"  ... 其余 {len(st_rows) - 30} 项已省略")
+            git_status_rows = st_out.splitlines()
+            shown = git_status_rows[:30]
+            git_lines.append(f"未提交改动（共 {len(git_status_rows)} 项）：\n" + "\n".join(f"  {ln}" for ln in shown))
+            if len(git_status_rows) > 30:
+                git_lines.append(f"  ... 其余 {len(git_status_rows) - 30} 项已省略")
         else:
             git_lines.append("工作区干净（无未提交改动）")
+
+    preflight_lines = _collect_deterministic_preflight(target, root_children, branch, git_status_rows)
 
     # 3. Compact directory tree (never follow symlinks)
     tree_lines: list[str] = []
@@ -3609,6 +3894,8 @@ def _inspect_project_sync(path: str, max_depth: int, max_entries: int, sid: str,
     ]
     if stack_hits:
         sections.append(f"## 技术栈标识\n{', '.join(stack_hits)}")
+    if preflight_lines:
+        sections.append("## 确定性预检\n" + "\n".join(preflight_lines))
     if git_lines:
         sections.append("## Git 状态\n" + "\n".join(git_lines))
     if rule_files:
@@ -4405,17 +4692,23 @@ def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: 
             return f"错误：文件已存在且 overwrite=False：{target}"
         if existed:
             try:
-                if target.stat().st_size <= MAX_ROLLBACK_BYTES:
+                fsize = target.stat().st_size
+                if fsize <= MAX_ROLLBACK_BYTES:
                     raw_b = target.read_bytes()
                     if len(raw_b) <= MAX_ROLLBACK_BYTES:
                         old_raw_bytes = raw_b
                         old_content = raw_b.decode("utf-8", errors="replace")
                         can_snapshot = True
+                elif fsize <= 8 * 1024 * 1024:
+                    old_content = target.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 old_content = ""
                 old_raw_bytes = None
         else:
             can_snapshot = True
+
+        if has_new_redacted_placeholder(content, old_content if existed else ""):
+            return REDACTED_WRITE_ERROR
 
         try:
             _atomic_write_text(target, content, exclusive=not overwrite)
@@ -4491,7 +4784,7 @@ def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: 
             rollback_snapshot=rollback_snap,
         )
     hook_msg = run_post_edit_hooks(target, content, sid)
-    return f"已写入文件：{target}（{line_count} 行，{_human_size(byte_count)}）{hook_msg}"
+    return f"已写入文件：{target}（{line_count} 行，{_human_size(byte_count)}，sha256:{after_sha[:16]}）{hook_msg}"
 
 
 @mcp.tool(annotations=EDIT_ANNOTATIONS)
@@ -4638,6 +4931,7 @@ def _edit_file_sync(
     expected_replacements: int | None = None,
     start_line: int | None = None,
     end_line: int | None = None,
+    expected_sha256: str = "",
 ) -> str:
     t0 = time.monotonic()
     target = _resolve_path(path)
@@ -4650,6 +4944,9 @@ def _edit_file_sync(
         return f"安全拦截：禁止修改隔离密钥文件：{target}"
     if not old_text:
         return "错误：old_text 不能为空。"
+    exp_sha, sha_err = _normalize_expected_sha256(expected_sha256)
+    if sha_err:
+        return sha_err
     orig_raw_bytes: bytes | None = None
     with _get_file_lock(target):
         if not target.is_file():
@@ -4658,6 +4955,9 @@ def _edit_file_sync(
             raw_b = target.read_bytes()
             if b"\x00" in raw_b or _is_binary_bytes(raw_b[:4096]):
                 return f"错误：检测到二进制文件，禁止使用 edit_file 修改：{target}"
+            cas_err = _verify_expected_sha256(raw_b, exp_sha, target)
+            if cas_err:
+                return cas_err
             if len(raw_b) <= MAX_ROLLBACK_BYTES:
                 orig_raw_bytes = raw_b
             try:
@@ -4680,6 +4980,9 @@ def _edit_file_sync(
         if edit_err or updated is None:
             return edit_err
 
+        if has_new_redacted_placeholder(new_text, old_text) or has_new_redacted_placeholder(updated, original):
+            return REDACTED_WRITE_ERROR
+
         try:
             _atomic_write_text(target, updated, exclusive=False)
         except OSError as exc:
@@ -4698,6 +5001,10 @@ def _edit_file_sync(
         diff_text = "\n".join(diff_lines[:80])
         if len(diff_lines) > 80:
             diff_text += "\n... (diff 已截断)"
+        try:
+            sym_summary = summarize_diff_symbols(target, original, updated, diff_lines)
+        except Exception:
+            sym_summary = ""
         added_cnt, removed_cnt = count_unified_diff_lines(diff_lines)
         full_diff = "\n".join(diff_lines[:200])
         if len(diff_lines) > 200:
@@ -4743,7 +5050,11 @@ def _edit_file_sync(
             rollback_snapshot=rollback_snap,
         )
     hook_msg = run_post_edit_hooks(target, updated, sid)
-    return f"已修改文件：{target}（替换 {replaced_count} 处）\n```diff\n{redact_secrets(diff_text)}\n```{hook_msg}"
+    summary_block = f"\n{redact_secrets(sym_summary)}" if sym_summary else ""
+    return (
+        f"已修改文件：{target}（替换 {replaced_count} 处，sha256:{after_sha[:16]}）"
+        f"{summary_block}\n```diff\n{redact_secrets(diff_text)}\n```{hook_msg}"
+    )
 
 
 @mcp.tool(annotations=COMMAND_ANNOTATIONS)
@@ -4755,20 +5066,25 @@ async def edit_file(
     expected_replacements: int | None = None,
     start_line: int | None = None,
     end_line: int | None = None,
+    expected_sha256: str = "",
     edits: list[dict[str, Any]] | None = None,
     verify_command: str = "",
     verify_cwd: str = "",
     rollback_on_verify_fail: bool = False,
     ctx: Context | None = None,
 ) -> str:
-    """Atomically edit one file or up to 8 places across files (`edits`), with optional immediate verification (`verify_command`) and rollback (`rollback_on_verify_fail=True`).
-    - Single edit: `path`, `old_text`, `new_text` (+ optional `replace_all`, `expected_replacements`, `start_line`, `end_line`).
-    - Batch atomic edits (up to 8): `edits=[{path?, old_text, new_text, replace_all?, expected_replacements?, start_line?, end_line?}, ...]` (top-level `path` is used as default when an item omits `path`).
+    """Atomically edit one file or up to 8 places across files (`edits`), with optional CAS (`expected_sha256`), immediate verification (`verify_command`), and rollback (`rollback_on_verify_fail=True`).
+    - Single edit: `path`, `old_text`, `new_text` (+ optional `replace_all`, `expected_replacements`, `start_line`, `end_line`, `expected_sha256`).
+    - Batch atomic edits (up to 8): `edits=[{path?, old_text, new_text, replace_all?, expected_replacements?, start_line?, end_line?, expected_sha256?}, ...]` (top-level `path` is used as default when an item omits `path`).
     - Edit + verify in 1 round-trip: pass `verify_command` (e.g. `pytest`, `python3 -m py_compile ...`, `swift build`). Pre-validates command permission & safety before touching any file.
     """
     sid, cname = _extract_session_info(ctx)
     has_edits = edits is not None
     cmd_clean = str(verify_command or "").strip()
+    has_top_exp_sha = expected_sha256 is not None and expected_sha256 != ""
+    top_exp_sha_raw = expected_sha256.strip() if isinstance(expected_sha256, str) else expected_sha256
+    if isinstance(top_exp_sha_raw, str) and not top_exp_sha_raw:
+        has_top_exp_sha = False
 
     normalized_edits: list[dict[str, Any]] | None = None
     if has_edits:
@@ -4776,14 +5092,30 @@ async def edit_file(
             return "错误：edits 必须是非空数组，每项包含 old_text、new_text（及 path，或由顶层 path 提供默认路径）。" + _collect_bg_job_notifications(sid)
         default_p = str(path or "").strip()
         normalized_edits = []
+        distinct_paths: set[str] = set()
         for item in edits:
             if isinstance(item, dict):
                 copied = dict(item)
                 if not str(copied.get("path") or "").strip() and default_p:
                     copied["path"] = default_p
+                eff_p = str(copied.get("path") or "").strip()
+                if eff_p:
+                    try:
+                        distinct_paths.add(os.path.normcase(str(_resolve_path(eff_p).resolve())))
+                    except OSError:
+                        distinct_paths.add(os.path.normcase(str(_resolve_path(eff_p))))
                 normalized_edits.append(copied)
             else:
                 normalized_edits.append(item)
+        if has_top_exp_sha:
+            if len(distinct_paths) > 1:
+                return (
+                    "错误：批量修改涉及多个文件时，请在各自 edit 项中指定 expected_sha256，而非顶层 expected_sha256 参数。"
+                    + _collect_bg_job_notifications(sid)
+                )
+            for item in normalized_edits:
+                if isinstance(item, dict) and item.get("expected_sha256") in (None, ""):
+                    item["expected_sha256"] = top_exp_sha_raw
     elif cmd_clean:
         if not str(path or "").strip() or not old_text:
             return "错误：使用 verify_command 时必须提供 `edits` 或单文件 `path` + `old_text`。" + _collect_bg_job_notifications(sid)
@@ -4799,6 +5131,8 @@ async def edit_file(
             single_item["start_line"] = start_line
         if end_line is not None:
             single_item["end_line"] = end_line
+        if has_top_exp_sha:
+            single_item["expected_sha256"] = top_exp_sha_raw
         normalized_edits = [single_item]
 
     if cmd_clean:
@@ -4838,6 +5172,7 @@ async def edit_file(
         expected_replacements,
         start_line,
         end_line,
+        expected_sha256,
     )
     return res + _collect_bg_job_notifications(sid)
 
@@ -4859,7 +5194,7 @@ def _batch_edit_files_sync(
     if len(edits) > _MAX_BATCH_EDITS:
         return f"错误：单次 edit_file(edits=...) 最多支持 {_MAX_BATCH_EDITS} 条修改，当前传入 {len(edits)} 条。"
 
-    parsed: list[tuple[int, Path, Path, str, str, str, bool, int | None, int | None, int | None]] = []
+    parsed: list[tuple[int, Path, Path, str, str, str, bool, int | None, int | None, int | None, str | None]] = []
     for idx, item in enumerate(edits, start=1):
         if not isinstance(item, dict):
             return f"错误：第 {idx} 项不是对象。"
@@ -4885,16 +5220,19 @@ def _batch_edit_files_sync(
             return err
         if s_line is not None and e_line is not None and e_line < s_line:
             return f"错误：{item_prefix}end_line（{e_line}）不能小于 start_line（{s_line}）。"
+        exp_sha, err = _normalize_expected_sha256(item.get("expected_sha256"), item_prefix)
+        if err:
+            return err
         target = _resolve_path(raw_path)
         try:
             resolved = target.resolve()
         except OSError:
             resolved = target
         canon = os.path.normcase(str(resolved))
-        parsed.append((idx, target, resolved, canon, old_text, new_text, replace_all, exp_rep, s_line, e_line))
+        parsed.append((idx, target, resolved, canon, old_text, new_text, replace_all, exp_rep, s_line, e_line, exp_sha))
 
     unique_targets: dict[str, tuple[Path, Path]] = {}
-    for _idx, target, resolved, canon, _old, _new, _ra, _exp, _sl, _el in parsed:
+    for _idx, target, resolved, canon, _old, _new, _ra, _exp, _sl, _el, _sha in parsed:
         unique_targets.setdefault(canon, (target, resolved))
     sorted_keys = sorted(unique_targets.keys())
 
@@ -4905,7 +5243,7 @@ def _batch_edit_files_sync(
         return perm_err
 
     # Pre-lock security validation on both raw and resolved paths
-    for idx, target, resolved, _canon, _old, _new, _ra, _exp, _sl, _el in parsed:
+    for idx, target, resolved, _canon, _old, _new, _ra, _exp, _sl, _el, _sha in parsed:
         if is_protected_write_path(target) or is_protected_write_path(resolved):
             return f"安全拦截：第 {idx} 项禁止修改系统目录：{target}"
         if is_protected_secret_file(target) or is_protected_secret_file(resolved):
@@ -4956,11 +5294,22 @@ def _batch_edit_files_sync(
             orig_text_map[key] = decoded
             cur_text_map[key] = decoded
 
+        # CAS check under lock against original file bytes before applying any edit
+        for idx, target, _resolved, canon, _old, _new, _ra, _exp, _sl, _el, exp_sha in parsed:
+            if exp_sha:
+                cas_err = _verify_expected_sha256(orig_bytes_map[canon], exp_sha, target, item_prefix=f"第 {idx} 项：")
+                if cas_err:
+                    return f"{cas_err} 已取消整批修改（未写入任何文件）。"
+
+        for idx, target, _resolved, _canon, old_text, new_text, _ra, _exp, _sl, _el, _exp_sha in parsed:
+            if has_new_redacted_placeholder(new_text, old_text):
+                return f"{REDACTED_WRITE_ERROR}（第 {idx} 项：{target}，已取消整批修改）"
+
         batch_errors: list[str] = []
         fail_count = 0
         skip_count = 0
         failed_canons: set[str] = set()
-        for idx, target, _resolved, canon, old_text, new_text, replace_all, exp_rep, s_line, e_line in parsed:
+        for idx, target, _resolved, canon, old_text, new_text, replace_all, exp_rep, s_line, e_line, _exp_sha in parsed:
             if canon in failed_canons:
                 batch_errors.append(f"第 {idx} 项（{target}）：因同文件前序修改校验失败，已跳过后续匹配校验。")
                 skip_count += 1
@@ -4995,6 +5344,9 @@ def _batch_edit_files_sync(
             )
 
         modified_keys = [k for k in sorted_keys if cur_text_map[k] != orig_text_map[k]]
+        for key in modified_keys:
+            if has_new_redacted_placeholder(cur_text_map[key], orig_text_map[key]):
+                return f"{REDACTED_WRITE_ERROR}（文件：{unique_targets[key][0]}，已取消整批修改）"
         for key in modified_keys:
             try:
                 encoded_map[key] = cur_text_map[key].encode("utf-8")
@@ -5054,6 +5406,10 @@ def _batch_edit_files_sync(
             short_diff = "\n".join(diff_lines[:40])
             if len(diff_lines) > 40:
                 short_diff += "\n... (diff 已截断)"
+            try:
+                sym_summary = summarize_diff_symbols(target, original, updated, diff_lines)
+            except Exception:
+                sym_summary = ""
             after_sha = hashlib.sha256(new_raw).hexdigest()
             rollback_snap = (
                 {
@@ -5089,8 +5445,10 @@ def _batch_edit_files_sync(
                 duration_ms=dur_ms,
                 rollback_snapshot=rollback_snap,
             )
+            summary_block = f"\n{redact_secrets(sym_summary)}" if sym_summary else ""
             out_parts.append(
-                f"\n### {target}（替换 {replace_counts[key]} 处，+{added_cnt} / -{removed_cnt}）\n"
+                f"\n### {target}（替换 {replace_counts[key]} 处，+{added_cnt} / -{removed_cnt}，sha256:{after_sha[:16]}）"
+                f"{summary_block}\n"
                 f"```diff\n{redact_secrets(short_diff)}\n```"
                 + run_post_edit_hooks(target, updated, sid)
             )
@@ -9096,12 +9454,102 @@ _PROXY_HEADER_NAMES = frozenset(
 )
 
 
-class _LanReadOnlyGateMiddleware:
-    """Enforce ASGI allowlists: direct loopback full access; Tunnel -> MCP + readonly monitor; LAN -> readonly monitor only."""
+_MAX_HTTP_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB hard cap on HTTP request bodies
 
-    def __init__(self, app: Any, *, mcp_path: str = "") -> None:
+
+class _BodyTooLargeError(Exception):
+    pass
+
+
+async def _send_plain_response(send: Any, status: int, body: bytes, *, head_only: bool = False) -> None:
+    await send(
+        {
+            "type": "http.response.start",
+            "status": status,
+            "headers": [
+                (b"content-type", b"text/plain; charset=utf-8"),
+                (b"cache-control", b"no-store"),
+                (b"content-length", str(len(body)).encode("ascii")),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": b"" if head_only else body, "more_body": False})
+
+
+class _LanReadOnlyGateMiddleware:
+    """Enforce ASGI allowlists, constant-time /mcp/<secret> check, and 16 MiB HTTP body cap."""
+
+    def __init__(self, app: Any, *, mcp_path: str = "", max_body_bytes: int = _MAX_HTTP_BODY_BYTES) -> None:
         self.app = app
         self.mcp_path = str(mcp_path or "")
+        self._mcp_path_bytes = self.mcp_path.encode("utf-8")
+        self.max_body_bytes = max(1024, int(max_body_bytes))
+        self._too_large_body = (
+            f"413 Payload Too Large: request body exceeds {self.max_body_bytes} bytes limit"
+        ).encode("utf-8")
+
+    def _matches_mcp_path(self, path: str) -> bool:
+        if not self._mcp_path_bytes:
+            return False
+        return hmac.compare_digest(path.encode("utf-8"), self._mcp_path_bytes)
+
+    async def _call_with_body_limit(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        head_only = str(scope.get("method") or "").upper() == "HEAD"
+        raw_headers = scope.get("headers") or ()
+        seen_cl: int | None = None
+        for k, v in raw_headers:
+            if isinstance(k, (bytes, bytearray)) and bytes(k).lower() == b"content-length":
+                try:
+                    cl_val = int(bytes(v).strip())
+                except ValueError:
+                    await _send_plain_response(send, 400, b"400 Bad Request: invalid Content-Length", head_only=head_only)
+                    return
+                if cl_val < 0:
+                    await _send_plain_response(send, 400, b"400 Bad Request: invalid Content-Length", head_only=head_only)
+                    return
+                if seen_cl is not None and seen_cl != cl_val:
+                    await _send_plain_response(
+                        send, 400, b"400 Bad Request: conflicting Content-Length headers", head_only=head_only
+                    )
+                    return
+                seen_cl = cl_val
+                if cl_val > self.max_body_bytes:
+                    await _send_plain_response(send, 413, self._too_large_body, head_only=head_only)
+                    return
+
+        received_bytes = 0
+        body_too_large = False
+        response_started = False
+
+        async def limited_receive() -> dict[str, Any]:
+            nonlocal received_bytes, body_too_large
+            message = await receive()
+            if message.get("type") == "http.request":
+                chunk = message.get("body") or b""
+                received_bytes += len(chunk)
+                if received_bytes > self.max_body_bytes:
+                    body_too_large = True
+                    raise _BodyTooLargeError()
+            return message
+
+        async def guarded_send(message: dict[str, Any]) -> None:
+            nonlocal response_started
+            if body_too_large and not response_started:
+                # Suppress downstream 500 if Starlette caught _BodyTooLargeError internally
+                return
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, guarded_send)
+        except _BodyTooLargeError:
+            body_too_large = True
+            if response_started:
+                raise
+
+        if body_too_large and not response_started:
+            await _send_plain_response(send, 413, self._too_large_body, head_only=head_only)
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         scope_type = scope.get("type")
@@ -9116,35 +9564,35 @@ class _LanReadOnlyGateMiddleware:
             isinstance(k, (bytes, bytearray)) and bytes(k).lower() in _PROXY_HEADER_NAMES and bool(v)
             for k, v in raw_headers
         )
+        path = str(scope.get("path") or "")
+
+        # Constant-time secret verification for any /mcp or /mcp/... route (both loopback and tunnel)
+        if scope_type == "http" and self._mcp_path_bytes and (path == "/mcp" or path.startswith("/mcp/")):
+            if not self._matches_mcp_path(path):
+                status = 404 if (is_loopback and not has_proxy_hdr) else 403
+                msg = b"404 Not Found" if status == 404 else b"403 Forbidden: remote access is restricted"
+                await _send_plain_response(send, status, msg)
+                return
+
         if is_loopback and not has_proxy_hdr:
-            await self.app(scope, receive, send)
+            if scope_type == "http":
+                await self._call_with_body_limit(scope, receive, send)
+            else:
+                await self.app(scope, receive, send)
             return
         if scope_type == "websocket":
             await send({"type": "websocket.close", "code": 4403})
             return
         method = str(scope.get("method") or "").upper()
-        path = str(scope.get("path") or "")
         # Cloudflare Tunnel (loopback + proxy headers) may also reach the exact secret MCP endpoint
-        if is_loopback and has_proxy_hdr and self.mcp_path and path == self.mcp_path:
-            await self.app(scope, receive, send)
+        if is_loopback and has_proxy_hdr and self._matches_mcp_path(path):
+            await self._call_with_body_limit(scope, receive, send)
             return
         is_mobile_login = path.startswith("/m/") and len(path) > 3 and "/" not in path[3:]
         if method in ("GET", "HEAD") and (path in _LAN_ALLOWED_PATHS or is_mobile_login):
-            await self.app(scope, receive, send)
+            await self._call_with_body_limit(scope, receive, send)
             return
-        body = b"403 Forbidden: remote access is restricted"
-        await send(
-            {
-                "type": "http.response.start",
-                "status": 403,
-                "headers": [
-                    (b"content-type", b"text/plain; charset=utf-8"),
-                    (b"cache-control", b"no-store"),
-                    (b"content-length", str(len(body)).encode("ascii")),
-                ],
-            }
-        )
-        await send({"type": "http.response.body", "body": body})
+        await _send_plain_response(send, 403, b"403 Forbidden: remote access is restricted")
 
 
 def main() -> None:
