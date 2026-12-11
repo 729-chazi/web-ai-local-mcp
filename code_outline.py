@@ -187,8 +187,8 @@ def _find_brace_block_end(
             elif ch == ";" and not saw_open and paren_depth == 0 and bracket_depth == 0:
                 # 仅在圆括号/方括号均闭合且未遇到函数体 { 时，将分号视为无体声明结束
                 return idx + 1
-        # 向前最多看 6 行找左花括号，找不到则视为单行声明
-        if not saw_open and idx - start_idx >= 6:
+        # 向前最多看 20 行找左花括号，兼容多行参数签名；找不到则视为单行声明
+        if not saw_open and idx - start_idx >= 20:
             return start_idx + 1
     return start_idx + 1
 
@@ -361,3 +361,177 @@ def extract_outline(path: Path, source: str, max_symbols: int = 120) -> tuple[st
     total = len(symbols)
     capped = max(1, min(max_symbols, 500))
     return lang, symbols[:capped], total
+
+
+def format_outline_lines(symbols: list[OutlineSymbol]) -> list[str]:
+    """将符号列表格式化为统一带完整声明起止行范围（Lstart-Lend）的大纲行。"""
+    out: list[str] = []
+    for sym in symbols:
+        indent = "  " * sym.depth
+        rng = f"L{sym.start_line}-L{sym.end_line}"
+        sig = f" {sym.signature}" if sym.signature else ""
+        out.append(f"{indent}- [{sym.kind}] {sym.name}{sig} ({rng})")
+    return out
+
+
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_MAX_DIFF_SUMMARY_BYTES = 512 * 1024
+
+
+def _build_qualified_symbol_entries(symbols: list[OutlineSymbol]) -> list[tuple[str, OutlineSymbol]]:
+    """为嵌套符号构建限定名（如 ClassName.method），重名符号附加 #2/#3 序号以防重载冲突。"""
+    stack: list[tuple[int, str]] = []
+    seen_counts: dict[str, int] = {}
+    result: list[tuple[str, OutlineSymbol]] = []
+    for sym in symbols:
+        while stack and stack[-1][0] >= sym.depth:
+            stack.pop()
+        base_qname = ".".join([*(n for _, n in stack), sym.name]) if stack else sym.name
+        cnt = seen_counts.get(base_qname, 0) + 1
+        seen_counts[base_qname] = cnt
+        qname = base_qname if cnt == 1 else f"{base_qname}#{cnt}"
+        result.append((qname, sym))
+        stack.append((sym.depth, sym.name))
+    return result
+
+
+def _find_enclosing_symbol(
+    line_no: int,
+    entries: list[tuple[str, OutlineSymbol]],
+) -> tuple[str, OutlineSymbol] | None:
+    best: tuple[str, OutlineSymbol] | None = None
+    best_span: int | None = None
+    for qname, sym in entries:
+        if sym.start_line <= line_no <= sym.end_line:
+            span = sym.end_line - sym.start_line
+            if best is None or sym.depth > best[1].depth or (
+                sym.depth == best[1].depth and best_span is not None and span < best_span
+            ):
+                best = (qname, sym)
+                best_span = span
+    return best
+
+
+def _extract_changed_lines_from_unified_diff(diff_lines: list[str]) -> tuple[list[int], list[int]]:
+    """解析 unified diff，返回 (旧文件被删行号列表, 新文件新增行号列表)。"""
+    removed_lines: list[int] = []
+    added_lines: list[int] = []
+    old_ln = 0
+    new_ln = 0
+    in_hunk = False
+    for raw in diff_lines:
+        m = _HUNK_HEADER_RE.match(raw)
+        if m:
+            old_ln = int(m.group(1))
+            new_ln = int(m.group(3))
+            in_hunk = True
+            continue
+        if not in_hunk:
+            continue
+        if raw.startswith("-"):
+            removed_lines.append(old_ln)
+            old_ln += 1
+        elif raw.startswith("+"):
+            added_lines.append(new_ln)
+            new_ln += 1
+        elif raw.startswith(" "):
+            old_ln += 1
+            new_ln += 1
+        elif raw.startswith("\\"):
+            # "\ No newline at end of file"
+            continue
+    return removed_lines, added_lines
+
+
+def summarize_diff_symbols(
+    path: Path,
+    old_source: str,
+    new_source: str,
+    diff_lines: list[str],
+    *,
+    min_diff_lines: int = 20,
+    max_items: int = 12,
+) -> str:
+    """为较大 diff 生成顶部 `[SYMBOL SUMMARY]` 符号变更摘要；不支持的语言或小 diff 返回空字符串。"""
+    if len(diff_lines) < min_diff_lines:
+        return ""
+    if not detect_language(path):
+        return ""
+    if (
+        len(old_source.encode("utf-8", errors="ignore")) > _MAX_DIFF_SUMMARY_BYTES
+        or len(new_source.encode("utf-8", errors="ignore")) > _MAX_DIFF_SUMMARY_BYTES
+    ):
+        return ""
+
+    removed_lines, added_lines = _extract_changed_lines_from_unified_diff(diff_lines)
+    if not removed_lines and not added_lines:
+        return ""
+
+    old_parse_failed = False
+    new_parse_failed = False
+    try:
+        _, old_syms, _ = extract_outline(path, old_source, max_symbols=500)
+    except (SyntaxError, ValueError, RecursionError):
+        old_syms = []
+        old_parse_failed = bool(old_source.strip())
+    try:
+        _, new_syms, _ = extract_outline(path, new_source, max_symbols=500)
+    except (SyntaxError, ValueError, RecursionError):
+        new_syms = []
+        new_parse_failed = bool(new_source.strip())
+
+    if not old_syms and not new_syms:
+        return ""
+
+    old_entries = _build_qualified_symbol_entries(old_syms)
+    new_entries = _build_qualified_symbol_entries(new_syms)
+    old_by_name: dict[str, OutlineSymbol] = {}
+    for qn, sym in old_entries:
+        old_by_name.setdefault(qn, sym)
+    new_by_name: dict[str, OutlineSymbol] = {}
+    for qn, sym in new_entries:
+        new_by_name.setdefault(qn, sym)
+
+    # Track per-symbol (+added, -removed) counts
+    stats: dict[str, list[int]] = {}
+    for ln in added_lines:
+        hit = _find_enclosing_symbol(ln, new_entries)
+        if hit:
+            qn = hit[0]
+            stats.setdefault(qn, [0, 0])[0] += 1
+    for ln in removed_lines:
+        hit = _find_enclosing_symbol(ln, old_entries)
+        if hit:
+            qn = hit[0]
+            stats.setdefault(qn, [0, 0])[1] += 1
+
+    if not stats:
+        return ""
+
+    rows: list[tuple[int, str]] = []
+    for qn, (add_c, rem_c) in stats.items():
+        in_old = qn in old_by_name
+        in_new = qn in new_by_name
+        if in_new and not in_old:
+            sym = new_by_name[qn]
+            status = "modified" if old_parse_failed else "added"
+            sort_key = sym.start_line
+            rng = f"L{sym.start_line}-L{sym.end_line}"
+        elif in_old and not in_new:
+            sym = old_by_name[qn]
+            status = "modified" if new_parse_failed else "removed"
+            sort_key = 10_000_000 + sym.start_line
+            rng = f"L{sym.start_line}-L{sym.end_line}"
+        else:
+            sym = new_by_name[qn]
+            status = "modified"
+            sort_key = sym.start_line
+            rng = f"L{sym.start_line}-L{sym.end_line}"
+        rows.append((sort_key, f"- {status}: {qn} ({rng}) [+{add_c}/-{rem_c}]"))
+
+    rows.sort(key=lambda x: x[0])
+    cap = max(1, max_items)
+    lines = ["[SYMBOL SUMMARY]"] + [text for _, text in rows[:cap]]
+    if len(rows) > cap:
+        lines.append(f"... (+{len(rows) - cap} more symbols)")
+    return "\n".join(lines)
