@@ -2,6 +2,31 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v2.1.0] - 2026-12-10
+
+### Added — Kernel Reliability, Concurrency & Security Enhancements (Batch 1)
+- **Optimistic-Lock CAS (`expected_sha256`) & Raw-Byte Hash Headers (`server.py`)**:
+  - `read_file` headers now include `sha256:<16hex>` computed from raw file bytes.
+  - `edit_file` (both single and batch `edits`) supports optional `expected_sha256` optimistic-lock compare-and-swap validation to prevent silent clobbering on concurrent edits.
+- **Runtime `.mcp_secret` Redaction & Hard Block on `[REDACTED` Write-Back (`secrets_guard.py`, `server.py`)**:
+  - `secrets_guard.redact_secrets()` registers and masks the active runtime `/mcp/<secret>` literal alongside `.env.secrets` and `.mcp_secret` on disk.
+  - `edit_file` and `write_file` hard-reject any edit that introduces new `[REDACTED` placeholder tokens, preventing redacted tool output from overwriting real credentials or configs.
+- **Structured Continuation JSON on Truncated Reads (`server.py`)**:
+  - When `read_file` truncates output, it appends a compact JSON continuation footer (`last_output_line`, `remaining_start_line`, `total_lines`) for deterministic pagination.
+- **Full Declaration Line Ranges & Large-Diff Symbol Summary (`code_outline.py`, `server.py`)**:
+  - `code_outline` outputs complete `Lstart-Lend` declaration spans (including multiline signatures).
+  - Large unified diffs automatically prepend a `[SYMBOL SUMMARY]` header summarizing affected symbols.
+- **Zero-Shell Deterministic Preflight & ASGI Hardening (`server.py`)**:
+  - `inspect_project` performs zero-shell deterministic preflight checks (lockfiles/manifests, `.github/workflows`, Git dirty status) before any command execution.
+  - Enforced constant-time `hmac.compare_digest` verification on `/mcp/<secret>` and a strict 16 MiB ASGI request body cap.
+
+### Added — Activity Monitor Doctor & Zero-Restart Workspace Hot-Switch (Batch 2)
+- **One-Click Environment Doctor (`GET /activity/doctor`, `static/activity.html`, `server.py`)**:
+  - Localhost-only deterministic health check modal in `/activity` covering Python/venv runtime, default workspace accessibility & disk space, `.mcp_secret` / `.env` permissions (never reading values), CLI toolchain (`git`, `rg`, `node`, `cloudflared`, `gh`), macOS Seatbelt sandbox, runtime concurrency state, and headless watcher health (with secret redaction before truncation).
+- **Zero-Restart Default Workspace Hot-Switch (`POST /activity/workspace`, `safety.py`, `activity_monitor.py`, `project_memory.py`, `server.py`, `static/activity.html`)**:
+  - Switch `LOCAL_MCP_WORKSPACE` live from `/activity` without restarting the server or rotating the Cloudflare tunnel URL, persisting to `.env` and atomically refreshing `safety.py`, `project_memory.py`, and `activity_monitor.py`.
+  - Protected by strict localhost-only control-plane guardrails (`127.0.0.1` / `localhost` / `[::1]` only, blocking Cloudflare/proxy headers and cross-origin requests), conflict rejection (`409`) when background jobs, active file/repo writes, or a pending restart are in progress, and path guardrails blocking relative paths, `BASE_DIR`, `HOME_DIR`, `/Users`, `/Volumes`, volume roots, and sensitive dot-directories (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.config`, `~/.claude`, `~/.gemini-local-mcp`).
+
 ## [v2.0.1] - 2026-12-10
 
 ### Added
