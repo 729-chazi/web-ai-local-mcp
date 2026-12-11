@@ -1,0 +1,617 @@
+"""Local Delegate Task Bus for 0-token-wait external agent -> Gemini Web workflows.
+
+Clean-room implementation for `web-ai-local-mcp` v2.2.0:
+- External local agents (e.g. Claude Code, Antigravity, Cursor) submit a structured
+  verification / code-review / visual-acceptance task to the localhost-only control plane.
+- The local CLI blocks cheaply (via long-poll on a per-task threading.Event) while
+  Gemini Web executes tests, inspects diffs/screenshots, runs its own independent
+  subagent review, and calls `report_task_done(...)`.
+- Reports are strictly bounded to <= 3 KiB UTF-8 JSON and redacted via `secrets_guard`.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from safety import HOME_DIR, get_default_workspace
+from secrets_guard import is_protected_secret_file, redact_secrets
+
+MAX_REPORT_BYTES = 3072
+MAX_PROMPT_BYTES = 32 * 1024
+MAX_TASKS = 50
+MAX_ATTACHMENTS = 6
+MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+
+_ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+
+VALID_MODES = (
+    "verify",
+    "review",
+    "verify-and-review",
+    "visual-acceptance",
+    "custom",
+)
+VALID_REPORT_STATUSES = ("passed", "failed", "needs_human")
+TERMINAL_TASK_STATES = frozenset({"passed", "failed", "needs_human", "cancelled"})
+CLAIMABLE_TASK_STATES = frozenset({"pending", "dispatching"})
+
+ALLOWED_ATTACHMENT_EXTS = frozenset(
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".gif",
+        ".heic",
+        ".heif",
+        ".pdf",
+        ".txt",
+        ".md",
+        ".json",
+        ".csv",
+        ".log",
+    }
+)
+
+_SENSITIVE_HOME_DIRS = (
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".config",
+    ".claude",
+    ".gemini-local-mcp",
+    ".docker",
+    ".gcloud",
+    ".azure",
+    ".gemini",
+    ".cursor",
+    "Library/Keychains",
+    "Library/Application Support",
+)
+
+_SENSITIVE_NAME_TOKENS = (
+    "secret",
+    "credential",
+    "token",
+    "private_key",
+    "keystore",
+)
+
+_LOCK = threading.Lock()
+_TASKS: dict[str, _TaskRecord] = {}
+_TASK_ORDER: list[str] = []
+
+
+def _norm_path_str(p: Path) -> str:
+    """Normalize path string for boundary/sensitive comparisons (case-insensitive on macOS/Windows)."""
+    s = os.path.normcase(str(p))
+    if sys.platform == "darwin":
+        s = s.lower()
+    return s.rstrip(os.sep) or os.sep
+
+
+def _is_within_dir(child: Path, parent: Path) -> bool:
+    c = _norm_path_str(child)
+    p = _norm_path_str(parent)
+    if c == p:
+        return True
+    prefix = p if p == os.sep else p + os.sep
+    return c.startswith(prefix)
+
+
+def _allowed_attachment_roots(base_cwd: Path) -> list[Path]:
+    roots: list[Path] = [base_cwd.resolve()]
+    tmp_candidates = [Path(tempfile.gettempdir())]
+    if sys.platform == "darwin":
+        tmp_candidates.extend([Path("/tmp"), Path("/private/tmp"), Path("/var/folders"), Path("/private/var/folders")])
+    for cand in tmp_candidates:
+        try:
+            resolved = cand.resolve()
+            if resolved not in roots:
+                roots.append(resolved)
+        except OSError:
+            pass
+    return roots
+
+
+@dataclass
+class _TaskRecord:
+    task_id: str
+    mode: str
+    cwd: str
+    prompt: str
+    test_cmd: str
+    attachments: list[str]
+    account_id: str
+    mention: str
+    state: str = "pending"  # dispatching | pending | running | passed | failed | needs_human | cancelled
+    created_at: str = field(default_factory=lambda: datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    created_ts: float = field(default_factory=time.time)
+    claimed_at: str = ""
+    finished_at: str = ""
+    report: dict[str, Any] | None = None
+    report_bytes: int = 0
+    cancel_reason: str = ""
+    done_event: threading.Event = field(default_factory=threading.Event, repr=False)
+
+    def to_public_dict(self) -> dict[str, Any]:
+        return {
+            "task_id": self.task_id,
+            "mode": self.mode,
+            "cwd": self.cwd,
+            "prompt": self.prompt,
+            "test_cmd": self.test_cmd,
+            "attachments": list(self.attachments),
+            "account_id": self.account_id,
+            "mention": self.mention,
+            "state": self.state,
+            "is_terminal": self.state in TERMINAL_TASK_STATES,
+            "created_at": self.created_at,
+            "claimed_at": self.claimed_at,
+            "finished_at": self.finished_at,
+            "report": self.report,
+            "report_bytes": self.report_bytes,
+            "cancel_reason": self.cancel_reason,
+        }
+
+
+def _is_sensitive_attachment_path(resolved: Path) -> bool:
+    if is_protected_secret_file(resolved):
+        return True
+    for rel in _SENSITIVE_HOME_DIRS:
+        sec_dir = (HOME_DIR / rel).resolve()
+        if _is_within_dir(resolved, sec_dir):
+            return True
+    name_low = resolved.name.lower()
+    if (
+        name_low == ".env"
+        or name_low.startswith(".env.")
+        or name_low in {".mcp_secret", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"}
+        or name_low.startswith(("id_rsa.", "id_ed25519."))
+    ):
+        return True
+    if any(tok in name_low for tok in _SENSITIVE_NAME_TOKENS):
+        return True
+    return False
+
+
+def validate_attachment_paths(raw_paths: list[str] | None, base_cwd: Path) -> list[str]:
+    """Validate and resolve local attachment paths (images/PDF/text) safely within allowed roots."""
+    if not raw_paths:
+        return []
+    if not isinstance(raw_paths, list):
+        raise ValueError("attachments 必须是文件路径列表。")
+    if len(raw_paths) > MAX_ATTACHMENTS:
+        raise ValueError(f"单次任务最多附加 {MAX_ATTACHMENTS} 个文件（当前 {len(raw_paths)} 个）。")
+
+    allowed_roots = _allowed_attachment_roots(base_cwd)
+    resolved_list: list[str] = []
+    seen: set[str] = set()
+    for item in raw_paths:
+        raw = str(item or "").strip()
+        if not raw:
+            continue
+        if any(ch in raw for ch in ("\x00", "\r", "\n")):
+            raise ValueError("附件路径包含非法控制字符。")
+        p = Path(os.path.expanduser(raw))
+        if not p.is_absolute():
+            p = base_cwd / p
+        try:
+            resolved = p.resolve(strict=True)
+        except OSError as exc:
+            raise ValueError(f"附件文件不存在或无法访问：{raw} ({exc})") from exc
+        if _is_sensitive_attachment_path(resolved):
+            raise ValueError(f"安全拦截：禁止附加敏感密钥或凭据文件：{resolved}")
+        if not any(_is_within_dir(resolved, root) for root in allowed_roots):
+            raise ValueError(f"安全拦截：附件必须位于目标项目目录或系统临时目录内：{resolved}")
+        try:
+            st = resolved.stat()
+        except OSError as exc:
+            raise ValueError(f"无法读取附件元信息：{resolved} ({exc})") from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"附件必须是常规文件：{resolved}")
+        if st.st_size > MAX_ATTACHMENT_BYTES:
+            raise ValueError(
+                f"附件超出 20 MiB 上限：{resolved.name} ({st.st_size / (1024 * 1024):.1f} MiB)"
+            )
+        ext = resolved.suffix.lower()
+        if ext not in ALLOWED_ATTACHMENT_EXTS:
+            raise ValueError(
+                f"不支持的附件扩展名 {ext or '(无)'}，仅允许图片/PDF/纯文本文件。"
+            )
+        key = _norm_path_str(resolved)
+        if key not in seen:
+            seen.add(key)
+            resolved_list.append(str(resolved))
+    return resolved_list
+
+
+def _prune_terminal_locked() -> bool:
+    """Evict oldest terminal tasks until len(_TASK_ORDER) < MAX_TASKS. Returns False if full of active tasks."""
+    while len(_TASK_ORDER) >= MAX_TASKS:
+        evict_idx = -1
+        for i, tid in enumerate(_TASK_ORDER):
+            rec = _TASKS.get(tid)
+            if rec is None or rec.state in TERMINAL_TASK_STATES:
+                evict_idx = i
+                break
+        if evict_idx < 0:
+            return False
+        old_tid = _TASK_ORDER.pop(evict_idx)
+        old_rec = _TASKS.pop(old_tid, None)
+        if old_rec is not None:
+            old_rec.done_event.set()
+    return True
+
+
+def create_task(
+    *,
+    mode: str = "verify-and-review",
+    prompt: str = "",
+    cwd: str = "",
+    test_cmd: str = "",
+    attachments: list[str] | None = None,
+    account_id: str = "",
+    mention: str = "Web AI Local MCP",
+    initial_state: str = "pending",
+) -> dict[str, Any]:
+    """Create and enqueue a new delegated task on the local task bus."""
+    norm_mode = str(mode or "verify-and-review").strip().lower()
+    if norm_mode not in VALID_MODES:
+        raise ValueError(f"不支持的任务模式 {norm_mode!r}，可选：{', '.join(VALID_MODES)}。")
+
+    norm_initial = str(initial_state or "pending").strip().lower()
+    if norm_initial not in CLAIMABLE_TASK_STATES:
+        raise ValueError(f"无效的初始状态：{norm_initial!r}")
+
+    clean_account = str(account_id or "").strip()
+    if clean_account and not _ACCOUNT_ID_RE.match(clean_account):
+        raise ValueError(f"无效的账号 ID：{clean_account!r}（仅允许 1-32 位字母、数字、下划线或连字符）。")
+
+    clean_prompt = redact_secrets(str(prompt or "").strip())
+    if len(clean_prompt.encode("utf-8")) > MAX_PROMPT_BYTES:
+        raise ValueError(f"任务说明超出 {MAX_PROMPT_BYTES // 1024} KiB 上限，请精简描述。")
+
+    clean_test_cmd = redact_secrets(str(test_cmd or "").strip())
+    if any(ch in clean_test_cmd for ch in ("\x00", "\r")):
+        raise ValueError("test_cmd 包含非法控制字符。")
+
+    raw_cwd = str(cwd or "").strip()
+    if raw_cwd:
+        if any(ch in raw_cwd for ch in ("\x00", "\r", "\n")):
+            raise ValueError("cwd 包含非法控制字符。")
+        cwd_path = Path(os.path.expanduser(raw_cwd))
+        if not cwd_path.is_absolute():
+            cwd_path = get_default_workspace() / cwd_path
+        try:
+            cwd_resolved = cwd_path.resolve(strict=True)
+        except OSError as exc:
+            raise ValueError(f"目标项目目录不存在或无法访问：{raw_cwd} ({exc})") from exc
+        if not cwd_resolved.is_dir():
+            raise ValueError(f"目标项目路径不是目录：{cwd_resolved}")
+    else:
+        cwd_resolved = get_default_workspace()
+
+    validated_attachments = validate_attachment_paths(attachments, cwd_resolved)
+
+    if not clean_prompt and not clean_test_cmd and not validated_attachments:
+        raise ValueError("请至少提供 prompt、test_cmd 或 attachments 中的一项。")
+
+    clean_mention = str(mention or "Web AI Local MCP").strip()[:64] or "Web AI Local MCP"
+
+    task_id = f"dt-{uuid.uuid4().hex[:8]}"
+    rec = _TaskRecord(
+        task_id=task_id,
+        mode=norm_mode,
+        cwd=str(cwd_resolved),
+        prompt=clean_prompt,
+        test_cmd=clean_test_cmd,
+        attachments=validated_attachments,
+        account_id=clean_account,
+        mention=clean_mention,
+        state=norm_initial,
+    )
+    with _LOCK:
+        if not _prune_terminal_locked():
+            raise ValueError(
+                f"委派任务队列已满（已有 {MAX_TASKS} 个进行中任务），请等待部分任务完成或取消后再派发。"
+            )
+        _TASKS[task_id] = rec
+        _TASK_ORDER.append(task_id)
+        return rec.to_public_dict()
+
+
+def mark_task_dispatched(task_id: str) -> dict[str, Any] | None:
+    """Transition a 'dispatching' task to 'pending' once CDP dispatch completes (no-op if already claimed/terminal)."""
+    tid = str(task_id or "").strip()
+    with _LOCK:
+        rec = _TASKS.get(tid)
+        if rec is None:
+            return None
+        if rec.state == "dispatching":
+            rec.state = "pending"
+        return rec.to_public_dict()
+
+
+def abort_undispatched_task(task_id: str, *, state: str, reason: str) -> dict[str, Any] | None:
+    """Mark a failed CDP dispatch as cancelled/needs_human ONLY if not yet claimed/running/terminal."""
+    tid = str(task_id or "").strip()
+    target_state = str(state or "cancelled").strip().lower()
+    if target_state not in ("cancelled", "needs_human"):
+        target_state = "cancelled"
+    clean_reason = redact_secrets(str(reason or "CDP 投递失败").strip())[:400]
+    with _LOCK:
+        rec = _TASKS.get(tid)
+        if rec is None:
+            return None
+        if rec.state not in CLAIMABLE_TASK_STATES:
+            # Already claimed (running) or finished (terminal) — do NOT clobber!
+            return rec.to_public_dict()
+        if target_state == "needs_human":
+            report_obj = {
+                "task_id": tid,
+                "status": "needs_human",
+                "summary": clean_reason,
+                "tests_passed": None,
+                "blockers": [clean_reason],
+                "mediums": [],
+                "minors": [],
+                "next_actions": ["请在桌面浏览器完成登录/验证后重新派发任务。"],
+                "artifacts": [],
+            }
+            encoded = json.dumps(report_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            rec.state = "needs_human"
+            rec.cancel_reason = clean_reason
+            rec.report = report_obj
+            rec.report_bytes = len(encoded)
+        else:
+            rec.state = "cancelled"
+            rec.cancel_reason = clean_reason[:200]
+        rec.finished_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        rec.done_event.set()
+        return rec.to_public_dict()
+
+
+def claim_pending_task(task_id: str = "") -> dict[str, Any] | None:
+    """Claim the next pending task (or a specific task_id) for execution by Gemini Web."""
+    target_id = str(task_id or "").strip()
+    with _LOCK:
+        rec: _TaskRecord | None = None
+        if target_id:
+            rec = _TASKS.get(target_id)
+            if rec is None:
+                return None
+            if rec.state not in CLAIMABLE_TASK_STATES:
+                raise ValueError(f"任务 {target_id} 当前状态为 {rec.state}，不可重复领取。")
+        else:
+            for tid in _TASK_ORDER:
+                cand = _TASKS.get(tid)
+                if cand is not None and cand.state == "pending":
+                    rec = cand
+                    break
+            if rec is None:
+                return None
+
+        rec.state = "running"
+        rec.claimed_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        return rec.to_public_dict()
+
+
+def _normalize_string_list(items: Any, *, field_name: str, max_items: int = 20) -> list[str]:
+    if items is None:
+        return []
+    if isinstance(items, str):
+        items = [items] if items.strip() else []
+    if not isinstance(items, list):
+        raise ValueError(f"{field_name} 必须是字符串数组。")
+    out: list[str] = []
+    for raw in items[:max_items]:
+        s = redact_secrets(str(raw or "").strip())
+        if s:
+            out.append(s)
+    return out
+
+
+def report_task_done(
+    *,
+    task_id: str,
+    status: str,
+    summary: str,
+    tests_passed: bool | None = None,
+    blockers: list[str] | None = None,
+    mediums: list[str] | None = None,
+    minors: list[str] | None = None,
+    next_actions: list[str] | None = None,
+    artifacts: list[str] | None = None,
+) -> dict[str, Any]:
+    """Validate and record a <= 3 KiB structured JSON report, waking any local waiter."""
+    tid = str(task_id or "").strip()
+    if not tid:
+        raise ValueError("task_id 不能为空。")
+
+    norm_status = str(status or "").strip().lower()
+    if norm_status not in VALID_REPORT_STATUSES:
+        raise ValueError(
+            f"无效的 status {norm_status!r}，必须为：{', '.join(VALID_REPORT_STATUSES)}。"
+        )
+
+    clean_summary = redact_secrets(str(summary or "").strip())
+    if not clean_summary:
+        raise ValueError("summary 不能为空。")
+
+    if tests_passed is not None and not isinstance(tests_passed, bool):
+        raise ValueError("tests_passed 必须为布尔值或省略。")
+
+    report_obj: dict[str, Any] = {
+        "task_id": tid,
+        "status": norm_status,
+        "summary": clean_summary,
+        "tests_passed": tests_passed,
+        "blockers": _normalize_string_list(blockers, field_name="blockers"),
+        "mediums": _normalize_string_list(mediums, field_name="mediums"),
+        "minors": _normalize_string_list(minors, field_name="minors"),
+        "next_actions": _normalize_string_list(next_actions, field_name="next_actions"),
+        "artifacts": _normalize_string_list(artifacts, field_name="artifacts", max_items=10),
+    }
+
+    encoded = json.dumps(report_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(encoded) > MAX_REPORT_BYTES:
+        raise ValueError(
+            f"结构化报告超出 {MAX_REPORT_BYTES} 字节上限（当前 {len(encoded)} 字节），"
+            "请精简 summary / blockers / mediums / minors 后重新调用 report_task_done。"
+        )
+
+    with _LOCK:
+        rec = _TASKS.get(tid)
+        if rec is None:
+            raise KeyError(f"未找到任务：{tid}")
+        if rec.state in TERMINAL_TASK_STATES:
+            raise ValueError(f"任务 {tid} 已处于终态（{rec.state}），不可重复回传或覆写报告。")
+        rec.state = norm_status
+        rec.report = report_obj
+        rec.report_bytes = len(encoded)
+        rec.finished_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        rec.done_event.set()
+        return rec.to_public_dict()
+
+
+def cancel_task(task_id: str, reason: str = "cancelled by caller") -> dict[str, Any] | None:
+    """Cancel a pending/dispatching/running task and wake up waiters."""
+    tid = str(task_id or "").strip()
+    clean_reason = redact_secrets(str(reason or "cancelled by caller").strip())[:200]
+    with _LOCK:
+        rec = _TASKS.get(tid)
+        if rec is None:
+            return None
+        if rec.state not in TERMINAL_TASK_STATES:
+            rec.state = "cancelled"
+            rec.cancel_reason = clean_reason
+            rec.finished_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            rec.done_event.set()
+        return rec.to_public_dict()
+
+
+def mark_task_needs_human(task_id: str, reason: str) -> dict[str, Any] | None:
+    """Mark a task as needs_human (e.g. login/CAPTCHA gate during CDP dispatch)."""
+    tid = str(task_id or "").strip()
+    clean_reason = redact_secrets(str(reason or "需要人工介入").strip())[:400]
+    with _LOCK:
+        rec = _TASKS.get(tid)
+        if rec is None:
+            return None
+        if rec.state not in TERMINAL_TASK_STATES:
+            report_obj = {
+                "task_id": tid,
+                "status": "needs_human",
+                "summary": clean_reason,
+                "tests_passed": None,
+                "blockers": [clean_reason],
+                "mediums": [],
+                "minors": [],
+                "next_actions": ["请在桌面浏览器完成登录/验证后重新派发任务。"],
+                "artifacts": [],
+            }
+            encoded = json.dumps(report_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            rec.state = "needs_human"
+            rec.cancel_reason = clean_reason
+            rec.report = report_obj
+            rec.report_bytes = len(encoded)
+            rec.finished_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            rec.done_event.set()
+        return rec.to_public_dict()
+
+
+def get_task(task_id: str) -> dict[str, Any] | None:
+    tid = str(task_id or "").strip()
+    with _LOCK:
+        rec = _TASKS.get(tid)
+        return rec.to_public_dict() if rec is not None else None
+
+
+def list_tasks(limit: int = 20) -> list[dict[str, Any]]:
+    cap = max(1, min(int(limit or 20), MAX_TASKS))
+    with _LOCK:
+        ids = list(reversed(_TASK_ORDER))[:cap]
+        return [_TASKS[tid].to_public_dict() for tid in ids if tid in _TASKS]
+
+
+def wait_for_task(task_id: str, timeout: float = 25.0) -> dict[str, Any] | None:
+    """Block until task reaches a terminal state or timeout expires (0 CPU busy-wait)."""
+    tid = str(task_id or "").strip()
+    wait_sec = max(0.0, min(float(timeout), 60.0))
+    with _LOCK:
+        rec = _TASKS.get(tid)
+        if rec is None:
+            return None
+        if rec.state in TERMINAL_TASK_STATES or wait_sec == 0.0:
+            return rec.to_public_dict()
+        ev = rec.done_event
+
+    ev.wait(timeout=wait_sec)
+    with _LOCK:
+        rec = _TASKS.get(tid)
+        return rec.to_public_dict() if rec is not None else None
+
+
+def clear_all_tasks_for_testing() -> None:
+    """Reset in-memory task bus state (for unit tests only)."""
+    with _LOCK:
+        for rec in _TASKS.values():
+            rec.done_event.set()
+        _TASKS.clear()
+        _TASK_ORDER.clear()
+
+
+def format_task_for_agent(task: dict[str, Any]) -> str:
+    """Render a claimed task as concise, actionable instructions for Gemini Web."""
+    mode = task["mode"]
+    lines = [
+        f"# 委派任务 `{task['task_id']}`（模式：{mode}）",
+        f"- 项目目录：`{task['cwd']}`",
+        f"- 当前状态：`{task['state']}`",
+    ]
+    if task.get("test_cmd"):
+        lines.append(f"- 测试/验证命令：`{task['test_cmd']}`")
+    if task.get("attachments"):
+        names = ", ".join(Path(p).name for p in task["attachments"])
+        lines.append(f"- 已随对话附带视觉/文档附件（{len(task['attachments'])} 个）：{names}")
+    if task.get("prompt"):
+        lines.append("")
+        lines.append("## 任务说明")
+        lines.append(task["prompt"])
+
+    lines.append("")
+    lines.append("## 执行要求")
+    if mode == "verify":
+        lines.append("1. 在项目目录下运行测试/验证命令并核对结果；若失败，精准定位根因。")
+    elif mode == "review":
+        lines.append("1. 读取当前 `git diff` / 变更文件，并尽量调用你内置的独立只读子代理进行严格审查，按 Blocker / Medium / Minor 归类问题。")
+    elif mode == "verify-and-review":
+        lines.append("1. 在项目目录下运行测试/验证命令确认是否全部通过。")
+        lines.append("2. 获取当前 `git diff` / 变更文件，调用你内置的独立只读子代理做代码审查，汇总 Blocker / Medium / Minor 清单。")
+    elif mode == "visual-acceptance":
+        lines.append("1. 直接审视本轮对话附带的截图/PDF 视觉效果（布局、对比度、截断、报错或交互缺陷），并按需对照源码定位问题。")
+    else:
+        lines.append("1. 严格按上方任务说明完成检查或操作。")
+
+    lines.append(
+        f"2. 完成后**必须**调用 `report_task_done(task_id={task['task_id']!r}, status='passed'|'failed'|'needs_human', "
+        "summary='...', tests_passed=True/False/None, blockers=[...], mediums=[...], minors=[...], next_actions=[...])`。"
+    )
+    lines.append(
+        f"3. 回调报告 JSON 总字节数上限为 **{MAX_REPORT_BYTES} 字节（≤3 KiB）**，请保持精炼、直指文件路径与行号，不要粘贴大段日志或源码。"
+    )
+    return "\n".join(lines)
