@@ -918,3 +918,72 @@ def get_watcher_snapshot() -> dict[str, Any]:
             "sessions": sessions,
             "recent_events": list(_RECENT_EVENTS)[:10],
         }
+
+
+def dispatch_delegate_task(
+    *,
+    task_id: str,
+    prompt_text: str,
+    mention: str = "Web AI Local MCP",
+    attachments: list[str] | None = None,
+    account_id: str = "",
+) -> dict[str, Any]:
+    """Dispatch a delegated task (with optional local file attachments) to Gemini Web via headless Chrome CDP."""
+    try:
+        acct = _validate_account_id(account_id or _DEFAULT_ACCOUNT_ID)
+    except ValueError as exc:
+        return {"ok": False, "reason": "invalid_account", "error": redact_secrets(str(exc))}
+
+    req_id = uuid.uuid4().hex[:10]
+    cmd_payload = {
+        "id": req_id,
+        "cmd": "dispatch",
+        "task_id": str(task_id or "").strip(),
+        "prompt_text": str(prompt_text or "").strip(),
+        "mention": str(mention or "Web AI Local MCP").strip() or "Web AI Local MCP",
+        "attachments": [str(p) for p in (attachments or []) if str(p or "").strip()],
+        "account_id": acct,
+    }
+    with _WORKER_IO_LOCK:
+        proc = None
+        try:
+            with _LOCK:
+                proc = _ensure_worker_locked()
+        except Exception as exc:
+            err_text = redact_secrets(str(exc))
+            with _LOCK:
+                _record_event("error", "https://gemini.google.com/app", f"无头浏览器启动失败：{err_text}", acct)
+            return {"ok": False, "reason": "worker_unavailable", "error": err_text}
+
+        try:
+            if proc.stdin is None or proc.stdout is None:
+                raise RuntimeError("无头浏览器工作进程管道不可用")
+            proc.stdin.write(json.dumps(cmd_payload) + "\n")
+            proc.stdin.flush()
+            resp_line = _readline_with_timeout(proc, 85.0)
+            if not resp_line:
+                raise RuntimeError("无头浏览器工作进程意外退出")
+            res = json.loads(resp_line)
+            if not isinstance(res, dict) or str(res.get("id") or "") != req_id:
+                raise RuntimeError("无头浏览器工作进程响应 ID 不匹配")
+        except Exception as exc:
+            err_text = redact_secrets(str(exc))
+            with _LOCK:
+                detached = _detach_worker_locked(expected_proc=proc)
+                _record_event("error", "https://gemini.google.com/app", f"委派投递失败：{err_text}", acct)
+            if detached is not None:
+                _terminate_worker_proc(detached, io_lock_held=True)
+            return {"ok": False, "reason": "worker_error", "error": err_text}
+
+    if res.get("error"):
+        res["error"] = redact_secrets(str(res["error"]))
+    if res.get("ok"):
+        chat_url = str(res.get("chatUrl") or "https://gemini.google.com/app")
+        with _LOCK:
+            _record_event(
+                "dispatched",
+                chat_url,
+                f"已通过 CDP 投递委派任务 {task_id}（账号 {acct}，附件 {res.get('attachedCount', 0)}）",
+                acct,
+            )
+    return res

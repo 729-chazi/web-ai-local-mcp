@@ -932,6 +932,409 @@ async function performResumeInHeadless({ url, accountId, lastFingerprint = '', p
   return first;
 }
 
+async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, attachments, accountId }) {
+  if (!ACCOUNT_ID_RE.test(accountId)) {
+    throw new Error(`无效的账号 ID: ${accountId}`);
+  }
+  const cleanTaskId = String(taskId || '').trim();
+  const cleanMention = String(mention || APP_MENTION_NAME).trim() || APP_MENTION_NAME;
+  const cleanPrompt = String(promptText || '').trim();
+  const rawAttachments = Array.isArray(attachments)
+    ? attachments.map((p) => String(p || '').trim()).filter(Boolean)
+    : [];
+  const safeFiles = [];
+  for (const p of rawAttachments) {
+    let okFile = false;
+    try {
+      okFile = fs.existsSync(p) && fs.statSync(p).isFile();
+    } catch {
+      okFile = false;
+    }
+    if (!okFile) {
+      return {
+        ok: false,
+        reason: 'attachment_missing',
+        error: `附件文件不存在或无法读取，已中止投递：${p}`,
+      };
+    }
+    safeFiles.push(p);
+  }
+
+  const totalDeadline = Date.now() + 75000;
+  const isTimedOut = () => Date.now() >= totalDeadline;
+
+  const runAttempt = async (forceCookieSync) => {
+    if (isTimedOut()) {
+      return { ok: false, reason: 'dispatch_timeout', error: 'CDP 投递超出总时间预算（75s）' };
+    }
+    const entry = await ensureChrome(accountId, { forceCookieSync });
+    if (entry && entry.loginInProgress) {
+      return {
+        ok: false,
+        needs_human: true,
+        reason: 'login_in_progress',
+        error: `账号 ${accountId} 正在登录窗口中，请先完成登录并退出登录窗口`,
+      };
+    }
+    const target = await waitForTarget(entry.port);
+    const cdp = new CdpClient(target.webSocketDebuggerUrl);
+    await cdp.connect();
+
+    try {
+      await cdp.send('Page.enable');
+      await cdp.send('Runtime.enable');
+      await cdp.send('DOM.enable');
+      await cdp.send('Network.enable');
+      await cdp.send('Page.setInterceptFileChooserDialog', { enabled: true }).catch(() => {});
+      // Only block fonts/video during dispatch so attachment image previews can render cleanly
+      await cdp
+        .send('Network.setBlockedURLs', {
+          urls: ['*.woff', '*.woff2', '*.ttf', '*.otf', '*.eot', '*.mp4', '*.webm', '*.mp3', '*.wav'],
+        })
+        .catch(() => {});
+      await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
+      await cdp.send('Page.navigate', { url: 'https://gemini.google.com/app' }, Math.min(20000, Math.max(3000, totalDeadline - Date.now())));
+
+      const inspectHomeExpr = `(() => {
+        const href = location.href || '';
+        const isLogin = /accounts\\.google\\.com/i.test(href)
+          || !!document.querySelector('input[type="password"], a[href*="accounts.google.com/ServiceLogin"]');
+        const composerSels = [
+          'rich-textarea div.ql-editor[contenteditable="true"]',
+          'input-container div.ql-editor[contenteditable="true"]',
+          'main div.ql-editor[contenteditable="true"]',
+        ];
+        let composer = null;
+        for (const s of composerSels) {
+          const el = document.querySelector(s);
+          if (el) { composer = el; break; }
+        }
+        const generating = !!document.querySelector(
+          'button[aria-label*="Stop" i], button[aria-label*="停止"], button.stop-button'
+        );
+        const uploading = !!document.querySelector(
+          'mat-progress-spinner, [role="progressbar"], [aria-busy="true"], .uploading, .upload-progress'
+        );
+        const sendSels = [
+          'button.send-button',
+          'button[aria-label*="Send" i]',
+          'button[aria-label*="发送"]',
+          'button[mattooltip*="Send" i]',
+          'button[mattooltip*="发送"]',
+        ];
+        let sendEnabled = false;
+        for (const sel of sendSels) {
+          for (const btn of document.querySelectorAll(sel)) {
+            const r = btn.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0 && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
+              sendEnabled = true;
+              break;
+            }
+          }
+          if (sendEnabled) break;
+        }
+        const composerText = composer ? (composer.innerText || composer.textContent || '').trim() : '';
+        return { href, isLogin, composerFound: !!composer, generating, uploading, sendEnabled, composerText };
+      })()`;
+
+      let state = null;
+      const loadDeadline = Math.min(totalDeadline, Date.now() + 20000);
+      while (Date.now() < loadDeadline) {
+        await sleep(700);
+        try {
+          state = await cdp.evalJs(inspectHomeExpr);
+        } catch {
+          continue;
+        }
+        if (!state) continue;
+        if (state.isLogin) {
+          return {
+            ok: false,
+            needs_human: true,
+            reason: 'auth_required',
+            error: `账号 ${accountId} 无头浏览器未登录或登录态已失效，请在 /activity 设置面板点击「登录无头账号」完成一次登录`,
+          };
+        }
+        if (state.composerFound) break;
+      }
+      if (isTimedOut()) {
+        return { ok: false, reason: 'dispatch_timeout', error: '等待 Gemini 页面就绪超时' };
+      }
+      if (!state || !state.composerFound) {
+        return { ok: false, needs_human: true, reason: 'no_composer', error: '未找到 Gemini 新对话输入框' };
+      }
+
+      // Optional native file attachment upload via CDP DOM.setFileInputFiles
+      let attachedCount = 0;
+      if (safeFiles.length > 0) {
+        const findFileInputNodeId = async () => {
+          const doc = await cdp.send('DOM.getDocument', { depth: -1, pierce: true }, 10000);
+          const rootId = doc?.root?.nodeId;
+          if (!rootId) return 0;
+          const q = await cdp
+            .send('DOM.querySelectorAll', { nodeId: rootId, selector: 'input[type="file"]' }, 10000)
+            .catch(() => ({ nodeIds: [] }));
+          const ids = Array.isArray(q?.nodeIds) ? q.nodeIds : [];
+          return ids.length > 0 ? ids[ids.length - 1] : 0;
+        };
+
+        let fileNodeId = await findFileInputNodeId();
+        if (!fileNodeId) {
+          // Click Gemini upload / add-files trigger button to mount the hidden file input
+          await cdp.evalJs(`(() => {
+            const sels = [
+              'button[aria-label*="Upload" i]',
+              'button[aria-label*="Add file" i]',
+              'button[aria-label*="上传"]',
+              'button[aria-label*="添加文件"]',
+              'button[mattooltip*="Upload" i]',
+              'button[mattooltip*="上传"]',
+              'uploader button',
+              '.upload-card-button',
+            ];
+            for (const sel of sels) {
+              for (const btn of document.querySelectorAll(sel)) {
+                const r = btn.getBoundingClientRect();
+                if (r.width > 0 && r.height > 0 && !btn.disabled) {
+                  btn.click();
+                  return true;
+                }
+              }
+            }
+            return false;
+          })()`).catch(() => false);
+          await sleep(600);
+          fileNodeId = await findFileInputNodeId();
+        }
+        if (!fileNodeId) {
+          return {
+            ok: false,
+            needs_human: true,
+            reason: 'attach_input_not_found',
+            error: '未在 Gemini 网页端找到文件上传控件（input[type="file"]），无法注入附件',
+          };
+        }
+        await cdp.send('DOM.setFileInputFiles', { nodeId: fileNodeId, files: safeFiles }, 15000);
+        attachedCount = safeFiles.length;
+        // Close any open upload menu overlay cleanly (paired keyDown + keyUp)
+        await cdp
+          .send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+          .catch(() => {});
+        await cdp
+          .send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+          .catch(() => {});
+
+        // Poll until attachment upload indicators clear (min 1200ms settle, max 25s bounded by totalDeadline)
+        await sleep(1200);
+        const uploadDeadline = Math.min(totalDeadline - 8000, Date.now() + 25000);
+        while (Date.now() < uploadDeadline) {
+          try {
+            const upState = await cdp.evalJs(inspectHomeExpr);
+            if (upState && !upState.uploading) break;
+          } catch {}
+          await sleep(500);
+        }
+      }
+
+      if (isTimedOut()) {
+        return { ok: false, reason: 'dispatch_timeout', error: '附件上传阶段超出总时间预算' };
+      }
+
+      // Focus composer, mention @<AppName>, insert task prompt, verify insertion, and submit
+      const focused = await cdp.evalJs(`(() => {
+        const sels = [
+          'rich-textarea div.ql-editor[contenteditable="true"]',
+          'input-container div.ql-editor[contenteditable="true"]',
+          'main div.ql-editor[contenteditable="true"]',
+        ];
+        for (const s of sels) {
+          const el = document.querySelector(s);
+          if (el) { el.focus(); el.click(); return true; }
+        }
+        return false;
+      })()`);
+      if (!focused) return { ok: false, reason: 'focus_failed', error: '无法聚焦 Gemini 输入框' };
+
+      await sleep(180);
+      await cdp.send('Input.insertText', { text: `@${cleanMention}` });
+
+      let picked = false;
+      const menuDeadline = Math.min(totalDeadline - 4000, Date.now() + 5000);
+      while (Date.now() < menuDeadline) {
+        picked = await cdp.evalJs(`(() => {
+          const target = ${JSON.stringify(cleanMention.toLowerCase())};
+          const sels = [
+            '[role="listbox"] [role="option"]',
+            '[role="menu"] [role="menuitem"]',
+            '.mat-mdc-option',
+            '.cdk-overlay-container button',
+            '.cdk-overlay-container [role="option"]',
+          ];
+          for (const sel of sels) {
+            for (const item of document.querySelectorAll(sel)) {
+              const r = item.getBoundingClientRect();
+              if (r.width <= 0 || r.height <= 0) continue;
+              const txt = (item.innerText || item.textContent || '').trim().toLowerCase();
+              if (txt.includes(target)) { item.click(); return true; }
+            }
+          }
+          return false;
+        })()`);
+        if (picked) break;
+        await sleep(150);
+      }
+
+      if (!picked) {
+        return {
+          ok: false,
+          needs_human: true,
+          reason: 'mention_not_found',
+          error: `未能在 Gemini 网页端选中 @${cleanMention} 扩展，请确认已启用该 MCP 连接器`,
+        };
+      }
+
+      await sleep(300);
+      await cdp.send('Input.insertText', { text: ` ${cleanPrompt}` });
+      await sleep(350);
+
+      // Verify prompt was actually inserted into the composer before clicking Send
+      const preSend = await cdp.evalJs(inspectHomeExpr).catch(() => null);
+      if (!preSend || !preSend.composerText || (cleanTaskId && !preSend.composerText.includes(cleanTaskId))) {
+        return {
+          ok: false,
+          reason: 'prompt_not_inserted',
+          error: '委派提示词未能成功写入 Gemini 输入框，已中止发送',
+        };
+      }
+
+      // Wait briefly if Send button is still disabled while attachment finishes finalizing
+      const sendReadyDeadline = Math.min(totalDeadline - 4000, Date.now() + 8000);
+      while (Date.now() < sendReadyDeadline) {
+        const chk = await cdp.evalJs(inspectHomeExpr).catch(() => null);
+        if (chk && chk.sendEnabled && !chk.uploading) break;
+        await sleep(300);
+      }
+
+      const clickedSend = await cdp.evalJs(`(() => {
+        const sels = [
+          'button.send-button',
+          'button[aria-label*="Send" i]',
+          'button[aria-label*="发送"]',
+          'button[mattooltip*="Send" i]',
+          'button[mattooltip*="发送"]',
+        ];
+        for (const sel of sels) {
+          for (const btn of document.querySelectorAll(sel)) {
+            const r = btn.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0 && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
+              btn.click();
+              return true;
+            }
+          }
+        }
+        return false;
+      })()`);
+
+      if (!clickedSend) {
+        await cdp.send('Input.dispatchKeyEvent', {
+          type: 'keyDown',
+          key: 'Enter',
+          code: 'Enter',
+          windowsVirtualKeyCode: 13,
+          nativeVirtualKeyCode: 13,
+        });
+        await cdp.send('Input.dispatchKeyEvent', {
+          type: 'keyUp',
+          key: 'Enter',
+          code: 'Enter',
+          windowsVirtualKeyCode: 13,
+          nativeVirtualKeyCode: 13,
+        });
+      }
+
+      // Confirm submission via generating indicator OR concrete /app/<chat_id> URL transition + cleared composer
+      const isConcreteChatUrl = (href) => {
+        if (!href || !GEMINI_URL_RE.test(href)) return false;
+        try {
+          const u = new URL(href);
+          return /^(?:\/u\/\d+)?\/app\/[A-Za-z0-9_-]{6,}/.test(u.pathname);
+        } catch {
+          return false;
+        }
+      };
+
+      const confirmDeadline = Math.min(totalDeadline - 2000, Date.now() + 10000);
+      let submitted = false;
+      let chatUrl = '';
+      while (Date.now() < confirmDeadline) {
+        await sleep(400);
+        try {
+          const post = await cdp.evalJs(inspectHomeExpr);
+          if (post) {
+            if (isConcreteChatUrl(post.href)) chatUrl = post.href;
+            if (post.generating || (chatUrl && post.composerFound && !post.composerText)) {
+              submitted = true;
+              break;
+            }
+          }
+        } catch {}
+      }
+      if (!submitted) {
+        return {
+          ok: false,
+          reason: 'submit_unconfirmed',
+          error: '已填入委派消息但未能确认进入生成或会话创建状态，请检查 Gemini 网页端',
+        };
+      }
+
+      // Let the outbound request and chat URL settle before navigating away in finally
+      const settleDeadline = Math.min(totalDeadline, Date.now() + 2500);
+      while (Date.now() < settleDeadline) {
+        await sleep(350);
+        try {
+          const post = await cdp.evalJs(inspectHomeExpr);
+          if (post && isConcreteChatUrl(post.href)) {
+            chatUrl = post.href;
+            if (Date.now() >= settleDeadline - 1200) break;
+          }
+        } catch {}
+      }
+
+      return {
+        ok: true,
+        reason: 'dispatched',
+        taskId: cleanTaskId,
+        pickedMention: true,
+        attachedCount,
+        chatUrl,
+      };
+    } finally {
+      try {
+        await cdp.send('Page.setInterceptFileChooserDialog', { enabled: false }, 2000);
+      } catch {}
+      try {
+        await cdp.send('Page.navigate', { url: 'about:blank' }, 4000);
+      } catch {}
+      cdp.close();
+    }
+  };
+
+  const first = await runAttempt(false);
+  if (!first.ok && first.reason === 'auth_required' && !isTimedOut()) {
+    try {
+      return await runAttempt(true);
+    } catch (syncErr) {
+      return {
+        ok: false,
+        needs_human: true,
+        reason: 'auth_required',
+        error: String(syncErr?.message || first.error || '无头浏览器未登录'),
+      };
+    }
+  }
+  return first;
+}
+
 async function closeWatcherAccount(accountId) {
   if (!ACCOUNT_ID_RE.test(accountId)) {
     throw new Error(`无效的账号 ID: ${accountId}`);
@@ -1024,6 +1427,25 @@ rl.on('line', (line) => {
       if (req.cmd === 'close_account') {
         const res = await closeWatcherAccount(String(req.account_id || 'acct-1'));
         process.stdout.write(JSON.stringify({ id, ...res }) + '\n');
+        return;
+      }
+      if (req.cmd === 'dispatch') {
+        const acctId = String(req.account_id || 'acct-1');
+        activeAccounts.add(acctId);
+        try {
+          const res = await dispatchDelegateTaskInHeadless({
+            taskId: String(req.task_id || ''),
+            promptText: String(req.prompt_text || ''),
+            mention: String(req.mention || APP_MENTION_NAME),
+            attachments: Array.isArray(req.attachments) ? req.attachments : [],
+            accountId: acctId,
+          });
+          process.stdout.write(JSON.stringify({ id, ...res }) + '\n');
+        } finally {
+          const poolEntry = browserPool.get(acctId);
+          if (poolEntry) poolEntry.lastUsedAt = Date.now();
+          activeAccounts.delete(acctId);
+        }
         return;
       }
       if (req.cmd === 'resume') {

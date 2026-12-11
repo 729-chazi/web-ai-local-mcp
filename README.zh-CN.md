@@ -11,7 +11,7 @@
 
 不想自己手动敲命令？直接复制下面对应的一段提示词，发给你本地的 **Antigravity、Claude Code、Codex 或 Cursor**：
 
-### 方案 A — 全新安装配置（v2.1.0）
+### 方案 A — 全新安装配置（v2.2.0）
 
 ```text
 请帮我在 Mac 上安装并配置开源项目 https://github.com/729-chazi/web-ai-local-mcp，让我可以通过网页版 AI（如 Gemini 网页版 Custom MCP）读写本地项目文件：
@@ -28,9 +28,9 @@
 ### 方案 B — 老用户一键升级并配齐多账号无头续接
 
 ```text
-请帮我把本地已安装的 web-ai-local-mcp 升级到最新 v2.1.0 并配好新功能：
+请帮我把本地已安装的 web-ai-local-mcp 升级到最新 v2.2.0 并配好新功能：
 1. 拉取最新 main 分支（或同步运行目录），核对 Python 依赖，确认当前没有运行中的后台任务后安全重启服务。
-2. 校验 http://127.0.0.1:8765/activity 已显示 v2.1.0，且 http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js 返回 v1.6.1。
+2. 校验 http://127.0.0.1:8765/activity 已显示 v2.2.0，且 http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js 返回 v1.6.1。
 3. 用大白话一步步指导我完成：
    - 在我用来开 Gemini 的每一个 Chrome 独立个人资料窗口里，分别打开 http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js 更新油猴脚本到 v1.6.1（支持多账号按邮箱自动路由 + 自动点击 MCP 权限确认弹窗）；
    - 在 /activity 设置面板逐个选择账号点「登录账号」，登完对应 Google 账号后在 macOS 上按 Cmd+Q 彻底退出专用登录窗口；
@@ -59,6 +59,8 @@
   - 默认严格仅限本机 `127.0.0.1` 访问（经过公网隧道直接 `403` 拦截），如需在手机上实时盯进度，可在设置面板一键生成带令牌的**手机只读监控链接或二维码**（严格禁止任何写操作、设置改动与管理动作）；
   - 内置**一键环境体检（Doctor）**（零 Shell 检查 Python/虚拟环境、工作区读写与磁盘空间、`.mcp_secret`/`.env` 权限、工具链、Seatbelt 沙箱、并发态与无头守护）与**免重启热切默认工作区**（无活跃后台任务与写入冲突时直接切换当前运行态及热重启期间的 `LOCAL_MCP_WORKSPACE`，无需重启服务、不更换隧道网址，也不改写 `.env`）；
   - 自动从文件路径或命令工作目录识别所属项目/仓库名（支持 Git 根目录与 worktree），自动持久化数据面板显示设置，支持**单次改动一键回滚**、检查点与 **Swarm 协作板**。
+- **零额度阻塞委派模式 & 原生 CDP `--attach` 视觉验收（`v2.2.0`，通过 `MCP_ENABLE_DELEGATE=1` 按需开启）**：
+  - 让 Claude Code / Antigravity / Cursor 写完代码后，用一条 `scripts/delegate-to-gemini.py` 命令把测试验证、独立代码审查或本地截图/PDF 视觉验收（`--attach` 原生注入 Gemini 网页版）交给 Gemini 网页版执行，主 Agent 挂起等待 **0 token 消耗**，完工后仅收回 `<= 3 KiB` 结构化 JSON 报告（附 `examples/CLAUDE_DELEGATE_RULE.md` 规则模板）。
 - **多账号无头后台自动续接（油猴脚本 `v1.5.0` + 无头守护）**：
   - 彻底解决 Gemini 网页版切后台标签页停顿、自动唤醒回合丢 MCP 工具的问题，全程不抢占桌面焦点；
   - 油猴脚本 `v1.5.0` 自动识别每个 Chrome 个人资料右上角登录的 Google 邮箱，将多账号并行会话精准路由到对应无头配置（`acct-1`、`acct-2` 等）；

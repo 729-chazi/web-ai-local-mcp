@@ -78,6 +78,7 @@ from code_outline import (
     summarize_diff_symbols,
 )
 from headless_resume import (
+    dispatch_delegate_task,
     get_watcher_snapshot,
     launch_watcher_login,
     register_watched_session,
@@ -144,6 +145,20 @@ from skills_scanner import (
     discover_all,
     discover_global_rule_files,
     find_project_rule_files,
+)
+from task_bus import (
+    MAX_REPORT_BYTES as DELEGATE_MAX_REPORT_BYTES,
+    abort_undispatched_task as bus_abort_undispatched_task,
+    cancel_task as bus_cancel_task,
+    claim_pending_task as bus_claim_pending_task,
+    create_task as bus_create_task,
+    format_task_for_agent as bus_format_task_for_agent,
+    get_task as bus_get_task,
+    list_tasks as bus_list_tasks,
+    mark_task_dispatched as bus_mark_task_dispatched,
+    mark_task_needs_human as bus_mark_task_needs_human,
+    report_task_done as bus_report_task_done,
+    wait_for_task as bus_wait_for_task,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -257,8 +272,15 @@ def _is_gui_sudo_enabled() -> bool:
     return os.environ.get("MCP_ALLOW_GUI_SUDO", "0").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _is_delegate_enabled() -> bool:
+    if "--enable-delegate" in sys.argv:
+        return True
+    return os.environ.get("MCP_ENABLE_DELEGATE", "0").strip().lower() in {"1", "true", "yes", "on"}
+
+
 REQUIRE_CHANGE_SUMMARY = _is_change_summary_enabled()
 ALLOW_GUI_SUDO = _is_gui_sudo_enabled()
+ENABLE_DELEGATE = _is_delegate_enabled()
 
 _VALID_PERMISSION_MODES = ("full", "confirm", "edit", "readonly")
 _PERMISSION_MODE_LABELS = {
@@ -428,7 +450,7 @@ def _build_server_icons() -> list[Icon]:
     return icons
 
 
-SERVER_VERSION = "2.1.0"
+SERVER_VERSION = "2.2.0"
 
 mcp = MCPServer(
     name="web-ai-local-mcp",
@@ -1997,6 +2019,243 @@ async def activity_workspace_switch(request: Request) -> JSONResponse:
 
     status_code, body = await asyncio.to_thread(_switch_workspace_sync, raw_path)
     return JSONResponse(body, status_code=status_code, headers={"Cache-Control": "no-store"})
+
+
+def _is_delegate_authorized(
+    request: Request,
+    *,
+    require_same_origin_post: bool = False,
+    require_same_origin_get: bool = False,
+) -> bool:
+    """Require strict loopback + same-origin + constant-time .mcp_secret header for delegate control plane."""
+    if not is_local_only_request(
+        request,
+        require_same_origin_post=require_same_origin_post,
+        require_same_origin_get=require_same_origin_get,
+    ):
+        return False
+    expected = get_or_create_secret(rotate=False)
+    supplied = (request.headers.get("x-mcp-secret") or "").strip()
+    if not supplied:
+        auth = (request.headers.get("authorization") or "").strip()
+        if auth.lower().startswith("bearer "):
+            supplied = auth[7:].strip()
+    if not supplied or not expected:
+        return False
+    return hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
+
+
+def _parse_bool_flag(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return val != 0
+    if isinstance(val, str):
+        return val.strip().lower() in {"1", "true", "yes", "on"}
+    return False
+
+
+def _redact_dispatch_result(res: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(res, dict):
+        return res
+    cleaned = dict(res)
+    for key in ("error", "message", "reason"):
+        if key in cleaned and isinstance(cleaned[key], str):
+            cleaned[key] = redact_secrets(cleaned[key])
+    return cleaned
+
+
+@mcp.custom_route("/activity/delegate/tasks", methods=["GET"])
+async def activity_delegate_list_tasks(request: Request) -> JSONResponse:
+    if not _is_delegate_authorized(request, require_same_origin_get=True):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    raw_limit = request.query_params.get("limit", "20")
+    try:
+        limit = max(1, min(int(raw_limit), 50))
+    except ValueError:
+        limit = 20
+    tasks = bus_list_tasks(limit=limit)
+    return JSONResponse(
+        {"ok": True, "enabled": ENABLE_DELEGATE, "tasks": tasks},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@mcp.custom_route("/activity/delegate/tasks", methods=["POST"])
+async def activity_delegate_create_task(request: Request) -> JSONResponse:
+    if not _is_delegate_authorized(request, require_same_origin_post=True):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    if ctype != "application/json":
+        return JSONResponse(
+            {"ok": False, "error": "unsupported_media_type", "message": "Content-Type 必须为 application/json。"},
+            status_code=415,
+        )
+    if not ENABLE_DELEGATE:
+        return JSONResponse(
+            {
+                "ok": False,
+                "error": "delegate_disabled",
+                "message": "委派模式未开启。请在 .env 中设置 MCP_ENABLE_DELEGATE=1（或启动时传 --enable-delegate）后重启服务。",
+            },
+            status_code=503,
+        )
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "invalid_json", "message": "请求体不是合法 JSON。"}, status_code=400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"ok": False, "error": "invalid_json", "message": "请求体必须是 JSON 对象。"}, status_code=400)
+
+    do_dispatch = _parse_bool_flag(payload.get("dispatch", False))
+
+    def _create() -> dict[str, Any]:
+        return bus_create_task(
+            mode=str(payload.get("mode") or "verify-and-review"),
+            prompt=str(payload.get("prompt") or ""),
+            cwd=str(payload.get("cwd") or ""),
+            test_cmd=str(payload.get("test_cmd") or ""),
+            attachments=payload.get("attachments"),
+            account_id=str(payload.get("account_id") or ""),
+            mention=str(payload.get("mention") or "Web AI Local MCP"),
+            initial_state="dispatching" if do_dispatch else "pending",
+        )
+
+    try:
+        task = await asyncio.to_thread(_create)
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": "invalid_task", "message": str(exc)}, status_code=400)
+
+    record_activity(
+        "delegate_task",
+        task["task_id"],
+        f"外部 Agent 派发委派任务（模式={task['mode']}，附件={len(task['attachments'])}）",
+        category="mutation",
+        project_hint=task["cwd"],
+    )
+
+    dispatch_res: dict[str, Any] | None = None
+    if do_dispatch:
+        kick_prompt = (
+            f"请调用 get_pending_task(task_id=\"{task['task_id']}\") 领取委派任务并严格按要求执行，"
+            f"完成后调用 report_task_done 回传 ≤3 KiB 结构化 JSON 报告。"
+        )
+        raw_dispatch = await asyncio.to_thread(
+            dispatch_delegate_task,
+            task_id=task["task_id"],
+            prompt_text=kick_prompt,
+            mention=task["mention"],
+            attachments=task["attachments"],
+            account_id=task["account_id"],
+        )
+        dispatch_res = _redact_dispatch_result(raw_dispatch)
+        if not (dispatch_res and dispatch_res.get("ok")):
+            err_msg = redact_secrets(
+                str((dispatch_res or {}).get("error") or (dispatch_res or {}).get("reason") or "CDP 投递失败")
+            )
+            is_human = bool(
+                (dispatch_res or {}).get("needs_human")
+                or (dispatch_res or {}).get("reason") in ("auth_required", "login_in_progress")
+            )
+            updated = (
+                bus_abort_undispatched_task(
+                    task["task_id"],
+                    state="needs_human" if is_human else "cancelled",
+                    reason=err_msg,
+                )
+                or task
+            )
+            # If Gemini already claimed or finished the task despite CDP timeout/unconfirmed, do NOT report 502!
+            if updated["state"] in ("running", "passed", "failed"):
+                return JSONResponse(
+                    {"ok": True, "task": updated, "dispatch": dispatch_res},
+                    status_code=201,
+                    headers={"Cache-Control": "no-store"},
+                )
+            if updated["state"] == "needs_human":
+                human_msg = (
+                    (updated.get("report") or {}).get("summary")
+                    or updated.get("cancel_reason")
+                    or err_msg
+                )
+                return JSONResponse(
+                    {"ok": False, "needs_human": True, "task": updated, "dispatch": dispatch_res, "message": human_msg},
+                    status_code=200,
+                    headers={"Cache-Control": "no-store"},
+                )
+            return JSONResponse(
+                {"ok": False, "error": "dispatch_failed", "task": updated, "dispatch": dispatch_res, "message": err_msg},
+                status_code=502,
+                headers={"Cache-Control": "no-store"},
+            )
+        task = bus_mark_task_dispatched(task["task_id"]) or task
+
+    latest_task = bus_get_task(task["task_id"]) or task
+    return JSONResponse(
+        {"ok": True, "task": latest_task, "dispatch": dispatch_res},
+        status_code=201,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@mcp.custom_route("/activity/delegate/tasks/{task_id}", methods=["GET"])
+async def activity_delegate_get_task(request: Request) -> JSONResponse:
+    if not _is_delegate_authorized(request, require_same_origin_get=True):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    if not ENABLE_DELEGATE:
+        return JSONResponse(
+            {"ok": False, "error": "delegate_disabled", "message": "委派模式未开启。"},
+            status_code=503,
+        )
+    task_id = str(request.path_params.get("task_id") or "").strip()
+    raw_wait = request.query_params.get("wait", "0")
+    try:
+        wait_sec = max(0.0, min(float(raw_wait), 60.0))
+    except ValueError:
+        wait_sec = 0.0
+    if wait_sec > 0.0:
+        task = await asyncio.to_thread(bus_wait_for_task, task_id, wait_sec)
+    else:
+        task = bus_get_task(task_id)
+    if task is None:
+        return JSONResponse({"ok": False, "error": "not_found", "message": f"未找到任务：{task_id}"}, status_code=404)
+    return JSONResponse({"ok": True, "task": task}, headers={"Cache-Control": "no-store"})
+
+
+@mcp.custom_route("/activity/delegate/tasks/{task_id}/cancel", methods=["POST"])
+async def activity_delegate_cancel_task(request: Request) -> JSONResponse:
+    if not _is_delegate_authorized(request, require_same_origin_post=True):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    if ctype != "application/json":
+        return JSONResponse(
+            {"ok": False, "error": "unsupported_media_type", "message": "Content-Type 必须为 application/json。"},
+            status_code=415,
+        )
+    if not ENABLE_DELEGATE:
+        return JSONResponse(
+            {"ok": False, "error": "delegate_disabled", "message": "委派模式未开启。"},
+            status_code=503,
+        )
+    task_id = str(request.path_params.get("task_id") or "").strip()
+    reason = "cancelled by caller"
+    try:
+        payload = await request.json()
+        if isinstance(payload, dict) and payload.get("reason"):
+            reason = str(payload["reason"])
+    except Exception:
+        pass
+    task = bus_cancel_task(task_id, reason=reason)
+    if task is None:
+        return JSONResponse({"ok": False, "error": "not_found", "message": f"未找到任务：{task_id}"}, status_code=404)
+    record_activity(
+        "delegate_task",
+        task["task_id"],
+        f"取消委派任务（状态={task['state']}，原因={task.get('cancel_reason') or reason}）",
+        category="mutation",
+        project_hint=task["cwd"],
+    )
+    return JSONResponse({"ok": True, "task": task}, headers={"Cache-Control": "no-store"})
 
 
 @mcp.custom_route("/activity/reveal", methods=["POST"])
@@ -8587,6 +8846,109 @@ async def control_background_job(
     return f"错误：不支持的 action='{action}'，仅支持 'stop' 或 'input'。" + _collect_bg_job_notifications(sid)
 
 
+def _get_pending_task_impl(task_id: str = "", ctx: Context | None = None) -> str:
+    sid, cname = _extract_session_info(ctx)
+    try:
+        task = bus_claim_pending_task(task_id=task_id)
+    except ValueError as exc:
+        return f"无法领取委派任务：{exc}" + _collect_bg_job_notifications(sid)
+    if task is None:
+        if task_id.strip():
+            return f"未找到委派任务 `{task_id.strip()}`。" + _collect_bg_job_notifications(sid)
+        return "当前没有待领取的委派任务。" + _collect_bg_job_notifications(sid)
+    record_activity(
+        "get_pending_task",
+        task["task_id"],
+        f"领取委派任务（模式={task['mode']}）",
+        category="read",
+        session_id=sid,
+        client_name=cname,
+        project_hint=task["cwd"],
+    )
+    return bus_format_task_for_agent(task) + _collect_bg_job_notifications(sid)
+
+
+def _report_task_done_impl(
+    task_id: str,
+    status: str,
+    summary: str,
+    tests_passed: bool | None = None,
+    blockers: list[str] | None = None,
+    mediums: list[str] | None = None,
+    minors: list[str] | None = None,
+    next_actions: list[str] | None = None,
+    artifacts: list[str] | None = None,
+    ctx: Context | None = None,
+) -> str:
+    sid, cname = _extract_session_info(ctx)
+    try:
+        task = bus_report_task_done(
+            task_id=task_id,
+            status=status,
+            summary=summary,
+            tests_passed=tests_passed,
+            blockers=blockers,
+            mediums=mediums,
+            minors=minors,
+            next_actions=next_actions,
+            artifacts=artifacts,
+        )
+    except (KeyError, ValueError) as exc:
+        return f"回传委派报告失败：{exc}" + _collect_bg_job_notifications(sid)
+    record_activity(
+        "report_task_done",
+        task["task_id"],
+        f"回传委派报告（status={task['state']}，{task['report_bytes']} B）",
+        category="mutation",
+        session_id=sid,
+        client_name=cname,
+        project_hint=task["cwd"],
+    )
+    return (
+        f"已成功回传委派任务 `{task['task_id']}` 报告（status={task['state']}，"
+        f"{task['report_bytes']} / {DELEGATE_MAX_REPORT_BYTES} 字节），已唤醒本地调用方。"
+        + _collect_bg_job_notifications(sid)
+    )
+
+
+if ENABLE_DELEGATE:
+
+    @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+    async def get_pending_task(
+        task_id: str = "",
+        ctx: Context | None = None,
+    ) -> str:
+        """Claim the next pending delegated task (or a specific task_id) dispatched by an external local agent (opt-in via MCP_ENABLE_DELEGATE=1)."""
+        return _get_pending_task_impl(task_id=task_id, ctx=ctx)
+
+    @mcp.tool(annotations=EDIT_ANNOTATIONS)
+    async def report_task_done(
+        task_id: str,
+        status: str,
+        summary: str,
+        tests_passed: bool | None = None,
+        blockers: list[str] | None = None,
+        mediums: list[str] | None = None,
+        minors: list[str] | None = None,
+        next_actions: list[str] | None = None,
+        artifacts: list[str] | None = None,
+        ctx: Context | None = None,
+    ) -> str:
+        """Report completion of a delegated task with a compact <= 3 KiB structured JSON summary to wake up the waiting local agent (opt-in via MCP_ENABLE_DELEGATE=1)."""
+        return _report_task_done_impl(
+            task_id=task_id,
+            status=status,
+            summary=summary,
+            tests_passed=tests_passed,
+            blockers=blockers,
+            mediums=mediums,
+            minors=minors,
+            next_actions=next_actions,
+            artifacts=artifacts,
+            ctx=ctx,
+        )
+
+
 if ALLOW_GUI_SUDO:
 
     @mcp.tool(annotations=COMMAND_ANNOTATIONS)
@@ -9987,6 +10349,11 @@ def main() -> None:
         "--allow-gui-sudo",
         action="store_true",
         help="Optional (macOS only): expose run_admin_command via native macOS password/Touch ID prompt (default: off)",
+    )
+    parser.add_argument(
+        "--enable-delegate",
+        action="store_true",
+        help="Optional: enable Delegate Mode (get_pending_task / report_task_done + /activity/delegate/* control plane, default: off)",
     )
     args = parser.parse_args()
 

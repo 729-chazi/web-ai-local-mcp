@@ -11,7 +11,7 @@ A lightweight, **zero-domain, zero-OAuth, on-demand** **Streamable HTTP MCP brid
 
 Don't want to configure anything manually? Copy and paste one of the prompts below into **Antigravity, Claude Code, Codex, or Cursor**:
 
-### Option A — Fresh Install (v2.1.0)
+### Option A — Fresh Install (v2.2.0)
 
 ```text
 Please install and set up https://github.com/729-chazi/web-ai-local-mcp on my Mac so I can connect Web AI (such as Gemini Web Custom MCP) to my local projects:
@@ -28,9 +28,9 @@ Please install and set up https://github.com/729-chazi/web-ai-local-mcp on my Ma
 ### Option B — Upgrade Existing Setup & Enable Multi-Account Headless Auto-Resume
 
 ```text
-Please upgrade my local web-ai-local-mcp installation to the latest v2.1.0 release and help me enable the new features:
+Please upgrade my local web-ai-local-mcp installation to the latest v2.2.0 release and help me enable the new features:
 1. Pull the latest main branch (or sync my runtime directory), verify Python dependencies, and restart the local server cleanly once no background jobs are running.
-2. Confirm http://127.0.0.1:8765/activity shows v2.1.0 and http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js serves v1.6.1.
+2. Confirm http://127.0.0.1:8765/activity shows v2.2.0 and http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js serves v1.6.1.
 3. Walk me step-by-step through:
    - opening http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js in EACH Chrome profile window I use for Gemini Web to update Tampermonkey to v1.6.1 (auto-routes by Google email + auto-approves MCP tool permission prompts);
    - logging into each headless watcher account one by one in /activity Settings and pressing Cmd+Q to fully quit each dedicated login Chrome window on macOS;
@@ -59,6 +59,8 @@ Built on standard **MCP Streamable HTTP** (with a 32-character random path secre
   - Strictly restricted to direct localhost requests (`127.0.0.1` / `localhost` / `[::1]`) — any proxied/Cloudflare request receives `403 Forbidden`, unless you explicitly generate a tokenized **Mobile Read-Only** share link / QR code in Settings (strictly read-only, all write/settings/admin routes blocked);
   - Built-in **One-Click Environment Doctor** (deterministic checks for Python/venv, workspace disk space, `.mcp_secret`/`.env` permissions, CLI toolchain, Seatbelt sandbox, concurrency state, and headless watcher) and **Zero-Restart Workspace Hot-Switch** (safely switch `LOCAL_MCP_WORKSPACE` live for the active runtime & hot-restarts when no background jobs or active writes are running, without rotating your tunnel URL or modifying `.env`);
   - Automatically groups events by inferred project/Git repo (including Git worktrees), persists Data Panel layout toggles in `localStorage`, supports 1-click diff rollback, checkpoints, and a live Swarm collaboration board.
+- **Zero-Token Delegate Mode & Native CDP `--attach` (`v2.2.0`, opt-in via `MCP_ENABLE_DELEGATE=1`)**:
+  - Lets local coding agents (Claude Code, Antigravity, Cursor) offload heavy test suites, independent code reviews, and screenshot/PDF visual acceptance (`--attach`) to Gemini Web via `scripts/delegate-to-gemini.py` with **0 host tokens spent waiting** and a compact `<= 3 KiB` structured JSON report (`examples/CLAUDE_DELEGATE_RULE.md`).
 - **Headless Multi-Account Auto-Resume (`v1.5.0` Userscript + Headless Watcher)**:
   - Solves Gemini Web's background-tab pause and automated wakeup reconnects without stealing desktop focus;
   - Tampermonkey `v1.5.0` detects the signed-in Google email in each Chrome profile and automatically routes each chat to its matching headless account (`acct-1`, `acct-2`, ...);

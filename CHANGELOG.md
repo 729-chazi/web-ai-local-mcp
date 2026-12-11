@@ -2,6 +2,19 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v2.2.0] - 2026-12-11
+
+### Added — Clean-Room Delegate Mode & Native CDP `--attach`
+- **Local Delegate Task Bus (`task_bus.py`, `server.py`, `activity_monitor.py`)**:
+  - Opt-in Delegate Mode (`MCP_ENABLE_DELEGATE=1` or `--enable-delegate`, default `0` preserving the 20-tool default matrix) exposing `get_pending_task` (read-only) and `report_task_done` (write) MCP tools plus localhost-only, same-origin, constant-time `X-MCP-Secret`-authenticated control-plane routes (`/activity/delegate/tasks`, `/activity/delegate/tasks/{task_id}?wait=0..60`, `/activity/delegate/tasks/{task_id}/cancel`).
+  - Strict `<= 3 KiB` UTF-8 structured JSON report cap (`status`, `summary`, `tests_passed`, `blockers`, `mediums`, `minors`, `next_actions`, `artifacts`) with `secrets_guard.redact_secrets()` enforcement, `dispatching -> pending -> running -> passed|failed|needs_human|cancelled` race-free state machine, and non-evicting active task capacity guardrails.
+  - Hardened attachment validation: up to 6 local image/PDF/text files (`<= 20 MiB` each), macOS case-insensitive APFS path normalization, workspace/system-temp boundary enforcement, and credential/secret filename & directory blocking.
+- **Native Chrome CDP `--attach` & Auto-Dispatch (`scripts/headless-resume-worker.mjs`, `headless_resume.py`)**:
+  - Uploads local screenshots/PDFs natively into Gemini Web's vision pipeline via `DOM.setFileInputFiles` (with `Page.setInterceptFileChooserDialog` and upload-progress polling), selects `@Web AI Local MCP`, verifies prompt insertion and submission (supporting multi-account `/u/<N>/app/<id>` URLs), and enforces unified worker deadlines + RPC `id` verification.
+- **Zero-Token Blocking CLI & Claude Code Drop-In Rule (`scripts/delegate-to-gemini.py`, `examples/CLAUDE_DELEGATE_RULE.md`)**:
+  - Stdlib-only CLI (`--mode verify|review|verify-and-review|visual-acceptance|custom`, `--cwd`, `--test-cmd`, `--attach`, `--no-cdp`, `--format json|text`) that bypasses proxy env vars for loopback, auto-reads `.mcp_secret`, blocks locally with **0 external LLM tokens spent waiting**, and returns exit codes `0` (`passed`), `1` (`failed`), `4` (`needs_human`), or `2` (error/timeout).
+  - Includes a ready-to-paste `CLAUDE.md` rule template in `examples/CLAUDE_DELEGATE_RULE.md`.
+
 ## [v2.1.0] - 2026-12-10
 
 ### Added — Kernel Reliability, Concurrency & Security Enhancements (Batch 1)
