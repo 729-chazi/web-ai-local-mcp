@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini Web MCP 自动续接 (Web AI Local MCP Auto-Resume)
 // @namespace    https://github.com/729-chazi/web-ai-local-mcp
-// @version      1.6.1
-// @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号自动续接，支持发送前自动附带 @Web AI Local MCP 蓝标、自动点击 MCP 工具调用权限确认（优先「始终允许」，回退「允许一次」/「允许」），并支持后台标签页交由本机无头 Chrome 守护自动续接。
+// @version      1.7.0
+// @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号自动续接，支持发送前自动附带 @Web AI Local MCP 蓝标、模型锁定（默认锁定 Pro，防止偶发切回 Flash）、自动点击 MCP 工具调用权限确认（优先「始终允许」，回退「允许一次」/「允许」），并支持后台标签页交由本机无头 Chrome 守护自动续接。
 // @author       web-ai-local-mcp
 // @match        https://gemini.google.com/*
 // @grant        GM_xmlhttpRequest
@@ -25,6 +25,10 @@
     storageKey: 'web_ai_local_mcp_auto_resume_enabled',
     autoMentionStorageKey: 'web_ai_local_mcp_auto_mention_enabled',
     autoApproveStorageKey: 'web_ai_local_mcp_auto_approve_enabled',
+    modelLockStorageKey: 'web_ai_local_mcp_model_lock_enabled',
+    modelLockTargetStorageKey: 'web_ai_local_mcp_model_lock_target',
+    defaultModelLockTarget: 'Pro',
+    modelLockCooldownMs: 6000,
     autoApproveCooldownMs: 650,
     autoApproveButtonRetryMs: 4000,
   };
@@ -32,10 +36,14 @@
   let enabled = localStorage.getItem(CONFIG.storageKey) !== 'false';
   let autoMentionEnabled = localStorage.getItem(CONFIG.autoMentionStorageKey) !== 'false';
   let autoApproveEnabled = localStorage.getItem(CONFIG.autoApproveStorageKey) !== 'false';
+  let modelLockEnabled = localStorage.getItem(CONFIG.modelLockStorageKey) !== 'false';
+  let modelLockTarget = (localStorage.getItem(CONFIG.modelLockTargetStorageKey) || CONFIG.defaultModelLockTarget).trim() || CONFIG.defaultModelLockTarget;
   let consecutiveCount = 0;
   let autoApproveCount = 0;
+  let modelLockSwitchCount = 0;
   let lastTriggerAt = 0;
   let lastAutoApproveAt = 0;
+  let lastModelLockAttemptAt = 0;
   let lastHandledFingerprint = '';
   let lastPathname = location.pathname;
   let awaitingPostSwitchSnapshot = false;
@@ -43,11 +51,15 @@
   let pendingStableTicks = 0;
   let isTriggering = false;
   let isAutoMentionSending = false;
+  let inFlightModelLockPromise = null;
+  let passiveNotFoundKey = '';
+  let passiveNotFoundCount = 0;
   let wasGenerating = false;
   let mutationTimer = null;
   let approveMutationTimer = null;
   let approveCooldownTimer = null;
   let autoApproveFeedbackTimer = null;
+  let modelLockFeedbackTimer = null;
   let autoMentionInterceptorsInstalled = false;
   const clickedApproveButtons = new WeakMap();
 
@@ -118,6 +130,7 @@
         title: document.title || '',
         account_email: detectCurrentGoogleEmail(),
         reset_backoff: Boolean(opts && opts.resetBackoff),
+        lock_model: modelLockEnabled ? modelLockTarget : '',
       },
       3500
     );
@@ -316,6 +329,247 @@
     return String(composer.innerText || composer.textContent || '').trim();
   }
 
+  const MODEL_PICKER_KNOWN_RE =
+    /(?:^|[^a-z0-9])(?:pro|flash|flash|argon|fast|thinking|pro|flash|ultra|2\.5|3\.0|3\.1)(?:$|[^a-z0-9])|(?:快速|思考|推理|模型)/i;
+  const MODEL_PICKER_FORBIDDEN_RE =
+    /(?:send|stop|upload|attach|settings|sign\s*out|delete|share|new\s*chat|rename|pin|help|feedback|upgrade|subscribe|account|profile|conversation|more\s*options|发送|停止|上传|附件|设置|退出|删除|分享|新对话|重命名|帮助|反馈|升级|订阅|账号|账户|更多|选项)/i;
+  const MODEL_UPGRADE_RE = /(?:upgrade|subscribe|升级|订阅)/i;
+
+  function matchesModelName(text, target) {
+    const cleanText = String(text || '').replace(/\s+/g, ' ').trim();
+    const cleanTarget = String(target || '').replace(/\s+/g, ' ').trim();
+    if (!cleanText || !cleanTarget) return false;
+    if (/^[a-z0-9._+-]+$/i.test(cleanTarget)) {
+      const escaped = cleanTarget.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, 'i').test(cleanText);
+    }
+    return cleanText.toLowerCase().includes(cleanTarget.toLowerCase());
+  }
+
+  function hasVisibleOverlay() {
+    const selectors = [
+      '.cdk-overlay-pane',
+      '[role="menu"]',
+      '[role="dialog"]',
+      '[role="listbox"]',
+      'mat-dialog-container',
+    ];
+    for (const sel of selectors) {
+      for (const el of document.querySelectorAll(sel)) {
+        if (isVisible(el)) return true;
+      }
+    }
+    return false;
+  }
+
+  function isComposerFocusedOrNonEmpty() {
+    const composer = findComposer();
+    if (!composer) return false;
+    if (getComposerText(composer).length > 0) return true;
+    const active = document.activeElement;
+    return Boolean(active && (active === composer || composer.contains(active)));
+  }
+
+  function resetPassiveNotFoundBackoff() {
+    passiveNotFoundKey = '';
+    passiveNotFoundCount = 0;
+  }
+
+  function findModelPickerButton() {
+    const controlBar = document.getElementById('web-ai-local-mcp-control-bar');
+    const explicitSelectors = [
+      '[data-test-id="bard-mode-menu-button"]',
+      'bard-mode-switcher button',
+      '[data-test-id*="model-picker" i] button',
+      '[data-test-id*="mode-switcher" i] button',
+      'button.input-area-switch',
+    ];
+    for (const sel of explicitSelectors) {
+      for (const btn of document.querySelectorAll(sel)) {
+        if (!btn || (controlBar && controlBar.contains(btn))) continue;
+        if (!isVisible(btn) || btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
+        if (btn.closest('model-response, user-query, nav, aside, mat-dialog-container, [role="dialog"]')) continue;
+        return btn;
+      }
+    }
+
+    const fallbackSelectors = [
+      'input-container button',
+      'input-area-v2 button',
+      'header button',
+      'top-bar-actions button',
+      'main button[aria-haspopup]',
+      'main button[aria-expanded]',
+    ];
+    for (const sel of fallbackSelectors) {
+      for (const btn of document.querySelectorAll(sel)) {
+        if (!btn || (controlBar && controlBar.contains(btn))) continue;
+        if (!isVisible(btn) || btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
+        if (
+          btn.closest(
+            'model-response, user-query, nav, aside, mat-dialog-container, [role="dialog"], ' +
+              '[data-test-id*="conversation" i], [data-test-id*="chat-title" i], [data-test-id*="account" i]'
+          )
+        ) {
+          continue;
+        }
+        const hasPopup = btn.hasAttribute('aria-haspopup') || btn.hasAttribute('aria-expanded');
+        if (!hasPopup) continue;
+        const txt = getCleanButtonText(btn);
+        const aria = String(btn.getAttribute('aria-label') || '').trim();
+        const combined = `${txt} ${aria}`.trim();
+        if (!combined || combined.length > 64) continue;
+        if (MODEL_PICKER_FORBIDDEN_RE.test(combined)) continue;
+        if (MODEL_PICKER_KNOWN_RE.test(combined)) return btn;
+      }
+    }
+    return null;
+  }
+
+  function findModelMenuOption(target) {
+    const selectors = [
+      '.cdk-overlay-container [role="menuitemradio"]',
+      '.cdk-overlay-container [role="menuitem"]',
+      '.cdk-overlay-container [role="option"]',
+      '.cdk-overlay-container .mat-mdc-menu-item',
+      '.cdk-overlay-container button',
+      '[role="menu"] [role="menuitem"]',
+      '[role="menu"] [role="menuitemradio"]',
+      '[role="listbox"] [role="option"]',
+    ];
+    const matches = [];
+    const seen = new Set();
+    for (const sel of selectors) {
+      for (const item of document.querySelectorAll(sel)) {
+        if (!item || seen.has(item)) continue;
+        seen.add(item);
+        if (!isVisible(item)) continue;
+        if (item.disabled || item.getAttribute('aria-disabled') === 'true') continue;
+        const txt = getCleanButtonText(item);
+        const aria = String(item.getAttribute('aria-label') || '').trim();
+        const combined = `${txt} ${aria}`.trim();
+        if (!combined || !matchesModelName(combined, target)) continue;
+        if (MODEL_UPGRADE_RE.test(combined)) continue;
+        matches.push({ item, len: combined.length });
+      }
+    }
+    if (matches.length === 0) return null;
+    matches.sort((a, b) => a.len - b.len);
+    return matches[0].item;
+  }
+
+  function closeOpenOverlaysEscape() {
+    const targetEl =
+      document.activeElement && document.activeElement !== document.body
+        ? document.activeElement
+        : document.body || document;
+    for (const type of ['keydown', 'keyup']) {
+      try {
+        targetEl.dispatchEvent(
+          new KeyboardEvent(type, {
+            key: 'Escape',
+            code: 'Escape',
+            keyCode: 27,
+            which: 27,
+            bubbles: true,
+            cancelable: true,
+          })
+        );
+      } catch (_) {}
+    }
+  }
+
+  async function ensureLockedModel(opts = {}) {
+    const force = Boolean(opts && opts.force);
+    if (!modelLockEnabled || !modelLockTarget) return { ok: true, status: 'disabled' };
+    while (inFlightModelLockPromise) {
+      if (!force) return { ok: false, status: 'busy' };
+      try {
+        await inFlightModelLockPromise;
+      } catch (_) {}
+      if (!modelLockEnabled || !modelLockTarget) return { ok: true, status: 'disabled' };
+    }
+
+    const now = Date.now();
+    const notFoundKey = `${location.pathname}::${modelLockTarget.toLowerCase()}`;
+    if (!force) {
+      if (now - lastModelLockAttemptAt < CONFIG.modelLockCooldownMs) {
+        return { ok: true, status: 'cooldown' };
+      }
+      if (passiveNotFoundKey === notFoundKey && passiveNotFoundCount >= 2) {
+        return { ok: false, status: 'paused_not_found' };
+      }
+      if (isComposerFocusedOrNonEmpty() || hasVisibleOverlay()) {
+        return { ok: true, status: 'deferred_user_active' };
+      }
+    }
+
+    const picker = findModelPickerButton();
+    if (!picker) return { ok: false, status: 'no_picker' };
+    const currentLabel = `${getCleanButtonText(picker)} ${picker.getAttribute('aria-label') || ''}`.trim();
+    if (matchesModelName(currentLabel, modelLockTarget)) {
+      resetPassiveNotFoundBackoff();
+      return { ok: true, status: 'already_locked' };
+    }
+
+    lastModelLockAttemptAt = now;
+    const run = (async () => {
+      try {
+        picker.click();
+        let picked = null;
+        const deadline = Date.now() + 1500;
+        while (Date.now() < deadline) {
+          await sleep(90);
+          picked = findModelMenuOption(modelLockTarget);
+          if (picked) break;
+        }
+        if (!picked) {
+          closeOpenOverlaysEscape();
+          await sleep(120);
+          if (!force) {
+            if (passiveNotFoundKey === notFoundKey) {
+              passiveNotFoundCount += 1;
+            } else {
+              passiveNotFoundKey = notFoundKey;
+              passiveNotFoundCount = 1;
+            }
+          }
+          return { ok: false, status: 'option_not_found' };
+        }
+        clickApproveElement(picked);
+        await sleep(260);
+        const afterPicker = findModelPickerButton() || picker;
+        const afterLabel = `${getCleanButtonText(afterPicker)} ${afterPicker.getAttribute('aria-label') || ''}`.trim();
+        const switched = matchesModelName(afterLabel, modelLockTarget);
+        if (switched) {
+          resetPassiveNotFoundBackoff();
+          modelLockSwitchCount += 1;
+          updateModelLockBtn(`锁模型：已切回${modelLockTarget}`);
+          if (modelLockFeedbackTimer !== null) clearTimeout(modelLockFeedbackTimer);
+          modelLockFeedbackTimer = setTimeout(() => {
+            modelLockFeedbackTimer = null;
+            updateModelLockBtn();
+          }, 1800);
+          return { ok: true, status: 'switched' };
+        }
+        closeOpenOverlaysEscape();
+        await sleep(100);
+        return { ok: false, status: 'verify_failed' };
+      } catch (err) {
+        console.error('[web-ai-local-mcp model-lock]', err);
+        closeOpenOverlaysEscape();
+        return { ok: false, status: 'error' };
+      } finally {
+        if (inFlightModelLockPromise === run) {
+          inFlightModelLockPromise = null;
+        }
+      }
+    })();
+
+    inFlightModelLockPromise = run;
+    return run;
+  }
+
   async function triggerAutoResume() {
     const composer = findComposer();
     if (!composer) return { ok: false, reason: 'no_composer' };
@@ -323,6 +577,7 @@
       return { ok: false, reason: 'draft_present' };
     }
 
+    await ensureLockedModel({ force: true });
     clearComposer(composer);
     await sleep(120);
 
@@ -420,6 +675,7 @@
     isAutoMentionSending = true;
     updateAutoMentionBtn('自动@：挂载中...');
     try {
+      await ensureLockedModel({ force: true });
       moveCaretToEnd(composer);
       const curText = getComposerText(composer);
       const prefix = curText && !/\s$/.test(curText) ? ' ' : '';
@@ -840,13 +1096,70 @@
       approveBtn.blur();
     });
 
+    const modelLockBtn = document.createElement('button');
+    modelLockBtn.id = 'web-ai-local-mcp-model-lock-btn';
+    modelLockBtn.type = 'button';
+    modelLockBtn.tabIndex = -1;
+    modelLockBtn.style.cssText = baseBtnCss;
+    modelLockBtn.title = '开启后，发送前及空闲时自动锁定目标模型（默认 Pro），防止偶发切回 Flash；Shift+点击可修改目标模型名';
+    modelLockBtn.addEventListener('mousedown', (ev) => {
+      ev.preventDefault();
+    });
+    modelLockBtn.addEventListener('click', (ev) => {
+      if (ev.shiftKey) {
+        const nextName = window.prompt('请输入要锁定的 Gemini 模型名称（如 Pro / Flash / Pro）：', modelLockTarget);
+        if (nextName !== null && nextName.trim()) {
+          modelLockTarget = nextName.trim().slice(0, 32);
+          localStorage.setItem(CONFIG.modelLockTargetStorageKey, modelLockTarget);
+          modelLockEnabled = true;
+          localStorage.setItem(CONFIG.modelLockStorageKey, 'true');
+          resetPassiveNotFoundBackoff();
+          updateModelLockBtn();
+          reportCurrentSession();
+          ensureLockedModel({ force: true });
+        }
+        modelLockBtn.blur();
+        return;
+      }
+      modelLockEnabled = !modelLockEnabled;
+      localStorage.setItem(CONFIG.modelLockStorageKey, String(modelLockEnabled));
+      resetPassiveNotFoundBackoff();
+      updateModelLockBtn();
+      reportCurrentSession();
+      if (modelLockEnabled) ensureLockedModel({ force: true });
+      modelLockBtn.blur();
+    });
+
+    bar.appendChild(modelLockBtn);
     bar.appendChild(approveBtn);
     bar.appendChild(mentionBtn);
     bar.appendChild(pill);
     document.body.appendChild(bar);
+    updateModelLockBtn();
     updateAutoApproveBtn();
     updateAutoMentionBtn();
     updatePill();
+  }
+
+  function updateModelLockBtn(extra = '') {
+    const btn = document.getElementById('web-ai-local-mcp-model-lock-btn');
+    if (!btn) return;
+    if (extra) {
+      btn.textContent = extra;
+      btn.style.opacity = '0.96';
+      btn.style.borderColor = 'rgba(167,139,250,0.88)';
+      return;
+    }
+    if (modelLockEnabled) {
+      const suffix = modelLockSwitchCount > 0 ? ` (${modelLockSwitchCount})` : '';
+      btn.textContent = `锁模型：${modelLockTarget}${suffix}`;
+      btn.style.opacity = '0.96';
+      btn.style.borderColor = 'rgba(167,139,250,0.78)';
+    } else {
+      btn.textContent = '锁模型：关';
+      btn.style.opacity = '0.62';
+      btn.style.borderColor = 'rgba(148,163,184,0.38)';
+    }
   }
 
   function updateAutoApproveBtn(extra = '') {
@@ -962,6 +1275,10 @@
     }
     wasGenerating = false;
 
+    if (modelLockEnabled && !document.hidden && !isMentionMenuOpen() && !inFlightModelLockPromise) {
+      ensureLockedModel({ force: false });
+    }
+
     const latest = getLatestModelResponse();
     if (!latest || !latest.text) return;
 
@@ -1000,6 +1317,7 @@
             title: document.title || '',
             account_email: detectCurrentGoogleEmail(),
             fingerprint,
+            lock_model: modelLockEnabled ? modelLockTarget : '',
           },
           50000
         );
@@ -1034,6 +1352,7 @@
             title: document.title || '',
             account_email: detectCurrentGoogleEmail(),
             fingerprint,
+            lock_model: modelLockEnabled ? modelLockTarget : '',
           },
           50000
         );
@@ -1120,6 +1439,16 @@
       } else if (ev.key === CONFIG.autoMentionStorageKey) {
         autoMentionEnabled = ev.newValue !== 'false';
         updateAutoMentionBtn();
+      } else if (ev.key === CONFIG.modelLockStorageKey) {
+        modelLockEnabled = ev.newValue !== 'false';
+        resetPassiveNotFoundBackoff();
+        updateModelLockBtn();
+        reportCurrentSession();
+      } else if (ev.key === CONFIG.modelLockTargetStorageKey) {
+        modelLockTarget = (ev.newValue || CONFIG.defaultModelLockTarget).trim() || CONFIG.defaultModelLockTarget;
+        resetPassiveNotFoundBackoff();
+        updateModelLockBtn();
+        reportCurrentSession();
       } else if (ev.key === CONFIG.storageKey) {
         enabled = ev.newValue !== 'false';
         updatePill();

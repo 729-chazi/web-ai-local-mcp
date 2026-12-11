@@ -291,7 +291,7 @@ class TestDelegateDispatchAndCli(unittest.TestCase):
         )
         buf = io.StringIO()
         with mock.patch.object(cli, "_resolve_ai_studio_api_key", return_value=""), mock.patch.object(sys, "stdout", buf):
-            code = cli.main(["--mode", "verify", "--prompt", "Run tests", "--port", "8765"], opener=opener_pass)
+            code = cli.main(["--backend", "gemini-web", "--mode", "verify", "--prompt", "Run tests", "--port", "8765"], opener=opener_pass)
         self.assertEqual(code, 0)
         out = json.loads(buf.getvalue())
         self.assertTrue(out["ok"])
@@ -355,7 +355,7 @@ class TestDelegateDispatchAndCli(unittest.TestCase):
         )
         buf = io.StringIO()
         with mock.patch.object(cli, "_resolve_ai_studio_api_key", return_value=""), mock.patch.object(sys, "stdout", buf):
-            code = cli.main(["--prompt", "Check UI"], opener=opener_human)
+            code = cli.main(["--backend", "gemini-web", "--prompt", "Check UI"], opener=opener_human)
         self.assertEqual(code, 4)
 
         buf_err = io.StringIO()

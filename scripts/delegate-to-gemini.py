@@ -56,7 +56,7 @@ except Exception:  # pragma: no cover - standalone fallback
     _task_bus = None
 
 VALID_MODES = ("verify", "review", "verify-and-review", "visual-acceptance", "custom")
-VALID_BACKENDS = ("auto", "ai-studio", "gemini-web")
+VALID_BACKENDS = ("auto", "aistudio-web", "ai-studio", "gemini-web")
 VALID_THINKING_LEVELS = ("low", "medium", "high", "xhigh")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -129,11 +129,12 @@ _KEY_ENV_NAMES = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "AI_STUDIO_API_KEY")
 class AiStudioFallbackError(Exception):
     """Raised when AI Studio fails in a way that auto mode can safely fall back from."""
 
-    def __init__(self, reason: str, message: str, http_status: int | None = None):
+    def __init__(self, reason: str, message: str, http_status: int | None = None, needs_human: bool = False):
         super().__init__(message)
         self.reason = reason
         self.message = message
         self.http_status = http_status
+        self.needs_human = needs_human
 
 
 class AiStudioFatalError(Exception):
@@ -989,6 +990,152 @@ def _run_ai_studio(
     return (EXIT_PASSED if state == "passed" else EXIT_FAILED), out
 
 
+def _extract_json_object_from_text(raw_text: str) -> dict[str, Any]:
+    cleaned = str(raw_text or "").strip()
+    if not cleaned:
+        raise AiStudioFallbackError("ai_studio_empty_response", "AI Studio returned empty content.")
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.DOTALL).strip()
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    # Fallback: locate the outermost JSON object inside prose or fenced blocks
+    match = re.search(r"\{[\s\S]*\}", cleaned)
+    if match:
+        try:
+            parsed = json.loads(match.group(0))
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+    raise AiStudioFallbackError("ai_studio_invalid_json", "AI Studio returned non-JSON output.")
+
+
+def _run_aistudio_web(
+    *,
+    args: argparse.Namespace,
+    prompt_text: str,
+    cwd: Path,
+    validated_attachments: list[str],
+    context_files: list[Path],
+    model: str,
+    http_opener: urllib.request.OpenerDirector,
+    secret: str,
+    extra_secrets: list[tuple[str, str]],
+) -> tuple[int, dict[str, Any]]:
+    host = str(args.host or "127.0.0.1").strip().lower()
+    host_port = _format_host_port(host, int(args.port))
+    origin = f"http://{host_port}"
+    base_url = origin
+
+    local_tests_passed: bool | None = None
+    test_exit_code: int | None = None
+    test_output = ""
+    if args.test_cmd:
+        local_tests_passed, test_exit_code, test_output = _run_local_test_cmd(
+            args.test_cmd, cwd, float(args.timeout)
+        )
+
+    git_context = _collect_git_and_file_context(cwd, context_files)
+    redacted_prompt = _redact_text(prompt_text, extra_secrets)
+    redacted_test_cmd = _redact_text(args.test_cmd, extra_secrets)
+
+    test_section = ""
+    if args.test_cmd:
+        redacted_test_out = _redact_text(test_output, extra_secrets)
+        test_section = (
+            f"## Local Test Execution\n"
+            f"- Command: `{redacted_test_cmd}`\n"
+            f"- Exit code: {test_exit_code} (passed={local_tests_passed})\n"
+            f"```text\n{redacted_test_out or '(no output)'}\n```"
+        )
+
+    schema_hint = (
+        'Return ONLY a single valid JSON object (no markdown prose outside JSON, total <= 3 KiB) with keys:\n'
+        '{"status":"passed"|"failed"|"needs_human","summary":"...","tests_passed":true|false,'
+        '"blockers":["file:line ..."],"mediums":["file:line ..."],"minors":["file:line ..."],'
+        '"next_actions":["..."],"artifacts":["..."]}'
+    )
+    full_prompt = (
+        "You are an independent, strict senior software engineer performing code review, test verification, "
+        "and/or visual acceptance. Rely strictly on the provided test output, git diff, full changed files, "
+        "context files, and attached images/PDFs. Never fabricate test results or file paths. "
+        "Cite exact file:line for every blocker/medium/minor.\n\n"
+        f"{schema_hint}\n\n"
+        f"# Delegated Task ({args.mode})\n"
+        f"- Working directory: `{cwd}`\n"
+        f"- Task instructions:\n{redacted_prompt or '(none provided)'}\n\n"
+        f"{test_section}\n\n"
+        f"## Repository Context\n{_redact_text(git_context, extra_secrets)}\n"
+    ).strip()
+
+    web_model = "Pro" if "pro" in model.lower() else model
+    req_timeout = max(30.0, min(float(args.timeout), 420.0))
+    payload = {
+        "prompt": full_prompt,
+        "cwd": str(cwd),
+        "attachments": validated_attachments,
+        "account_id": args.account,
+        "model": web_model,
+        "thinking": args.thinking,
+        "timeout_seconds": req_timeout,
+    }
+
+    try:
+        http_status, resp_json = _http_json(
+            http_opener,
+            "POST",
+            f"{base_url}/activity/delegate/aistudio-web",
+            origin,
+            payload=payload,
+            timeout=req_timeout + 35.0,
+            secret=secret,
+        )
+    except urllib.error.URLError as exc:
+        raise AiStudioFallbackError("aistudio_web_connection_failed", f"Cannot reach local MCP server: {exc.reason}")
+    except TimeoutError:
+        raise AiStudioFallbackError("aistudio_web_timeout", "AI Studio Web UI request timed out.")
+    except Exception as exc:
+        raise AiStudioFallbackError("aistudio_web_request_error", _redact_text(str(exc), extra_secrets))
+
+    if http_status != 200 or not resp_json.get("ok"):
+        reason = str(resp_json.get("reason") or resp_json.get("error") or f"http_{http_status}")
+        err_msg = _redact_text(
+            str(resp_json.get("error") or resp_json.get("message") or f"AI Studio Web UI failed ({reason})"),
+            extra_secrets,
+        )
+        raise AiStudioFallbackError(
+            f"aistudio_web_{reason}",
+            err_msg,
+            http_status=http_status,
+            needs_human=bool(resp_json.get("needs_human")),
+        )
+
+    parsed_report = _extract_json_object_from_text(str(resp_json.get("text") or ""))
+    normalized = _normalize_ai_studio_report(
+        parsed_report,
+        has_test_cmd=bool(args.test_cmd),
+        local_tests_passed=local_tests_passed,
+        test_cmd=args.test_cmd,
+        extra_secrets=extra_secrets,
+    )
+    state = normalized["status"]
+    out = {
+        "ok": state == "passed",
+        "backend": "aistudio-web",
+        "model": str(resp_json.get("model") or web_model),
+        "thinking": str(resp_json.get("thinking") or args.thinking),
+        "state": state,
+        **normalized,
+    }
+    if state == "needs_human":
+        return EXIT_NEEDS_HUMAN, out
+    return (EXIT_PASSED if state == "passed" else EXIT_FAILED), out
+
+
 def _run_gemini_web(
     *,
     args: argparse.Namespace,
@@ -1213,7 +1360,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--backend",
         choices=VALID_BACKENDS,
         default="auto",
-        help="Execution backend: 'auto' (AI Studio first, fallback to Gemini Web), 'ai-studio', or 'gemini-web' (default: auto)",
+        help=(
+            "Execution backend: 'auto' (aistudio.google.com Web UI Pro daily Pro High quota first, "
+            "auto-fallback to Gemini Web), 'aistudio-web', 'ai-studio' (Developer REST API), "
+            "or 'gemini-web' (default: auto)"
+        ),
     )
     parser.add_argument(
         "--model",
@@ -1377,61 +1528,75 @@ def main(
         backend = "gemini-web"
 
     fallback_reason = ""
-    if backend in ("auto", "ai-studio"):
+    if backend in ("auto", "aistudio-web"):
+        try:
+            code, out = _run_aistudio_web(
+                args=args,
+                prompt_text=prompt_text,
+                cwd=cwd_path,
+                validated_attachments=validated_attachments,
+                context_files=validated_context_files,
+                model=model,
+                http_opener=http_opener,
+                secret=secret,
+                extra_secrets=extra_secrets,
+            )
+            _emit_output(out, args.format)
+            return code
+        except AiStudioFallbackError as exc:
+            if backend == "aistudio-web":
+                err_out = {
+                    "ok": False,
+                    "backend": "aistudio-web",
+                    "model": "Pro" if "pro" in model.lower() else model,
+                    "error": exc.reason,
+                    "message": exc.message,
+                }
+                if exc.needs_human:
+                    err_out["state"] = "needs_human"
+                    err_out["needs_human"] = True
+                _emit_output(err_out, args.format)
+                return EXIT_NEEDS_HUMAN if exc.needs_human else EXIT_ERROR
+            fallback_reason = exc.reason
+
+    if backend == "ai-studio":
         if not api_key:
-            if backend == "ai-studio":
-                _emit_output(
-                    {
-                        "ok": False,
-                        "backend": "ai-studio",
-                        "error": "missing_api_key",
-                        "message": "No Google AI Studio API key found (set GEMINI_API_KEY, GOOGLE_API_KEY, or AI_STUDIO_API_KEY_FILE).",
-                    },
-                    args.format,
-                )
-                return EXIT_ERROR
-            fallback_reason = "no_ai_studio_api_key"
-        else:
-            try:
-                code, out = _run_ai_studio(
-                    args=args,
-                    prompt_text=prompt_text,
-                    cwd=cwd_path,
-                    validated_attachments=validated_attachments,
-                    context_files=validated_context_files,
-                    api_key=api_key,
-                    model=model,
-                    opener=ext_opener,
-                    extra_secrets=extra_secrets,
-                )
-                _emit_output(out, args.format)
-                return code
-            except AiStudioFatalError as exc:
-                _emit_output(
-                    {
-                        "ok": False,
-                        "backend": "ai-studio",
-                        "model": model,
-                        "error": exc.reason,
-                        "message": exc.message,
-                    },
-                    args.format,
-                )
-                return EXIT_ERROR
-            except AiStudioFallbackError as exc:
-                if backend == "ai-studio":
-                    _emit_output(
-                        {
-                            "ok": False,
-                            "backend": "ai-studio",
-                            "model": model,
-                            "error": exc.reason,
-                            "message": exc.message,
-                        },
-                        args.format,
-                    )
-                    return EXIT_ERROR
-                fallback_reason = exc.reason
+            _emit_output(
+                {
+                    "ok": False,
+                    "backend": "ai-studio",
+                    "error": "missing_api_key",
+                    "message": "No Google AI Studio API key found (set GEMINI_API_KEY, GOOGLE_API_KEY, or AI_STUDIO_API_KEY_FILE).",
+                },
+                args.format,
+            )
+            return EXIT_ERROR
+        try:
+            code, out = _run_ai_studio(
+                args=args,
+                prompt_text=prompt_text,
+                cwd=cwd_path,
+                validated_attachments=validated_attachments,
+                context_files=validated_context_files,
+                api_key=api_key,
+                model=model,
+                opener=ext_opener,
+                extra_secrets=extra_secrets,
+            )
+            _emit_output(out, args.format)
+            return code
+        except (AiStudioFatalError, AiStudioFallbackError) as exc:
+            _emit_output(
+                {
+                    "ok": False,
+                    "backend": "ai-studio",
+                    "model": model,
+                    "error": exc.reason,
+                    "message": exc.message,
+                },
+                args.format,
+            )
+            return EXIT_ERROR
 
     code, out = _run_gemini_web(
         args=args,

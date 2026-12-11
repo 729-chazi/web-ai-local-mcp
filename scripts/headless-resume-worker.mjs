@@ -684,7 +684,264 @@ function buildInspectPageExpr(expectedConvId = '') {
 })()`;
 }
 
-async function performResumeInHeadless({ url, accountId, lastFingerprint = '', pollMode = false }) {
+async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
+  const hasExplicit = lockModel !== undefined && lockModel !== null;
+  const rawTarget = String(hasExplicit ? lockModel : (process.env.MCP_HEADLESS_LOCK_MODEL || '')).trim();
+  if (!rawTarget || /^(?:off|none|0|false)$/i.test(rawTarget)) {
+    return { ok: true, status: 'disabled', target: '' };
+  }
+  const target = rawTarget.slice(0, 32);
+
+  const checkAndOpenExpr = `(() => {
+    const target = ${JSON.stringify(target)};
+    const knownRe = /(?:^|[^a-z0-9])(?:pro|flash|flash|argon|fast|thinking|pro|flash|ultra|2\\.5|3\\.0|3\\.1)(?:$|[^a-z0-9])|(?:快速|思考|推理|模型)/i;
+    const forbiddenRe = /(?:send|stop|upload|attach|settings|sign\\s*out|delete|share|new\\s*chat|rename|pin|help|feedback|upgrade|subscribe|account|profile|conversation|more\\s*options|发送|停止|上传|附件|设置|退出|删除|分享|新对话|重命名|帮助|反馈|升级|订阅|账号|账户|更多|选项)/i;
+    const matchesTarget = (txt) => {
+      const clean = String(txt || '').replace(/\\s+/g, ' ').trim();
+      if (!clean) return false;
+      if (/^[a-z0-9._+-]+$/i.test(target)) {
+        const esc = target.replace(/[.*+?^\${}()|[\\]\\\\]/g, '\\\\$&');
+        return new RegExp('(?:^|[^a-z0-9])' + esc + '(?:$|[^a-z0-9])', 'i').test(clean);
+      }
+      return clean.toLowerCase().includes(target.toLowerCase());
+    };
+    const isVis = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+    };
+    const cleanBtnText = (el) => {
+      if (!el) return '';
+      try {
+        const clone = el.cloneNode(true);
+        clone.querySelectorAll('mat-icon, svg, [aria-hidden="true"]').forEach((n) => n.remove());
+        const txt = (clone.innerText || clone.textContent || '').replace(/\\s+/g, ' ').trim();
+        if (txt) return txt;
+      } catch {}
+      return (el.innerText || el.textContent || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+    };
+    const findPicker = () => {
+      const explicitSels = [
+        '[data-test-id="bard-mode-menu-button"]',
+        'bard-mode-switcher button',
+        '[data-test-id*="model-picker" i] button',
+        '[data-test-id*="mode-switcher" i] button',
+        'button.input-area-switch',
+      ];
+      for (const sel of explicitSels) {
+        for (const btn of document.querySelectorAll(sel)) {
+          if (!isVis(btn)) continue;
+          if (btn.closest('model-response, user-query, nav, aside, mat-dialog-container, [role="dialog"]')) continue;
+          return btn;
+        }
+      }
+      const fallbackSels = [
+        'input-container button',
+        'input-area-v2 button',
+        'header button',
+        'top-bar-actions button',
+        'main button[aria-haspopup]',
+        'main button[aria-expanded]',
+      ];
+      for (const sel of fallbackSels) {
+        for (const btn of document.querySelectorAll(sel)) {
+          if (!isVis(btn)) continue;
+          if (
+            btn.closest(
+              'model-response, user-query, nav, aside, mat-dialog-container, [role="dialog"], ' +
+                '[data-test-id*="conversation" i], [data-test-id*="chat-title" i], [data-test-id*="account" i]'
+            )
+          ) {
+            continue;
+          }
+          if (!btn.hasAttribute('aria-haspopup') && !btn.hasAttribute('aria-expanded')) continue;
+          const combined = (cleanBtnText(btn) + ' ' + (btn.getAttribute('aria-label') || '')).trim();
+          if (!combined || combined.length > 64) continue;
+          if (forbiddenRe.test(combined)) continue;
+          if (knownRe.test(combined)) return btn;
+        }
+      }
+      return null;
+    };
+    const picker = findPicker();
+    if (!picker) return { status: 'no_picker' };
+    const label = (cleanBtnText(picker) + ' ' + (picker.getAttribute('aria-label') || '')).trim();
+    if (matchesTarget(label)) return { status: 'already_locked', label };
+    picker.click();
+    return { status: 'opened', label };
+  })()`;
+
+  const openRes = await cdp.evalJs(checkAndOpenExpr).catch(() => ({ status: 'eval_error' }));
+  if (!openRes || openRes.status !== 'opened') {
+    return { ok: openRes?.status === 'already_locked', status: openRes?.status || 'no_picker', target };
+  }
+
+  const pickOptionExpr = `(() => {
+    const target = ${JSON.stringify(target)};
+    const upgradeRe = /(?:upgrade|subscribe|升级|订阅)/i;
+    const matchesTarget = (txt) => {
+      const clean = String(txt || '').replace(/\\s+/g, ' ').trim();
+      if (!clean) return false;
+      if (/^[a-z0-9._+-]+$/i.test(target)) {
+        const esc = target.replace(/[.*+?^\${}()|[\\]\\\\]/g, '\\\\$&');
+        return new RegExp('(?:^|[^a-z0-9])' + esc + '(?:$|[^a-z0-9])', 'i').test(clean);
+      }
+      return clean.toLowerCase().includes(target.toLowerCase());
+    };
+    const sels = [
+      '.cdk-overlay-container [role="menuitemradio"]',
+      '.cdk-overlay-container [role="menuitem"]',
+      '.cdk-overlay-container [role="option"]',
+      '.cdk-overlay-container .mat-mdc-menu-item',
+      '.cdk-overlay-container button',
+      '[role="menu"] [role="menuitem"]',
+      '[role="menu"] [role="menuitemradio"]',
+      '[role="listbox"] [role="option"]',
+    ];
+    const seen = new Set();
+    const matches = [];
+    for (const sel of sels) {
+      for (const item of document.querySelectorAll(sel)) {
+        if (!item || seen.has(item)) continue;
+        seen.add(item);
+        const r = item.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        if (item.disabled || item.getAttribute('aria-disabled') === 'true') continue;
+        let cleanTxt = '';
+        try {
+          const clone = item.cloneNode(true);
+          clone.querySelectorAll('mat-icon, svg, [aria-hidden="true"]').forEach((n) => n.remove());
+          cleanTxt = (clone.innerText || clone.textContent || '').replace(/\\s+/g, ' ').trim();
+        } catch {
+          cleanTxt = (item.innerText || item.textContent || '').replace(/\\s+/g, ' ').trim();
+        }
+        const txt = (cleanTxt + ' ' + (item.getAttribute('aria-label') || '')).replace(/\\s+/g, ' ').trim();
+        if (!txt || !matchesTarget(txt)) continue;
+        if (upgradeRe.test(txt)) continue;
+        matches.push({ item, len: txt.length });
+      }
+    }
+    if (matches.length === 0) return false;
+    matches.sort((a, b) => a.len - b.len);
+    matches[0].item.click();
+    return true;
+  })()`;
+
+  let picked = false;
+  const deadline = Date.now() + 1800;
+  while (Date.now() < deadline) {
+    await sleep(120);
+    picked = await cdp.evalJs(pickOptionExpr).catch(() => false);
+    if (picked) break;
+  }
+
+  if (!picked) {
+    await cdp
+      .send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+      .catch(() => {});
+    await cdp
+      .send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+      .catch(() => {});
+    await sleep(120);
+    return { ok: false, status: 'option_not_found', target };
+  }
+
+  await sleep(300);
+  const verifyRes = await cdp
+    .evalJs(`(() => {
+      const target = ${JSON.stringify(target)};
+      const matchesTarget = (txt) => {
+        const clean = String(txt || '').replace(/\\s+/g, ' ').trim();
+        if (!clean) return false;
+        if (/^[a-z0-9._+-]+$/i.test(target)) {
+          const esc = target.replace(/[.*+?^\${}()|[\\]\\\\]/g, '\\\\$&');
+          return new RegExp('(?:^|[^a-z0-9])' + esc + '(?:$|[^a-z0-9])', 'i').test(clean);
+        }
+        return clean.toLowerCase().includes(target.toLowerCase());
+      };
+      const cleanBtnText = (el) => {
+        if (!el) return '';
+        try {
+          const clone = el.cloneNode(true);
+          clone.querySelectorAll('mat-icon, svg, [aria-hidden="true"]').forEach((n) => n.remove());
+          return (clone.innerText || clone.textContent || '').replace(/\\s+/g, ' ').trim();
+        } catch {
+          return (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+        }
+      };
+      const knownRe = /(?:^|[^a-z0-9])(?:pro|flash|flash|argon|fast|thinking|pro|flash|ultra|2\\.5|3\\.0|3\\.1)(?:$|[^a-z0-9])|(?:快速|思考|推理|模型)/i;
+      const forbiddenRe = /(?:send|stop|upload|attach|settings|sign\\s*out|delete|share|new\\s*chat|rename|pin|help|feedback|upgrade|subscribe|account|profile|conversation|more\\s*options|发送|停止|上传|附件|设置|退出|删除|分享|新对话|重命名|帮助|反馈|升级|订阅|账号|账户|更多|选项)/i;
+      const isVis = (el) => {
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+      };
+      const sels = [
+        '[data-test-id="bard-mode-menu-button"]',
+        'bard-mode-switcher button',
+        '[data-test-id*="model-picker" i] button',
+        '[data-test-id*="mode-switcher" i] button',
+        'button.input-area-switch',
+      ];
+      let picker = null;
+      for (const sel of sels) {
+        for (const btn of document.querySelectorAll(sel)) {
+          if (!isVis(btn)) continue;
+          if (btn.closest('model-response, user-query, nav, aside, mat-dialog-container, [role="dialog"]')) continue;
+          picker = btn;
+          break;
+        }
+        if (picker) break;
+      }
+      if (!picker) {
+        const fallbackSels = [
+          'input-container button',
+          'input-area-v2 button',
+          'header button',
+          'top-bar-actions button',
+          'main button[aria-haspopup]',
+          'main button[aria-expanded]',
+        ];
+        for (const sel of fallbackSels) {
+          for (const btn of document.querySelectorAll(sel)) {
+            if (!isVis(btn)) continue;
+            if (
+              btn.closest(
+                'model-response, user-query, nav, aside, mat-dialog-container, [role="dialog"], ' +
+                  '[data-test-id*="conversation" i], [data-test-id*="chat-title" i], [data-test-id*="account" i]'
+              )
+            ) {
+              continue;
+            }
+            if (!btn.hasAttribute('aria-haspopup') && !btn.hasAttribute('aria-expanded')) continue;
+            const combined = (cleanBtnText(btn) + ' ' + (btn.getAttribute('aria-label') || '')).trim();
+            if (!combined || combined.length > 64 || forbiddenRe.test(combined)) continue;
+            if (knownRe.test(combined)) {
+              picker = btn;
+              break;
+            }
+          }
+          if (picker) break;
+        }
+      }
+      if (!picker) return { matched: false, label: '' };
+      const label = (cleanBtnText(picker) + ' ' + (picker.getAttribute('aria-label') || '')).trim();
+      return { matched: matchesTarget(label), label };
+    })()`)
+    .catch(() => ({ matched: false, label: '' }));
+  if (verifyRes && verifyRes.matched === false) {
+    await cdp
+      .send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+      .catch(() => {});
+    await cdp
+      .send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+      .catch(() => {});
+    return { ok: false, status: 'verify_failed', target, label: verifyRes.label || '' };
+  }
+  return { ok: true, status: 'switched', target };
+}
+
+async function performResumeInHeadless({ url, accountId, lastFingerprint = '', pollMode = false, lockModel = undefined }) {
   if (!GEMINI_URL_RE.test(url)) {
     throw new Error('安全拦截：仅允许监听 https://gemini.google.com/app/... 会话链接');
   }
@@ -803,6 +1060,11 @@ async function performResumeInHeadless({ url, accountId, lastFingerprint = '', p
         return { ok: false, reason: 'draft_present', fingerprint: fp };
       }
 
+      const modelLock = await ensureLockedModelInHeadless(cdp, lockModel).catch(() => ({
+        ok: false,
+        status: 'error',
+      }));
+
       // 聚焦主输入框并用真 CDP Input.insertText 输入 @Web AI Local MCP
       const focused = await cdp.evalJs(`(() => {
         const sels = [
@@ -907,7 +1169,7 @@ async function performResumeInHeadless({ url, accountId, lastFingerprint = '', p
       }
 
       await sleep(400);
-      return { ok: true, reason: 'resumed', pickedMention: !!picked, fingerprint: fp };
+      return { ok: true, reason: 'resumed', pickedMention: !!picked, fingerprint: fp, modelLock };
     } finally {
       // 切回 about:blank 释放页面持续渲染占用（无论是否触发发送）
       try {
@@ -932,7 +1194,7 @@ async function performResumeInHeadless({ url, accountId, lastFingerprint = '', p
   return first;
 }
 
-async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, attachments, accountId }) {
+async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, attachments, accountId, lockModel = undefined }) {
   if (!ACCOUNT_ID_RE.test(accountId)) {
     throw new Error(`无效的账号 ID: ${accountId}`);
   }
@@ -967,14 +1229,19 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
     if (isTimedOut()) {
       return { ok: false, reason: 'dispatch_timeout', error: 'CDP 投递超出总时间预算（75s）' };
     }
-    const entry = await ensureChrome(accountId, { forceCookieSync });
-    if (entry && entry.loginInProgress) {
-      return {
-        ok: false,
-        needs_human: true,
-        reason: 'login_in_progress',
-        error: `账号 ${accountId} 正在登录窗口中，请先完成登录并退出登录窗口`,
-      };
+    let entry;
+    try {
+      entry = await ensureWatcherBrowser(accountId, forceCookieSync);
+    } catch (err) {
+      if (err && err.code === 'LOGIN_IN_PROGRESS') {
+        return {
+          ok: false,
+          needs_human: true,
+          reason: 'login_in_progress',
+          error: err.message || `账号 ${accountId} 正在登录窗口中，请先完成登录并退出登录窗口`,
+        };
+      }
+      throw err;
     }
     const target = await waitForTarget(entry.port);
     const cdp = new CdpClient(target.webSocketDebuggerUrl);
@@ -1063,6 +1330,11 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
       if (!state || !state.composerFound) {
         return { ok: false, needs_human: true, reason: 'no_composer', error: '未找到 Gemini 新对话输入框' };
       }
+
+      const modelLock = await ensureLockedModelInHeadless(cdp, lockModel).catch(() => ({
+        ok: false,
+        status: 'error',
+      }));
 
       // Optional native file attachment upload via CDP DOM.setFileInputFiles
       let attachedCount = 0;
@@ -1307,7 +1579,600 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
         pickedMention: true,
         attachedCount,
         chatUrl,
+        modelLock,
       };
+    } finally {
+      try {
+        await cdp.send('Page.setInterceptFileChooserDialog', { enabled: false }, 2000);
+      } catch {}
+      try {
+        await cdp.send('Page.navigate', { url: 'about:blank' }, 4000);
+      } catch {}
+      cdp.close();
+    }
+  };
+
+  const first = await runAttempt(false);
+  if (!first.ok && first.reason === 'auth_required' && !isTimedOut()) {
+    try {
+      return await runAttempt(true);
+    } catch (syncErr) {
+      return {
+        ok: false,
+        needs_human: true,
+        reason: 'auth_required',
+        error: String(syncErr?.message || first.error || '无头浏览器未登录'),
+      };
+    }
+  }
+  return first;
+}
+
+async function runAiStudioWebInHeadless({
+  promptText,
+  attachments = [],
+  accountId = 'acct-1',
+  model = 'Pro',
+  thinking = 'high',
+  timeoutMs = 180000,
+}) {
+  if (!ACCOUNT_ID_RE.test(accountId)) {
+    throw new Error(`无效的账号 ID: ${accountId}`);
+  }
+  const cleanPrompt = String(promptText || '').trim();
+  if (!cleanPrompt) {
+    return { ok: false, reason: 'empty_prompt', error: 'AI Studio 网页端提示词不能为空' };
+  }
+  const targetModel = String(model || 'Pro').trim().slice(0, 48) || 'Pro';
+  const targetThinking = String(thinking || 'high').trim().toLowerCase() || 'high';
+  const safeFiles = [];
+  if (Array.isArray(attachments)) {
+    for (const raw of attachments.slice(0, 6)) {
+      const p = String(raw || '').trim();
+      if (!p) continue;
+      if (!path.isAbsolute(p)) {
+        return { ok: false, reason: 'attachment_missing', error: `附件路径必须为绝对路径：${p}` };
+      }
+      let st = null;
+      try {
+        st = fs.statSync(p);
+      } catch {}
+      if (!st || !st.isFile()) {
+        return { ok: false, reason: 'attachment_missing', error: `附件文件不存在或不是常规文件：${p}` };
+      }
+      safeFiles.push(p);
+    }
+  }
+
+  const clampedTimeout = Math.max(30000, Math.min(Number(timeoutMs) || 180000, 420000));
+  const totalDeadline = Date.now() + clampedTimeout;
+  const isTimedOut = () => Date.now() >= totalDeadline;
+
+  const inspectExpr = `(() => {
+    const href = location.href;
+    const isLogin =
+      href.includes('accounts.google.com') ||
+      href.includes('ServiceLogin') ||
+      Boolean(document.querySelector('input[type="password"]'));
+    const quotaRe = /(?:quota\\s*exceeded|rate\\s*limit|resource\\s*exhausted|daily\\s*limit|too\\s*many\\s*requests|reached\\s*(?:your|the)\\s*limit|exceeded\\s*your\\s*current\\s*quota|超出配额|额度已用完|今日额度|请求过于频繁)/i;
+    const errorBanners = Array.from(
+      document.querySelectorAll(
+        '[role="alert"], .mat-mdc-snack-bar-label, .error-message, ms-error-banner, mat-dialog-container'
+      )
+    )
+      .filter((el) => {
+        if (el.closest('ms-chat-turn, ms-prompt-input-wrapper, ms-autosize-textarea')) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      })
+      .map((el) => (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim())
+      .filter(Boolean);
+    const quotaHit = errorBanners.find((t) => quotaRe.test(t)) || '';
+
+    const composerSels = [
+      'ms-autosize-textarea textarea',
+      'textarea[aria-label*="Type something" i]',
+      'textarea[aria-label*="prompt" i]',
+      'textarea[placeholder*="Type something" i]',
+      'textarea[placeholder*="Start typing" i]',
+      'footer textarea',
+      'ms-prompt-input-wrapper textarea',
+      '[contenteditable="true"][role="textbox"]',
+    ];
+    let composer = null;
+    for (const sel of composerSels) {
+      for (const el of document.querySelectorAll(sel)) {
+        const r = el.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0 && !el.closest('mat-dialog-container, [role="dialog"]')) {
+          composer = el;
+          break;
+        }
+      }
+      if (composer) break;
+    }
+
+    const stopSels = [
+      'button[aria-label*="Stop" i]',
+      'button[aria-label*="Cancel" i]',
+      'button[aria-label*="停止"]',
+      'run-button button.stoppable',
+      'button.stop-button',
+    ];
+    let generating = false;
+    for (const sel of stopSels) {
+      for (const btn of document.querySelectorAll(sel)) {
+        const r = btn.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0 && !btn.disabled) {
+          generating = true;
+          break;
+        }
+      }
+      if (generating) break;
+    }
+    if (!generating) {
+      for (const btn of document.querySelectorAll('run-button button, button.run-button, button[type="submit"]')) {
+        const r = btn.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        const txt = ((btn.innerText || btn.textContent || '') + ' ' + (btn.getAttribute('aria-label') || '')).toLowerCase();
+        if (txt.includes('stop') || txt.includes('停止')) {
+          generating = true;
+          break;
+        }
+      }
+    }
+
+    const extractModelTurnText = (turnEl) => {
+      try {
+        const clone = turnEl.cloneNode(true);
+        clone
+          .querySelectorAll(
+            'ms-thought-chunk, .thought-container, .thinking-container, [data-test-id*="thought" i], ' +
+              'mat-expansion-panel, .turn-footer, .actions-container, button, mat-icon, svg'
+          )
+          .forEach((n) => n.remove());
+        return (clone.innerText || clone.textContent || '').trim();
+      } catch {
+        return (turnEl.innerText || turnEl.textContent || '').trim();
+      }
+    };
+
+    const modelTurnSels = [
+      'ms-chat-turn [data-turn-role="Model"]',
+      '[data-turn-role="Model"]',
+      'ms-chat-turn.model',
+      '.chat-turn-container.model',
+      '.model-prompt-container',
+    ];
+    let modelTurns = [];
+    for (const sel of modelTurnSels) {
+      const found = Array.from(document.querySelectorAll(sel)).filter((el) => {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      });
+      if (found.length > 0) {
+        modelTurns = found;
+        break;
+      }
+    }
+    const latestTurnText = modelTurns.length > 0 ? extractModelTurnText(modelTurns[modelTurns.length - 1]) : '';
+    return {
+      href,
+      isLogin,
+      quotaHit,
+      errorBanners: errorBanners.slice(0, 3),
+      composerFound: Boolean(composer),
+      composerTag: composer ? composer.tagName : '',
+      generating,
+      modelTurnCount: modelTurns.length,
+      latestTurnText,
+    };
+  })()`;
+
+  const runAttempt = async (forceSync) => {
+    let entry;
+    try {
+      entry = await ensureWatcherBrowser(accountId, forceSync);
+    } catch (err) {
+      if (err && err.code === 'LOGIN_IN_PROGRESS') {
+        return { ok: false, needs_human: true, reason: 'login_in_progress', error: err.message };
+      }
+      throw err;
+    }
+    const target = await waitForTarget(entry.port, 8000);
+    const cdp = new CdpClient(target.webSocketDebuggerUrl);
+    await cdp.connect();
+    try {
+      await cdp.send('Page.enable');
+      await cdp.send('Runtime.enable');
+      await cdp.send('DOM.enable');
+      await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
+      await cdp.send('Page.bringToFront').catch(() => {});
+      if (safeFiles.length > 0) {
+        await cdp.send('Page.setInterceptFileChooserDialog', { enabled: true }, 5000).catch(() => {});
+      }
+      await cdp.send('Page.navigate', { url: 'https://aistudio.google.com/prompts/new_chat' }, 20000);
+
+      let state = null;
+      const loadDeadline = Math.min(totalDeadline, Date.now() + 25000);
+      while (Date.now() < loadDeadline) {
+        await sleep(700);
+        try {
+          state = await cdp.evalJs(inspectExpr);
+        } catch {
+          continue;
+        }
+        if (!state) continue;
+        if (state.isLogin) {
+          return {
+            ok: false,
+            needs_human: true,
+            reason: 'auth_required',
+            error: `账号 ${accountId} 在 aistudio.google.com 未登录或登录态已失效`,
+          };
+        }
+        if (state.quotaHit) {
+          return { ok: false, reason: 'quota_exceeded', error: `AI Studio 网页端配额受限：${state.quotaHit}` };
+        }
+        if (state.composerFound) break;
+      }
+      if (isTimedOut()) {
+        return { ok: false, reason: 'timeout', error: '等待 AI Studio 网页端就绪超时' };
+      }
+      if (!state || !state.composerFound) {
+        return { ok: false, reason: 'ui_not_ready', error: '未在 aistudio.google.com 找到输入框' };
+      }
+
+      // 1. Best-effort select model (e.g. Pro) in AI Studio right-side settings panel
+      const modelMatchTokens = targetModel.toLowerCase().includes('pro')
+        ? ['pro', 'gemini 4']
+        : [targetModel.toLowerCase()];
+      const modelRes = await cdp
+        .evalJs(`(() => {
+          const tokens = ${JSON.stringify(modelMatchTokens)};
+          const matches = (t) => {
+            const low = String(t || '').toLowerCase();
+            return tokens.some((tok) => low.includes(tok));
+          };
+          const sels = [
+            'ms-model-selector button',
+            'ms-model-selector-v3 button',
+            '[data-test-id*="model-selector" i] button',
+            'button.model-selector-card',
+            'aside button[aria-haspopup]',
+          ];
+          let picker = null;
+          for (const sel of sels) {
+            for (const btn of document.querySelectorAll(sel)) {
+              const r = btn.getBoundingClientRect();
+              if (r.width > 0 && r.height > 0 && !btn.disabled) {
+                picker = btn;
+                break;
+              }
+            }
+            if (picker) break;
+          }
+          if (!picker) return { status: 'no_picker' };
+          const cur = (picker.innerText || picker.textContent || picker.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+          if (matches(cur)) return { status: 'already_selected', label: cur };
+          picker.click();
+          return { status: 'opened', label: cur };
+        })()`)
+        .catch(() => ({ status: 'eval_error' }));
+
+      if (modelRes && modelRes.status === 'opened') {
+        const pickDeadline = Date.now() + 2500;
+        let modelPicked = false;
+        while (Date.now() < pickDeadline) {
+          await sleep(150);
+          modelPicked = await cdp
+            .evalJs(`(() => {
+              const tokens = ${JSON.stringify(modelMatchTokens)};
+              const upgradeRe = /(?:upgrade|subscribe|billing|api\\s*key|升级|订阅)/i;
+              const matches = (t) => {
+                const low = String(t || '').toLowerCase();
+                return tokens.some((tok) => low.includes(tok));
+              };
+              const sels = [
+                '.cdk-overlay-container [role="option"]',
+                '.cdk-overlay-container [role="menuitem"]',
+                '.cdk-overlay-container button',
+                'ms-model-carousel-row',
+                'mat-dialog-container button',
+              ];
+              for (const sel of sels) {
+                for (const el of document.querySelectorAll(sel)) {
+                  const r = el.getBoundingClientRect();
+                  if (r.width <= 0 || r.height <= 0 || el.disabled) continue;
+                  const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                  if (!txt || !matches(txt) || upgradeRe.test(txt)) continue;
+                  el.click();
+                  return true;
+                }
+              }
+              return false;
+            })()`)
+            .catch(() => false);
+          if (modelPicked) break;
+        }
+        if (!modelPicked) {
+          await cdp
+            .send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+            .catch(() => {});
+          await cdp
+            .send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+            .catch(() => {});
+        }
+        await sleep(300);
+      }
+
+      // 2. Best-effort select thinking level (e.g. High) in AI Studio settings panel
+      const thinkingLabels =
+        targetThinking === 'low'
+          ? ['low', '低']
+          : targetThinking === 'medium'
+            ? ['medium', '中']
+            : targetThinking === 'xhigh'
+              ? ['xhigh', 'max', '极高']
+              : ['high', '高'];
+      const thinkOpened = await cdp
+        .evalJs(`(() => {
+          const labels = ${JSON.stringify(thinkingLabels)};
+          const isMatch = (t) => {
+            const low = String(t || '').toLowerCase().replace(/\\s+/g, ' ').trim();
+            return labels.some((l) => {
+              if (low === l) return true;
+              if (/^[a-z0-9]+$/i.test(l)) {
+                return new RegExp('(?:^|[^a-z0-9])' + l + '(?:$|[^a-z0-9])', 'i').test(low);
+              }
+              return false;
+            });
+          };
+          const sels = [
+            'ms-thinking-level mat-select',
+            '[data-test-id*="thinking" i] mat-select',
+            'mat-select[aria-label*="Thinking" i]',
+            'mat-select[aria-label*="思考"]',
+          ];
+          for (const sel of sels) {
+            for (const el of document.querySelectorAll(sel)) {
+              const r = el.getBoundingClientRect();
+              if (r.width <= 0 || r.height <= 0) continue;
+              const txt = (el.innerText || el.textContent || '').trim();
+              if (isMatch(txt)) return 'already_set';
+              el.click();
+              return 'opened';
+            }
+          }
+          return 'not_found';
+        })()`)
+        .catch(() => 'not_found');
+
+      if (thinkOpened === 'opened') {
+        await sleep(250);
+        const thinkPicked = await cdp
+          .evalJs(`(() => {
+            const labels = ${JSON.stringify(thinkingLabels)};
+            const isMatch = (t) => {
+              const low = String(t || '').toLowerCase().replace(/\\s+/g, ' ').trim();
+              return labels.some((l) => {
+                if (low === l) return true;
+                if (/^[a-z0-9]+$/i.test(l)) {
+                  return new RegExp('(?:^|[^a-z0-9])' + l + '(?:$|[^a-z0-9])', 'i').test(low);
+                }
+                return false;
+              });
+            };
+            for (const opt of document.querySelectorAll('.cdk-overlay-container [role="option"], mat-option')) {
+              const r = opt.getBoundingClientRect();
+              if (r.width <= 0 || r.height <= 0) continue;
+              const txt = (opt.innerText || opt.textContent || '').trim();
+              if (isMatch(txt)) {
+                opt.click();
+                return true;
+              }
+            }
+            return false;
+          })()`)
+          .catch(() => false);
+        if (!thinkPicked) {
+          await cdp
+            .send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+            .catch(() => {});
+          await cdp
+            .send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+            .catch(() => {});
+        }
+        await sleep(250);
+      }
+
+      // 3. Optional native CDP file attachments
+      let attachedCount = 0;
+      if (safeFiles.length > 0) {
+        const findFileInputNodeId = async () => {
+          const doc = await cdp.send('DOM.getDocument', { depth: -1, pierce: true }, 10000);
+          const rootId = doc?.root?.nodeId;
+          if (!rootId) return 0;
+          const q = await cdp
+            .send('DOM.querySelectorAll', { nodeId: rootId, selector: 'input[type="file"]' }, 10000)
+            .catch(() => ({ nodeIds: [] }));
+          const ids = Array.isArray(q?.nodeIds) ? q.nodeIds : [];
+          return ids.length > 0 ? ids[ids.length - 1] : 0;
+        };
+        let fileNodeId = await findFileInputNodeId();
+        if (!fileNodeId) {
+          await cdp
+            .evalJs(`(() => {
+              const sels = [
+                'button[aria-label*="Insert" i]',
+                'button[aria-label*="Add" i]',
+                'button[aria-label*="Upload" i]',
+                'button[aria-label*="上传"]',
+                'ms-add-media-button button',
+              ];
+              for (const sel of sels) {
+                for (const btn of document.querySelectorAll(sel)) {
+                  const r = btn.getBoundingClientRect();
+                  if (r.width > 0 && r.height > 0 && !btn.disabled) {
+                    btn.click();
+                    return true;
+                  }
+                }
+              }
+              return false;
+            })()`)
+            .catch(() => false);
+          await sleep(500);
+          fileNodeId = await findFileInputNodeId();
+        }
+        if (!fileNodeId) {
+          return { ok: false, reason: 'attach_input_not_found', error: 'AI Studio 网页端未找到文件上传控件' };
+        }
+        await cdp.send('DOM.setFileInputFiles', { nodeId: fileNodeId, files: safeFiles }, 15000);
+        attachedCount = safeFiles.length;
+        await cdp
+          .send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+          .catch(() => {});
+        await cdp
+          .send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+          .catch(() => {});
+        await sleep(1400);
+      }
+
+      // 4. Insert prompt into AI Studio composer
+      const preCount = (await cdp.evalJs(inspectExpr).catch(() => ({ modelTurnCount: 0 })))?.modelTurnCount || 0;
+      const insertedViaDom = await cdp
+        .evalJs(`(() => {
+          const text = ${JSON.stringify(cleanPrompt)};
+          const sels = [
+            'ms-autosize-textarea textarea',
+            'textarea[aria-label*="Type something" i]',
+            'textarea[aria-label*="prompt" i]',
+            'textarea[placeholder*="Type something" i]',
+            'textarea[placeholder*="Start typing" i]',
+            'footer textarea',
+            'ms-prompt-input-wrapper textarea',
+            '[contenteditable="true"][role="textbox"]',
+          ];
+          for (const sel of sels) {
+            for (const el of document.querySelectorAll(sel)) {
+              const r = el.getBoundingClientRect();
+              if (r.width <= 0 || r.height <= 0 || el.closest('mat-dialog-container, [role="dialog"]')) continue;
+              el.focus();
+              if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+                const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+                const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                if (setter) setter.call(el, text);
+                else el.value = text;
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+                return 'textarea_set';
+              }
+              return 'focus_only';
+            }
+          }
+          return 'not_found';
+        })()`)
+        .catch(() => 'not_found');
+
+      if (insertedViaDom === 'not_found') {
+        return { ok: false, reason: 'composer_lost', error: 'AI Studio 输入框定位失败' };
+      }
+      if (insertedViaDom === 'focus_only') {
+        await cdp.send('Input.insertText', { text: cleanPrompt }, 20000);
+      }
+      await sleep(400);
+
+      // 5. Click Run button (or Cmd+Enter fallback)
+      const clickedRun = await cdp
+        .evalJs(`(() => {
+          const sels = [
+            'run-button button',
+            'button.run-button',
+            'button[aria-label*="Run" i]',
+            'button[aria-label*="运行"]',
+          ];
+          for (const sel of sels) {
+            for (const btn of document.querySelectorAll(sel)) {
+              const r = btn.getBoundingClientRect();
+              if (r.width > 0 && r.height > 0 && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
+                btn.click();
+                return true;
+              }
+            }
+          }
+          return false;
+        })()`)
+        .catch(() => false);
+
+      if (!clickedRun) {
+        await cdp.send('Input.dispatchKeyEvent', {
+          type: 'keyDown',
+          key: 'Enter',
+          code: 'Enter',
+          modifiers: 4, // Meta / Cmd on macOS
+          windowsVirtualKeyCode: 13,
+        });
+        await cdp.send('Input.dispatchKeyEvent', {
+          type: 'keyUp',
+          key: 'Enter',
+          code: 'Enter',
+          modifiers: 4,
+          windowsVirtualKeyCode: 13,
+        });
+      }
+
+      // 6. Wait for generation to start and finish cleanly
+      let sawActivity = false;
+      let lastText = '';
+      let stableTicks = 0;
+      const startGraceDeadline = Math.min(totalDeadline, Date.now() + 25000);
+      while (!isTimedOut()) {
+        await sleep(900);
+        let cur = null;
+        try {
+          cur = await cdp.evalJs(inspectExpr);
+        } catch {
+          continue;
+        }
+        if (!cur) continue;
+        if (cur.isLogin) {
+          return { ok: false, needs_human: true, reason: 'auth_required', error: 'AI Studio 登录态在执行期间失效' };
+        }
+        if (cur.quotaHit) {
+          return { ok: false, reason: 'quota_exceeded', error: `AI Studio 网页端配额受限：${cur.quotaHit}` };
+        }
+        if (cur.generating || cur.modelTurnCount > preCount) {
+          sawActivity = true;
+        }
+        if (!sawActivity && Date.now() > startGraceDeadline) {
+          return {
+            ok: false,
+            reason: 'run_not_started',
+            error: 'AI Studio 网页端未检测到生成开始（可能未登录、配额受限或 UI 变更）',
+          };
+        }
+        if (sawActivity && !cur.generating && cur.modelTurnCount > preCount && cur.latestTurnText) {
+          if (cur.latestTurnText === lastText) {
+            stableTicks += 1;
+            if (stableTicks >= 2) {
+              return {
+                ok: true,
+                reason: 'completed',
+                text: cur.latestTurnText,
+                model: targetModel,
+                thinking: targetThinking,
+                attachedCount,
+                url: cur.href,
+              };
+            }
+          } else {
+            lastText = cur.latestTurnText;
+            stableTicks = 1;
+          }
+        }
+      }
+
+      return { ok: false, reason: 'timeout', error: `AI Studio 网页端生成超时（>${Math.round(clampedTimeout / 1000)}s）` };
     } finally {
       try {
         await cdp.send('Page.setInterceptFileChooserDialog', { enabled: false }, 2000);
@@ -1429,6 +2294,26 @@ rl.on('line', (line) => {
         process.stdout.write(JSON.stringify({ id, ...res }) + '\n');
         return;
       }
+      if (req.cmd === 'aistudio_web') {
+        const acctId = String(req.account_id || 'acct-1');
+        activeAccounts.add(acctId);
+        try {
+          const res = await runAiStudioWebInHeadless({
+            promptText: String(req.prompt_text || ''),
+            attachments: Array.isArray(req.attachments) ? req.attachments : [],
+            accountId: acctId,
+            model: String(req.model || 'Pro'),
+            thinking: String(req.thinking || 'high'),
+            timeoutMs: Number(req.timeout_ms || 180000),
+          });
+          process.stdout.write(JSON.stringify({ id, ...res }) + '\n');
+        } finally {
+          const poolEntry = browserPool.get(acctId);
+          if (poolEntry) poolEntry.lastUsedAt = Date.now();
+          activeAccounts.delete(acctId);
+        }
+        return;
+      }
       if (req.cmd === 'dispatch') {
         const acctId = String(req.account_id || 'acct-1');
         activeAccounts.add(acctId);
@@ -1439,6 +2324,7 @@ rl.on('line', (line) => {
             mention: String(req.mention || APP_MENTION_NAME),
             attachments: Array.isArray(req.attachments) ? req.attachments : [],
             accountId: acctId,
+            lockModel: req.lock_model === undefined || req.lock_model === null ? undefined : String(req.lock_model),
           });
           process.stdout.write(JSON.stringify({ id, ...res }) + '\n');
         } finally {
@@ -1457,6 +2343,7 @@ rl.on('line', (line) => {
             accountId: acctId,
             lastFingerprint: String(req.last_fingerprint || ''),
             pollMode: Boolean(req.poll_mode),
+            lockModel: req.lock_model === undefined || req.lock_model === null ? undefined : String(req.lock_model),
           });
           process.stdout.write(JSON.stringify({ id, ...res }) + '\n');
         } finally {

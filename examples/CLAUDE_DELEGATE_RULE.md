@@ -3,8 +3,8 @@
 Drop the section below into your project's `CLAUDE.md` (or `~/.claude/CLAUDE.md`) to let Claude Code focus on writing code while delegating heavy test execution, independent code review, and screenshot/PDF visual inspection to Gemini at **zero Claude tokens spent waiting**.
 
 > **Prerequisite**:
-> - For **Google AI Studio priority** (default in `--backend auto`): set `GEMINI_API_KEY` or `AI_STUDIO_API_KEY_FILE` in `.env` / `.env.secrets` (or environment).
-> - For **Gemini Web fallback / full-repo MCP exploration**: enable Delegate Mode in `web-ai-local-mcp` by setting `MCP_ENABLE_DELEGATE=1` in `.env` (or starting `server.py --enable-delegate`), and ensure the headless Chrome profile (`acct-1`) is signed into `gemini.google.com`.
+> - Enable Delegate Mode in `web-ai-local-mcp` by setting `MCP_ENABLE_DELEGATE=1` in `.env` (or starting `server.py --enable-delegate`), and ensure the headless Chrome profile (`acct-1`) is signed into Google (`aistudio.google.com` & `gemini.google.com`). **No paid API key is required** — `--backend auto` uses your Google AI Pro browser account's daily `aistudio.google.com` **Pro (High thinking)** quota first and automatically falls back to `gemini.google.com`.
+> - (Optional) Pass `--backend ai-studio` with `GEMINI_API_KEY` / `AI_STUDIO_API_KEY_FILE` only if you explicitly want to use the paid Developer REST API.
 
 ---
 
@@ -16,8 +16,8 @@ Drop the section below into your project's `CLAUDE.md` (or `~/.claude/CLAUDE.md`
 After finishing code edits, **do NOT** spawn Claude subagents for code review or burn context running repetitive full test suites locally. Instead, delegate verification and independent review using `delegate-to-gemini.py`:
 
 ### Backend Routing & Important Limitations
-- **Default (`--backend auto --thinking high`)**: Prioritizes **Google AI Studio** (`gemini-2.5-pro`, `HIGH` thinking), running `--test-cmd` locally and packing `git diff` + full changed files + `--attach` images/PDFs. If AI Studio hits quota (`429`), lacks an API key, or exceeds inline payload limits, it **automatically falls back to Gemini Web CDP**.
-- **AI Studio Limitation (No MCP Tools)**: In AI Studio mode, Gemini **cannot** browse unmodified repository files or run extra commands on its own—it only sees `--test-cmd` output, `git diff`, changed files, `--attach`, and `--context-file`.
+- **Default (`--backend auto --thinking high`)**: Prioritizes **Google AI Studio Web UI (`aistudio.google.com`, `Pro` + `High` thinking via your Google AI Pro daily quota, zero API key needed)**, running `--test-cmd` locally and packing `git diff` + full changed files + native CDP `--attach` images/PDFs. If AI Studio Web hits daily quota, requires sign-in, or encounters UI/network errors, it **automatically falls back to Gemini Web CDP (`gemini.google.com`)**.
+- **AI Studio Web Limitation (No MCP Tools)**: On `aistudio.google.com`, Gemini **cannot** browse unmodified repository files or run extra commands on its own—it only sees `--test-cmd` output, `git diff`, changed files, `--attach`, and `--context-file`.
   - If your change depends on unmodified interfaces/types/configs, pass `--context-file <path>` (up to 8 files).
   - If the task requires **cross-repo exploration** (e.g. small diff with wide indirect callers, multi-file debugging across untouched modules), explicitly pass `--backend gemini-web` so Gemini Web can inspect the full repo via local MCP tools.
 

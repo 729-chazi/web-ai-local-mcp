@@ -1,0 +1,236 @@
+import asyncio
+import io
+import json
+import os
+import unittest
+from unittest import mock
+
+import headless_resume
+import server
+
+
+def _make_watcher_req(path: str, body_obj: dict):
+    from starlette.requests import Request
+
+    raw_body = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
+    raw_headers = [
+        (b"host", b"127.0.0.1:8765"),
+        (b"origin", b"https://gemini.google.com"),
+        (b"content-type", b"application/json"),
+    ]
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode("ascii"),
+        "query_string": b"",
+        "headers": raw_headers,
+        "client": ("127.0.0.1", 54321),
+        "server": ("127.0.0.1", 8765),
+        "path_params": {},
+    }
+    sent = False
+
+    async def _receive():
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": raw_body, "more_body": False}
+        return {"type": "http.disconnect"}
+
+    return Request(scope, _receive)
+
+
+class TestModelLockV222(unittest.TestCase):
+    def setUp(self):
+        self._orig_sessions = dict(headless_resume._WATCHED_SESSIONS)
+        self._orig_enabled = headless_resume._ENABLED
+        headless_resume._WATCHED_SESSIONS.clear()
+
+    def tearDown(self):
+        headless_resume._WATCHED_SESSIONS.clear()
+        headless_resume._WATCHED_SESSIONS.update(self._orig_sessions)
+        headless_resume._ENABLED = self._orig_enabled
+
+    def test_sanitize_lock_model(self):
+        self.assertEqual(headless_resume._sanitize_lock_model("Pro"), "Pro")
+        self.assertEqual(headless_resume._sanitize_lock_model("Gemini 2.5 Pro"), "Gemini 2.5 Pro")
+        self.assertEqual(headless_resume._sanitize_lock_model("off"), "")
+        self.assertEqual(headless_resume._sanitize_lock_model("NONE"), "")
+        self.assertEqual(headless_resume._sanitize_lock_model(""), "")
+        self.assertEqual(headless_resume._sanitize_lock_model("Pro;rm -rf /"), "")
+        self.assertEqual(headless_resume._sanitize_lock_model("a" * 40), "")
+
+    def test_register_and_trigger_forward_lock_model_and_clear(self):
+        url = "https://gemini.google.com/app/testlock123"
+        with mock.patch.object(headless_resume, "_save_watcher_config_locked"):
+            sess = headless_resume.register_watched_session(url, title="T", lock_model="Pro")
+        self.assertEqual(sess.get("lock_model"), "Pro")
+
+        # Trigger without explicit lock_model inherits session's lock_model
+        fake_stdin = io.StringIO()
+        fake_proc = type("FakeProc", (), {"stdin": fake_stdin, "stdout": io.StringIO()})()
+
+        def _fake_readline(_proc, _timeout):
+            sent = json.loads(fake_stdin.getvalue().strip().splitlines()[-1])
+            return json.dumps({"id": sent["id"], "ok": True, "reason": "resumed", "fingerprint": "fp1"})
+
+        headless_resume._ENABLED = True
+        with mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=fake_proc), mock.patch.object(
+            headless_resume, "_readline_with_timeout", side_effect=_fake_readline
+        ), mock.patch.object(headless_resume, "_save_watcher_config_locked"):
+            res = headless_resume.trigger_headless_resume(url, source="poll")
+        self.assertTrue(res["ok"])
+        sent = json.loads(fake_stdin.getvalue().strip())
+        self.assertEqual(sent["lock_model"], "Pro")
+
+        # Explicitly disabling lock_model marks it "off" on the session so it overrides MCP_HEADLESS_LOCK_MODEL
+        with mock.patch.object(headless_resume, "_save_watcher_config_locked"):
+            sess2 = headless_resume.register_watched_session(url, title="T", lock_model="")
+        self.assertEqual(sess2.get("lock_model"), "off")
+
+        # Verify explicit "off" overrides MCP_HEADLESS_LOCK_MODEL during poll trigger and dispatch
+        fake_stdin2 = io.StringIO()
+        fake_proc2 = type("FakeProc", (), {"stdin": fake_stdin2, "stdout": io.StringIO()})()
+
+        def _fake_readline2(_proc, _timeout):
+            sent2 = json.loads(fake_stdin2.getvalue().strip().splitlines()[-1])
+            return json.dumps({"id": sent2["id"], "ok": True, "reason": "idle"})
+
+        with mock.patch.dict(os.environ, {"MCP_HEADLESS_LOCK_MODEL": "Pro"}), mock.patch.object(
+            headless_resume, "_ensure_worker_locked", return_value=fake_proc2
+        ), mock.patch.object(headless_resume, "_readline_with_timeout", side_effect=_fake_readline2), mock.patch.object(
+            headless_resume, "_save_watcher_config_locked"
+        ):
+            headless_resume._WATCHED_SESSIONS[url]["last_resumed_at"] = 0
+            headless_resume.trigger_headless_resume(url, source="poll")
+        sent_poll = json.loads(fake_stdin2.getvalue().strip())
+        self.assertEqual(sent_poll["lock_model"], "off")
+
+    def test_lock_model_persists_across_save_and_restore(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp)
+            cfg_file = cfg_dir / "watcher.json"
+            url1 = "https://gemini.google.com/app/persist1"
+            url2 = "https://gemini.google.com/app/persist2"
+            with mock.patch.object(headless_resume, "_WATCHER_CONFIG_DIR", cfg_dir), mock.patch.object(
+                headless_resume, "_WATCHER_CONFIG_FILE", cfg_file
+            ):
+                headless_resume._ENABLED = False
+                headless_resume.register_watched_session(url1, title="One", lock_model="Pro")
+                headless_resume.register_watched_session(url2, title="Two", lock_model="off")
+                headless_resume._WATCHED_SESSIONS.clear()
+                headless_resume.restore_watcher_config()
+                self.assertEqual(headless_resume._WATCHED_SESSIONS[url1]["lock_model"], "Pro")
+                self.assertEqual(headless_resume._WATCHED_SESSIONS[url2]["lock_model"], "off")
+
+    def test_dispatch_delegate_uses_env_lock_model_fallback_and_explicit_off(self):
+        fake_stdin = io.StringIO()
+        fake_proc = type("FakeProc", (), {"stdin": fake_stdin, "stdout": io.StringIO()})()
+
+        def _fake_readline(_proc, _timeout):
+            sent = json.loads(fake_stdin.getvalue().strip().splitlines()[-1])
+            return json.dumps({"id": sent["id"], "ok": True, "chatUrl": "https://gemini.google.com/app/abc"})
+
+        with mock.patch.dict(os.environ, {"MCP_HEADLESS_LOCK_MODEL": "Pro"}), mock.patch.object(
+            headless_resume, "_ensure_worker_locked", return_value=fake_proc
+        ), mock.patch.object(headless_resume, "_readline_with_timeout", side_effect=_fake_readline):
+            res = headless_resume.dispatch_delegate_task(task_id="dlg_m1", prompt_text="Check")
+            res_off = headless_resume.dispatch_delegate_task(task_id="dlg_m2", prompt_text="Check", lock_model="off")
+        self.assertTrue(res["ok"])
+        self.assertTrue(res_off["ok"])
+        lines = [json.loads(line) for line in fake_stdin.getvalue().strip().splitlines()]
+        self.assertEqual(lines[0]["lock_model"], "Pro")
+        self.assertEqual(lines[1]["lock_model"], "off")
+
+    def test_run_aistudio_web_task_rpc_and_route_and_local_subagent(self):
+        import local_subagent
+
+        fake_stdin = io.StringIO()
+        fake_proc = type("FakeProc", (), {"stdin": fake_stdin, "stdout": io.StringIO()})()
+
+        def _fake_readline(_proc, _timeout):
+            sent = json.loads(fake_stdin.getvalue().strip().splitlines()[-1])
+            return json.dumps(
+                {
+                    "id": sent["id"],
+                    "ok": True,
+                    "reason": "completed",
+                    "text": '{"status":"passed","summary":"OK"}',
+                    "model": sent["model"],
+                    "thinking": sent["thinking"],
+                    "attachedCount": 0,
+                }
+            )
+
+        with mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=fake_proc), mock.patch.object(
+            headless_resume, "_readline_with_timeout", side_effect=_fake_readline
+        ):
+            res = headless_resume.run_aistudio_web_task(prompt_text="Review code", model="Pro", thinking="high")
+        self.assertTrue(res["ok"])
+        sent = json.loads(fake_stdin.getvalue().strip())
+        self.assertEqual(sent["cmd"], "aistudio_web")
+        self.assertEqual(sent["model"], "Pro")
+        self.assertEqual(sent["thinking"], "high")
+
+        # local_subagent falls back to built-in run_aistudio_web_task when LOCAL_MCP_EXTERNAL_AI_CMD is unset
+        with mock.patch.dict(os.environ, {}, clear=False), mock.patch.object(
+            headless_resume,
+            "run_aistudio_web_task",
+            return_value={"ok": True, "text": "Built-in AI Studio Web OK", "model": "Pro", "thinking": "high"},
+        ) as m_web:
+            os.environ.pop("LOCAL_MCP_EXTERNAL_AI_CMD", None)
+            report = asyncio.run(
+                local_subagent.run_parallel_web_subagents(
+                    [{"id": "t1", "prompt": "Inspect screenshot"}],
+                    backend="aistudio_web",
+                )
+            )
+        self.assertEqual(report["succeeded"], 1)
+        self.assertEqual(report["results"][0]["text"], "Built-in AI Studio Web OK")
+        self.assertTrue(m_web.called)
+
+        # HTTP route /activity/delegate/aistudio-web
+        req_as = _make_watcher_req(
+            "/activity/delegate/aistudio-web",
+            {"prompt": "Check diff", "model": "Pro", "thinking": "high"},
+        )
+        with mock.patch.object(server, "ENABLE_DELEGATE", True), mock.patch.object(
+            server, "_is_delegate_authorized", return_value=True
+        ), mock.patch.object(
+            server,
+            "run_aistudio_web_task",
+            return_value={"ok": True, "text": '{"status":"passed"}', "model": "Pro", "thinking": "high"},
+        ) as m_route:
+            resp = asyncio.run(server.activity_delegate_aistudio_web(req_as))
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(m_route.called)
+
+    def test_server_watcher_routes_forward_lock_model(self):
+        req_reg = _make_watcher_req(
+            "/activity/watcher/register",
+            {"url": "https://gemini.google.com/app/route1", "title": "R", "lock_model": "Pro"},
+        )
+        with mock.patch.object(server, "register_watched_session", return_value={"lock_model": "Pro"}) as m_reg:
+            resp = asyncio.run(server.activity_watcher_register(req_reg))
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(m_reg.call_args.kwargs.get("lock_model"), "Pro")
+
+        req_trig = _make_watcher_req(
+            "/activity/watcher/trigger",
+            {"url": "https://gemini.google.com/app/route1", "fingerprint": "f1", "lock_model": "Flash"},
+        )
+        with mock.patch.object(server, "trigger_headless_resume", return_value={"ok": True}) as m_trig:
+            resp2 = asyncio.run(server.activity_watcher_trigger(req_trig))
+        self.assertEqual(resp2.status_code, 200)
+        self.assertEqual(m_trig.call_args.kwargs.get("lock_model"), "Flash")
+
+
+if __name__ == "__main__":
+    unittest.main()

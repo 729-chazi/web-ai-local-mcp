@@ -241,6 +241,7 @@ def _save_watcher_config_locked() -> None:
                 "last_seen": int(s.get("last_seen") or 0),
                 "last_fingerprint": str(s.get("last_fingerprint") or "")[:320],
                 "resume_count": int(s.get("resume_count") or 0),
+                "lock_model": str(s.get("lock_model") or "")[:32],
             }
             for s in sorted_sessions
             if s.get("url")
@@ -354,6 +355,7 @@ def restore_watcher_config() -> None:
                     "last_status": "watching",
                     "resuming_started_at": 0.0,
                     "resume_count": int(item.get("resume_count") or 0),
+                    "lock_model": _restore_persisted_lock_model(item.get("lock_model")),
                 }
         if _ENABLED:
             try:
@@ -536,6 +538,60 @@ def launch_watcher_login(account_id: str | None = None) -> dict[str, Any]:
     }
 
 
+_LOCK_MODEL_RE = re.compile(r"^[A-Za-z0-9 ._+\-\u4e00-\u9fff]{1,32}$")
+_LOCK_MODEL_OFF_TOKENS = frozenset({"off", "none", "0", "false"})
+
+
+def _sanitize_lock_model(raw: str | None) -> str:
+    val = str(raw or "").strip()
+    if not val or val.lower() in _LOCK_MODEL_OFF_TOKENS:
+        return ""
+    if not _LOCK_MODEL_RE.match(val):
+        return ""
+    return val
+
+
+def _normalize_explicit_lock_model(raw: str | None) -> str | None:
+    """Return None when unspecified (inherit env), 'off' when explicitly disabled, or sanitized model name."""
+    if raw is None:
+        return None
+    val = str(raw).strip()
+    if not val or val.lower() in _LOCK_MODEL_OFF_TOKENS:
+        return "off"
+    if not _LOCK_MODEL_RE.match(val):
+        return None
+    return val
+
+
+def _restore_persisted_lock_model(raw: Any) -> str:
+    if raw is None:
+        return ""
+    val = str(raw).strip()
+    if not val:
+        return ""
+    if val.lower() in _LOCK_MODEL_OFF_TOKENS:
+        return "off"
+    return val if _LOCK_MODEL_RE.match(val) else ""
+
+
+def _resolve_effective_lock_model(explicit: str | None, session_val: str = "") -> str:
+    """Resolve final lock_model string sent to worker ('off' disables even when env is set)."""
+    if explicit == "off":
+        return "off"
+    if explicit:
+        return explicit
+    sess_clean = _restore_persisted_lock_model(session_val)
+    if sess_clean == "off":
+        return "off"
+    if sess_clean:
+        return sess_clean
+    return _get_env_lock_model()
+
+
+def _get_env_lock_model() -> str:
+    return _sanitize_lock_model(os.environ.get("MCP_HEADLESS_LOCK_MODEL", ""))
+
+
 def register_watched_session(
     url: str,
     title: str = "",
@@ -543,6 +599,7 @@ def register_watched_session(
     account_email: str = "",
     *,
     reset_backoff: bool = False,
+    lock_model: str | None = None,
 ) -> dict[str, Any]:
     norm_url = _validate_gemini_url(url)
     raw_acct = str(account_id or "").strip()
@@ -550,12 +607,18 @@ def register_watched_session(
     resolved_acct = raw_acct if raw_acct else _resolve_account_id_by_email(raw_email)
     acct = _validate_account_id(resolved_acct) if resolved_acct else ""
     unregistered_email = raw_email if (not raw_acct and raw_email and "@" in raw_email and not acct) else ""
+    norm_lock_model = _normalize_explicit_lock_model(lock_model)
+    has_lock_model = norm_lock_model is not None
+    clean_lock_model = norm_lock_model or ""
     now = time.time()
     with _LOCK:
         existing = _WATCHED_SESSIONS.get(norm_url)
         changed = False
         if existing:
             existing["last_seen"] = int(now)
+            if has_lock_model and clean_lock_model != existing.get("lock_model", ""):
+                existing["lock_model"] = clean_lock_model
+                changed = True
             if title and title.strip()[:120] != existing.get("title"):
                 existing["title"] = str(title).strip()[:120]
                 changed = True
@@ -596,6 +659,7 @@ def register_watched_session(
                 "resuming_started_at": 0.0,
                 "resume_count": 0,
                 "idle_streak": 0,
+                "lock_model": clean_lock_model,
             }
             if unregistered_email:
                 _refresh_global_last_error_locked()
@@ -615,6 +679,7 @@ def trigger_headless_resume(
     account_email: str = "",
     fingerprint: str = "",
     source: str = "trigger",
+    lock_model: str | None = None,
 ) -> dict[str, Any]:
     global _LAST_ERROR, _TOTAL_RESUMED
     norm_url = _validate_gemini_url(url)
@@ -625,6 +690,9 @@ def trigger_headless_resume(
     unregistered_email = raw_email if (not raw_acct and raw_email and "@" in raw_email and not acct) else ""
     fp = str(fingerprint or "").strip()[:320]
     is_poll = source == "poll"
+    norm_lock_model = _normalize_explicit_lock_model(lock_model)
+    has_lock_model = norm_lock_model is not None
+    clean_lock_model = norm_lock_model or ""
 
     with _LOCK:
         if not _ENABLED:
@@ -648,6 +716,7 @@ def trigger_headless_resume(
                 "resuming_started_at": 0.0,
                 "resume_count": 0,
                 "idle_streak": 0,
+                "lock_model": clean_lock_model,
             }
             _WATCHED_SESSIONS[norm_url] = sess
         else:
@@ -660,6 +729,8 @@ def trigger_headless_resume(
                 if acct:
                     sess["account_id"] = acct
                     sess["unregistered_email"] = ""
+                if has_lock_model:
+                    sess["lock_model"] = clean_lock_model
 
         if unregistered_email:
             err_msg = f"账号 {unregistered_email} 未配置无头账号，请先在设置面板添加并登录"
@@ -689,6 +760,10 @@ def trigger_headless_resume(
         if now - float(sess.get("last_resumed_at") or 0) < _COOLDOWN_SECONDS:
             return {"ok": False, "reason": "cooldown", "account_id": target_account}
 
+        effective_lock_model = _resolve_effective_lock_model(
+            norm_lock_model if has_lock_model else None,
+            str(sess.get("lock_model") or ""),
+        )
         proc = _ensure_worker_locked()
         sess["last_status"] = "checking" if is_poll else "resuming"
         sess["resuming_started_at"] = now
@@ -701,6 +776,7 @@ def trigger_headless_resume(
         "account_id": target_account,
         "last_fingerprint": last_fp,
         "poll_mode": is_poll,
+        "lock_model": effective_lock_model,
     }
 
     with _WORKER_IO_LOCK:
@@ -927,6 +1003,7 @@ def dispatch_delegate_task(
     mention: str = "Web AI Local MCP",
     attachments: list[str] | None = None,
     account_id: str = "",
+    lock_model: str | None = None,
 ) -> dict[str, Any]:
     """Dispatch a delegated task (with optional local file attachments) to Gemini Web via headless Chrome CDP."""
     try:
@@ -934,6 +1011,7 @@ def dispatch_delegate_task(
     except ValueError as exc:
         return {"ok": False, "reason": "invalid_account", "error": redact_secrets(str(exc))}
 
+    effective_lock_model = _resolve_effective_lock_model(_normalize_explicit_lock_model(lock_model))
     req_id = uuid.uuid4().hex[:10]
     cmd_payload = {
         "id": req_id,
@@ -943,6 +1021,7 @@ def dispatch_delegate_task(
         "mention": str(mention or "Web AI Local MCP").strip() or "Web AI Local MCP",
         "attachments": [str(p) for p in (attachments or []) if str(p or "").strip()],
         "account_id": acct,
+        "lock_model": effective_lock_model,
     }
     with _WORKER_IO_LOCK:
         proc = None
@@ -984,6 +1063,84 @@ def dispatch_delegate_task(
                 "dispatched",
                 chat_url,
                 f"已通过 CDP 投递委派任务 {task_id}（账号 {acct}，附件 {res.get('attachedCount', 0)}）",
+                acct,
+            )
+    return res
+
+
+def run_aistudio_web_task(
+    *,
+    prompt_text: str,
+    attachments: list[str] | None = None,
+    account_id: str = "",
+    model: str = "Pro",
+    thinking: str = "high",
+    timeout_seconds: float = 180.0,
+) -> dict[str, Any]:
+    """Execute a prompt + optional attachments on aistudio.google.com Web UI via headless Chrome CDP."""
+    try:
+        acct = _validate_account_id(account_id or _DEFAULT_ACCOUNT_ID)
+    except ValueError as exc:
+        return {"ok": False, "reason": "invalid_account", "error": redact_secrets(str(exc))}
+
+    clean_prompt = redact_secrets(str(prompt_text or "").strip())
+    if not clean_prompt:
+        return {"ok": False, "reason": "empty_prompt", "error": "提示词不能为空"}
+
+    clamped_timeout = max(30.0, min(float(timeout_seconds or 180.0), 420.0))
+    req_id = uuid.uuid4().hex[:10]
+    cmd_payload = {
+        "id": req_id,
+        "cmd": "aistudio_web",
+        "prompt_text": clean_prompt,
+        "attachments": [str(p) for p in (attachments or []) if str(p or "").strip()],
+        "account_id": acct,
+        "model": str(model or "Pro").strip()[:48] or "Pro",
+        "thinking": str(thinking or "high").strip().lower() or "high",
+        "timeout_ms": int(clamped_timeout * 1000),
+    }
+
+    with _WORKER_IO_LOCK:
+        proc = None
+        try:
+            with _LOCK:
+                proc = _ensure_worker_locked()
+        except Exception as exc:
+            err_text = redact_secrets(str(exc))
+            with _LOCK:
+                _record_event("error", "https://aistudio.google.com/prompts/new_chat", f"AI Studio 无头浏览器启动失败：{err_text}", acct)
+            return {"ok": False, "reason": "worker_unavailable", "error": err_text}
+
+        try:
+            if proc.stdin is None or proc.stdout is None:
+                raise RuntimeError("无头浏览器工作进程管道不可用")
+            proc.stdin.write(json.dumps(cmd_payload) + "\n")
+            proc.stdin.flush()
+            resp_line = _readline_with_timeout(proc, clamped_timeout + 25.0)
+            if not resp_line:
+                raise RuntimeError("无头浏览器工作进程意外退出")
+            res = json.loads(resp_line)
+            if not isinstance(res, dict) or str(res.get("id") or "") != req_id:
+                raise RuntimeError("无头浏览器工作进程响应 ID 不匹配")
+        except Exception as exc:
+            err_text = redact_secrets(str(exc))
+            with _LOCK:
+                detached = _detach_worker_locked(expected_proc=proc)
+                _record_event("error", "https://aistudio.google.com/prompts/new_chat", f"AI Studio 网页端调用失败：{err_text}", acct)
+            if detached is not None:
+                _terminate_worker_proc(detached, io_lock_held=True)
+            return {"ok": False, "reason": "worker_error", "error": err_text}
+
+    if res.get("error"):
+        res["error"] = redact_secrets(str(res["error"]))
+    if res.get("text"):
+        res["text"] = redact_secrets(str(res["text"]))
+    if res.get("ok"):
+        with _LOCK:
+            _record_event(
+                "aistudio_web",
+                str(res.get("url") or "https://aistudio.google.com/prompts/new_chat"),
+                f"已通过 AI Studio 网页端完成推理（账号 {acct}，模型 {res.get('model', model)}，附件 {res.get('attachedCount', 0)}）",
                 acct,
             )
     return res
