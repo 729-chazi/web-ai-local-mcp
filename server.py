@@ -451,7 +451,7 @@ def _build_server_icons() -> list[Icon]:
     return icons
 
 
-SERVER_VERSION = "2.2.2"
+SERVER_VERSION = "2.2.3"
 
 mcp = MCPServer(
     name="web-ai-local-mcp",
@@ -2256,9 +2256,9 @@ async def activity_delegate_aistudio_web(request: Request) -> JSONResponse:
     prompt_text = redact_secrets(str(payload.get("prompt") or "").strip())
     if not prompt_text:
         return JSONResponse({"ok": False, "error": "empty_prompt", "message": "prompt 不能为空。"}, status_code=400)
-    if len(prompt_text.encode("utf-8")) > 256 * 1024:
+    if len(prompt_text.encode("utf-8")) > 512 * 1024:
         return JSONResponse(
-            {"ok": False, "error": "prompt_too_large", "message": "prompt 超过 256 KiB 上限。"},
+            {"ok": False, "error": "prompt_too_large", "message": "prompt 超过 512 KiB 上限。"},
             status_code=400,
         )
 
