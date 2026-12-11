@@ -2457,7 +2457,7 @@
               <button id="btnWorkspaceApply" type="button" class="steering-send-btn" onclick="submitWorkspaceSwitch()">热切应用</button>
               <button type="button" class="btn-ghost" onclick="toggleWorkspaceEditor(false)">取消</button>
             </div>
-            <div id="wsFeedback" class="ws-feedback">仅限本机浏览器操作；存在运行中后台任务或写入冲突时自动拦截保护。</div>
+            <div id="wsFeedback" class="ws-feedback">仅限本机浏览器操作；当前运行态与热重启期间生效（冷重启后恢复 .env 配置），存在运行中任务或写入冲突时自动拦截。</div>
           </div>
         </section>
         <div id="approvalBar" class="approval-bar" role="region" aria-label="高危命令确认队列"></div>
@@ -4731,7 +4731,7 @@
       const fb = document.getElementById('wsFeedback');
       if (fb) {
         fb.className = 'ws-feedback';
-        fb.textContent = '仅限本机浏览器操作；存在运行中后台任务或写入冲突时自动拦截保护。';
+        fb.textContent = '仅限本机浏览器操作；当前运行态与热重启期间生效（冷重启后恢复 .env 配置），存在运行中任务或写入冲突时自动拦截。';
       }
       if (next) {
         const inp = document.getElementById('wsPathInput');

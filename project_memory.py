@@ -27,6 +27,11 @@ from pathlib import Path
 from safety import HOME_DIR, get_default_workspace, is_protected_write_path
 
 _MEMORY_WRITE_LOCK = threading.Lock()
+
+
+def is_memory_write_active() -> bool:
+    """Return True if a project memory write is currently holding _MEMORY_WRITE_LOCK."""
+    return _MEMORY_WRITE_LOCK.locked()
 _MAX_MEMORY_READ_BYTES = 32 * 1024
 _MAX_ANTIGRAVITY_KNOWLEDGE_FILES = 300
 _MAX_ANTIGRAVITY_BRAIN_DIRS = 40
