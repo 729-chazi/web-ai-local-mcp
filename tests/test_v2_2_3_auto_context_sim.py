@@ -433,6 +433,24 @@ class TestSimulatorAutoCapture(unittest.TestCase):
 
 
 class TestServerAiStudioPromptCeiling(unittest.TestCase):
+    def test_load_dotenv_defaults_sets_missing_keys_and_preserves_existing(self):
+        with tempfile.TemporaryDirectory(prefix="mcp_dotenv_test_") as td:
+            env_file = Path(td) / ".env"
+            env_file.write_text(
+                "# comment\n"
+                "MCP_TEST_DOTENV_NEW=1\n"
+                'export MCP_TEST_DOTENV_QUOTED="Pro"\n'
+                "MCP_TEST_DOTENV_EXISTING=from_file\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"MCP_TEST_DOTENV_EXISTING": "from_env"}, clear=False):
+                os.environ.pop("MCP_TEST_DOTENV_NEW", None)
+                os.environ.pop("MCP_TEST_DOTENV_QUOTED", None)
+                server._load_dotenv_defaults(env_file)
+                self.assertEqual(os.environ.get("MCP_TEST_DOTENV_NEW"), "1")
+                self.assertEqual(os.environ.get("MCP_TEST_DOTENV_QUOTED"), "Pro")
+                self.assertEqual(os.environ.get("MCP_TEST_DOTENV_EXISTING"), "from_env")
+
     def test_aistudio_web_route_allows_512k_and_rejects_over_512k(self):
         orig_enable = server.ENABLE_DELEGATE
         server.ENABLE_DELEGATE = True
