@@ -297,7 +297,6 @@ class TestDelegateAiStudioPriority(unittest.TestCase):
         self.assertEqual(out["backend"], "gemini-web")
         self.assertEqual(out["fallback_reason"], "aistudio_web_quota_exceeded")
 
-        # 3) URLError on aistudio-web -> auto-fallback to gemini-web
         local_fb2 = _ScriptedOpener(
             [
                 urllib.error.URLError("temp error"),
@@ -315,8 +314,9 @@ class TestDelegateAiStudioPriority(unittest.TestCase):
                 ),
             ]
         )
+        # 3) URLError on aistudio-web -> fallback only when DELEGATE_GEMINI_FALLBACK=any (default: quota only)
         buf2 = io.StringIO()
-        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+        with mock.patch.dict(os.environ, {"DELEGATE_GEMINI_FALLBACK": "any"}, clear=True), mock.patch.object(
             self.cli, "_parse_env_file_map", return_value={}
         ), mock.patch.object(sys, "stdout", buf2):
             code2 = self.cli.main(

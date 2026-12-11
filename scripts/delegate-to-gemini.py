@@ -423,6 +423,18 @@ def _resolve_ai_studio_api_key(explicit: str = "") -> str:
     return ""
 
 
+def _delegate_fallback_setting() -> str:
+    """DELEGATE_GEMINI_FALLBACK from the process env, else from the repo / home .env (the CLI runs outside server.py)."""
+    val = os.environ.get("DELEGATE_GEMINI_FALLBACK", "").strip()
+    if val:
+        return val.lower()
+    for ef in (_REPO_ROOT / ".env", Path.home() / "gemini-local-mcp" / ".env"):
+        val = _parse_env_file_map(ef).get("DELEGATE_GEMINI_FALLBACK", "").strip()
+        if val:
+            return val.lower()
+    return ""
+
+
 def _normalize_model_id(raw_model: str) -> str:
     m = str(raw_model or "").strip()
     if m.lower().startswith("models/"):
@@ -1012,6 +1024,8 @@ def _collect_git_and_file_context(
     auto_context: bool = True,
     max_auto_context: int = MAX_AUTO_CONTEXT_FILES_DEFAULT,
     extra_secrets: list[tuple[str, str]] | None = None,
+    base_rev: str = "",
+    pathspecs: list[str] | None = None,
 ) -> str:
     sections: list[str] = []
     rc, inside = _run_git_text(cwd, ["rev-parse", "--is-inside-work-tree"])
@@ -1031,8 +1045,23 @@ def _collect_git_and_file_context(
             sections.append("### git status --short\n(working tree clean)")
 
         rc_head, _ = _run_git_text(cwd, ["rev-parse", "--verify", "HEAD"])
-        if rc_head == 0:
-            _, diff_out_raw = _run_git_text(cwd, ["diff", "HEAD"])
+        base_ok = False
+        if base_rev and not base_rev.startswith("-"):   # 不让基准被当成 git 选项
+            rc_base, _ = _run_git_text(cwd, ["rev-parse", "--verify", f"{base_rev}^{{commit}}"])
+            base_ok = rc_base == 0
+        if base_rev and not base_ok:
+            sections.append(f"### --base\n(ignored: `{base_rev}` is not a commit in this repository)")
+        if base_ok:
+            # 审已提交的改动：对比基准提交到当前工作区（含未提交部分）
+            spec = ["--", *pathspecs] if pathspecs else []
+            _, diff_out_raw = _run_git_text(cwd, ["diff", base_rev, *spec])
+            _, names = _run_git_text(cwd, ["diff", "--name-only", "--diff-filter=d", base_rev, *spec])
+            for rel in names.splitlines():
+                rel = rel.strip()
+                if rel and rel not in changed_rel_paths:
+                    changed_rel_paths.append(rel)
+        elif rc_head == 0:
+            _, diff_out_raw = _run_git_text(cwd, ["diff", "HEAD", *(["--", *pathspecs] if pathspecs else [])])
         else:
             _, diff_unstaged = _run_git_text(cwd, ["diff"])
             _, diff_staged = _run_git_text(cwd, ["diff", "--cached"])
@@ -1042,9 +1071,10 @@ def _collect_git_and_file_context(
             diff_redacted = _redact_text(diff_out_raw.strip(), extra_secrets)
             if len(diff_redacted) > MAX_DIFF_CHARS:
                 diff_redacted = diff_redacted[:MAX_DIFF_CHARS] + "\n...[git diff truncated]..."
-            sections.append(f"### git diff\n```diff\n{diff_redacted}\n```")
+            title = f"git diff {base_rev}" if base_ok else "git diff"
+            sections.append(f"### {title}\n```diff\n{diff_redacted}\n```")
 
-        _, porcelain = _run_git_text(cwd, ["status", "--porcelain"])
+        _, porcelain = _run_git_text(cwd, ["status", "--porcelain", *(["--", *pathspecs] if pathspecs else [])])
         for line in porcelain.splitlines():
             if len(line) < 4:
                 continue
@@ -1356,6 +1386,8 @@ def _run_ai_studio(
         auto_context=bool(getattr(args, "auto_context", True)),
         max_auto_context=int(getattr(args, "max_auto_context", MAX_AUTO_CONTEXT_FILES_DEFAULT)),
         extra_secrets=extra_secrets,
+        base_rev=str(getattr(args, "base", "") or "").strip(),
+        pathspecs=[str(x) for x in (getattr(args, "path", None) or []) if str(x).strip()],
     )
 
     redacted_prompt = _redact_text(prompt_text, extra_secrets)
@@ -1485,6 +1517,63 @@ def _run_ai_studio(
     return (EXIT_PASSED if state == "passed" else EXIT_FAILED), out
 
 
+def _escape_inner_quotes(text: str) -> str:
+    """Escape double quotes that a model left raw inside a JSON string value, e.g. `uses "o01-x" here`.
+
+    Inside a string, a quote only closes it when what follows looks like JSON structure: } ] or the end,
+    or a , / : that is itself followed by the start of a value or key. Any other quote is escaped.
+    """
+    out: list[str] = []
+    in_string = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if not in_string:
+            out.append(ch)
+            if ch == '"':
+                in_string = True
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            out.append(text[i : i + 2])
+            i += 2
+            continue
+        if ch == '"':
+            j = i + 1
+            while j < n and text[j] in " \t\r\n":
+                j += 1
+            closes = j >= n or text[j] in "}]"
+            if not closes and j < n and text[j] in ",:":
+                # after a real separator the next token must start a JSON value or key
+                k = j + 1
+                while k < n and text[k] in " \t\r\n":
+                    k += 1
+                closes = k >= n or text[k] in '"{[-0123456789tfn' or (text[j] == "," and text[k] in "}]")
+            if closes:
+                in_string = False
+                out.append(ch)
+            else:
+                out.append('\\"')
+            i += 1
+            continue
+        if ch in "\n\r\t":
+            out.append({"\n": "\\n", "\r": "\\r", "\t": "\\t"}[ch])
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _escape_inner_quotes_from_object(text: str) -> str:
+    """Only repair quotes from the first `{"` on: quotes in prose before the report must not flip string state."""
+    m = re.search(r'\{\s*"', text)
+    if not m:
+        return text
+    return text[: m.start()] + _escape_inner_quotes(text[m.start():])
+
+
 def _extract_json_object_from_text(raw_text: str) -> dict[str, Any]:
     cleaned = str(raw_text or "").strip()
     if not cleaned:
@@ -1497,16 +1586,43 @@ def _extract_json_object_from_text(raw_text: str) -> dict[str, Any]:
             return parsed
     except json.JSONDecodeError:
         pass
-    # Fallback: locate the outermost JSON object inside prose or fenced blocks
-    match = re.search(r"\{[\s\S]*\}", cleaned)
-    if match:
-        try:
-            parsed = json.loads(match.group(0))
-            if isinstance(parsed, dict):
+    # Fallback: scan every "{" and let the decoder find a complete object. Web UI text often carries
+    # thinking notes or prose with braces before the report, so a greedy regex is not enough.
+    decoder = json.JSONDecoder()
+    best: dict[str, Any] | None = None
+    # Models often write Swift/regex text such as `\.dismiss` inside strings: escape stray backslashes
+    escaped = re.sub(r'\\(["\\/bfnrtu])|\\', lambda m: m.group(0) if m.group(1) else "\\\\", cleaned)
+    candidates = (
+        cleaned,
+        escaped,
+        re.sub(r",\s*([}\]])", r"\1", escaped),
+        _escape_inner_quotes_from_object(re.sub(r",\s*([}\]])", r"\1", escaped)),
+    )
+    for candidate in candidates:
+        for m in re.finditer(r"\{", candidate):
+            try:
+                parsed, _ = decoder.raw_decode(candidate, m.start())
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict) and ("status" in parsed or "summary" in parsed or "blockers" in parsed):
                 return parsed
-        except json.JSONDecodeError:
-            pass
-    raise AiStudioFallbackError("ai_studio_invalid_json", "AI Studio returned non-JSON output.")
+            if isinstance(parsed, dict) and best is None:
+                best = parsed
+    if best is not None:
+        return best
+    raw_path = ""
+    try:
+        debug_dir = Path.home() / ".gemini-local-mcp" / "debug"
+        debug_dir.mkdir(parents=True, exist_ok=True)
+        raw_file = debug_dir / f"aistudio-raw-{int(time.time() * 1000)}.txt"
+        raw_file.write_text(cleaned, encoding="utf-8")
+        raw_path = str(raw_file)
+    except OSError:
+        pass
+    raise AiStudioFallbackError(
+        "ai_studio_invalid_json",
+        f"AI Studio returned non-JSON output ({len(cleaned)} chars){'; raw saved to ' + raw_path if raw_path else ''}.",
+    )
 
 
 def _run_aistudio_web(
@@ -1540,6 +1656,8 @@ def _run_aistudio_web(
         auto_context=bool(getattr(args, "auto_context", True)),
         max_auto_context=int(getattr(args, "max_auto_context", MAX_AUTO_CONTEXT_FILES_DEFAULT)),
         extra_secrets=extra_secrets,
+        base_rev=str(getattr(args, "base", "") or "").strip(),
+        pathspecs=[str(x) for x in (getattr(args, "path", None) or []) if str(x).strip()],
     )
     redacted_prompt = _redact_text(prompt_text, extra_secrets)
     redacted_test_cmd = _redact_text(args.test_cmd, extra_secrets)
@@ -1577,7 +1695,7 @@ def _run_aistudio_web(
     )
 
     web_model = "Pro" if "pro" in model.lower() else model
-    req_timeout = max(30.0, min(float(args.timeout), 420.0))
+    req_timeout = max(30.0, min(float(args.timeout), 1200.0))
     payload = {
         "prompt": full_prompt,
         "cwd": str(cwd),
@@ -1611,6 +1729,9 @@ def _run_aistudio_web(
             str(resp_json.get("error") or resp_json.get("message") or f"AI Studio Web UI failed ({reason})"),
             extra_secrets,
         )
+        attempts = resp_json.get("attempts")
+        if attempts:
+            err_msg = f"{err_msg} | attempts={json.dumps(attempts, ensure_ascii=False)}"
         raise AiStudioFallbackError(
             f"aistudio_web_{reason}",
             err_msg,
@@ -1639,6 +1760,27 @@ def _run_aistudio_web(
     if state == "needs_human":
         return EXIT_NEEDS_HUMAN, out
     return (EXIT_PASSED if state == "passed" else EXIT_FAILED), out
+
+
+_JSON_ONLY_REMINDER = (
+    "\n\nFORMAT REMINDER: your previous answer could not be parsed. Reply with exactly one JSON object and "
+    "nothing else. Inside string values never use raw double quotes; use single quotes or 「」 instead."
+)
+
+
+def _is_quota_exhausted(exc: "AiStudioFallbackError") -> bool:
+    """True only when AI Studio Web said every tried account is out of free quota."""
+    if "quota" in exc.reason:
+        return True
+    m = re.search(r"attempts=(\[.*\])", exc.message or "")
+    if not m:
+        return False
+    try:
+        attempts = json.loads(m.group(1))
+    except json.JSONDecodeError:
+        return False
+    tried = [a for a in attempts if isinstance(a, dict) and a.get("status") != "skipped"]
+    return bool(tried) and all("quota" in str(a.get("reason") or "") for a in tried)
 
 
 def _run_gemini_web(
@@ -1902,6 +2044,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable automatic cross-file caller discovery",
     )
     parser.add_argument(
+        "--path",
+        action="append",
+        default=[],
+        help="Limit the reviewed diff and changed files to these git pathspecs (repeatable), "
+        "e.g. to split a large change into smaller reviews",
+    )
+    parser.add_argument(
+        "--base",
+        default="",
+        help="Review committed work: diff and changed files are taken against this git revision "
+        "(e.g. HEAD~1 or a commit hash) instead of HEAD",
+    )
+    parser.add_argument(
         "--max-auto-context",
         type=int,
         default=MAX_AUTO_CONTEXT_FILES_DEFAULT,
@@ -2134,20 +2289,42 @@ def main(
         fallback_reason = ""
         if backend in ("auto", "aistudio-web"):
             try:
-                code, out = _run_aistudio_web(
-                    args=args,
-                    prompt_text=prompt_text,
-                    cwd=cwd_path,
-                    validated_attachments=validated_attachments,
-                    context_files=validated_context_files,
-                    model=model,
-                    http_opener=http_opener,
-                    secret=secret,
-                    extra_secrets=extra_secrets,
-                )
+                try:
+                    code, out = _run_aistudio_web(
+                        args=args,
+                        prompt_text=prompt_text,
+                        cwd=cwd_path,
+                        validated_attachments=validated_attachments,
+                        context_files=validated_context_files,
+                        model=model,
+                        http_opener=http_opener,
+                        secret=secret,
+                        extra_secrets=extra_secrets,
+                    )
+                except AiStudioFallbackError as first:
+                    if first.reason != "ai_studio_invalid_json":
+                        raise
+                    # 回答写坏了格式：同样免费额度再要一次，明确只回 JSON（比降到 Gemini 网页丢信息少）
+                    print(f"[aistudio-web retry] {first.reason}: {first.message}", file=sys.stderr)
+                    code, out = _run_aistudio_web(
+                        args=args,
+                        prompt_text=prompt_text + _JSON_ONLY_REMINDER,
+                        cwd=cwd_path,
+                        validated_attachments=validated_attachments,
+                        context_files=validated_context_files,
+                        model=model,
+                        http_opener=http_opener,
+                        secret=secret,
+                        extra_secrets=extra_secrets,
+                    )
                 _emit_output(_finalize_output(out), args.format)
                 return code
             except AiStudioFallbackError as exc:
+                # 只有 AI Studio 免费额度全用完才降到 Gemini 网页；别的失败如实报错，
+                # 不往 Gemini 网页乱发半成品任务。设 DELEGATE_GEMINI_FALLBACK=any 可放开
+                allow_any = _delegate_fallback_setting() == "any"
+                if backend == "auto" and not allow_any and not _is_quota_exhausted(exc):
+                    backend = "aistudio-web"
                 if backend == "aistudio-web":
                     err_out = {
                         "ok": False,
@@ -2162,6 +2339,8 @@ def main(
                     _emit_output(_finalize_output(err_out), args.format)
                     return EXIT_NEEDS_HUMAN if exc.needs_human else EXIT_ERROR
                 fallback_reason = exc.reason
+                # 降级前把网页端的失败原因打到 stderr，便于排查（stdout 仍只有一份 JSON 报告）
+                print(f"[aistudio-web fallback] {exc.reason}: {exc.message}", file=sys.stderr)
 
         if backend == "ai-studio":
             if not api_key:

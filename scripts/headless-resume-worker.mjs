@@ -15,7 +15,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 
 const APP_MENTION_NAME = 'Web AI Local MCP';
 const RESUME_SUFFIX = '继续';
@@ -136,6 +136,59 @@ function isChromeHeadlessShellBinary(binaryPath) {
   return /^chrome-headless-shell(\.exe)?$/i.test(path.basename(resolved));
 }
 
+/** 浏览器主版本号（读一次缓存）；读不到返回空串 */
+const chromeMajorCache = new Map();
+function chromeMajorVersion(binaryPath) {
+  if (chromeMajorCache.has(binaryPath)) return chromeMajorCache.get(binaryPath);
+  let major = '';
+  try {
+    const out = execFileSync(binaryPath, ['--version'], { encoding: 'utf8', timeout: 5000 });
+    major = (out.match(/(\d+)\.\d+\.\d+/) || [])[1] || '';
+  } catch {}
+  chromeMajorCache.set(binaryPath, major);
+  return major;
+}
+
+/** 本机 macOS 版本（客户端提示里的平台版本要和真机一致，免得被当成可疑会话） */
+const MAC_PLATFORM_VERSION = (() => {
+  try {
+    return execFileSync('sw_vers', ['-productVersion'], { encoding: 'utf8', timeout: 3000 }).trim() || '15.0.0';
+  } catch {
+    return '15.0.0';
+  }
+})();
+
+/**
+ * 无头模式默认 UA 带「HeadlessChrome」，Google 会据此拒绝签发访问令牌
+ * （AI Studio 的 GenerateAccessToken 回 401 unauthorized_client，随后 GenerateContent 403「权限遭拒」）。
+ * 统一换成普通 Chrome 的 UA 与客户端提示。
+ */
+function humanUserAgent(binaryPath) {
+  const major = chromeMajorVersion(binaryPath) || '140';
+  return {
+    userAgent: `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`,
+    userAgentMetadata: {
+      brands: [
+        { brand: 'Google Chrome', version: major },
+        { brand: 'Chromium', version: major },
+        { brand: 'Not)A;Brand', version: '24' },
+      ],
+      fullVersion: `${major}.0.0.0`,
+      platform: 'macOS',
+      platformVersion: MAC_PLATFORM_VERSION,
+      architecture: process.arch === 'arm64' ? 'arm' : 'x86',
+      model: '',
+      mobile: false,
+    },
+  };
+}
+
+/** 给当前页面会话套上普通 Chrome 的 UA 与客户端提示（会话断开即失效，每次连页面都要调） */
+async function applyHumanUserAgent(cdp) {
+  const ua = humanUserAgent(findChromeBinary({ preferHeadlessShell: true }));
+  await cdp.send('Network.setUserAgentOverride', { ...ua, acceptLanguage: 'zh-CN,zh;q=0.9,en;q=0.8' }, 5000).catch(() => {});
+}
+
 function buildHeadlessLaunchArgs({ binaryPath, port, userDataDir, windowSize = '1366,900' }) {
   const isShell = isChromeHeadlessShellBinary(binaryPath);
   const args = [];
@@ -159,6 +212,7 @@ function buildHeadlessLaunchArgs({ binaryPath, port, userDataDir, windowSize = '
     '--renderer-process-limit=2',
     `--js-flags=--max-old-space-size=${MAX_OLD_SPACE_MB}`,
     '--disable-blink-features=AutomationControlled',
+    `--user-agent=${humanUserAgent(binaryPath).userAgent}`,
     `--window-size=${windowSize}`,
     'about:blank'
   );
@@ -313,6 +367,12 @@ class CdpClient {
     this.ws = null;
     this.seq = 1;
     this.pending = new Map();
+    /** CDP 事件监听（Network.* 等），排查用 */
+    this.eventHandlers = [];
+  }
+
+  onEvent(handler) {
+    this.eventHandlers.push(handler);
   }
 
   async connect() {
@@ -339,6 +399,13 @@ class CdpClient {
     this.ws.addEventListener('message', (ev) => {
       try {
         const msg = JSON.parse(String(ev.data));
+        if (msg.method && this.eventHandlers.length) {
+          for (const h of this.eventHandlers) {
+            try {
+              h(msg.method, msg.params || {});
+            } catch {}
+          }
+        }
         if (msg.id && this.pending.has(msg.id)) {
           const { resolve, reject, timer } = this.pending.get(msg.id);
           clearTimeout(timer);
@@ -447,6 +514,7 @@ async function extractGoogleCookiesFromProfile(accountId) {
     const target = await waitForTarget(freePort, 12000);
     const cdp = new CdpClient(target.webSocketDebuggerUrl);
     await cdp.connect();
+    await applyHumanUserAgent(cdp);
     try {
       await cdp.send('Network.enable');
       await sleep(800);
@@ -551,6 +619,7 @@ async function injectCookiesIntoBrowser(port, accountId) {
   const target = await waitForTarget(port, 8000);
   const cdp = new CdpClient(target.webSocketDebuggerUrl);
   await cdp.connect();
+  await applyHumanUserAgent(cdp);
   try {
     await cdp.send('Network.enable');
     await cdp.send('Network.clearBrowserCookies').catch(() => {});
@@ -964,6 +1033,7 @@ async function performResumeInHeadless({ url, accountId, lastFingerprint = '', p
     const target = await waitForTarget(entry.port, 8000);
     const cdp = new CdpClient(target.webSocketDebuggerUrl);
     await cdp.connect();
+    await applyHumanUserAgent(cdp);
     try {
       await cdp.send('Page.enable');
       await cdp.send('Runtime.enable');
@@ -1222,12 +1292,12 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
     safeFiles.push(p);
   }
 
-  const totalDeadline = Date.now() + 75000;
+  const totalDeadline = Date.now() + 110000;
   const isTimedOut = () => Date.now() >= totalDeadline;
 
   const runAttempt = async (forceCookieSync) => {
     if (isTimedOut()) {
-      return { ok: false, reason: 'dispatch_timeout', error: 'CDP 投递超出总时间预算（75s）' };
+      return { ok: false, reason: 'dispatch_timeout', error: 'CDP 投递超出总时间预算（110s）' };
     }
     let entry;
     try {
@@ -1246,6 +1316,7 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
     const target = await waitForTarget(entry.port);
     const cdp = new CdpClient(target.webSocketDebuggerUrl);
     await cdp.connect();
+    await applyHumanUserAgent(cdp);
 
     try {
       await cdp.send('Page.enable');
@@ -1260,6 +1331,7 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
         })
         .catch(() => {});
       await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
+      const geminiNavAt = Date.now();
       await cdp.send('Page.navigate', { url: 'https://gemini.google.com/app' }, Math.min(20000, Math.max(3000, totalDeadline - Date.now())));
 
       const inspectHomeExpr = `(() => {
@@ -1331,10 +1403,22 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
         return { ok: false, needs_human: true, reason: 'no_composer', error: '未找到 Gemini 新对话输入框' };
       }
 
+      // 输入框出现后页面还在加载模型列表与扩展：像人一样等到模型名出来、且导航后满 10 秒再操作
+      await waitForGeminiSettled(cdp, geminiNavAt, Math.min(totalDeadline - 30000, Date.now() + 20000));
+
       const modelLock = await ensureLockedModelInHeadless(cdp, lockModel).catch(() => ({
         ok: false,
         status: 'error',
       }));
+      // 思考等级必须是「高」；选不上或核对不了就不发，免得用低思考出一份半成品
+      const thinking = await ensureGeminiThinkingHigh(cdp).catch((err) => ({ ok: false, error: String(err && err.message) }));
+      if (!thinking.ok) {
+        return {
+          ok: false,
+          reason: 'thinking_not_high',
+          error: `Gemini 网页端没能把思考等级设成「高」，已停止发送（${thinking.error || thinking.state || '未知'}）`,
+        };
+      }
 
       // Optional native file attachment upload via CDP DOM.setFileInputFiles
       let attachedCount = 0;
@@ -1421,48 +1505,96 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
         ];
         for (const s of sels) {
           const el = document.querySelector(s);
-          if (el) { el.focus(); el.click(); return true; }
+          if (el) {
+            el.focus();
+            el.click();
+            // 同一个标签页重试时上一轮没发出去的草稿还在：先清空，免得「@名字」越叠越多
+            if ((el.innerText || '').trim()) {
+              const range = document.createRange();
+              range.selectNodeContents(el);
+              const sel = window.getSelection();
+              sel.removeAllRanges();
+              sel.addRange(range);
+              document.execCommand('delete');
+            }
+            return true;
+          }
         }
         return false;
       })()`);
       if (!focused) return { ok: false, reason: 'focus_failed', error: '无法聚焦 Gemini 输入框' };
 
-      await sleep(180);
-      await cdp.send('Input.insertText', { text: `@${cleanMention}` });
+      await sleep(400);
+      // 像人一样真按一下「@」键（Shift+2）等菜单弹出，再逐段敲名字让菜单过滤，最后点选
+      await cdp.send('Input.dispatchKeyEvent', {
+        type: 'keyDown', key: '@', code: 'Digit2', text: '@', unmodifiedText: '2',
+        windowsVirtualKeyCode: 50, nativeVirtualKeyCode: 50, modifiers: 8,
+      });
+      await cdp.send('Input.dispatchKeyEvent', {
+        type: 'keyUp', key: '@', code: 'Digit2', windowsVirtualKeyCode: 50, nativeVirtualKeyCode: 50, modifiers: 8,
+      });
+      await sleep(900);
+      // 只敲第一个词（如「Web」）：菜单按它过滤出「Web AI Local MCP」，整名带空格敲进去菜单反而会收起
+      await cdp.send('Input.insertText', { text: cleanMention.split(/\s+/)[0] });
+      await sleep(1500);
 
-      let picked = false;
-      const menuDeadline = Math.min(totalDeadline - 4000, Date.now() + 5000);
-      while (Date.now() < menuDeadline) {
-        picked = await cdp.evalJs(`(() => {
-          const target = ${JSON.stringify(cleanMention.toLowerCase())};
-          const sels = [
-            '[role="listbox"] [role="option"]',
-            '[role="menu"] [role="menuitem"]',
-            '.mat-mdc-option',
-            '.cdk-overlay-container button',
-            '.cdk-overlay-container [role="option"]',
-          ];
-          for (const sel of sels) {
-            for (const item of document.querySelectorAll(sel)) {
-              const r = item.getBoundingClientRect();
-              if (r.width <= 0 || r.height <= 0) continue;
-              const txt = (item.innerText || item.textContent || '').trim().toLowerCase();
-              if (txt.includes(target)) { item.click(); return true; }
+      const pickMentionExpr = `(() => {
+        const target = ${JSON.stringify(cleanMention.toLowerCase())};
+        const firstWord = target.split(' ')[0];
+        const visible = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+        const sels = [
+          '[role="listbox"] [role="option"]',
+          '[role="menu"] [role="menuitem"]',
+          '.mat-mdc-option',
+          '.cdk-overlay-container [role="option"]',
+          '.cdk-overlay-container button',
+          '.cdk-overlay-container li',
+          '[class*="mention" i] [role="option"]',
+          '[class*="mention" i] li',
+          '[class*="mention" i] button',
+          '[data-test-id*="mention" i]',
+        ];
+        const seen = [];
+        for (const sel of sels) {
+          for (const item of document.querySelectorAll(sel)) {
+            if (!visible(item)) continue;
+            const txt = (item.innerText || item.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+            if (txt && seen.length < 8) seen.push(txt.slice(0, 60));
+            if (txt.includes(target) || (firstWord.length > 2 && txt.startsWith(firstWord) && txt.includes('mcp'))) {
+              item.click();
+              return { picked: true, label: txt.slice(0, 60) };
             }
           }
-          return false;
-        })()`);
-        if (picked) break;
-        await sleep(150);
+        }
+        return { picked: false, seen };
+      })()`;
+      let picked = false;
+      let lastSeen = [];
+      const menuDeadline = Math.min(totalDeadline - 4000, Date.now() + 10000);
+      while (Date.now() < menuDeadline) {
+        const res = await cdp.evalJs(pickMentionExpr).catch(() => null);
+        if (res && res.picked) {
+          picked = true;
+          break;
+        }
+        if (res && Array.isArray(res.seen) && res.seen.length) lastSeen = res.seen;
+        await sleep(250);
       }
 
+      // 没点中联想菜单时不放弃：和浏览器里的油猴脚本一样，把「@名字」当正文发出去，Gemini 照样能认出扩展；
+      // 留一张截图备查
+      let mentionShot = '';
       if (!picked) {
-        return {
-          ok: false,
-          needs_human: true,
-          reason: 'mention_not_found',
-          error: `未能在 Gemini 网页端选中 @${cleanMention} 扩展，请确认已启用该 MCP 连接器`,
-        };
+        // 只敲了第一个词：把名字剩下的部分补齐，发出去的是完整的「@Web AI Local MCP」
+        const rest = cleanMention.split(/\s+/).slice(1).join(' ');
+        if (rest) await cdp.send('Input.insertText', { text: ` ${rest}` }).catch(() => {});
+        try {
+          const dir = path.join(os.homedir(), '.gemini-local-mcp', 'debug');
+          fs.mkdirSync(dir, { recursive: true });
+          const img = await cdp.send('Page.captureScreenshot', { format: 'png' }, 10000);
+          mentionShot = path.join(dir, `gemini-mention-${accountId}-${Date.now()}.png`);
+          fs.writeFileSync(mentionShot, Buffer.from(img.data, 'base64'));
+        } catch {}
       }
 
       await sleep(300);
@@ -1576,7 +1708,8 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
         ok: true,
         reason: 'dispatched',
         taskId: cleanTaskId,
-        pickedMention: true,
+        pickedMention: picked,
+        ...(picked ? {} : { mentionAsText: true, mentionMenuSeen: lastSeen, mentionShot }),
         attachedCount,
         chatUrl,
         modelLock,
@@ -1644,7 +1777,7 @@ async function runAiStudioWebInHeadless({
     }
   }
 
-  const clampedTimeout = Math.max(15000, Math.min(Number(timeoutMs) || 180000, 420000));
+  const clampedTimeout = Math.max(15000, Math.min(Number(timeoutMs) || 180000, 1200000));
   const totalDeadline = Date.now() + clampedTimeout;
   const isTimedOut = () => Date.now() >= totalDeadline;
 
@@ -1705,7 +1838,7 @@ async function runAiStudioWebInHeadless({
     let generating = false;
     for (const sel of stopSels) {
       for (const btn of document.querySelectorAll(sel)) {
-        if (btn.closest('aside, ms-run-settings, [data-test-id*="settings" i]')) continue;
+        if (btn.closest('aside, ms-run-settings, [data-test-id*="settings" i], mat-dialog-container, [role="dialog"]')) continue;
         const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
         if (aria.includes('sequence')) continue;
         const r = btn.getBoundingClientRect();
@@ -1729,7 +1862,7 @@ async function runAiStudioWebInHeadless({
     }
     if (!generating) {
       for (const btn of document.querySelectorAll('run-button button, button.run-button, button[type="submit"], button')) {
-        if (btn.closest('aside, ms-run-settings, [data-test-id*="settings" i]')) continue;
+        if (btn.closest('aside, ms-run-settings, [data-test-id*="settings" i], mat-dialog-container, [role="dialog"]')) continue;
         const r = btn.getBoundingClientRect();
         if (r.width <= 0 || r.height <= 0 || btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
         const rawTxt = (btn.innerText || btn.textContent || '').trim();
@@ -1822,6 +1955,7 @@ async function runAiStudioWebInHeadless({
     const target = await waitForTarget(entry.port, 8000);
     const cdp = new CdpClient(target.webSocketDebuggerUrl);
     await cdp.connect();
+    await applyHumanUserAgent(cdp);
     try {
       await cdp.send('Page.enable');
       await cdp.send('Runtime.enable');
@@ -1831,10 +1965,26 @@ async function runAiStudioWebInHeadless({
       if (safeFiles.length > 0) {
         await cdp.send('Page.setInterceptFileChooserDialog', { enabled: true }, 5000).catch(() => {});
       }
+      // 记录失败的网络请求，「权限遭拒」时一并带回，便于判断是哪一步被拒
+      const netFailures = [];
+      cdp.onEvent((method, params) => {
+        if (method === 'Network.responseReceived') {
+          const st = params.response?.status || 0;
+          const url = String(params.response?.url || '');
+          if (st >= 400 && !/\.(?:png|jpg|svg|woff2?|css)(?:\?|$)/i.test(url)) {
+            netFailures.push({ status: st, url: url.replace(/[?#].*$/, '').slice(0, 160), requestId: params.requestId });
+          }
+        }
+      });
+      await cdp.send('Network.enable').catch(() => {});
+      const navStartedAt = Date.now();
       await cdp.send('Page.navigate', { url: 'https://aistudio.google.com/prompts/new_chat' }, 20000);
 
       let state = null;
       const loadDeadline = Math.min(totalDeadline, Date.now() + 25000);
+      // 刚启动的无头浏览器会先经 accounts.google.com 被动续登再跳回，瞬间看到登录页不算未登录：
+      // 登录页要连续停留 8 秒（或到加载时限）才判定登录态失效
+      let loginSince = 0;
       while (Date.now() < loadDeadline) {
         await sleep(700);
         try {
@@ -1843,7 +1993,9 @@ async function runAiStudioWebInHeadless({
           continue;
         }
         if (!state) continue;
-        if (state.isLogin) {
+        if (state.isLogin && !state.composerFound) {
+          if (!loginSince) loginSince = Date.now();
+          if (Date.now() - loginSince < 8000 && Date.now() + 700 < loadDeadline) continue;
           return {
             ok: false,
             needs_human: true,
@@ -1851,6 +2003,7 @@ async function runAiStudioWebInHeadless({
             error: `账号 ${accountId} 在 aistudio.google.com 未登录或登录态已失效`,
           };
         }
+        loginSince = 0;
         if (state.quotaHit) {
           return { ok: false, reason: 'quota_exceeded', error: `AI Studio 网页端配额受限：${state.quotaHit}` };
         }
@@ -1862,6 +2015,10 @@ async function runAiStudioWebInHeadless({
       if (!state || !state.composerFound) {
         return { ok: false, reason: 'ui_not_ready', error: '未在 aistudio.google.com 找到输入框' };
       }
+
+      // 0. 输入框出现不等于页面就绪：模型列表、运行设置还在加载时就发送，AI Studio 会回「权限遭拒」。
+      //    像人一样等：导航后至少 10 秒，且右侧模型名已加载、页面不再有加载圈，再选模型、打字、发送
+      await waitForAistudioSettled(cdp, navStartedAt, Math.min(totalDeadline, Date.now() + 30000));
 
       // 1. Best-effort select model (e.g. Pro) in AI Studio right-side settings panel
       const modelMatchTokens = targetModel.toLowerCase().includes('pro')
@@ -2026,6 +2183,42 @@ async function runAiStudioWebInHeadless({
         await sleep(250);
       }
 
+      // 2b. 核对思考档位真的是目标档（Pro 必须是「高」）；核对不上就不发，并把页面上和思考有关的控件留证
+      const thinkingNow = await cdp
+        .evalJs(`(() => {
+          const vis = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+          const sels = ['ms-thinking-level mat-select', '[data-test-id*="thinking" i] mat-select',
+            'mat-select[aria-label*="Thinking" i]', 'mat-select[aria-label*="思考"]'];
+          for (const sel of sels) {
+            const el = Array.from(document.querySelectorAll(sel)).find(vis);
+            if (el) return { found: true, text: (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim() };
+          }
+          const dump = Array.from(document.querySelectorAll('body *'))
+            .filter((el) => vis(el) && el.children.length === 0 && /thinking|思考/i.test(el.textContent || ''))
+            .slice(0, 8)
+            .map((el) => {
+              const chain = [];
+              let n = el;
+              for (let i = 0; i < 6 && n; i += 1) {
+                chain.push(n.tagName + (n.getAttribute && n.getAttribute('aria-label') ? '[' + n.getAttribute('aria-label') + ']' : ''));
+                n = n.parentElement;
+              }
+              return (el.textContent || '').trim().slice(0, 30) + ' <' + chain.join('<');
+            });
+          return { found: false, dump };
+        })()`)
+        .catch(() => ({ found: false, dump: [] }));
+      const thinkingOk =
+        thinkingNow && thinkingNow.found && thinkingLabels.some((l) => new RegExp(`(?:^|[^a-z0-9])${l}(?:$|[^a-z0-9])`, 'i').test(thinkingNow.text) || thinkingNow.text === l);
+      if (!thinkingOk) {
+        const evidence = await captureAistudioEvidence(cdp, accountId, netFailures);
+        return {
+          ok: false,
+          reason: 'thinking_not_set',
+          error: `AI Studio 网页端没能核对思考档位为「${targetThinking}」，已停止发送（看到：${JSON.stringify(thinkingNow).slice(0, 600)}）${evidence}`,
+        };
+      }
+
       // 3. Optional native CDP file attachments
       let attachedCount = 0;
       if (safeFiles.length > 0) {
@@ -2079,6 +2272,9 @@ async function runAiStudioWebInHeadless({
         await sleep(1400);
       }
 
+      // 选完模型与思考档位后页面会重算运行设置，稍等再打字
+      await sleep(1500);
+
       // 4. Focus composer and insert prompt via native CDP Input.insertText (triggers Angular change detection)
       const preCount = (await cdp.evalJs(inspectExpr).catch(() => ({ modelTurnCount: 0 })))?.modelTurnCount || 0;
       const focusedComposer = await cdp
@@ -2115,12 +2311,75 @@ async function runAiStudioWebInHeadless({
         return { ok: false, reason: 'composer_lost', error: 'AI Studio 输入框定位失败' };
       }
       await sleep(150);
-      await cdp.send('Input.insertText', { text: cleanPrompt }, 25000);
-      await sleep(450);
+      // 长提示词（代码复审常见几百 KB）逐字 insertText 会超时：先用原生 value 写入整段并发 input 事件，
+      // 再补插一个空格让 Angular 走真实输入链路；写不进去才退回 insertText，并按长度放宽超时
+      let filledByValue = false;
+      let fillDiag = '';
+      if (cleanPrompt.length > 8000) {
+        filledByValue = await cdp
+          .evalJs(
+            `(() => {
+              let el = document.activeElement;
+              if (!el || (el.tagName !== 'TEXTAREA' && el.tagName !== 'INPUT')) {
+                el = Array.from(document.querySelectorAll('ms-prompt-input-wrapper textarea, ms-autosize-textarea textarea, textarea'))
+                  .find((t) => { const r = t.getBoundingClientRect(); return r.width > 0 && r.height > 0 && !t.closest('mat-dialog-container, [role="dialog"]'); });
+                if (!el) return 'no-textarea:' + (document.activeElement && document.activeElement.tagName);
+                el.focus();
+              }
+              const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+              Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, ${JSON.stringify(cleanPrompt.slice(0, -1))});
+              el.dispatchEvent(new Event('input', { bubbles: true }));
+              el.setSelectionRange(el.value.length, el.value.length);
+              return el.value.length;
+            })()`,
+            30000
+          )
+          .then((len) => {
+            fillDiag = `fill=${len}/${cleanPrompt.length}`;
+            return Number(len) >= Math.floor((cleanPrompt.length - 1) * 0.98);
+          })
+          .catch((err) => {
+            fillDiag = `fill-error=${String(err?.message || err).slice(0, 120)}`;
+            return false;
+          });
+        if (filledByValue) {
+          // 整段写入后页面要重排、数词元，渲染进程可能忙十几秒：末字符补插失败不算失败，改用 value 补上
+          const typed = await cdp
+            .send('Input.insertText', { text: cleanPrompt.slice(-1) }, 45000)
+            .then(() => true)
+            .catch(() => false);
+          if (!typed) {
+            await cdp
+              .evalJs(
+                `(() => {
+                  const el = document.activeElement && document.activeElement.tagName === 'TEXTAREA'
+                    ? document.activeElement
+                    : document.querySelector('ms-prompt-input-wrapper textarea, ms-autosize-textarea textarea, textarea');
+                  if (!el) return false;
+                  Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, el.value + ${JSON.stringify(cleanPrompt.slice(-1))});
+                  el.dispatchEvent(new Event('input', { bubbles: true }));
+                  return true;
+                })()`,
+                45000
+              )
+              .catch(() => false);
+          }
+        }
+      }
+      if (!filledByValue) {
+        const insertTimeout = Math.min(180000, 25000 + Math.ceil(cleanPrompt.length / 2000) * 1000);
+        try {
+          await cdp.send('Input.insertText', { text: cleanPrompt }, insertTimeout);
+        } catch (err) {
+          throw new Error(`${err?.message || err}（${fillDiag || 'fill=skipped'}）`);
+        }
+      }
+      // 长提示词写进去后页面要数词元，等它算完再点运行
+      await sleep(cleanPrompt.length > 8000 ? 4000 : 1200);
 
       // 5. Click Run button (poll briefly for Angular to enable it, then Cmd+Enter fallback)
       let clickedRun = false;
-      const runBtnDeadline = Math.min(totalDeadline, Date.now() + 2500);
+      const runBtnDeadline = Math.min(totalDeadline, Date.now() + (cleanPrompt.length > 8000 ? 15000 : 5000));
       while (Date.now() < runBtnDeadline) {
         clickedRun = await cdp
           .evalJs(`(() => {
@@ -2179,6 +2438,7 @@ async function runAiStudioWebInHeadless({
       let sawActivity = false;
       let lastText = '';
       let stableTicks = 0;
+      let lastCur = null;
       const startGraceDeadline = Math.min(totalDeadline, Date.now() + 25000);
       while (!isTimedOut()) {
         await sleep(900);
@@ -2189,6 +2449,19 @@ async function runAiStudioWebInHeadless({
           continue;
         }
         if (!cur) continue;
+        lastCur = cur;
+        // AI Studio 首次保存对话时弹「存到 Google Drive」：选不存盘的「临时对话」，不开 Drive，也不挡住结果
+        await cdp
+          .evalJs(`(() => {
+            for (const d of document.querySelectorAll('mat-dialog-container, [role="dialog"]')) {
+              const txt = d.innerText || '';
+              if (!/Google Drive|云端硬盘/i.test(txt)) continue;
+              const btn = Array.from(d.querySelectorAll('button')).find((b) => /Temporary chat|临时/i.test(b.innerText || ''));
+              if (btn) { btn.click(); return true; }
+            }
+            return false;
+          })()`)
+          .catch(() => false);
         if (cur.isLogin) {
           return { ok: false, needs_human: true, reason: 'auth_required', error: 'AI Studio 登录态在执行期间失效' };
         }
@@ -2196,7 +2469,12 @@ async function runAiStudioWebInHeadless({
           return { ok: false, reason: 'quota_exceeded', error: `AI Studio 网页端配额受限：${cur.quotaHit}` };
         }
         if (cur.permHit) {
-          return { ok: false, reason: 'permission_denied', error: `AI Studio 账号 ${accountId} 权限遭拒：${cur.permHit}` };
+          const evidence = await captureAistudioEvidence(cdp, accountId, netFailures);
+          return {
+            ok: false,
+            reason: 'permission_denied',
+            error: `AI Studio 账号 ${accountId} 权限遭拒：${cur.permHit}${evidence}`,
+          };
         }
         if (cur.generating || cur.modelTurnCount > preCount) {
           sawActivity = true;
@@ -2229,7 +2507,27 @@ async function runAiStudioWebInHeadless({
         }
       }
 
-      return { ok: false, reason: 'timeout', error: `AI Studio 网页端生成超时（>${Math.round(clampedTimeout / 1000)}s）` };
+      // 到点时如果已有完整回答（只是稳定判定没赶上），照样交回；否则留证说明卡在哪
+      if (lastCur && !lastCur.generating && lastCur.modelTurnCount > preCount && lastCur.latestTurnText) {
+        return {
+          ok: true,
+          reason: 'completed_at_deadline',
+          text: lastCur.latestTurnText,
+          model: targetModel,
+          thinking: targetThinking,
+          attachedCount,
+          url: lastCur.href,
+        };
+      }
+      const evidence = await captureAistudioEvidence(cdp, accountId, netFailures);
+      const where = lastCur
+        ? `生成中=${Boolean(lastCur.generating)}，模型回合 ${lastCur.modelTurnCount}（发送前 ${preCount}），已出字 ${String(lastCur.latestTurnText || '').length}`
+        : '页面无状态';
+      return {
+        ok: false,
+        reason: 'timeout',
+        error: `AI Studio 网页端生成超时（>${Math.round(clampedTimeout / 1000)}s，${where}）${evidence}`,
+      };
     } finally {
       try {
         await cdp.send('Page.setInterceptFileChooserDialog', { enabled: false }, 2000);
@@ -2242,7 +2540,8 @@ async function runAiStudioWebInHeadless({
   };
 
   const first = await runAttempt(false);
-  if (!first.ok && (first.reason === 'auth_required' || first.reason === 'permission_denied') && !isTimedOut()) {
+  // 只有真没登录才重新注入 Cookie；「权限遭拒」与 Cookie 无关，重注入反而会盖掉无头目录里正常的登录会话
+  if (!first.ok && first.reason === 'auth_required' && !isTimedOut()) {
     try {
       return await runAttempt(true);
     } catch (syncErr) {
@@ -2257,6 +2556,140 @@ async function runAiStudioWebInHeadless({
   return first;
 }
 
+/**
+ * Gemini 网页模型菜单里的「思考等级」子菜单选「高」，再重新打开菜单核对确实勾上了。
+ * 菜单结构（2026-12 实测）：按钮 data-test-id=bard-mode-menu-button → gem-menu[data-test-id=gem-mode-menu]
+ * → gem-menu-item[role=menuitem]「思考等级」→ 子菜单 gem-menu-item[role=menuitemradio]「低 / 中 / 高」，aria-checked 标当前项。
+ */
+async function ensureGeminiThinkingHigh(cdp) {
+  const esc = async () => {
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }).catch(() => {});
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }).catch(() => {});
+  };
+  const visible = `const vis = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };`;
+  const openMenu = `(() => { ${visible}
+    const b = Array.from(document.querySelectorAll('[data-test-id="bard-mode-menu-button"]')).find(vis);
+    if (!b) return false; b.click(); return true; })()`;
+  const openThinking = `(() => { ${visible}
+    const item = Array.from(document.querySelectorAll('[data-test-id="gem-mode-menu"] [role="menuitem"]')).find((el) => vis(el) && /思考等级|thinking level/i.test(el.innerText || ''));
+    if (!item) return false; item.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true })); item.click(); return true; })()`;
+  const readLevels = `(() => { ${visible}
+    return Array.from(document.querySelectorAll('[role="menuitemradio"]')).filter(vis)
+      .map((el) => ({ first: ((el.innerText || '').split('\\n')[0] || '').trim(), checked: el.getAttribute('aria-checked') === 'true' }))
+      .filter((x) => /^(低|中|高|low|medium|high)$/i.test(x.first)); })()`;
+  const clickHigh = `(() => { ${visible}
+    const el = Array.from(document.querySelectorAll('[role="menuitemradio"]')).find((x) => vis(x) && /^(高|high)$/i.test(((x.innerText || '').split('\\n')[0] || '').trim()));
+    if (!el) return false; el.click(); return true; })()`;
+  const isHigh = (levels) => Array.isArray(levels) && levels.some((l) => /^(高|high)$/i.test(l.first) && l.checked);
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (!(await cdp.evalJs(openMenu))) return { ok: false, state: 'no_model_button' };
+    await sleep(1200);
+    if (!(await cdp.evalJs(openThinking))) {
+      await esc();
+      return { ok: false, state: 'no_thinking_menu' };
+    }
+    await sleep(1200);
+    const levels = await cdp.evalJs(readLevels);
+    if (isHigh(levels)) {
+      await esc();
+      await sleep(300);
+      await esc();
+      return { ok: true, state: 'already_high' };
+    }
+    await cdp.evalJs(clickHigh);
+    await sleep(1500);
+    await esc();
+    await sleep(300);
+    await esc();
+    await sleep(800);
+  }
+  // 两次都点了还核对不上
+  if (await cdp.evalJs(openMenu)) {
+    await sleep(1200);
+    await cdp.evalJs(openThinking);
+    await sleep(1200);
+    const levels = await cdp.evalJs(readLevels);
+    await esc();
+    await sleep(300);
+    await esc();
+    if (isHigh(levels)) return { ok: true, state: 'set_high' };
+    return { ok: false, state: `levels=${JSON.stringify(levels)}` };
+  }
+  return { ok: false, state: 'verify_failed' };
+}
+
+/** Gemini 网页「真正就绪」：导航后满 10 秒、模型切换按钮有名字、没有加载圈，连续两次检查都满足 */
+async function waitForGeminiSettled(cdp, navStartedAt, deadline) {
+  const probe = `(() => {
+    const visible = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+    const picker = Array.from(document.querySelectorAll(
+      '[data-test-id="bard-mode-menu-button"], bard-mode-switcher button, [data-test-id*="mode-switcher" i] button'
+    )).find(visible);
+    const label = picker ? (picker.innerText || picker.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+    const loading = Array.from(document.querySelectorAll('mat-progress-bar, mat-spinner, mat-progress-spinner'))
+      .some((el) => visible(el) && !el.closest('model-response, user-query'));
+    return { label, loading };
+  })()`;
+  let readyTicks = 0;
+  while (Date.now() < deadline) {
+    const st = await cdp.evalJs(probe).catch(() => null);
+    const ready = st && st.label && !st.loading;
+    readyTicks = ready ? readyTicks + 1 : 0;
+    if (readyTicks >= 2 && Date.now() - navStartedAt >= 10000) return true;
+    await sleep(800);
+  }
+  return false;
+}
+
+/** 权限遭拒时留证：截图存到 ~/.gemini-local-mcp/debug/，并带回失败请求的状态码与正文开头 */
+async function captureAistudioEvidence(cdp, accountId, netFailures) {
+  const parts = [];
+  try {
+    const dir = path.join(os.homedir(), '.gemini-local-mcp', 'debug');
+    fs.mkdirSync(dir, { recursive: true });
+    const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }, 10000);
+    const file = path.join(dir, `aistudio-${accountId}-${Date.now()}.png`);
+    fs.writeFileSync(file, Buffer.from(shot.data, 'base64'));
+    parts.push(`截图 ${file}`);
+  } catch {}
+  for (const f of netFailures.slice(-4)) {
+    let body = '';
+    try {
+      const res = await cdp.send('Network.getResponseBody', { requestId: f.requestId }, 5000);
+      body = String(res.base64Encoded ? Buffer.from(res.body, 'base64').toString('utf8') : res.body || '')
+        .replace(/\s+/g, ' ')
+        .slice(0, 240);
+    } catch {}
+    parts.push(`HTTP ${f.status} ${f.url} ${body}`);
+  }
+  return parts.length ? ` ｜ ${parts.join(' ｜ ')}` : '';
+}
+
+/** AI Studio 页面「真正就绪」：导航后满 10 秒、模型选择器有名字、没有加载圈，连续两次检查都满足 */
+async function waitForAistudioSettled(cdp, navStartedAt, deadline) {
+  const probe = `(() => {
+    const visible = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+    const picker = Array.from(document.querySelectorAll(
+      'ms-model-selector button, ms-model-selector-v3 button, [data-test-id*="model-selector" i] button, button.model-selector-card'
+    )).find(visible);
+    const label = picker ? (picker.innerText || picker.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+    const loading = Array.from(document.querySelectorAll(
+      'mat-progress-bar, mat-spinner, mat-progress-spinner, .loading-indicator, [role="progressbar"]'
+    )).some((el) => visible(el) && !el.closest('ms-chat-turn'));
+    return { label, loading };
+  })()`;
+  let readyTicks = 0;
+  while (Date.now() < deadline) {
+    const st = await cdp.evalJs(probe).catch(() => null);
+    const ready = st && st.label && /gemini|pro|flash|pro/i.test(st.label) && !st.loading;
+    readyTicks = ready ? readyTicks + 1 : 0;
+    if (readyTicks >= 2 && Date.now() - navStartedAt >= 10000) return true;
+    await sleep(800);
+  }
+  return false;
+}
+
 async function closeWatcherAccount(accountId) {
   if (!ACCOUNT_ID_RE.test(accountId)) {
     throw new Error(`无效的账号 ID: ${accountId}`);
@@ -2268,6 +2701,7 @@ async function closeWatcherAccount(accountId) {
     const target = await waitForTarget(entry.port, 1500);
     const cdp = new CdpClient(target.webSocketDebuggerUrl);
     await cdp.connect();
+    await applyHumanUserAgent(cdp);
     try {
       await cdp.send('Browser.close', {}, 1500).catch(() => {});
     } finally {

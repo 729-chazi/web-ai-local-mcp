@@ -2,6 +2,22 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v2.2.5] - 2026-12-12
+
+### Fixed — AI Studio Web reliability, thinking-level verification, Gemini Web dispatch
+- **Headless Chrome rejected by AI Studio (`scripts/headless-resume-worker.mjs`)**: headless Chrome announced itself as `HeadlessChrome`, so `GenerateAccessToken` answered 401 `unauthorized_client` and runs failed with "permission denied". Every CDP session and the launch flags now present a regular Chrome user agent with matching client hints (`Network.setUserAgentOverride` + `userAgentMetadata`).
+- **Wait like a person (`headless-resume-worker.mjs`)**: AI Studio and Gemini Web now wait at least 10 s after navigation and until the model picker shows a model name with no spinners before choosing a model, typing or sending. False "signed out" detection during the brief accounts.google.com redirect gets an 8 s grace period, and cookies are only re-injected on real `auth_required`.
+- **Thinking level is verified, not best-effort**: AI Studio reads the thinking select back after choosing it and refuses to send (`thinking_not_set`) if it is not the requested level. Gemini Web opens the model menu, selects 思考等级 → 高 (High) in the submenu and re-opens the menu to confirm it is checked; otherwise it refuses to send (`thinking_not_high`).
+- **Gemini Web `@` connector mention**: the menu only opens on a real key event, so `@` is now sent with `Input.dispatchKeyEvent` and only the first word of the app name is typed before picking the filtered `menuitem`. Stale drafts are cleared before retrying; if the menu still does not appear, the mention is sent as text and a screenshot is saved to `~/.gemini-local-mcp/debug/`.
+- **Long prompts and long runs**: prompts over 8 000 characters are filled natively with a final `insertText` keystroke; the generation timeout ceiling went from 420 s to 1200 s; when the deadline hits with a finished answer on screen it is returned instead of a timeout; the first-save "Save to Google Drive" dialog is answered with "Temporary chat".
+- **Evidence on failure**: permission, timeout and thinking failures attach a screenshot path and the failing network responses / page state to the error.
+
+### Added
+- `delegate-to-gemini.py --base <rev>` reviews `git diff <rev>` (e.g. a whole feature branch) and `--path <pathspec>` (repeatable) splits a large change into smaller reviews.
+- JSON report parsing tolerates prose or thinking text before the report, trailing commas, unescaped backslashes (e.g. Swift key paths) and raw double quotes inside strings; on failure the raw answer is saved to `~/.gemini-local-mcp/debug/`, and one retry with a JSON-only reminder runs on the same free tier.
+- `MCP_GEMINI_WEB_EXCLUDE_ACCOUNTS`: accounts never used for Gemini Web dispatch.
+- `DELEGATE_GEMINI_FALLBACK`: Gemini Web fallback now happens only when every AI Studio account reports its free quota exhausted (set `any` for the old behaviour), so failed runs no longer leave half-finished chats in Gemini Web.
+
 ## [v2.2.4] - 2026-12-11
 
 ### Added & Fixed — Multi-Account AI Studio Web Rotation & Angular Input Reliability
