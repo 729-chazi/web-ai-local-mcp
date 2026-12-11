@@ -54,7 +54,7 @@ class TestV2ToolMatrix(unittest.TestCase):
             expected_rw.add("run_admin_command")
 
         self.assertEqual(names, expected_ro | expected_rw)
-        self.assertEqual(server.SERVER_VERSION, "2.0.0")
+        self.assertEqual(server.SERVER_VERSION, "2.1.0")
 
         for t in tools:
             ann = t.annotations
