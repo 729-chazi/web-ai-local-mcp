@@ -240,6 +240,11 @@ def _validate_gemini_url(url: str) -> str:
     return f"https://gemini.google.com/app/{m.group(1)}"
 
 
+def _gemini_web_excluded_accounts() -> set[str]:
+    raw = os.environ.get("MCP_GEMINI_WEB_EXCLUDE_ACCOUNTS", "")
+    return {x.strip() for x in raw.split(",") if x.strip() and _ACCOUNT_ID_RE.match(x.strip())}
+
+
 def _validate_account_id(account_id: str) -> str:
     cleaned = str(account_id or "").strip() or _DEFAULT_ACCOUNT_ID
     if not _ACCOUNT_ID_RE.match(cleaned):
@@ -1187,6 +1192,20 @@ def dispatch_delegate_task(
         acct = _validate_account_id(account_id or _DEFAULT_ACCOUNT_ID)
     except ValueError as exc:
         return {"ok": False, "reason": "invalid_account", "error": redact_secrets(str(exc))}
+    # 有的账号只许用在 AI Studio、不许用 Gemini 网页（例如没装本机 MCP 扩展或主人不让碰）：
+    # 显式点名就拒绝，没点名就换成第一个允许的账号
+    excluded = _gemini_web_excluded_accounts()
+    if acct in excluded:
+        if str(account_id or "").strip():
+            return {
+                "ok": False,
+                "reason": "account_excluded",
+                "error": f"账号 {acct} 已设为不用于 Gemini 网页（MCP_GEMINI_WEB_EXCLUDE_ACCOUNTS）",
+            }
+        allowed = [a for a in _resolve_aistudio_account_order() if a not in excluded]
+        if not allowed:
+            return {"ok": False, "reason": "account_excluded", "error": "没有可用于 Gemini 网页的账号"}
+        acct = allowed[0]
 
     effective_lock_model = _resolve_effective_lock_model(_normalize_explicit_lock_model(lock_model))
     req_id = uuid.uuid4().hex[:10]
@@ -1216,7 +1235,7 @@ def dispatch_delegate_task(
                 raise RuntimeError("无头浏览器工作进程管道不可用")
             proc.stdin.write(json.dumps(cmd_payload) + "\n")
             proc.stdin.flush()
-            resp_line = _readline_with_timeout(proc, 85.0)
+            resp_line = _readline_with_timeout(proc, 125.0)
             if not resp_line:
                 raise RuntimeError("无头浏览器工作进程意外退出")
             res = json.loads(resp_line)
@@ -1255,7 +1274,7 @@ def _run_aistudio_web_single(
     timeout_seconds: float,
 ) -> dict[str, Any]:
     """Execute a single-account AI Studio Web UI RPC against the headless Chrome worker."""
-    clamped_timeout = max(15.0, min(float(timeout_seconds or 180.0), 420.0))
+    clamped_timeout = max(15.0, min(float(timeout_seconds or 180.0), 1200.0))
     req_id = uuid.uuid4().hex[:10]
     cmd_payload = {
         "id": req_id,
@@ -1335,7 +1354,7 @@ def run_aistudio_web_task(
         return {"ok": False, "reason": "empty_prompt", "error": "提示词不能为空"}
 
     clean_attachments = [str(p) for p in (attachments or []) if str(p or "").strip()]
-    clamped_timeout = max(30.0, min(float(timeout_seconds or 180.0), 420.0))
+    clamped_timeout = max(30.0, min(float(timeout_seconds or 180.0), 1200.0))
     total_deadline = time.monotonic() + clamped_timeout
 
     attempts: list[dict[str, str]] = []

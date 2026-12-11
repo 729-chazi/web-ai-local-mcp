@@ -481,7 +481,7 @@ def _build_server_icons() -> list[Icon]:
     return icons
 
 
-SERVER_VERSION = "2.2.4"
+SERVER_VERSION = "2.2.5"
 
 mcp = MCPServer(
     name="web-ai-local-mcp",
@@ -2324,7 +2324,7 @@ async def activity_delegate_aistudio_web(request: Request) -> JSONResponse:
         thinking = "high"
     account_id = str(payload.get("account_id") or "").strip()
     try:
-        timeout_seconds = max(30.0, min(float(payload.get("timeout_seconds") or 180.0), 420.0))
+        timeout_seconds = max(30.0, min(float(payload.get("timeout_seconds") or 180.0), 1200.0))
     except (TypeError, ValueError):
         timeout_seconds = 180.0
 

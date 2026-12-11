@@ -252,7 +252,7 @@ class TestAiStudioMultiAccountRotation(unittest.TestCase):
     def test_worker_uses_cdp_insert_text_and_run_text_fallback(self):
         src = (REPO_ROOT / "scripts" / "headless-resume-worker.mjs").read_text(encoding="utf-8")
         self.assertIn("textarea[aria-label=\"Enter a prompt\"]", src)
-        self.assertIn("await cdp.send('Input.insertText', { text: cleanPrompt }, 25000);", src)
+        self.assertIn("await cdp.send('Input.insertText', { text: cleanPrompt }, insertTimeout);", src)
         self.assertIn("/^Run\\\\b/i.test(txt)", src)
         self.assertIn("ms-chat-turn[data-turn-role=\"Model\"]", src)
         self.assertNotIn("document.body?.innerText", src)
