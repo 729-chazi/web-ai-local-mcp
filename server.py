@@ -33,6 +33,36 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+
+def _load_dotenv_defaults(env_path: Path) -> None:
+    """Load KEY=VALUE defaults from .env without overriding existing process env (safe across hot-restart)."""
+    if not env_path.is_file():
+        return
+    try:
+        raw_text = env_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", key):
+            continue
+        if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
+            val = val[1:-1]
+        if key not in os.environ:
+            os.environ[key] = val
+
+
+_load_dotenv_defaults(Path(__file__).resolve().parent / ".env")
+
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import Icon, ImageContent, TextContent, ToolAnnotations
