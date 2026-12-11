@@ -2,6 +2,17 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v2.2.2] - 2026-12-11
+
+### Added — Dual-Side Gemini Web Model Lock & Built-In `aistudio-web` Pro Quota Priority
+- **Dual-Side Gemini Web Model Lock (`scripts/gemini-mcp-auto-resume.user.js` v1.7.0, `scripts/headless-resume-worker.mjs`, `headless_resume.py`, `server.py`, `.env.example`)**:
+  - Added a dedicated **Model Lock** toggle pill (`锁模型：Pro`, click to toggle, `Shift+Click` to customize target model, cross-tab `localStorage` sync) with serialized in-flight locking, active-typing/overlay deferral, consecutive `option_not_found` backoff, upgrade-CTA skipping, and safe `Escape` cleanup.
+  - Added `ensureLockedModelInHeadless(cdp, lockModel)` invoked before background auto-resume and CDP delegate task dispatch, persisting per-session `lock_model` (including explicit `"off"` overrides over `MCP_HEADLESS_LOCK_MODEL`) across restarts.
+- **Built-In Google AI Studio Web UI (`aistudio-web`) Pro Daily Quota Backend (`scripts/headless-resume-worker.mjs`, `headless_resume.py`, `server.py`, `scripts/delegate-to-gemini.py`, `local_subagent.py`)**:
+  - Added native headless Chrome CDP automation for `https://aistudio.google.com/prompts/new_chat` (`runAiStudioWebInHeadless` / `run_aistudio_web_task` / `POST /activity/delegate/aistudio-web`) using the user's logged-in Google AI Pro account daily **Pro + High thinking** quota with **zero API key required** and native CDP `--attach` upload.
+  - Updated `delegate-to-gemini.py --backend auto` to prioritize **`aistudio-web` -> `gemini-web`** automatically (retaining `--backend ai-studio` for explicit Developer REST API usage).
+  - Updated `ask_local_ai` (`local_subagent.py`) to automatically fall back to built-in headless `aistudio-web` when `LOCAL_MCP_EXTERNAL_AI_CMD` is not configured.
+
 ## [v2.2.1] - 2026-12-11
 
 ### Added — Google AI Studio Priority Routing & Auto-Fallback

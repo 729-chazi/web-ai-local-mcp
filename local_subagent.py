@@ -416,7 +416,10 @@ async def run_parallel_web_subagents(
 
     if resolved_backend in {"aistudio_web", "aistudio_only"}:
         subproc_env = _build_subprocess_env()
-        external_ai_cmd = _resolve_external_ai_command(search_path=subproc_env.get("PATH", ""))
+        has_external_cmd = bool(os.environ.get("LOCAL_MCP_EXTERNAL_AI_CMD", "").strip())
+        external_ai_cmd = (
+            _resolve_external_ai_command(search_path=subproc_env.get("PATH", "")) if has_external_cmd else []
+        )
         provider = "auto" if resolved_backend == "aistudio_web" else "aistudio"
         raw_acct = str(account_id or DEFAULT_ACCOUNT_ID).strip()
         web_account = "auto" if raw_acct.lower() in {"", "auto", "aistudio"} else raw_acct
@@ -454,6 +457,59 @@ async def run_parallel_web_subagents(
                 full_prompt, attachments = await asyncio.to_thread(
                     _build_web_prompt_and_attachments, t["prompt"], t["files"]
                 )
+                if not external_ai_cmd:
+                    from headless_resume import run_aistudio_web_task
+
+                    resolved_model, resolved_level = _resolve_model_and_thinking(model, thinking_level)
+                    cdp_acct = "" if web_account == "auto" else web_account
+                    async with web_lock:
+                        if callable(on_task_update):
+                            try:
+                                on_task_update(
+                                    tid,
+                                    role,
+                                    "in_progress",
+                                    f"正在通过内置无头 AI Studio 网页端执行（{resolved_model}/{resolved_level}，附件 {len(attachments)} 个）",
+                                )
+                            except Exception:
+                                pass
+                        res = await asyncio.to_thread(
+                            run_aistudio_web_task,
+                            prompt_text=full_prompt,
+                            attachments=attachments,
+                            account_id=cdp_acct,
+                            model="Pro" if "pro" in resolved_model.lower() else resolved_model,
+                            thinking=resolved_level.lower(),
+                            timeout_seconds=float(per_task_timeout),
+                        )
+                    if not isinstance(res, dict) or not res.get("ok"):
+                        err_detail = str((res or {}).get("error") or (res or {}).get("reason") or "AI Studio 网页端执行失败")
+                        raise RuntimeError(err_detail[:2000])
+                    text = redact_secrets(str(res.get("text") or "").strip())
+                    if not text:
+                        raise RuntimeError("AI Studio 网页端返回了空文本。")
+                    elapsed = round(time.monotonic() - t0, 2)
+                    if callable(on_task_update):
+                        try:
+                            on_task_update(
+                                tid,
+                                role,
+                                "done",
+                                f"完成（aistudio_web/{cdp_acct or 'default'}，{elapsed}s，{len(text)} 字符）",
+                            )
+                        except Exception:
+                            pass
+                    return {
+                        "id": tid,
+                        "role": role,
+                        "status": "ok",
+                        "elapsed_seconds": elapsed,
+                        "provider": "aistudio_web",
+                        "account_id": cdp_acct or "default",
+                        "text": text,
+                        "thoughts_tokens": 0,
+                    }
+
                 argv = [
                     *external_ai_cmd,
                     "ask",

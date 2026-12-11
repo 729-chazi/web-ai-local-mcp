@@ -83,6 +83,7 @@ from headless_resume import (
     launch_watcher_login,
     register_watched_session,
     restore_watcher_config,
+    run_aistudio_web_task,
     toggle_watcher,
     trigger_headless_resume,
 )
@@ -450,7 +451,7 @@ def _build_server_icons() -> list[Icon]:
     return icons
 
 
-SERVER_VERSION = "2.2.1"
+SERVER_VERSION = "2.2.2"
 
 mcp = MCPServer(
     name="web-ai-local-mcp",
@@ -1125,6 +1126,7 @@ async def activity_watcher_register(request: Request) -> JSONResponse:
     acct = payload.get("account_id") if isinstance(payload.get("account_id"), str) else ""
     acct_email = payload.get("account_email") if isinstance(payload.get("account_email"), str) else ""
     reset_backoff = bool(payload.get("reset_backoff", False))
+    lock_model = payload.get("lock_model") if isinstance(payload.get("lock_model"), str) else None
     try:
         sess = await asyncio.to_thread(
             register_watched_session,
@@ -1133,6 +1135,7 @@ async def activity_watcher_register(request: Request) -> JSONResponse:
             acct,
             acct_email,
             reset_backoff=reset_backoff,
+            lock_model=lock_model,
         )
     except ValueError as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
@@ -1154,6 +1157,7 @@ async def activity_watcher_trigger(request: Request) -> JSONResponse:
     acct = payload.get("account_id") if isinstance(payload.get("account_id"), str) else ""
     acct_email = payload.get("account_email") if isinstance(payload.get("account_email"), str) else ""
     fp = payload.get("fingerprint") if isinstance(payload.get("fingerprint"), str) else ""
+    lock_model = payload.get("lock_model") if isinstance(payload.get("lock_model"), str) else None
     try:
         res = await asyncio.to_thread(
             trigger_headless_resume,
@@ -1162,6 +1166,7 @@ async def activity_watcher_trigger(request: Request) -> JSONResponse:
             account_id=acct,
             account_email=acct_email,
             fingerprint=fp,
+            lock_model=lock_model,
         )
     except ValueError as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
@@ -2220,6 +2225,102 @@ async def activity_delegate_get_task(request: Request) -> JSONResponse:
     if task is None:
         return JSONResponse({"ok": False, "error": "not_found", "message": f"未找到任务：{task_id}"}, status_code=404)
     return JSONResponse({"ok": True, "task": task}, headers={"Cache-Control": "no-store"})
+
+
+@mcp.custom_route("/activity/delegate/aistudio-web", methods=["POST"])
+async def activity_delegate_aistudio_web(request: Request) -> JSONResponse:
+    if not _is_delegate_authorized(request, require_same_origin_post=True):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    if ctype != "application/json":
+        return JSONResponse(
+            {"ok": False, "error": "unsupported_media_type", "message": "Content-Type 必须为 application/json。"},
+            status_code=415,
+        )
+    if not ENABLE_DELEGATE:
+        return JSONResponse(
+            {
+                "ok": False,
+                "error": "delegate_disabled",
+                "message": "委派模式未开启，请通过 --enable-delegate 或 MCP_ENABLE_DELEGATE=1 启动服务。",
+            },
+            status_code=503,
+        )
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "invalid_json", "message": "请求体必须为合法 JSON。"}, status_code=400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"ok": False, "error": "invalid_json", "message": "请求体必须为 JSON 对象。"}, status_code=400)
+
+    prompt_text = redact_secrets(str(payload.get("prompt") or "").strip())
+    if not prompt_text:
+        return JSONResponse({"ok": False, "error": "empty_prompt", "message": "prompt 不能为空。"}, status_code=400)
+    if len(prompt_text.encode("utf-8")) > 256 * 1024:
+        return JSONResponse(
+            {"ok": False, "error": "prompt_too_large", "message": "prompt 超过 256 KiB 上限。"},
+            status_code=400,
+        )
+
+    raw_cwd = str(payload.get("cwd") or "").strip()
+    if raw_cwd:
+        if "\x00" in raw_cwd or "\r" in raw_cwd or "\n" in raw_cwd:
+            return JSONResponse({"ok": False, "error": "invalid_cwd", "message": "cwd 包含非法控制字符。"}, status_code=400)
+        try:
+            cand = Path(os.path.expanduser(raw_cwd))
+            if not cand.is_absolute():
+                cand = get_default_workspace() / cand
+            cwd_path = cand.resolve()
+        except (ValueError, OSError):
+            return JSONResponse({"ok": False, "error": "invalid_cwd", "message": "cwd 路径无效。"}, status_code=400)
+        if not cwd_path.is_dir():
+            return JSONResponse({"ok": False, "error": "invalid_cwd", "message": f"cwd 目录不存在：{raw_cwd}"}, status_code=400)
+    else:
+        cwd_path = get_default_workspace()
+
+    raw_attachments = payload.get("attachments") or []
+    if not isinstance(raw_attachments, list):
+        return JSONResponse({"ok": False, "error": "invalid_attachments", "message": "attachments 必须为路径列表。"}, status_code=400)
+    try:
+        from task_bus import validate_attachment_paths as _bus_validate_attachments
+
+        validated_attachments = _bus_validate_attachments(raw_attachments, cwd_path)
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": "invalid_attachments", "message": redact_secrets(str(exc))}, status_code=400)
+
+    model = str(payload.get("model") or "Pro").strip()[:48] or "Pro"
+    thinking = str(payload.get("thinking") or "high").strip().lower()
+    if thinking not in {"low", "medium", "high", "xhigh"}:
+        thinking = "high"
+    account_id = str(payload.get("account_id") or "").strip()
+    try:
+        timeout_seconds = max(30.0, min(float(payload.get("timeout_seconds") or 180.0), 420.0))
+    except (TypeError, ValueError):
+        timeout_seconds = 180.0
+
+    t0 = time.monotonic()
+    res = await asyncio.to_thread(
+        run_aistudio_web_task,
+        prompt_text=prompt_text,
+        attachments=validated_attachments,
+        account_id=account_id,
+        model=model,
+        thinking=thinking,
+        timeout_seconds=timeout_seconds,
+    )
+    dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+    ok = bool(res.get("ok"))
+    record_activity(
+        "delegate_aistudio_web",
+        f"{model}/{thinking}",
+        f"AI Studio 网页端{'完成' if ok else '失败'}（{res.get('reason') or ('ok' if ok else 'error')}）",
+        status="ok" if ok else "error",
+        category="read",
+        project_hint=str(cwd_path),
+        duration_ms=dur_ms,
+    )
+    status_code = 200 if ok else (200 if res.get("needs_human") else 502)
+    return JSONResponse(res, status_code=status_code, headers={"Cache-Control": "no-store"})
 
 
 @mcp.custom_route("/activity/delegate/tasks/{task_id}/cancel", methods=["POST"])

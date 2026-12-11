@@ -138,7 +138,7 @@ class TestDelegateAiStudioPriority(unittest.TestCase):
             code = self.cli.main(
                 [
                     "--backend",
-                    "auto",
+                    "ai-studio",
                     "--cwd",
                     str(self.cwd),
                     "--test-cmd",
@@ -226,11 +226,50 @@ class TestDelegateAiStudioPriority(unittest.TestCase):
         self.assertFalse(out["tests_passed"])
         self.assertTrue(len(out["blockers"]) >= 1)
 
-    def test_auto_falls_back_to_gemini_web_on_429_and_missing_key(self):
-        # 1) HTTP 429 from AI Studio -> fallback to Gemini Web
-        ext_opener = _ScriptedOpener([(429, {"error": {"message": "Quota exceeded"}})])
-        local_opener = _ScriptedOpener(
+    def test_auto_uses_aistudio_web_and_falls_back_to_gemini_web_on_quota(self):
+        # 1) Auto mode prioritizes aistudio-web (aistudio.google.com Pro daily free Pro High quota, no API key needed)
+        local_ok = _ScriptedOpener(
             [
+                (
+                    200,
+                    {
+                        "ok": True,
+                        "model": "Pro",
+                        "thinking": "high",
+                        "text": json.dumps(
+                            {
+                                "status": "passed",
+                                "summary": "AI Studio Web Pro High review passed.",
+                                "tests_passed": True,
+                                "blockers": [],
+                                "mediums": [],
+                                "minors": [],
+                                "next_actions": [],
+                                "artifacts": [],
+                            }
+                        ),
+                    },
+                )
+            ]
+        )
+        buf_ok = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+            self.cli, "_parse_env_file_map", return_value={}
+        ), mock.patch.object(sys, "stdout", buf_ok):
+            code_ok = self.cli.main(
+                ["--backend", "auto", "--cwd", str(self.cwd), "--prompt", "Check"],
+                opener=local_ok,
+            )
+        self.assertEqual(code_ok, 0)
+        out_ok = json.loads(buf_ok.getvalue())
+        self.assertEqual(out_ok["backend"], "aistudio-web")
+        self.assertEqual(out_ok["model"], "Pro")
+        self.assertIn("/activity/delegate/aistudio-web", local_ok.calls[0]["url"])
+
+        # 2) Quota exceeded on aistudio-web -> auto-fallback to gemini-web
+        local_fb = _ScriptedOpener(
+            [
+                (502, {"ok": False, "reason": "quota_exceeded", "error": "Daily quota reached"}),
                 (201, {"ok": True, "task": {"task_id": "dlg_fb1", "state": "pending"}}),
                 (
                     200,
@@ -246,22 +285,22 @@ class TestDelegateAiStudioPriority(unittest.TestCase):
             ]
         )
         buf = io.StringIO()
-        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaTestFakeKey1234567890"}, clear=True), mock.patch.object(
-            sys, "stdout", buf
-        ):
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+            self.cli, "_parse_env_file_map", return_value={}
+        ), mock.patch.object(sys, "stdout", buf):
             code = self.cli.main(
                 ["--backend", "auto", "--cwd", str(self.cwd), "--prompt", "Check"],
-                opener=local_opener,
-                external_opener=ext_opener,
+                opener=local_fb,
             )
         self.assertEqual(code, 0)
         out = json.loads(buf.getvalue())
         self.assertEqual(out["backend"], "gemini-web")
-        self.assertEqual(out["fallback_reason"], "ai_studio_http_429")
+        self.assertEqual(out["fallback_reason"], "aistudio_web_quota_exceeded")
 
-        # 2) Missing key in auto mode -> fallback to Gemini Web
-        local_opener2 = _ScriptedOpener(
+        # 3) URLError on aistudio-web -> auto-fallback to gemini-web
+        local_fb2 = _ScriptedOpener(
             [
+                urllib.error.URLError("temp error"),
                 (201, {"ok": True, "task": {"task_id": "dlg_fb2", "state": "pending"}}),
                 (
                     200,
@@ -278,16 +317,16 @@ class TestDelegateAiStudioPriority(unittest.TestCase):
         )
         buf2 = io.StringIO()
         with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
-            self.cli, "_resolve_ai_studio_api_key", return_value=""
+            self.cli, "_parse_env_file_map", return_value={}
         ), mock.patch.object(sys, "stdout", buf2):
             code2 = self.cli.main(
                 ["--backend", "auto", "--cwd", str(self.cwd), "--prompt", "Check"],
-                opener=local_opener2,
+                opener=local_fb2,
             )
         self.assertEqual(code2, 0)
         out2 = json.loads(buf2.getvalue())
         self.assertEqual(out2["backend"], "gemini-web")
-        self.assertEqual(out2["fallback_reason"], "no_ai_studio_api_key")
+        self.assertEqual(out2["fallback_reason"], "aistudio_web_connection_failed")
 
     def test_forced_ai_studio_does_not_fallback_and_forced_gemini_web_skips_ai_studio(self):
         ext_opener = _ScriptedOpener([(429, {"error": {"message": "Rate limit"}})])
@@ -418,7 +457,7 @@ class TestDelegateAiStudioPriority(unittest.TestCase):
             code = self.cli.main(
                 [
                     "--backend",
-                    "auto",
+                    "ai-studio",
                     "--model",
                     "models/gemini-2.5-pro",
                     "--cwd",
@@ -442,23 +481,11 @@ class TestDelegateAiStudioPriority(unittest.TestCase):
         out = json.loads(buf.getvalue())
         self.assertEqual(out["error"], "ai_studio_http_400")
 
-    def test_oversized_payload_falls_back_before_running_test_cmd_and_urlerror_fallback(self):
+    def test_oversized_payload_rejects_before_running_test_cmd_in_ai_studio(self):
         big_png = self.cwd / "big.png"
         big_png.write_bytes(b"\x89PNG" + b"0" * (16 * 1024 * 1024))
         marker = self.cwd / "ran_test.txt"
 
-        local_opener = _ScriptedOpener(
-            [
-                (201, {"ok": True, "task": {"task_id": "dlg_big", "state": "pending"}}),
-                (
-                    200,
-                    {
-                        "ok": True,
-                        "task": {"task_id": "dlg_big", "state": "passed", "report": {"status": "passed", "summary": "ok"}},
-                    },
-                ),
-            ]
-        )
         buf = io.StringIO()
         with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaTestFakeKey1234567890"}, clear=True), mock.patch.object(
             sys, "stdout", buf
@@ -466,7 +493,7 @@ class TestDelegateAiStudioPriority(unittest.TestCase):
             code = self.cli.main(
                 [
                     "--backend",
-                    "auto",
+                    "ai-studio",
                     "--cwd",
                     str(self.cwd),
                     "--attach",
@@ -474,38 +501,11 @@ class TestDelegateAiStudioPriority(unittest.TestCase):
                     "--test-cmd",
                     f"touch {marker}",
                 ],
-                opener=local_opener,
             )
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 2)
         self.assertFalse(marker.exists())
         out = json.loads(buf.getvalue())
-        self.assertEqual(out["fallback_reason"], "payload_too_large")
-
-        # URLError fallback
-        ext_err_opener = _ScriptedOpener([urllib.error.URLError("dns failed")])
-        local_opener2 = _ScriptedOpener(
-            [
-                (201, {"ok": True, "task": {"task_id": "dlg_net", "state": "pending"}}),
-                (
-                    200,
-                    {
-                        "ok": True,
-                        "task": {"task_id": "dlg_net", "state": "passed", "report": {"status": "passed", "summary": "ok"}},
-                    },
-                ),
-            ]
-        )
-        buf2 = io.StringIO()
-        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaTestFakeKey1234567890"}, clear=True), mock.patch.object(
-            sys, "stdout", buf2
-        ):
-            code2 = self.cli.main(
-                ["--backend", "auto", "--cwd", str(self.cwd), "--prompt", "Check"],
-                opener=local_opener2,
-                external_opener=ext_err_opener,
-            )
-        self.assertEqual(code2, 0)
-        self.assertEqual(json.loads(buf2.getvalue())["fallback_reason"], "ai_studio_network_error")
+        self.assertEqual(out["error"], "payload_too_large")
 
     def test_fit_report_to_budget_preserves_truncated_single_blocker_and_terminates(self):
         huge = {
