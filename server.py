@@ -120,12 +120,14 @@ from project_memory import (
     save_memory_entry,
 )
 from safety import (
-    DEFAULT_WORKSPACE,
+    HOME_DIR,
     extract_pending_shell_tail,
     fold_shell_line_continuations,
+    get_default_workspace,
     has_unclosed_shell_context,
     is_protected_write_path,
     match_high_risk_command,
+    set_default_workspace,
     validate_command,
 )
 from secrets_guard import (
@@ -204,14 +206,15 @@ def get_or_create_secret(rotate: bool = False) -> str:
 
 
 def _resolve_path(raw_path: str) -> Path:
-    """Resolve empty/relative paths against DEFAULT_WORKSPACE while allowing cross-drive paths."""
+    """Resolve empty/relative paths against the active default workspace while allowing cross-drive paths."""
+    ws = get_default_workspace()
     cleaned = raw_path.strip()
     if not cleaned or cleaned == ".":
-        return DEFAULT_WORKSPACE
+        return ws
     expanded = os.path.expanduser(cleaned)
     p = Path(expanded)
     if not p.is_absolute():
-        p = DEFAULT_WORKSPACE / p
+        p = ws / p
     return Path(os.path.abspath(str(p)))
 
 
@@ -337,7 +340,7 @@ def _check_permission(
 SERVER_INSTRUCTIONS = (
     "You are connected to the user's local Mac MCP bridge for general local work "
     "(coding, documents, local CLI tools, visual inspection). "
-    f"Default workspace: {DEFAULT_WORKSPACE} (cross-drive paths supported). "
+    f"Default workspace: {get_default_workspace()} (cross-drive paths supported). "
     "FAST ROUTING (minimize web round-trips): "
     "1) Orient once with `inspect_project(path)` (tree, Git, stack, rule guides, memory & handoff counts). "
     "2) Read multiple files/symbols/outlines in ONE call via `read_file(files=[...])` (up to 6 items, water-filling budget; supports `mode='content'|'outline'|'info'` and `symbol='Class.method'`). "
@@ -438,13 +441,58 @@ mcp = MCPServer(
 
 _FILE_LOCKS_GUARD = threading.Lock()
 _FILE_LOCKS: dict[str, threading.Lock] = {}
+_WORKSPACE_SWITCH_LOCK = threading.Lock()
+_ACTIVE_WRITE_OPS = 0
 _REPO_LOCKS_GUARD = threading.Lock()
 _REPO_LOCKS: dict[str, threading.Lock] = {}
 _REMINDED_RULE_ROOTS_GUARD = threading.Lock()
 _REMINDED_RULE_ROOTS: set[str] = set()
 
 
-def _get_file_lock(target: Path) -> threading.Lock:
+class _TrackedFileLock:
+    """Wrapper around a per-file threading.Lock that tracks active file write operations."""
+
+    def __init__(self, lock: threading.Lock) -> None:
+        self._lock = lock
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        global _ACTIVE_WRITE_OPS
+        with _WORKSPACE_SWITCH_LOCK:
+            _ACTIVE_WRITE_OPS += 1
+        try:
+            acquired = self._lock.acquire(blocking, timeout) if timeout >= 0 else self._lock.acquire(blocking)
+        except BaseException:
+            with _WORKSPACE_SWITCH_LOCK:
+                _ACTIVE_WRITE_OPS = max(0, _ACTIVE_WRITE_OPS - 1)
+            raise
+        if not acquired:
+            with _WORKSPACE_SWITCH_LOCK:
+                _ACTIVE_WRITE_OPS = max(0, _ACTIVE_WRITE_OPS - 1)
+        return acquired
+
+    def release(self) -> None:
+        global _ACTIVE_WRITE_OPS
+        self._lock.release()
+        with _WORKSPACE_SWITCH_LOCK:
+            _ACTIVE_WRITE_OPS = max(0, _ACTIVE_WRITE_OPS - 1)
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+    def __enter__(self) -> _TrackedFileLock:
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.release()
+
+
+def _get_active_write_ops_count() -> int:
+    with _WORKSPACE_SWITCH_LOCK:
+        return _ACTIVE_WRITE_OPS
+
+
+def _get_file_lock(target: Path) -> _TrackedFileLock:
     try:
         key = os.path.normcase(str(target.resolve()))
     except OSError:
@@ -454,10 +502,10 @@ def _get_file_lock(target: Path) -> threading.Lock:
         if lock is None:
             lock = threading.Lock()
             _FILE_LOCKS[key] = lock
-        return lock
+        return _TrackedFileLock(lock)
 
 
-def _get_repo_lock(repo_root: Path) -> threading.Lock:
+def _get_repo_lock(repo_root: Path) -> _TrackedFileLock:
     try:
         key = os.path.normcase(str(repo_root.resolve()))
     except OSError:
@@ -467,7 +515,7 @@ def _get_repo_lock(repo_root: Path) -> threading.Lock:
         if lock is None:
             lock = threading.Lock()
             _REPO_LOCKS[key] = lock
-        return lock
+        return _TrackedFileLock(lock)
 
 
 def _atomic_write_text(target: Path, content: str, *, exclusive: bool = False) -> None:
@@ -509,10 +557,11 @@ def _find_project_root_for_rules(target: Path) -> Path | None:
         resolved = target.resolve()
     except OSError:
         resolved = target
-    if not resolved.is_relative_to(DEFAULT_WORKSPACE):
+    ws = get_default_workspace()
+    if not resolved.is_relative_to(ws):
         return None
     cur = resolved if resolved.is_dir() else resolved.parent
-    while cur != DEFAULT_WORKSPACE and cur.is_relative_to(DEFAULT_WORKSPACE):
+    while cur != ws and cur.is_relative_to(ws):
         if find_project_rule_files(cur) or (cur / ".git").exists():
             return cur
         cur = cur.parent
@@ -588,7 +637,7 @@ async def health_check(_request: Request) -> JSONResponse:
         {
             "status": "ok",
             "version": SERVER_VERSION,
-            "workspace_exists": DEFAULT_WORKSPACE.is_dir(),
+            "workspace_exists": get_default_workspace().is_dir(),
             "boot_id": _SERVER_BOOT_ID,
         }
     )
@@ -943,6 +992,7 @@ async def activity_events(request: Request) -> JSONResponse:
             "checkpoints": list_checkpoints(session_id=session_id, limit=20, allow_rollback=can_edit),
             "steering_notes": list_steering_notes(session_id=session_id) if can_edit else {"pending": [], "delivered": []},
             "sandbox": get_sandbox_status() if can_edit else {"supported": False, "enabled": False},
+            "workspace": str(get_default_workspace()) if is_local else "",
         },
         headers={"Cache-Control": "no-store"},
     )
@@ -1620,6 +1670,325 @@ async def activity_restart_server(request: Request) -> JSONResponse:
             "message": "正在原地热重启 MCP 服务，隧道保持在线",
         }
     )
+
+
+def _run_environment_doctor() -> dict[str, Any]:
+    """Run fast, zero-shell deterministic environment health checks for /activity Doctor."""
+    t0 = time.monotonic()
+    checks: list[dict[str, str]] = []
+
+    def _add(check_id: str, name: str, status: str, summary: str, detail: str = "") -> None:
+        checks.append(
+            {
+                "id": check_id,
+                "name": name,
+                "status": status,
+                "summary": redact_secrets(summary),
+                "detail": redact_secrets(detail),
+            }
+        )
+
+    # 1. Python runtime & venv
+    py_ver = ".".join(str(x) for x in sys.version_info[:3])
+    in_venv = sys.prefix != sys.base_prefix
+    py_status = "ok" if sys.version_info >= (3, 10) else "warn"
+    _add(
+        "python_runtime",
+        "Python 运行环境",
+        py_status,
+        f"Python {py_ver}" + ("（虚拟环境）" if in_venv else "（系统环境）"),
+        f"解释器：{sys.executable}",
+    )
+
+    # 2. Default workspace accessibility & disk space
+    ws = get_default_workspace()
+    if not ws.exists() or not ws.is_dir():
+        _add(
+            "workspace",
+            "默认工作区",
+            "error",
+            "工作区目录不存在或不可访问",
+            f"当前配置路径：{ws}",
+        )
+    else:
+        can_rw = os.access(ws, os.R_OK | os.W_OK | os.X_OK)
+        disk_note = ""
+        disk_status = "ok" if can_rw else "error"
+        try:
+            usage = shutil.disk_usage(ws)
+            free_gb = usage.free / (1024 ** 3)
+            total_gb = usage.total / (1024 ** 3)
+            disk_note = f"可用空间 {free_gb:.1f} GB / 共 {total_gb:.1f} GB"
+            if can_rw:
+                if usage.free < 500 * 1024 * 1024:
+                    disk_status = "error"
+                elif usage.free < 2 * 1024 * 1024 * 1024:
+                    disk_status = "warn"
+        except OSError:
+            disk_note = "无法读取磁盘空间"
+        _add(
+            "workspace",
+            "默认工作区",
+            disk_status,
+            ("读写正常" if can_rw else "缺少读写权限") + (f" · {disk_note}" if disk_note else ""),
+            f"路径：{ws}",
+        )
+
+    # 3. .mcp_secret & .env security permissions (never read/expose values)
+    secret_path = BASE_DIR / ".mcp_secret"
+    env_path = BASE_DIR / ".env"
+    env_secrets_path = BASE_DIR / ".env.secrets"
+    if secret_path.is_file():
+        try:
+            mode = stat.S_IMODE(secret_path.stat().st_mode)
+            mode_oct = f"{mode:04o}"
+            if sys.platform != "win32" and (mode & 0o077):
+                sec_status = "warn"
+                sec_summary = f".mcp_secret 权限偏宽（{mode_oct}），建议 chmod 600"
+            else:
+                sec_status = "ok"
+                sec_summary = f".mcp_secret 就绪（权限 {mode_oct}）"
+        except OSError as exc:
+            sec_status = "warn"
+            sec_summary = f"无法检查 .mcp_secret 权限：{exc}"
+    else:
+        sec_status = "warn"
+        sec_summary = "未检测到运行目录 .mcp_secret 文件（可能使用环境变量 MCP_SECRET）"
+    env_flags = [
+        f".env: {'有' if env_path.is_file() else '无'}",
+        f".env.secrets: {'有' if env_secrets_path.is_file() else '无'}",
+    ]
+    _add("mcp_secret", "密钥与配置文件", sec_status, sec_summary, " · ".join(env_flags))
+
+    # 4. Core CLI toolchain availability (zero-shell shutil.which)
+    required_bins = ("git",)
+    optional_bins = ("rg", "node", "cloudflared", "gh")
+    found_bins: list[str] = []
+    missing_req: list[str] = []
+    missing_opt: list[str] = []
+    for name in required_bins:
+        if shutil.which(name):
+            found_bins.append(name)
+        else:
+            missing_req.append(name)
+    for name in optional_bins:
+        if shutil.which(name):
+            found_bins.append(name)
+        else:
+            missing_opt.append(name)
+    if missing_req:
+        tc_status = "error"
+        tc_summary = f"缺少核心工具：{', '.join(missing_req)}"
+    elif missing_opt:
+        tc_status = "warn"
+        tc_summary = f"核心就绪（已检测到 {len(found_bins)} 项），可选缺失：{', '.join(missing_opt)}"
+    else:
+        tc_status = "ok"
+        tc_summary = f"全部工具就绪（{', '.join(found_bins)}）"
+    _add(
+        "toolchain",
+        "本机工具链",
+        tc_status,
+        tc_summary,
+        f"已检测到：{', '.join(found_bins) or '无'}",
+    )
+
+    # 5. macOS Seatbelt sandbox status
+    sb = get_sandbox_status()
+    sb_supported = bool(sb.get("supported"))
+    sb_enabled = bool(sb.get("enabled"))
+    if sb_supported and sb_enabled:
+        _add("sandbox", "进程沙箱（Seatbelt）", "ok", "已开启内核级敏感目录写保护", "sandbox-exec 可用且生效中")
+    elif sb_supported:
+        _add("sandbox", "进程沙箱（Seatbelt）", "warn", "支持 sandbox-exec 但当前未开启", "可在「设置」面板一键开启")
+    else:
+        _add("sandbox", "进程沙箱（Seatbelt）", "ok", "当前平台不支持 macOS Seatbelt", f"平台：{sys.platform}")
+
+    # 6. Runtime concurrency & control-plane state
+    running_jobs = _get_running_bg_jobs_summary()
+    pending_approvals = _get_pending_approvals_summary()
+    active_writes = _get_active_write_ops_count()
+    perm_mode = get_permission_mode()
+    can_hot_switch = (len(running_jobs) == 0) and (active_writes == 0) and (not _RESTART_PENDING)
+    rt_status = "ok" if can_hot_switch else "warn"
+    rt_summary = (
+        f"权限={perm_mode} · 后台任务 {len(running_jobs)} · 进行中写入 {active_writes} · 待审批 {len(pending_approvals)}"
+    )
+    rt_detail = (
+        f"版本 v{SERVER_VERSION} · 监听 {_SERVER_BIND_HOST}:{_SERVER_BIND_PORT} · "
+        + ("当前空闲，可安全免重启切换工作区" if can_hot_switch else "存在活跃任务或写入，工作区热切换将自动拦截保护")
+    )
+    _add("runtime_state", "运行态与并发安全", rt_status, rt_summary, rt_detail)
+
+    # 7. Headless watcher health
+    watcher = get_watcher_snapshot()
+    w_enabled = bool(watcher.get("enabled"))
+    w_err = str(watcher.get("last_error") or "").strip()
+    if w_err:
+        safe_err = redact_secrets(w_err)
+        _add("headless_watcher", "无头后台续接", "warn", f"最近存在异常：{safe_err[:80]}", safe_err)
+    elif w_enabled:
+        sess_cnt = len(watcher.get("sessions") or [])
+        _add("headless_watcher", "无头后台续接", "ok", f"已开启 · 监听 {sess_cnt} 个会话", "后台巡检正常")
+    else:
+        _add("headless_watcher", "无头后台续接", "ok", "未开启（按需在设置中启用）", "零后台资源占用")
+
+    ok_cnt = sum(1 for c in checks if c["status"] == "ok")
+    warn_cnt = sum(1 for c in checks if c["status"] == "warn")
+    err_cnt = sum(1 for c in checks if c["status"] == "error")
+    overall = "error" if err_cnt > 0 else ("warn" if warn_cnt > 0 else "ok")
+    elapsed_ms = max(0, int((time.monotonic() - t0) * 1000))
+    return {
+        "ok": True,
+        "checked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "elapsed_ms": elapsed_ms,
+        "workspace": str(ws),
+        "can_hot_switch": can_hot_switch,
+        "summary": {
+            "ok": ok_cnt,
+            "warn": warn_cnt,
+            "error": err_cnt,
+            "total": len(checks),
+            "status": overall,
+        },
+        "checks": checks,
+    }
+
+
+@mcp.custom_route("/activity/doctor", methods=["GET"])
+async def activity_doctor(request: Request) -> JSONResponse:
+    if not is_local_only_request(request, require_same_origin_get=True):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    report = await asyncio.to_thread(_run_environment_doctor)
+    return JSONResponse(report, headers={"Cache-Control": "no-store"})
+
+
+def _is_forbidden_workspace_dir(candidate: Path) -> str | None:
+    """Reject root, server BASE_DIR, system dirs, mount roots, HOME root, and sensitive dotfiles."""
+    if candidate == Path(candidate.anchor) or str(candidate) == "/":
+        return "安全拦截：禁止将文件系统根目录设为默认工作区。"
+    base_resolved = BASE_DIR.resolve()
+    if (
+        candidate == base_resolved
+        or candidate.is_relative_to(base_resolved)
+        or base_resolved.is_relative_to(candidate)
+    ):
+        return f"安全拦截：禁止将 MCP 服务运行目录或其父/子目录设为默认工作区：{candidate}"
+    if is_protected_write_path(candidate) or is_protected_secret_file(candidate):
+        return f"安全拦截：禁止将系统或密钥敏感目录设为默认工作区：{candidate}"
+    forbidden_exact = {HOME_DIR, Path("/Users"), Path("/Volumes")}
+    if candidate in forbidden_exact:
+        return f"安全拦截：禁止将过宽的顶层目录设为默认工作区：{candidate}"
+    parts = candidate.parts
+    if len(parts) == 3 and parts[0] == "/" and parts[1] == "Volumes":
+        return f"安全拦截：禁止将整个磁盘卷根目录设为默认工作区：{candidate}"
+    sensitive_home_dirs = (
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".kube",
+        ".config",
+        ".claude",
+        ".gemini-local-mcp",
+    )
+    for rel_name in sensitive_home_dirs:
+        sec_dir = (HOME_DIR / rel_name).resolve()
+        if candidate == sec_dir or candidate.is_relative_to(sec_dir):
+            return f"安全拦截：禁止将敏感凭据/配置目录设为默认工作区：{candidate}"
+    return None
+
+
+def _switch_workspace_sync(raw_path: str) -> tuple[int, dict[str, Any]]:
+    cleaned = raw_path.strip()
+    expanded = os.path.expanduser(cleaned)
+    if not Path(expanded).is_absolute():
+        return 400, {"ok": False, "error": "relative_path", "message": "请提供绝对路径（支持 ~ 开头），不支持相对路径。"}
+
+    try:
+        candidate = Path(expanded).resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        return 400, {"ok": False, "error": "invalid_path", "message": f"无法解析目标路径：{exc}"}
+
+    if not candidate.exists() or not candidate.is_dir():
+        return 400, {"ok": False, "error": "not_a_directory", "message": f"目标目录不存在或不是文件夹：{candidate}"}
+
+    forbidden_msg = _is_forbidden_workspace_dir(candidate)
+    if forbidden_msg:
+        return 403, {"ok": False, "error": "protected_path", "message": forbidden_msg}
+
+    if not os.access(candidate, os.R_OK | os.X_OK):
+        return 403, {"ok": False, "error": "permission_denied", "message": f"当前进程无权访问目标目录：{candidate}"}
+
+    is_writable = os.access(candidate, os.W_OK)
+
+    with _WORKSPACE_SWITCH_LOCK:
+        with _RESTART_LOCK:
+            restart_pending = _RESTART_PENDING
+        if restart_pending:
+            return 409, {
+                "ok": False,
+                "conflict": True,
+                "reason": "restart_pending",
+                "message": "服务正在热重启中，暂不允许切换默认工作区。",
+            }
+        if _ACTIVE_WRITE_OPS > 0:
+            return 409, {
+                "ok": False,
+                "conflict": True,
+                "reason": "active_writes",
+                "active_writes": _ACTIVE_WRITE_OPS,
+                "message": f"当前有 {_ACTIVE_WRITE_OPS} 个文件写入/回滚或仓库操作正在进行，为避免冲突已拒绝切换工作区，请稍后再试。",
+            }
+        running = _get_running_bg_jobs_summary()
+        if running:
+            return 409, {
+                "ok": False,
+                "conflict": True,
+                "reason": "running_jobs",
+                "running_jobs": len(running),
+                "message": f"当前有 {len(running)} 个后台任务正在运行，请等待任务结束或停止后再热切默认工作区。",
+            }
+        old_ws, new_ws = set_default_workspace(candidate)
+
+    changed = old_ws != new_ws
+    if changed:
+        record_activity(
+            "workspace_switch",
+            str(new_ws),
+            f"免重启热切默认工作区：{old_ws} -> {new_ws}",
+            category="mutation",
+        )
+    ro_note = "（注意：该目录当前仅可读不可写）" if not is_writable else ""
+    msg = (f"已免重启热切默认工作区至 {new_ws}" if changed else f"默认工作区已是 {new_ws}") + ro_note
+    return 200, {
+        "ok": True,
+        "workspace": str(new_ws),
+        "previous_workspace": str(old_ws),
+        "changed": changed,
+        "readonly_workspace": not is_writable,
+        "message": msg,
+    }
+
+
+@mcp.custom_route("/activity/workspace", methods=["POST"])
+async def activity_workspace_switch(request: Request) -> JSONResponse:
+    if not is_local_only_request(request, require_same_origin_post=True):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "invalid_json", "message": "请求体不是合法 JSON。"}, status_code=400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"ok": False, "error": "invalid_json", "message": "请求体必须是 JSON 对象。"}, status_code=400)
+
+    raw_path = payload.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return JSONResponse({"ok": False, "error": "missing_path", "message": "请提供目标工作区路径。"}, status_code=400)
+    if any(ch in raw_path for ch in ("\x00", "\r", "\n")):
+        return JSONResponse({"ok": False, "error": "invalid_path", "message": "目标路径包含非法控制字符。"}, status_code=400)
+
+    status_code, body = await asyncio.to_thread(_switch_workspace_sync, raw_path)
+    return JSONResponse(body, status_code=status_code, headers={"Cache-Control": "no-store"})
 
 
 @mcp.custom_route("/activity/reveal", methods=["POST"])
@@ -4647,13 +5016,13 @@ def _batch_read_files_sync(
     dur_ms = max(0, int((time.monotonic() - t0) * 1000))
     record_activity(
         "batch_read_files",
-        str(first_target or DEFAULT_WORKSPACE),
+        str(first_target or get_default_workspace()),
         f"批量读取 {len(specs)} 个文件" + (f" ({default_mode})" if default_mode != "content" else ""),
         category="read",
         print_to_terminal=False,
         session_id=sid,
         client_name=cname,
-        project_hint=str(first_target or DEFAULT_WORKSPACE),
+        project_hint=str(first_target or get_default_workspace()),
         duration_ms=dur_ms,
     )
     return "\n".join(parts)
@@ -5142,7 +5511,7 @@ async def edit_file(
             first_p = str(normalized_edits[0].get("path") or "").strip() if isinstance(normalized_edits[0], dict) else ""
             if first_p:
                 resolved_first = _resolve_path(first_p)
-                parent_dir = resolved_first.parent if resolved_first.parent.is_dir() else DEFAULT_WORKSPACE
+                parent_dir = resolved_first.parent if resolved_first.parent.is_dir() else get_default_workspace()
                 eff_verify_cwd = str(parent_dir)
         return await batch_edit_and_verify(
             edits=normalized_edits,
@@ -5688,7 +6057,7 @@ def _worktree_manage_sync(
     if act not in ("list", "create", "diff", "merge", "remove"):
         return f"错误：不支持的 action {act!r}，可选值：list / create / diff / merge / remove。"
 
-    target_dir = _resolve_path(repo_path) if str(repo_path or "").strip() else DEFAULT_WORKSPACE
+    target_dir = _resolve_path(repo_path) if str(repo_path or "").strip() else get_default_workspace()
     if act in ("create", "merge", "remove"):
         perm_target = f"{act} {name.strip()} @ {target_dir}" if str(name or "").strip() else f"{act} @ {target_dir}"
         perm_err = _check_permission("worktree_manage", perm_target, required="edit", sid=sid, cname=cname)
@@ -8426,7 +8795,7 @@ def _list_skills_sync(
     include_builtin: bool = False,
     limit: int = 25,
 ) -> str:
-    proj = _resolve_path(project_path) if project_path.strip() else DEFAULT_WORKSPACE
+    proj = _resolve_path(project_path) if project_path.strip() else get_default_workspace()
     q = query.strip().lower()
     # Include builtin skills automatically when searching by keyword
     effective_builtin = include_builtin or bool(q)
@@ -8521,7 +8890,7 @@ def _read_skill_sync(
     if "/" in target_key or "\\" in target_key or target_key.startswith("~"):
         candidate = Path(os.path.expanduser(target_key))
         if not candidate.is_absolute():
-            candidate = DEFAULT_WORKSPACE / candidate
+            candidate = get_default_workspace() / candidate
         if is_protected_secret_file(candidate):
             return f"安全拦截：禁止读取隔离密钥文件：{candidate}"
         if candidate.is_file():
@@ -8530,7 +8899,7 @@ def _read_skill_sync(
             return _format_guide_or_skill_file(candidate / "SKILL.md", include_supporting_files)
 
     # 2. Match against discovered skills and guides
-    scan_proj = _resolve_path(project_path) if project_path.strip() else DEFAULT_WORKSPACE
+    scan_proj = _resolve_path(project_path) if project_path.strip() else get_default_workspace()
     skills, guides = discover_all(project_path=scan_proj, include_builtin=True)
 
     lowered = target_key.lower()
@@ -8985,7 +9354,7 @@ def _format_guide_or_skill_file(main_file: Path, include_supporting_files: bool)
 async def resource_rules_index() -> str:
     """Standard MCP Resource: compact index of discovered global and workspace rule documents."""
     def _build() -> str:
-        _, guides = discover_all(project_path=DEFAULT_WORKSPACE, include_builtin=False)
+        _, guides = discover_all(project_path=get_default_workspace(), include_builtin=False)
         safe_guides = [g for g in guides if not is_protected_secret_file(g.file_path)]
         if not safe_guides:
             return "# Local Rules Index\n\n(No global or workspace rule documents found.)"
@@ -9003,7 +9372,7 @@ async def resource_rules_index() -> str:
 async def resource_skills_index() -> str:
     """Standard MCP Resource: compact index of discovered local skills (without full bodies)."""
     def _build() -> str:
-        skills, _ = discover_all(project_path=DEFAULT_WORKSPACE, include_builtin=True)
+        skills, _ = discover_all(project_path=get_default_workspace(), include_builtin=True)
         if not skills:
             return "# Local Skills Index\n\n(No local skills found.)"
         lines = [f"# Local Skills Index ({len(skills)} skills)\n"]
@@ -9025,7 +9394,7 @@ async def resource_skill_detail(skill_name: str) -> str:
         return "错误：非法的 skill_name（仅支持技能名，不支持路径）。"
 
     def _build() -> str:
-        skills, _ = discover_all(project_path=DEFAULT_WORKSPACE, include_builtin=True)
+        skills, _ = discover_all(project_path=get_default_workspace(), include_builtin=True)
         low = cleaned.lower()
         exact = [s for s in skills if s.name.lower() == low or s.skill_dir.name.lower() == low]
         if not exact:
@@ -9044,7 +9413,7 @@ async def resource_project_memory_index(project_name: str) -> str:
 
     def _build() -> str:
         try:
-            ws = DEFAULT_WORKSPACE.resolve()
+            ws = get_default_workspace().resolve()
             candidate = (ws / cleaned).resolve()
             if candidate == ws or not candidate.is_relative_to(ws) or not candidate.is_dir():
                 return f"错误：工作区内未找到项目目录 '{cleaned}'。"
@@ -9094,7 +9463,7 @@ async def ask_local_ai(
                 continue
             p = Path(os.path.expanduser(s))
             if not p.is_absolute():
-                p = (DEFAULT_WORKSPACE / p)
+                p = (get_default_workspace() / p)
             resolved_list.append(str(p))
         return resolved_list
 
@@ -9631,7 +10000,7 @@ def main() -> None:
     mcp_path = f"/mcp/{secret}"
     masked_secret = f"{secret[:4]}****{secret[-4:]}" if len(secret) >= 8 else "****"
     print(f"[web-ai-local-mcp] Listening on http://{args.host}:{args.port}/mcp/{masked_secret}", flush=True)
-    print(f"[web-ai-local-mcp] Default workspace: {DEFAULT_WORKSPACE}", flush=True)
+    print(f"[web-ai-local-mcp] Default workspace: {get_default_workspace()}", flush=True)
 
     import uvicorn
 

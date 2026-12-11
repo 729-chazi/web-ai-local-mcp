@@ -2170,6 +2170,170 @@
       word-break: break-all;
       user-select: all;
     }
+    /* Local-only Workspace Hot-Switch & Environment Doctor */
+    .local-control-bar {
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+      margin-bottom: 12px;
+      padding: 10px 14px;
+      border-radius: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      box-shadow: var(--shadow-card);
+    }
+    body.local-view .local-control-bar {
+      display: flex;
+    }
+    .local-control-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 10px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+    .ws-current-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      flex: 1 1 180px;
+      color: var(--text-secondary);
+      font-size: 12px;
+    }
+    .ws-label {
+      font-weight: 600;
+      color: var(--text);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .ws-path-code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 2px 7px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+      max-width: 100%;
+    }
+    .local-control-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .ws-editor-row {
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      padding-top: 8px;
+      border-top: 1px dashed var(--border);
+    }
+    .ws-editor-row.open {
+      display: flex;
+    }
+    .ws-editor-controls {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .ws-input {
+      flex: 1 1 200px;
+      min-width: 0;
+      height: 32px;
+      padding: 0 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg);
+      color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      outline: none;
+    }
+    .ws-input:focus {
+      background: var(--surface);
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-soft);
+    }
+    .ws-feedback {
+      font-size: 11.5px;
+      line-height: 1.4;
+      color: var(--text-secondary);
+      overflow-wrap: anywhere;
+    }
+    .ws-feedback.err { color: var(--red); }
+    .ws-feedback.ok { color: var(--green); }
+    .doctor-summary-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 12px;
+      flex-wrap: wrap;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+    .doctor-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .doctor-item {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+    }
+    .doctor-item-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .doctor-item-name {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .doctor-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .doctor-pill.ok { background: var(--green-bg); color: var(--green); }
+    .doctor-pill.warn { background: var(--amber-bg); color: var(--amber); }
+    .doctor-pill.error { background: var(--red-bg); color: var(--red); }
+    .doctor-item-summary {
+      font-size: 12.5px;
+      color: var(--text);
+      line-height: 1.45;
+      overflow-wrap: anywhere;
+    }
+    .doctor-item-detail {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      line-height: 1.4;
+      overflow-wrap: anywhere;
+    }
   </style>
 </head>
 <body>
@@ -2275,6 +2439,27 @@
   <main>
     <div class="main-layout">
       <div class="main-overview-col">
+        <section id="localControlBar" class="local-control-bar" aria-label="默认工作区与环境体检">
+          <div class="local-control-top">
+            <div class="ws-current-wrap">
+              <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/></svg>
+              <span class="ws-label">工作区</span>
+              <span id="wsPathDisplay" class="ws-path-code" title="当前默认工作区">加载中…</span>
+            </div>
+            <div class="local-control-actions">
+              <button id="btnWorkspaceToggle" type="button" class="btn-ghost" title="免重启热切默认工作区（需无活跃后台任务与写入冲突）" onclick="toggleWorkspaceEditor()">切换工作区</button>
+              <button id="btnDoctor" type="button" class="btn-ghost" title="一键运行本机环境体检（Doctor）" onclick="openDoctorModal()">一键体检</button>
+            </div>
+          </div>
+          <div id="wsEditorRow" class="ws-editor-row">
+            <div class="ws-editor-controls">
+              <input id="wsPathInput" class="ws-input" type="text" placeholder="输入新的默认工作区目录路径（支持 ~）..." onkeydown="if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); submitWorkspaceSwitch(); }" />
+              <button id="btnWorkspaceApply" type="button" class="steering-send-btn" onclick="submitWorkspaceSwitch()">热切应用</button>
+              <button type="button" class="btn-ghost" onclick="toggleWorkspaceEditor(false)">取消</button>
+            </div>
+            <div id="wsFeedback" class="ws-feedback">仅限本机浏览器操作；存在运行中后台任务或写入冲突时自动拦截保护。</div>
+          </div>
+        </section>
         <div id="approvalBar" class="approval-bar" role="region" aria-label="高危命令确认队列"></div>
         <div id="sessionBar" class="session-bar" role="region" aria-label="项目列表"></div>
         <div id="filterSearchBar" class="filter-search-bar" role="region" aria-label="筛选与搜索">
@@ -2338,6 +2523,23 @@
           </div>
           <section id="mobileAccessPanel" class="panel-card" aria-label="手机只读监控入口"></section>
         </div>
+      </div>
+    </div>
+  </div>
+  <div id="doctorModal" class="settings-backdrop" role="dialog" aria-modal="true" aria-labelledby="doctorModalTitle" onclick="if (event.target === this) closeDoctorModal()">
+    <div class="settings-dialog">
+      <div class="settings-header">
+        <span id="doctorModalTitle" class="settings-title">
+          <svg class="ic" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+          <span>一键环境体检（Doctor）</span>
+        </span>
+        <div class="local-control-actions">
+          <button id="btnDoctorRefresh" type="button" class="btn-ghost" onclick="runDoctorCheck()">重新体检</button>
+          <button type="button" class="btn-ghost" onclick="closeDoctorModal()">关闭</button>
+        </div>
+      </div>
+      <div id="doctorBody" class="settings-body">
+        <div class="settings-section-desc">点击「重新体检」开始检测本机运行环境。</div>
       </div>
     </div>
   </div>
@@ -4025,7 +4227,7 @@
       if (ev.status !== 'ok') return 'badge err';
       if (ev.action === 'edit_file' || ev.action === 'batch_edit_files') return 'badge edit';
       if (ev.action === 'write_file') return 'badge write';
-      if (ev.action === 'rollback_file' || ev.action === 'permission_change' || ev.action === 'swarm_board' || ev.action === 'high_risk_approval') return 'badge rollback';
+      if (ev.action === 'rollback_file' || ev.action === 'permission_change' || ev.action === 'swarm_board' || ev.action === 'high_risk_approval' || ev.action === 'workspace_switch') return 'badge rollback';
       if (ev.action === 'run_command' || ev.action === 'start_background_command' || ev.action === 'stop_background_job' || ev.action === 'send_job_input' || ev.action === 'run_admin_command' || ev.action === 'worktree_manage') return 'badge cmd';
       return 'badge';
     }
@@ -4474,8 +4676,13 @@
     }
 
     let readOnlyView = false;
-    let accessMode = 'local';
+    let accessMode = '';
     let settingsModalOpen = false;
+    let doctorModalOpen = false;
+    let doctorBusy = false;
+    let workspaceEditorOpen = false;
+    let workspaceBusy = false;
+    let currentWorkspacePath = '';
     let mobileAccessBusy = false;
 
     function applyReadOnlyView(isRo, mode) {
@@ -4485,7 +4692,12 @@
       readOnlyView = next;
       accessMode = nextMode;
       document.body.classList.toggle('readonly-view', next);
+      document.body.classList.toggle('local-view', nextMode === 'local');
       if (next && settingsModalOpen) closeSettingsModal();
+      if (nextMode !== 'local') {
+        if (doctorModalOpen) closeDoctorModal();
+        if (workspaceEditorOpen) toggleWorkspaceEditor(false);
+      }
       const st = document.getElementById('statusText');
       if (st) {
         st.textContent = next
@@ -4493,6 +4705,236 @@
           : (nextMode === 'lan_edit' ? '局域网可控监控' : '本机实时监控');
       }
       updateHeaderMenuIndicator();
+    }
+
+    function renderWorkspaceBar(wsPath) {
+      const val = String(wsPath || '').trim();
+      if (!val || val === currentWorkspacePath) return;
+      currentWorkspacePath = val;
+      const el = document.getElementById('wsPathDisplay');
+      if (el) {
+        el.textContent = val;
+        el.title = val;
+      }
+      const inp = document.getElementById('wsPathInput');
+      if (inp && !workspaceEditorOpen) {
+        inp.value = val;
+      }
+    }
+
+    function toggleWorkspaceEditor(force) {
+      if (accessMode !== 'local' && force !== false) return;
+      const next = typeof force === 'boolean' ? force : !workspaceEditorOpen;
+      workspaceEditorOpen = next;
+      const row = document.getElementById('wsEditorRow');
+      if (row) row.classList.toggle('open', next);
+      const fb = document.getElementById('wsFeedback');
+      if (fb) {
+        fb.className = 'ws-feedback';
+        fb.textContent = '仅限本机浏览器操作；存在运行中后台任务或写入冲突时自动拦截保护。';
+      }
+      if (next) {
+        const inp = document.getElementById('wsPathInput');
+        if (inp) {
+          inp.value = currentWorkspacePath || '';
+          inp.focus();
+          inp.select();
+        }
+      }
+    }
+
+    async function submitWorkspaceSwitch() {
+      if (workspaceBusy || accessMode !== 'local') return;
+      const inp = document.getElementById('wsPathInput');
+      const btn = document.getElementById('btnWorkspaceApply');
+      const fb = document.getElementById('wsFeedback');
+      const targetPath = inp ? inp.value.trim() : '';
+      if (!targetPath) {
+        if (fb) {
+          fb.className = 'ws-feedback err';
+          fb.textContent = '请输入目标工作区目录路径。';
+        }
+        return;
+      }
+      workspaceBusy = true;
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = '切换中…';
+      }
+      if (fb) {
+        fb.className = 'ws-feedback';
+        fb.textContent = '正在校验目录与并发安全状态…';
+      }
+      try {
+        const res = await fetch('/activity/workspace', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path: targetPath })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          const msg = data.message || data.error || ('HTTP ' + res.status);
+          if (fb) {
+            fb.className = 'ws-feedback err';
+            fb.textContent = msg;
+          }
+          showToast('切换工作区失败：' + msg, 'err', 4500);
+        } else {
+          if (data.workspace) {
+            currentWorkspacePath = '';
+            renderWorkspaceBar(data.workspace);
+          }
+          showToast(data.message || '已免重启热切默认工作区', 'ok', 3500);
+          toggleWorkspaceEditor(false);
+          lastRenderSig = '';
+          fetchEvents();
+        }
+      } catch (e) {
+        const errText = '切换工作区请求失败：' + (e && e.message ? e.message : String(e));
+        if (fb) {
+          fb.className = 'ws-feedback err';
+          fb.textContent = errText;
+        }
+        showToast(errText, 'err', 4500);
+      } finally {
+        workspaceBusy = false;
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = '热切应用';
+        }
+      }
+    }
+
+    function openDoctorModal() {
+      if (accessMode !== 'local') return;
+      doctorModalOpen = true;
+      const modal = document.getElementById('doctorModal');
+      if (modal) modal.classList.add('open');
+      if (headerMenuOpen) toggleHeaderMenu(false);
+      runDoctorCheck();
+    }
+
+    function closeDoctorModal() {
+      doctorModalOpen = false;
+      const modal = document.getElementById('doctorModal');
+      if (modal) modal.classList.remove('open');
+    }
+
+    function _renderDoctorReport(report) {
+      const body = document.getElementById('doctorBody');
+      if (!body) return;
+      body.textContent = '';
+
+      const sum = (report && report.summary) || { ok: 0, warn: 0, error: 0, total: 0, status: 'ok' };
+      const statusLabelMap = { ok: '全部正常', warn: '存在提醒', error: '发现异常' };
+      const itemStatusMap = { ok: '正常', warn: '提醒', error: '异常' };
+
+      const bar = document.createElement('div');
+      bar.className = 'doctor-summary-bar';
+      const left = document.createElement('div');
+      left.className = 'local-control-actions';
+      const overallStatus = (sum.status === 'error' || sum.status === 'warn') ? sum.status : 'ok';
+      const overallPill = document.createElement('span');
+      overallPill.className = 'doctor-pill ' + overallStatus;
+      overallPill.textContent = statusLabelMap[overallStatus] || '体检完成';
+      left.appendChild(overallPill);
+
+      const counts = document.createElement('span');
+      counts.textContent = `正常 ${Number(sum.ok || 0)} · 提醒 ${Number(sum.warn || 0)} · 异常 ${Number(sum.error || 0)}`;
+      left.appendChild(counts);
+      bar.appendChild(left);
+
+      const meta = document.createElement('span');
+      meta.textContent = `${report.checked_at || ''} · ${Number(report.elapsed_ms || 0)} ms`;
+      bar.appendChild(meta);
+      body.appendChild(bar);
+
+      const list = document.createElement('div');
+      list.className = 'doctor-list';
+      for (const item of (report.checks || [])) {
+        const card = document.createElement('div');
+        card.className = 'doctor-item';
+
+        const head = document.createElement('div');
+        head.className = 'doctor-item-head';
+        const name = document.createElement('span');
+        name.className = 'doctor-item-name';
+        name.textContent = item.name || item.id || '';
+        head.appendChild(name);
+
+        const pill = document.createElement('span');
+        const st = (item.status === 'error' || item.status === 'warn') ? item.status : 'ok';
+        pill.className = 'doctor-pill ' + st;
+        pill.textContent = itemStatusMap[st] || st;
+        head.appendChild(pill);
+        card.appendChild(head);
+
+        const summ = document.createElement('div');
+        summ.className = 'doctor-item-summary';
+        summ.textContent = item.summary || '';
+        card.appendChild(summ);
+
+        if (item.detail) {
+          const det = document.createElement('div');
+          det.className = 'doctor-item-detail';
+          det.textContent = item.detail;
+          card.appendChild(det);
+        }
+        list.appendChild(card);
+      }
+      body.appendChild(list);
+    }
+
+    async function runDoctorCheck() {
+      if (doctorBusy || accessMode !== 'local') return;
+      doctorBusy = true;
+      const btn = document.getElementById('btnDoctorRefresh');
+      const body = document.getElementById('doctorBody');
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = '体检中…';
+      }
+      if (body && !body.querySelector('.doctor-list')) {
+        body.textContent = '';
+        const ld = document.createElement('div');
+        ld.className = 'settings-section-desc';
+        ld.textContent = '正在运行本机环境体检…';
+        body.appendChild(ld);
+      }
+      try {
+        const res = await fetch('/activity/doctor', { cache: 'no-store' });
+        const data = await res.json().catch(() => ({}));
+        if (accessMode !== 'local') return;
+        if (!res.ok || !data.ok) {
+          const msg = data.message || data.error || ('HTTP ' + res.status);
+          if (body) {
+            body.textContent = '';
+            const errEl = document.createElement('div');
+            errEl.className = 'ws-feedback err';
+            errEl.textContent = '环境体检失败：' + msg;
+            body.appendChild(errEl);
+          }
+          showToast('环境体检失败：' + msg, 'err', 4000);
+        } else {
+          _renderDoctorReport(data);
+        }
+      } catch (e) {
+        const msg = '环境体检请求失败：' + (e && e.message ? e.message : String(e));
+        if (body) {
+          body.textContent = '';
+          const errEl = document.createElement('div');
+          errEl.className = 'ws-feedback err';
+          errEl.textContent = msg;
+          body.appendChild(errEl);
+        }
+        showToast(msg, 'err', 4000);
+      } finally {
+        doctorBusy = false;
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = '重新体检';
+        }
+      }
     }
 
     function _renderMobileQrBox(title, sub, url, svgMarkup) {
@@ -4642,8 +5084,10 @@
     }
 
     document.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Escape' && settingsModalOpen) {
-        closeSettingsModal();
+      if (ev.key === 'Escape') {
+        if (doctorModalOpen) closeDoctorModal();
+        else if (settingsModalOpen) closeSettingsModal();
+        else if (workspaceEditorOpen) toggleWorkspaceEditor(false);
       }
     });
 
@@ -4706,6 +5150,7 @@
         renderApprovals(data.pending_approvals || []);
         renderWatcher(data.watcher || null);
         renderSandbox(data.sandbox || null);
+        if (data.workspace) renderWorkspaceBar(data.workspace);
         lastLiveSummary = data.live_summary || null;
         renderLiveSummary(lastLiveSummary);
         if (data.boot_id) currentBootId = String(data.boot_id);
