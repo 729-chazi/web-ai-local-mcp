@@ -15,11 +15,12 @@ Drop the section below into your project's `CLAUDE.md` (or `~/.claude/CLAUDE.md`
 
 After finishing code edits, **do NOT** spawn Claude subagents for code review or burn context running repetitive full test suites locally. Instead, delegate verification and independent review using `delegate-to-gemini.py`:
 
-### Backend Routing & Important Limitations
-- **Default (`--backend auto --thinking high`)**: Prioritizes **Google AI Studio Web UI (`aistudio.google.com`, `Pro` + `High` thinking via your Google AI Pro daily quota, zero API key needed)**, running `--test-cmd` locally and packing `git diff` + full changed files + native CDP `--attach` images/PDFs. If AI Studio Web hits daily quota, requires sign-in, or encounters UI/network errors, it **automatically falls back to Gemini Web CDP (`gemini.google.com`)**.
-- **AI Studio Web Limitation (No MCP Tools)**: On `aistudio.google.com`, Gemini **cannot** browse unmodified repository files or run extra commands on its own—it only sees `--test-cmd` output, `git diff`, changed files, `--attach`, and `--context-file`.
-  - If your change depends on unmodified interfaces/types/configs, pass `--context-file <path>` (up to 8 files).
-  - If the task requires **cross-repo exploration** (e.g. small diff with wide indirect callers, multi-file debugging across untouched modules), explicitly pass `--backend gemini-web` so Gemini Web can inspect the full repo via local MCP tools.
+### Backend Routing & Context Packing
+- **Default (`--backend auto --thinking high`)**: Prioritizes **Google AI Studio Web UI (`aistudio.google.com`, `Pro` + `High` thinking via your Google AI Pro daily quota, zero API key needed)**, running `--test-cmd` locally and packing `git diff` + full changed files + **auto-discovered cross-file callers (`--auto-context`, ON by default, up to 12 files via local `git grep` + compact repo tree)** + native CDP `--attach` images/PDFs. If AI Studio Web hits daily quota, requires sign-in, or encounters UI/network errors, it **automatically falls back to Gemini Web CDP (`gemini.google.com`)**.
+- **Cross-File Context**:
+  - `--auto-context` is enabled by default (disable with `--no-auto-context`, tune count with `--max-auto-context 0..20`). It extracts modified symbols from `git diff` and automatically packs unmodified caller/reference files.
+  - You can also explicitly pass up to **20** files via `--context-file <path>`.
+  - Only pass `--backend gemini-web` when the task genuinely needs **interactive multi-round MCP repo exploration** or **multi-step Simulator clicks/gestures** that cannot be expressed via launch arguments.
 
 ### 1. Run Tests + Independent Code Review
 ```bash
@@ -27,21 +28,26 @@ python3 /path/to/web-ai-local-mcp/scripts/delegate-to-gemini.py \
   --mode verify-and-review \
   --cwd "$(pwd)" \
   --test-cmd "<YOUR_TEST_COMMAND>" \
-  --prompt "Run the test command, inspect git diff, and perform a strict read-only code review for bugs, regressions, security issues, and missing edge cases."
+  --prompt "Run the test command, inspect git diff + cross-file callers, and perform a strict read-only code review for bugs, regressions, security issues, and missing edge cases."
 ```
-Add `--context-file path/to/contract.py` when unmodified files are needed for review, or `--backend gemini-web` when full-repo MCP exploration is required.
+Add `--context-file path/to/contract.swift` (up to 20) for extra untouched files, or `--backend gemini-web` when full-repo MCP exploration is required.
 
-### 2. Visual UI / PDF Acceptance (Native Screenshot/PDF Attachment)
-When verifying UI screenshots, iOS Simulator captures, web renders, or generated PDFs, pass up to 6 local files via `--attach` (sent as inline multimodal parts to AI Studio, or injected natively into Gemini Web via Chrome CDP on fallback):
+### 2. Visual UI / PDF Acceptance & Zero-Token iOS Simulator Auto-Capture
+For **iOS Simulator** visual acceptance, do **NOT** manually click through the Simulator or read screenshots yourself — let `delegate-to-gemini.py` launch the app directly into the target screen, capture the PNG via `xcrun simctl`, and pass it straight to Gemini in one command:
 
 ```bash
 python3 /path/to/web-ai-local-mcp/scripts/delegate-to-gemini.py \
   --mode visual-acceptance \
   --cwd "$(pwd)" \
-  --attach ./screenshots/home.png \
-  --attach ./screenshots/detail.png \
+  --sim-bundle-id com.example.MyApp \
+  --sim-launch-arg=-ui-screen \
+  --sim-launch-arg=settings \
+  --sim-wait 2.5 \
   --prompt "Verify contrast, layout alignment, truncation, and visual regressions against the spec."
 ```
+- Use `--sim-capture` alone (without `--sim-bundle-id`) to screenshot the currently booted Simulator screen as-is.
+- Add `--sim-save ./screenshots/settings.png` if you want to keep the PNG on disk (otherwise a temp file is auto-cleaned).
+- For non-Simulator images/PDFs, pass up to 6 local files via `--attach ./path/to/file.png`.
 
 ### 3. Interpreting the Compact JSON Report & Exit Codes
 The CLI blocks locally (consuming 0 Claude tokens while waiting) and prints a `<= 3 KiB` JSON report (`backend`, `status`, `summary`, `tests_passed`, `blockers`, `mediums`, `minors`, `next_actions`, `artifacts`):

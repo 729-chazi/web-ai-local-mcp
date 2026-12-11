@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import math
 import os
 import re
 import signal
@@ -62,13 +63,158 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 DEFAULT_AI_STUDIO_MODEL = "gemini-2.5-pro"
 MAX_REPORT_BYTES = 3072
-MAX_CONTEXT_FILES = 8
+MAX_CONTEXT_FILES = 20
 MAX_CONTEXT_FILE_BYTES = 256 * 1024
-MAX_DIFF_CHARS = 64 * 1024
-MAX_CHANGED_FILES_BUDGET_CHARS = 64 * 1024
+MAX_AUTO_CONTEXT_FILES_DEFAULT = 12
+MAX_AUTO_CONTEXT_FILES_CAP = 20
+MAX_AUTO_CONTEXT_FILE_BYTES = 48 * 1024
+MAX_AUTO_CONTEXT_BUDGET_CHARS = 96 * 1024
+MAX_REPO_TREE_PATHS = 200
+MAX_DIFF_CHARS = 96 * 1024
+MAX_CHANGED_FILES_BUDGET_CHARS = 96 * 1024
 MAX_TEST_OUTPUT_CHARS = 12 * 1024
 MAX_AI_STUDIO_INLINE_BYTES = 15 * 1024 * 1024
+MAX_AISTUDIO_WEB_PROMPT_BYTES = 480 * 1024
 AI_STUDIO_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+
+_AUTO_CONTEXT_SKIP_NAMES = frozenset(
+    {
+        "package-lock.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "poetry.lock",
+        "cargo.lock",
+        "podfile.lock",
+        "package.resolved",
+        "gemfile.lock",
+        "composer.lock",
+        "uv.lock",
+    }
+)
+_AUTO_CONTEXT_SKIP_SUFFIXES = (".min.js", ".min.css", ".map", ".svg", ".pbxproj", ".xcworkspacedata", ".lock")
+_AUTO_CONTEXT_SKIP_DIRS = frozenset(
+    {
+        "node_modules",
+        ".git",
+        "dist",
+        "build",
+        ".build",
+        "deriveddata",
+        "pods",
+        "vendor",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".next",
+        ".nuxt",
+        "target",
+    }
+)
+_GENERIC_FILE_STEMS = frozenset(
+    {
+        "index",
+        "main",
+        "init",
+        "__init__",
+        "test",
+        "tests",
+        "utils",
+        "util",
+        "helpers",
+        "helper",
+        "common",
+        "config",
+        "types",
+        "models",
+        "views",
+        "app",
+        "server",
+        "client",
+        "readme",
+        "changelog",
+        "setup",
+        "constants",
+        "styles",
+    }
+)
+_SYMBOL_STOPWORDS = frozenset(
+    {
+        "self",
+        "true",
+        "false",
+        "none",
+        "null",
+        "return",
+        "import",
+        "from",
+        "init",
+        "body",
+        "view",
+        "data",
+        "state",
+        "error",
+        "result",
+        "value",
+        "items",
+        "item",
+        "index",
+        "count",
+        "title",
+        "name",
+        "text",
+        "style",
+        "color",
+        "width",
+        "height",
+        "start",
+        "stop",
+        "main",
+        "test",
+        "setup",
+        "teardown",
+        "async",
+        "await",
+        "const",
+        "class",
+        "struct",
+        "enum",
+        "func",
+        "function",
+        "default",
+        "export",
+        "public",
+        "private",
+        "internal",
+        "static",
+        "override",
+        "final",
+        "string",
+        "number",
+        "boolean",
+        "object",
+        "array",
+        "list",
+        "dict",
+        "args",
+        "kwargs",
+        "options",
+        "config",
+        "params",
+        "payload",
+        "response",
+        "request",
+    }
+)
+_DIFF_DECL_RE = re.compile(
+    r"^[+-]\s*(?:export\s+(?:default\s+)?)?"
+    r"(?:public\s+|private\s+|internal\s+|fileprivate\s+|open\s+|protected\s+|final\s+|static\s+|async\s+|override\s+)*"
+    r"(?:def|class|struct|enum|protocol|actor|func|function|interface|type|const)\s+([A-Za-z_][A-Za-z0-9_]{3,63})\b"
+)
+_DIFF_HUNK_DECL_RE = re.compile(
+    r"^@@[^@]+@@\s*.*?\b(?:def|class|struct|enum|protocol|actor|func|function|interface|type)\s+([A-Za-z_][A-Za-z0-9_]{3,63})\b"
+)
+_SIM_DEVICE_RE = re.compile(r"^(?:booted|[A-Fa-f0-9][A-Fa-f0-9-]{7,63})$")
+_SIM_BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,199}$")
 
 EXIT_PASSED = 0
 EXIT_FAILED = 1
@@ -384,6 +530,8 @@ def _emit_output(data: dict[str, Any], fmt: str) -> None:
         print(header)
         if data.get("fallback_reason"):
             print(f"fallback_reason={data['fallback_reason']}")
+        if data.get("sim_screenshot"):
+            print(f"sim_screenshot={data['sim_screenshot']}")
         if summary:
             print(summary)
         for label, key in (
@@ -575,7 +723,7 @@ def _run_local_test_cmd(test_cmd: str, cwd: Path, timeout_sec: float) -> tuple[b
 def _run_git_text(cwd: Path, git_args: list[str], timeout: float = 10.0) -> tuple[int, str]:
     try:
         proc = subprocess.run(
-            ["git", "-C", str(cwd), *git_args],
+            ["git", "-c", "core.quotePath=false", "-C", str(cwd), *git_args],
             capture_output=True,
             text=True,
             errors="replace",
@@ -590,33 +738,311 @@ def _is_probably_binary(raw: bytes) -> bool:
     return b"\x00" in raw[:4096]
 
 
+def _truncate_utf8_bytes(text: str, max_bytes: int, suffix: str = "\n...[prompt truncated to fit budget]...") -> str:
+    if max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    suffix_bytes = suffix.encode("utf-8")
+    if len(suffix_bytes) >= max_bytes:
+        return raw[:max_bytes].decode("utf-8", errors="ignore")
+    keep = max_bytes - len(suffix_bytes)
+    return raw[:keep].decode("utf-8", errors="ignore").rstrip() + suffix
+
+
+def _extract_diff_symbols(diff_out: str, changed_rel_paths: list[str], max_symbols: int = 24) -> list[str]:
+    symbols: list[str] = []
+    seen: set[str] = set()
+
+    def _add(sym: str) -> None:
+        s = sym.strip()
+        if len(s) < 4 or s.startswith("-") or s.lower() in _SYMBOL_STOPWORDS:
+            return
+        if s not in seen and len(symbols) < max_symbols:
+            seen.add(s)
+            symbols.append(s)
+
+    for line in (diff_out or "").splitlines():
+        if line.startswith(("+++", "---")):
+            continue
+        m = _DIFF_DECL_RE.match(line)
+        if m:
+            _add(m.group(1))
+            continue
+        mh = _DIFF_HUNK_DECL_RE.match(line)
+        if mh:
+            _add(mh.group(1))
+
+    for rel in changed_rel_paths:
+        stem = Path(rel).stem
+        if stem.lower() in _GENERIC_FILE_STEMS:
+            continue
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]{3,63}$", stem):
+            _add(stem)
+
+    return symbols
+
+
+def _should_skip_auto_context_rel(rel: str) -> bool:
+    p = Path(rel)
+    name_low = p.name.lower()
+    if name_low in _AUTO_CONTEXT_SKIP_NAMES:
+        return True
+    if any(name_low.endswith(suf) for suf in _AUTO_CONTEXT_SKIP_SUFFIXES):
+        return True
+    for part in p.parts[:-1]:
+        if part.lower() in _AUTO_CONTEXT_SKIP_DIRS:
+            return True
+    return False
+
+
+def _collect_auto_context_files(
+    cwd: Path,
+    diff_out: str,
+    changed_rel_paths: list[str],
+    explicit_context_files: list[Path],
+    max_files: int,
+    *,
+    repo_root: Path | None = None,
+) -> list[tuple[Path, str, list[str]]]:
+    capped_max = max(0, min(int(max_files), MAX_AUTO_CONTEXT_FILES_CAP))
+    if capped_max <= 0:
+        return []
+    symbols = _extract_diff_symbols(diff_out, changed_rel_paths)
+    if not symbols:
+        return []
+
+    cwd_resolved = cwd.resolve()
+    root_resolved = (repo_root or cwd).resolve()
+    excluded_keys: set[str] = set()
+    changed_parents: set[str] = set()
+    changed_top_dirs: set[str] = set()
+
+    for rel in changed_rel_paths:
+        try:
+            changed_abs = (root_resolved / rel).resolve()
+            excluded_keys.add(_norm_path_str(changed_abs))
+            try:
+                rel_for_proximity = changed_abs.relative_to(cwd_resolved)
+            except ValueError:
+                rel_for_proximity = Path(rel)
+        except OSError:
+            rel_for_proximity = Path(rel)
+        changed_parents.add(str(rel_for_proximity.parent))
+        if len(rel_for_proximity.parts) > 1:
+            changed_top_dirs.add(rel_for_proximity.parts[0])
+
+    for cf in explicit_context_files:
+        try:
+            excluded_keys.add(_norm_path_str(cf.resolve()))
+        except OSError:
+            pass
+
+    hits: dict[str, list[str]] = {}
+    resolved_map: dict[str, Path] = {}
+
+    for sym in symbols:
+        rc, out = _run_git_text(cwd, ["grep", "-l", "-F", "--", sym], timeout=4.0)
+        if rc != 0 or not out.strip():
+            continue
+        for raw_rel in out.splitlines():
+            rel = raw_rel.strip()
+            if not rel or _should_skip_auto_context_rel(rel):
+                continue
+            cand_raw = cwd / rel
+            try:
+                if cand_raw.is_symlink():
+                    continue
+                cand = cand_raw.resolve()
+            except OSError:
+                continue
+            if not cand.is_file() or not _is_within_dir(cand, cwd_resolved):
+                continue
+            if _is_sensitive_path_local(cand):
+                continue
+            norm_key = _norm_path_str(cand)
+            if norm_key in excluded_keys:
+                continue
+            resolved_map[rel] = cand
+            sym_list = hits.setdefault(rel, [])
+            if sym not in sym_list:
+                sym_list.append(sym)
+
+    if not hits:
+        return []
+
+    def _rank_key(item: tuple[str, list[str]]) -> tuple[int, int, int, str]:
+        rel, syms = item
+        rp = Path(rel)
+        proximity = 0
+        if str(rp.parent) in changed_parents:
+            proximity = 2
+        elif len(rp.parts) > 1 and rp.parts[0] in changed_top_dirs:
+            proximity = 1
+        return (-len(syms), -proximity, len(rel), rel)
+
+    ranked = sorted(hits.items(), key=_rank_key)
+    out_files: list[tuple[Path, str, list[str]]] = []
+    for rel, syms in ranked[:capped_max]:
+        out_files.append((resolved_map[rel], rel, syms))
+    return out_files
+
+
+def _capture_ios_simulator(
+    *,
+    cwd: Path,
+    device: str = "booted",
+    bundle_id: str = "",
+    launch_args: list[str] | None = None,
+    wait_seconds: float = 2.5,
+    save_path: str = "",
+) -> tuple[str, bool]:
+    """Optionally launch an iOS app with args on Simulator, wait, and capture a PNG screenshot."""
+    dev = str(device or "booted").strip()
+    if not _SIM_DEVICE_RE.match(dev):
+        raise ValueError(f"Invalid --sim-device value (expected 'booted' or simulator UDID): {dev}")
+
+    bid = str(bundle_id or "").strip()
+    if bid and not _SIM_BUNDLE_ID_RE.match(bid):
+        raise ValueError(f"Invalid --sim-bundle-id value: {bid}")
+
+    args_list = [str(a) for a in (launch_args or [])]
+    for a in args_list:
+        if "\x00" in a:
+            raise ValueError("Invalid NUL byte in --sim-launch-arg.")
+
+    wait_f = float(wait_seconds)
+    if not math.isfinite(wait_f) or wait_f < 0.0:
+        raise ValueError(f"Invalid --sim-wait value (expected finite number >= 0): {wait_seconds}")
+    clamped_wait = min(30.0, wait_f)
+
+    is_temp = False
+    if save_path and str(save_path).strip():
+        raw_save = Path(os.path.expanduser(str(save_path).strip()))
+        if not raw_save.is_absolute():
+            raw_save = cwd / raw_save
+        if raw_save.suffix.lower() != ".png":
+            raise ValueError(f"--sim-save must end with .png, got: {raw_save.name}")
+        if raw_save.is_symlink():
+            raise ValueError(f"Refusing symlink --sim-save target: {raw_save.name}")
+        parent_resolved = raw_save.parent.resolve()
+        target_path = parent_resolved / raw_save.name
+        if target_path.is_symlink():
+            raise ValueError(f"Refusing symlink --sim-save target: {target_path.name}")
+        if target_path.exists() and target_path.is_dir():
+            raise ValueError(f"--sim-save target is a directory: {target_path}")
+        roots = _allowed_roots(cwd)
+        if _is_sensitive_path_local(target_path):
+            raise ValueError(f"Refusing sensitive --sim-save path: {target_path.name}")
+        if not any(_is_within_dir(target_path, r) for r in roots):
+            raise ValueError(f"--sim-save outside allowed workspace/temp roots: {target_path}")
+        if target_path.exists():
+            resolved_existing = target_path.resolve()
+            if _is_sensitive_path_local(resolved_existing):
+                raise ValueError(f"Refusing sensitive --sim-save path: {resolved_existing.name}")
+            if not any(_is_within_dir(resolved_existing, r) for r in roots):
+                raise ValueError(f"--sim-save outside allowed workspace/temp roots: {resolved_existing}")
+        parent_resolved.mkdir(parents=True, exist_ok=True)
+        out_path = target_path
+    else:
+        tmp = tempfile.NamedTemporaryFile(prefix="delegate_sim_", suffix=".png", delete=False)
+        out_path = Path(tmp.name)
+        tmp.close()
+        is_temp = True
+
+    def _cleanup_temp() -> None:
+        if is_temp:
+            try:
+                out_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    try:
+        if bid:
+            launch_cmd = ["xcrun", "simctl", "launch", "--terminate-running-process", dev, bid, *args_list]
+            try:
+                proc_launch = subprocess.run(
+                    launch_cmd,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=30.0,
+                )
+            except FileNotFoundError as exc:
+                raise RuntimeError("xcrun not found; iOS Simulator capture requires macOS Xcode command line tools.") from exc
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(f"xcrun simctl launch timed out after 30s for bundle '{bid}'.") from exc
+            if proc_launch.returncode != 0:
+                detail = (proc_launch.stderr or proc_launch.stdout or "").strip()[:400]
+                raise RuntimeError(f"xcrun simctl launch failed (rc={proc_launch.returncode}): {detail}")
+            if clamped_wait > 0:
+                time.sleep(clamped_wait)
+
+        shot_cmd = ["xcrun", "simctl", "io", dev, "screenshot", str(out_path)]
+        try:
+            proc_shot = subprocess.run(
+                shot_cmd,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=30.0,
+            )
+        except FileNotFoundError as exc:
+            raise RuntimeError("xcrun not found; iOS Simulator capture requires macOS Xcode command line tools.") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("xcrun simctl io screenshot timed out after 30s.") from exc
+
+        if proc_shot.returncode != 0:
+            detail = (proc_shot.stderr or proc_shot.stdout or "").strip()[:400]
+            raise RuntimeError(f"xcrun simctl io screenshot failed (rc={proc_shot.returncode}): {detail}")
+        if not out_path.is_file() or out_path.stat().st_size == 0:
+            raise RuntimeError(f"xcrun simctl io screenshot produced an empty or missing file: {out_path}")
+
+        return str(out_path.resolve()), is_temp
+    except Exception:
+        _cleanup_temp()
+        raise
+
+
 def _collect_git_and_file_context(
     cwd: Path,
     context_files: list[Path],
+    *,
+    auto_context: bool = True,
+    max_auto_context: int = MAX_AUTO_CONTEXT_FILES_DEFAULT,
+    extra_secrets: list[tuple[str, str]] | None = None,
 ) -> str:
     sections: list[str] = []
     rc, inside = _run_git_text(cwd, ["rev-parse", "--is-inside-work-tree"])
     changed_rel_paths: list[str] = []
+    diff_out_raw = ""
+    cwd_resolved = cwd.resolve()
 
     if rc == 0 and inside.strip() == "true":
+        rc_top, top_out = _run_git_text(cwd, ["rev-parse", "--show-toplevel"])
+        repo_root = Path(top_out.strip()).resolve() if (rc_top == 0 and top_out.strip()) else cwd_resolved
+
         _, status_out = _run_git_text(cwd, ["status", "--short"])
         if status_out.strip():
-            sections.append(f"### git status --short\n```text\n{status_out.strip()[:8000]}\n```")
+            redacted_status = _redact_text(status_out.strip(), extra_secrets)
+            sections.append(f"### git status --short\n```text\n{redacted_status[:8000]}\n```")
         else:
             sections.append("### git status --short\n(working tree clean)")
 
         rc_head, _ = _run_git_text(cwd, ["rev-parse", "--verify", "HEAD"])
         if rc_head == 0:
-            _, diff_out = _run_git_text(cwd, ["diff", "HEAD"])
+            _, diff_out_raw = _run_git_text(cwd, ["diff", "HEAD"])
         else:
             _, diff_unstaged = _run_git_text(cwd, ["diff"])
             _, diff_staged = _run_git_text(cwd, ["diff", "--cached"])
-            diff_out = (diff_unstaged + "\n" + diff_staged).strip()
+            diff_out_raw = (diff_unstaged + "\n" + diff_staged).strip()
 
-        if diff_out.strip():
-            if len(diff_out) > MAX_DIFF_CHARS:
-                diff_out = diff_out[:MAX_DIFF_CHARS] + "\n...[git diff truncated]..."
-            sections.append(f"### git diff\n```diff\n{diff_out.strip()}\n```")
+        if diff_out_raw.strip():
+            diff_redacted = _redact_text(diff_out_raw.strip(), extra_secrets)
+            if len(diff_redacted) > MAX_DIFF_CHARS:
+                diff_redacted = diff_redacted[:MAX_DIFF_CHARS] + "\n...[git diff truncated]..."
+            sections.append(f"### git diff\n```diff\n{diff_redacted}\n```")
 
         _, porcelain = _run_git_text(cwd, ["status", "--porcelain"])
         for line in porcelain.splitlines():
@@ -639,8 +1065,11 @@ def _collect_git_and_file_context(
         for rel in changed_rel_paths:
             if budget <= 0:
                 break
-            cand = (cwd / rel).resolve()
-            if not cand.is_file() or not _is_within_dir(cand, cwd.resolve()):
+            cand_raw = repo_root / rel
+            if cand_raw.is_symlink():
+                continue
+            cand = cand_raw.resolve()
+            if not cand.is_file() or not _is_within_dir(cand, cwd_resolved):
                 continue
             if _is_sensitive_path_local(cand):
                 continue
@@ -650,13 +1079,72 @@ def _collect_git_and_file_context(
                 continue
             if len(raw) > 128 * 1024 or _is_probably_binary(raw):
                 continue
-            text = raw.decode("utf-8", errors="replace")
+            text = _redact_text(raw.decode("utf-8", errors="replace"), extra_secrets)
             if len(text) > budget:
                 text = text[:budget] + "\n...[file truncated]..."
             budget -= len(text)
             included_files.append(f"#### {rel}\n```\n{text}\n```")
         if included_files:
             sections.append("### Changed Files (Full Source Within Budget)\n" + "\n\n".join(included_files))
+
+        if auto_context:
+            if max_auto_context > 0:
+                auto_matches = _collect_auto_context_files(
+                    cwd=cwd,
+                    diff_out=diff_out_raw,
+                    changed_rel_paths=changed_rel_paths,
+                    explicit_context_files=context_files,
+                    max_files=max_auto_context,
+                    repo_root=repo_root,
+                )
+                auto_budget = MAX_AUTO_CONTEXT_BUDGET_CHARS
+                auto_blocks: list[str] = []
+                for cand_path, rel_path, matched_syms in auto_matches:
+                    if auto_budget <= 0:
+                        break
+                    try:
+                        raw = cand_path.read_bytes()
+                    except OSError:
+                        continue
+                    if len(raw) > 128 * 1024 or _is_probably_binary(raw):
+                        continue
+                    decoded = _redact_text(raw.decode("utf-8", errors="replace"), extra_secrets)
+                    slice_limit = min(MAX_AUTO_CONTEXT_FILE_BYTES, auto_budget)
+                    txt = decoded[:slice_limit]
+                    if len(decoded) > slice_limit:
+                        txt += "\n...[auto-context file truncated]..."
+                    auto_budget -= len(txt)
+                    sym_tag = ", ".join(matched_syms[:5])
+                    auto_blocks.append(f"#### {rel_path} (references: {sym_tag})\n```\n{txt}\n```")
+                if auto_blocks:
+                    sections.append(
+                        "### Auto-Discovered Cross-File Callers & References\n" + "\n\n".join(auto_blocks)
+                    )
+
+            rc_tree, ls_out = _run_git_text(cwd, ["ls-files"], timeout=5.0)
+            if rc_tree == 0 and ls_out.strip():
+                tree_paths: list[str] = []
+                all_lines = [p_line.strip() for p_line in ls_out.splitlines() if p_line.strip()]
+                for p_str in all_lines:
+                    cand_p = cwd / p_str
+                    try:
+                        cand_resolved = cand_p.resolve()
+                    except OSError:
+                        cand_resolved = cand_p
+                    if _is_sensitive_path_local(cand_p) or _is_sensitive_path_local(cand_resolved):
+                        continue
+                    tree_paths.append(p_str)
+                    if len(tree_paths) >= MAX_REPO_TREE_PATHS:
+                        break
+                if tree_paths:
+                    total_tracked = len(all_lines)
+                    suffix = f"\n...({total_tracked - len(tree_paths)} more files)" if total_tracked > len(tree_paths) else ""
+                    sections.append(
+                        f"### Repository File Tree (git ls-files)\n```text\n"
+                        + "\n".join(tree_paths)
+                        + suffix
+                        + "\n```"
+                    )
     else:
         sections.append("### git status\n(not a git repository)")
 
@@ -667,11 +1155,12 @@ def _collect_git_and_file_context(
                 raw = cf.read_bytes()
                 if _is_probably_binary(raw):
                     continue
-                txt = raw[:MAX_CONTEXT_FILE_BYTES].decode("utf-8", errors="replace")
-                if len(raw) > MAX_CONTEXT_FILE_BYTES:
+                decoded = _redact_text(raw.decode("utf-8", errors="replace"), extra_secrets)
+                txt = decoded[:MAX_CONTEXT_FILE_BYTES]
+                if len(decoded) > MAX_CONTEXT_FILE_BYTES:
                     txt += "\n...[context file truncated]..."
                 try:
-                    display_name = str(cf.relative_to(cwd.resolve()))
+                    display_name = str(cf.relative_to(cwd_resolved))
                 except ValueError:
                     display_name = cf.name
                 ctx_blocks.append(f"#### {display_name}\n```\n{txt}\n```")
@@ -861,7 +1350,13 @@ def _run_ai_studio(
             args.test_cmd, cwd, float(args.timeout)
         )
 
-    git_context = _collect_git_and_file_context(cwd, context_files)
+    git_context = _collect_git_and_file_context(
+        cwd,
+        context_files,
+        auto_context=bool(getattr(args, "auto_context", True)),
+        max_auto_context=int(getattr(args, "max_auto_context", MAX_AUTO_CONTEXT_FILES_DEFAULT)),
+        extra_secrets=extra_secrets,
+    )
 
     redacted_prompt = _redact_text(prompt_text, extra_secrets)
     redacted_test_cmd = _redact_text(args.test_cmd, extra_secrets)
@@ -1039,7 +1534,13 @@ def _run_aistudio_web(
             args.test_cmd, cwd, float(args.timeout)
         )
 
-    git_context = _collect_git_and_file_context(cwd, context_files)
+    git_context = _collect_git_and_file_context(
+        cwd,
+        context_files,
+        auto_context=bool(getattr(args, "auto_context", True)),
+        max_auto_context=int(getattr(args, "max_auto_context", MAX_AUTO_CONTEXT_FILES_DEFAULT)),
+        extra_secrets=extra_secrets,
+    )
     redacted_prompt = _redact_text(prompt_text, extra_secrets)
     redacted_test_cmd = _redact_text(args.test_cmd, extra_secrets)
 
@@ -1059,18 +1560,21 @@ def _run_aistudio_web(
         '"blockers":["file:line ..."],"mediums":["file:line ..."],"minors":["file:line ..."],'
         '"next_actions":["..."],"artifacts":["..."]}'
     )
-    full_prompt = (
-        "You are an independent, strict senior software engineer performing code review, test verification, "
-        "and/or visual acceptance. Rely strictly on the provided test output, git diff, full changed files, "
-        "context files, and attached images/PDFs. Never fabricate test results or file paths. "
-        "Cite exact file:line for every blocker/medium/minor.\n\n"
-        f"{schema_hint}\n\n"
-        f"# Delegated Task ({args.mode})\n"
-        f"- Working directory: `{cwd}`\n"
-        f"- Task instructions:\n{redacted_prompt or '(none provided)'}\n\n"
-        f"{test_section}\n\n"
-        f"## Repository Context\n{_redact_text(git_context, extra_secrets)}\n"
-    ).strip()
+    full_prompt = _truncate_utf8_bytes(
+        (
+            "You are an independent, strict senior software engineer performing code review, test verification, "
+            "and/or visual acceptance. Rely strictly on the provided test output, git diff, full changed files, "
+            "auto-discovered cross-file callers, context files, and attached images/PDFs. Never fabricate test results or file paths. "
+            "Cite exact file:line for every blocker/medium/minor.\n\n"
+            f"{schema_hint}\n\n"
+            f"# Delegated Task ({args.mode})\n"
+            f"- Working directory: `{cwd}`\n"
+            f"- Task instructions:\n{redacted_prompt or '(none provided)'}\n\n"
+            f"{test_section}\n\n"
+            f"## Repository Context\n{_redact_text(git_context, extra_secrets)}\n"
+        ).strip(),
+        MAX_AISTUDIO_WEB_PROMPT_BYTES,
+    )
 
     web_model = "Pro" if "pro" in model.lower() else model
     req_timeout = max(30.0, min(float(args.timeout), 420.0))
@@ -1381,7 +1885,59 @@ def build_parser() -> argparse.ArgumentParser:
         "--context-file",
         action="append",
         default=[],
-        help="Additional local text/code file to include in AI Studio context (repeatable, max 8)",
+        help=f"Additional local text/code file to include in AI Studio context (repeatable, max {MAX_CONTEXT_FILES})",
+    )
+    parser.add_argument(
+        "--auto-context",
+        dest="auto_context",
+        action="store_true",
+        default=True,
+        help="Auto-discover cross-file callers/references via local git grep and include compact repo tree (default: on)",
+    )
+    parser.add_argument(
+        "--no-auto-context",
+        dest="auto_context",
+        action="store_false",
+        help="Disable automatic cross-file caller discovery",
+    )
+    parser.add_argument(
+        "--max-auto-context",
+        type=int,
+        default=MAX_AUTO_CONTEXT_FILES_DEFAULT,
+        help=f"Max auto-discovered cross-file caller files (0-{MAX_AUTO_CONTEXT_FILES_CAP}, default: {MAX_AUTO_CONTEXT_FILES_DEFAULT})",
+    )
+    parser.add_argument(
+        "--sim-capture",
+        action="store_true",
+        default=False,
+        help="Capture an iOS Simulator screenshot via xcrun simctl and attach it automatically (auto-enabled if --sim-bundle-id is set)",
+    )
+    parser.add_argument(
+        "--sim-bundle-id",
+        default="",
+        help="Optional iOS app bundle ID to launch on Simulator with --sim-launch-arg before capturing screenshot",
+    )
+    parser.add_argument(
+        "--sim-launch-arg",
+        action="append",
+        default=[],
+        help="Launch argument passed to `xcrun simctl launch` (repeatable, e.g. --sim-launch-arg=-ui-screen)",
+    )
+    parser.add_argument(
+        "--sim-wait",
+        type=float,
+        default=2.5,
+        help="Seconds to wait after launching the iOS app before taking the screenshot (0-30, default: 2.5)",
+    )
+    parser.add_argument(
+        "--sim-device",
+        default="booted",
+        help="iOS Simulator device UDID or 'booted' (default: booted)",
+    )
+    parser.add_argument(
+        "--sim-save",
+        default="",
+        help="Optional .png path to persist the Simulator screenshot (default: temp file cleaned up automatically)",
     )
     parser.add_argument(
         "--api-key",
@@ -1504,6 +2060,17 @@ def main(
     raw_attachments = [str(p).strip() for p in (args.attach or []) if str(p).strip()]
     raw_context_files = [str(p).strip() for p in (args.context_file or []) if str(p).strip()]
 
+    if int(args.max_auto_context) < 0:
+        _emit_output(
+            {
+                "ok": False,
+                "error": "invalid_argument",
+                "message": f"--max-auto-context must be >= 0, got: {args.max_auto_context}",
+            },
+            args.format,
+        )
+        return EXIT_ERROR
+
     try:
         validated_attachments = _validate_attachments_local(raw_attachments, cwd_path)
         validated_context_files = _validate_context_files(raw_context_files, cwd_path)
@@ -1511,104 +2078,150 @@ def main(
         _emit_output({"ok": False, "error": "invalid_attachment", "message": str(exc)}, args.format)
         return EXIT_ERROR
 
-    http_opener = opener or _build_opener()
-    ext_opener = external_opener or _build_external_opener()
-    secret = _resolve_secret(args.secret)
-    api_key = _resolve_ai_studio_api_key(args.api_key)
-    model = _resolve_ai_studio_model(args.model)
+    sim_enabled = bool(args.sim_capture or (args.sim_bundle_id and str(args.sim_bundle_id).strip()))
+    if sim_enabled and len(validated_attachments) >= 6:
+        _emit_output(
+            {
+                "ok": False,
+                "error": "invalid_attachment",
+                "message": "Too many attachments: --sim-capture requires 1 free attachment slot (max 6 total).",
+            },
+            args.format,
+        )
+        return EXIT_ERROR
 
-    extra_secrets: list[tuple[str, str]] = []
-    if secret:
-        extra_secrets.append(("MCP_SECRET", secret))
-    if api_key:
-        extra_secrets.append(("AI_STUDIO_API_KEY", api_key))
+    sim_png_path = ""
+    sim_is_temp = False
 
-    backend = str(args.backend or "auto").strip().lower()
-    if backend == "auto" and args.no_cdp:
-        backend = "gemini-web"
+    def _finalize_output(out_obj: dict[str, Any]) -> dict[str, Any]:
+        if sim_png_path and not sim_is_temp:
+            return {**out_obj, "sim_screenshot": sim_png_path}
+        return out_obj
 
-    fallback_reason = ""
-    if backend in ("auto", "aistudio-web"):
-        try:
-            code, out = _run_aistudio_web(
-                args=args,
-                prompt_text=prompt_text,
-                cwd=cwd_path,
-                validated_attachments=validated_attachments,
-                context_files=validated_context_files,
-                model=model,
-                http_opener=http_opener,
-                secret=secret,
-                extra_secrets=extra_secrets,
-            )
-            _emit_output(out, args.format)
-            return code
-        except AiStudioFallbackError as exc:
-            if backend == "aistudio-web":
-                err_out = {
-                    "ok": False,
-                    "backend": "aistudio-web",
-                    "model": "Pro" if "pro" in model.lower() else model,
-                    "error": exc.reason,
-                    "message": exc.message,
-                }
-                if exc.needs_human:
-                    err_out["state"] = "needs_human"
-                    err_out["needs_human"] = True
-                _emit_output(err_out, args.format)
-                return EXIT_NEEDS_HUMAN if exc.needs_human else EXIT_ERROR
-            fallback_reason = exc.reason
+    try:
+        if sim_enabled:
+            try:
+                sim_png_path, sim_is_temp = _capture_ios_simulator(
+                    cwd=cwd_path,
+                    device=args.sim_device,
+                    bundle_id=args.sim_bundle_id,
+                    launch_args=args.sim_launch_arg,
+                    wait_seconds=args.sim_wait,
+                    save_path=args.sim_save,
+                )
+                validated_attachments = _validate_attachments_local([*validated_attachments, sim_png_path], cwd_path)
+            except (ValueError, RuntimeError) as exc:
+                _emit_output({"ok": False, "error": "sim_capture_failed", "message": str(exc)}, args.format)
+                return EXIT_ERROR
 
-    if backend == "ai-studio":
-        if not api_key:
-            _emit_output(
-                {
-                    "ok": False,
-                    "backend": "ai-studio",
-                    "error": "missing_api_key",
-                    "message": "No Google AI Studio API key found (set GEMINI_API_KEY, GOOGLE_API_KEY, or AI_STUDIO_API_KEY_FILE).",
-                },
-                args.format,
-            )
-            return EXIT_ERROR
-        try:
-            code, out = _run_ai_studio(
-                args=args,
-                prompt_text=prompt_text,
-                cwd=cwd_path,
-                validated_attachments=validated_attachments,
-                context_files=validated_context_files,
-                api_key=api_key,
-                model=model,
-                opener=ext_opener,
-                extra_secrets=extra_secrets,
-            )
-            _emit_output(out, args.format)
-            return code
-        except (AiStudioFatalError, AiStudioFallbackError) as exc:
-            _emit_output(
-                {
-                    "ok": False,
-                    "backend": "ai-studio",
-                    "model": model,
-                    "error": exc.reason,
-                    "message": exc.message,
-                },
-                args.format,
-            )
-            return EXIT_ERROR
+        http_opener = opener or _build_opener()
+        ext_opener = external_opener or _build_external_opener()
+        secret = _resolve_secret(args.secret)
+        api_key = _resolve_ai_studio_api_key(args.api_key)
+        model = _resolve_ai_studio_model(args.model)
 
-    code, out = _run_gemini_web(
-        args=args,
-        prompt_text=prompt_text,
-        cwd=cwd,
-        attachments=validated_attachments,
-        http_opener=http_opener,
-        secret=secret,
-        fallback_reason=fallback_reason,
-    )
-    _emit_output(out, args.format)
-    return code
+        extra_secrets: list[tuple[str, str]] = []
+        if secret:
+            extra_secrets.append(("MCP_SECRET", secret))
+        if api_key:
+            extra_secrets.append(("AI_STUDIO_API_KEY", api_key))
+
+        backend = str(args.backend or "auto").strip().lower()
+        if backend == "auto" and args.no_cdp:
+            backend = "gemini-web"
+
+        fallback_reason = ""
+        if backend in ("auto", "aistudio-web"):
+            try:
+                code, out = _run_aistudio_web(
+                    args=args,
+                    prompt_text=prompt_text,
+                    cwd=cwd_path,
+                    validated_attachments=validated_attachments,
+                    context_files=validated_context_files,
+                    model=model,
+                    http_opener=http_opener,
+                    secret=secret,
+                    extra_secrets=extra_secrets,
+                )
+                _emit_output(_finalize_output(out), args.format)
+                return code
+            except AiStudioFallbackError as exc:
+                if backend == "aistudio-web":
+                    err_out = {
+                        "ok": False,
+                        "backend": "aistudio-web",
+                        "model": "Pro" if "pro" in model.lower() else model,
+                        "error": exc.reason,
+                        "message": exc.message,
+                    }
+                    if exc.needs_human:
+                        err_out["state"] = "needs_human"
+                        err_out["needs_human"] = True
+                    _emit_output(_finalize_output(err_out), args.format)
+                    return EXIT_NEEDS_HUMAN if exc.needs_human else EXIT_ERROR
+                fallback_reason = exc.reason
+
+        if backend == "ai-studio":
+            if not api_key:
+                _emit_output(
+                    _finalize_output(
+                        {
+                            "ok": False,
+                            "backend": "ai-studio",
+                            "error": "missing_api_key",
+                            "message": "No Google AI Studio API key found (set GEMINI_API_KEY, GOOGLE_API_KEY, or AI_STUDIO_API_KEY_FILE).",
+                        }
+                    ),
+                    args.format,
+                )
+                return EXIT_ERROR
+            try:
+                code, out = _run_ai_studio(
+                    args=args,
+                    prompt_text=prompt_text,
+                    cwd=cwd_path,
+                    validated_attachments=validated_attachments,
+                    context_files=validated_context_files,
+                    api_key=api_key,
+                    model=model,
+                    opener=ext_opener,
+                    extra_secrets=extra_secrets,
+                )
+                _emit_output(_finalize_output(out), args.format)
+                return code
+            except (AiStudioFatalError, AiStudioFallbackError) as exc:
+                _emit_output(
+                    _finalize_output(
+                        {
+                            "ok": False,
+                            "backend": "ai-studio",
+                            "model": model,
+                            "error": exc.reason,
+                            "message": exc.message,
+                        }
+                    ),
+                    args.format,
+                )
+                return EXIT_ERROR
+
+        code, out = _run_gemini_web(
+            args=args,
+            prompt_text=prompt_text,
+            cwd=cwd,
+            attachments=validated_attachments,
+            http_opener=http_opener,
+            secret=secret,
+            fallback_reason=fallback_reason,
+        )
+        _emit_output(_finalize_output(out), args.format)
+        return code
+    finally:
+        if sim_is_temp and sim_png_path:
+            try:
+                Path(sim_png_path).unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

@@ -2,6 +2,17 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v2.2.3] - 2026-12-11
+
+### Added — `--auto-context` Cross-File Caller Packing & Zero-Token iOS Simulator Auto-Capture
+- **Automatic Cross-File Caller & Repo Tree Packing (`scripts/delegate-to-gemini.py`, `server.py`)**:
+  - Enabled `--auto-context` by default (opt-out via `--no-auto-context`, configurable via `--max-auto-context 0..20`, default `12`) and raised `--context-file` cap from `8` to `20`.
+  - Extracts modified symbol definitions and non-generic file stems from `git diff`, runs local `git grep -l -F -- <symbol>` (`shell=False`) to find unmodified repository callers/references, ranks by symbol hit count and directory proximity, filters out sensitive/binary/symlink/lock/minified/vendor files, and packs top callers + a compact `git ls-files` tree (up to 200 paths) into AI Studio context.
+  - Raised `/activity/delegate/aistudio-web` prompt UTF-8 ceiling from `256 KiB` to `512 KiB` and added safe UTF-8 boundary truncation (`480 KiB` cap) in `delegate-to-gemini.py`.
+- **One-Command Zero-Token iOS Simulator Auto-Capture (`scripts/delegate-to-gemini.py`, `examples/CLAUDE_DELEGATE_RULE.md`)**:
+  - Added `--sim-capture`, `--sim-bundle-id`, `--sim-launch-arg` (repeatable), `--sim-wait` (`0..30s`, default `2.5s`), `--sim-device` (default `booted`), and `--sim-save` (optional persistent `.png` path; temp files auto-cleaned in `finally`).
+  - Launches the target iOS app with launch arguments via `xcrun simctl launch --terminate-running-process` (`shell=False`), captures a PNG via `xcrun simctl io <device> screenshot`, and injects it seamlessly into `--attach` for both `aistudio-web` and `gemini-web`.
+
 ## [v2.2.2] - 2026-12-11
 
 ### Added — Dual-Side Gemini Web Model Lock & Built-In `aistudio-web` Pro Quota Priority
