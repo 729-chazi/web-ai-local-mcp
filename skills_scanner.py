@@ -6,7 +6,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from safety import DEFAULT_WORKSPACE, HOME_DIR
+from safety import HOME_DIR, get_default_workspace
 
 SKIP_DIR_NAMES = {
     ".git",
@@ -231,7 +231,7 @@ def _scan_project_tree(
                         seen_guides.add(resolved)
                         rel = str(fpath)
                         try:
-                            rel = str(fpath.relative_to(DEFAULT_WORKSPACE))
+                            rel = str(fpath.relative_to(get_default_workspace()))
                         except ValueError:
                             pass
                         guides.append(GuideEntry(name=rel, source="project-guide", file_path=fpath))
@@ -325,7 +325,7 @@ def discover_all(
             seen_guides.add(resolved)
             guides.append(g)
 
-    scan_root = project_path if project_path is not None else DEFAULT_WORKSPACE
+    scan_root = project_path if project_path is not None else get_default_workspace()
     if scan_root.exists():
         _scan_project_tree(scan_root, seen_skill_dirs, skills, seen_guides, guides)
 

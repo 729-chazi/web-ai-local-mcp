@@ -263,6 +263,12 @@ def _shorten_path(raw_path: str) -> str:
         ws = get_default_workspace()
         if p.is_relative_to(ws):
             return str(p.relative_to(ws))
+        try:
+            p_res = p.resolve()
+            if p_res.is_relative_to(ws):
+                return str(p_res.relative_to(ws))
+        except OSError:
+            pass
         home = Path.home()
         if p.is_relative_to(home):
             return "~/" + str(p.relative_to(home))
@@ -298,7 +304,12 @@ def _infer_project_key(*paths: str) -> str:
             if not p.is_absolute():
                 continue
             if not p.is_relative_to(ws):
-                continue
+                try:
+                    p = p.resolve()
+                except OSError:
+                    continue
+                if not p.is_relative_to(ws):
+                    continue
 
             rel = p.relative_to(ws)
             if not rel.parts:

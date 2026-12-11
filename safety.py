@@ -33,7 +33,8 @@ def _resolve_default_workspace() -> Path:
 
 
 DEFAULT_WORKSPACE = _resolve_default_workspace()
-os.environ.setdefault("LOCAL_MCP_WORKSPACE", str(DEFAULT_WORKSPACE))
+if not os.environ.get("LOCAL_MCP_WORKSPACE", "").strip():
+    os.environ["LOCAL_MCP_WORKSPACE"] = str(DEFAULT_WORKSPACE)
 
 
 def _build_protected_roots(workspace: Path | None = None) -> tuple[set[str], set[Path]]:
@@ -112,7 +113,16 @@ def get_default_workspace() -> Path:
 def set_default_workspace(new_workspace: Path | str) -> tuple[Path, Path]:
     """Hot-switch the active default workspace and atomically publish a new protection snapshot."""
     global DEFAULT_WORKSPACE, PROTECTED_ROOTS, SENSITIVE_RM_CWD, _PROTECTED_ROOTS_LOWER, _WORKSPACE_SNAPSHOT
-    resolved = Path(os.path.expanduser(str(new_workspace))).resolve()
+    raw_str = str(new_workspace)
+    if not raw_str.strip():
+        raise ValueError("Workspace path must not be empty.")
+    if "\x00" in raw_str:
+        raise ValueError("Workspace path must not contain NUL bytes.")
+    resolved = Path(os.path.expanduser(raw_str)).resolve()
+    if resolved == Path(resolved.anchor) or str(resolved) == "/":
+        raise ValueError("Refusing to set filesystem root as default workspace.")
+    if not resolved.is_dir():
+        raise ValueError(f"Workspace directory does not exist or is not a directory: {resolved}")
     new_snap = _build_workspace_snapshot(resolved)
     with _WORKSPACE_LOCK:
         old_ws = _WORKSPACE_SNAPSHOT.workspace
@@ -211,35 +221,36 @@ BLOCKED_REGEXES: list[tuple[re.Pattern[str], str]] = [
 ]
 
 
-def _is_protected_root(candidate: str) -> bool:
-    snap = get_workspace_protection_snapshot()
+def _is_protected_root(candidate: str, snap: WorkspaceProtectionSnapshot | None = None) -> bool:
+    active = snap if snap is not None else get_workspace_protection_snapshot()
     if sys.platform == "darwin":
-        return candidate.lower() in snap.protected_roots_lower
-    return candidate in snap.protected_roots
+        return candidate.lower() in active.protected_roots_lower
+    return candidate in active.protected_roots
 
 
-def _normalize_target_token(token: str, cwd: Path) -> str:
+def _normalize_target_token(token: str, cwd: Path, snap: WorkspaceProtectionSnapshot | None = None) -> str:
+    active = snap if snap is not None else get_workspace_protection_snapshot()
     cleaned = token.strip().strip("'\"")
-    if _is_protected_root(cleaned):
+    if _is_protected_root(cleaned, active):
         return cleaned
     # Strip trailing wildcard suffix (e.g. /Library/*, /etc/*) before checking protected roots
     stripped_glob = re.sub(r"/\*+$", "", cleaned)
-    if stripped_glob and _is_protected_root(stripped_glob):
+    if stripped_glob and _is_protected_root(stripped_glob, active):
         return stripped_glob
     expanded = cleaned.replace("$HOME", str(HOME_DIR)).replace("${HOME}", str(HOME_DIR))
     if expanded.startswith("~"):
         expanded = str(HOME_DIR) + expanded[1:]
-    if _is_protected_root(expanded):
+    if _is_protected_root(expanded, active):
         return expanded
     expanded_no_glob = re.sub(r"/\*+$", "", expanded)
-    if expanded_no_glob and _is_protected_root(expanded_no_glob):
+    if expanded_no_glob and _is_protected_root(expanded_no_glob, active):
         return expanded_no_glob
     try:
         resolved = Path(expanded_no_glob or expanded)
         if not resolved.is_absolute():
             resolved = cwd / resolved
         resolved_str = str(resolved.resolve())
-        if _is_protected_root(resolved_str):
+        if _is_protected_root(resolved_str, active):
             return resolved_str
     except Exception:
         pass
@@ -445,7 +456,7 @@ def _check_rm_segments(command: str, cwd: Path) -> str | None:
         for target in targets:
             if target in {".", "./", "..", "../"} and cwd.resolve() in snap.sensitive_rm_cwd:
                 return f"安全拦截：禁止在关键目录 ({cwd}) 下递归删除 '{target}'。"
-            bad = _normalize_target_token(target, cwd)
+            bad = _normalize_target_token(target, cwd, snap)
             if bad:
                 return f"安全拦截：禁止对关键路径 '{target}' 执行递归/强制删除。"
     return None

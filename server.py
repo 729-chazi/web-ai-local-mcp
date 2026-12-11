@@ -116,6 +116,7 @@ from local_subagent import DEFAULT_BACKEND as DEFAULT_SUBAGENT_BACKEND
 from local_subagent import run_parallel_web_subagents
 from project_memory import (
     discover_project_memories,
+    is_memory_write_active,
     read_memory_content,
     save_memory_entry,
 )
@@ -1921,34 +1922,35 @@ def _switch_workspace_sync(raw_path: str) -> tuple[int, dict[str, Any]]:
 
     is_writable = os.access(candidate, os.W_OK)
 
-    with _WORKSPACE_SWITCH_LOCK:
-        with _RESTART_LOCK:
-            restart_pending = _RESTART_PENDING
-        if restart_pending:
+    with _RESTART_LOCK:
+        if _RESTART_PENDING:
             return 409, {
                 "ok": False,
                 "conflict": True,
                 "reason": "restart_pending",
                 "message": "服务正在热重启中，暂不允许切换默认工作区。",
             }
-        if _ACTIVE_WRITE_OPS > 0:
-            return 409, {
-                "ok": False,
-                "conflict": True,
-                "reason": "active_writes",
-                "active_writes": _ACTIVE_WRITE_OPS,
-                "message": f"当前有 {_ACTIVE_WRITE_OPS} 个文件写入/回滚或仓库操作正在进行，为避免冲突已拒绝切换工作区，请稍后再试。",
-            }
-        running = _get_running_bg_jobs_summary()
-        if running:
-            return 409, {
-                "ok": False,
-                "conflict": True,
-                "reason": "running_jobs",
-                "running_jobs": len(running),
-                "message": f"当前有 {len(running)} 个后台任务正在运行，请等待任务结束或停止后再热切默认工作区。",
-            }
-        old_ws, new_ws = set_default_workspace(candidate)
+        with _WORKSPACE_SWITCH_LOCK:
+            memory_writing = is_memory_write_active()
+            if _ACTIVE_WRITE_OPS > 0 or memory_writing:
+                total_writes = _ACTIVE_WRITE_OPS + (1 if memory_writing else 0)
+                return 409, {
+                    "ok": False,
+                    "conflict": True,
+                    "reason": "active_writes",
+                    "active_writes": total_writes,
+                    "message": f"当前有 {total_writes} 个文件写入/回滚、记忆保存或仓库操作正在进行，为避免冲突已拒绝切换工作区，请稍后再试。",
+                }
+            running = _get_running_bg_jobs_summary()
+            if running:
+                return 409, {
+                    "ok": False,
+                    "conflict": True,
+                    "reason": "running_jobs",
+                    "running_jobs": len(running),
+                    "message": f"当前有 {len(running)} 个后台任务正在运行，请等待任务结束或停止后再热切默认工作区。",
+                }
+            old_ws, new_ws = set_default_workspace(candidate)
 
     changed = old_ws != new_ws
     if changed:
@@ -1974,6 +1976,12 @@ def _switch_workspace_sync(raw_path: str) -> tuple[int, dict[str, Any]]:
 async def activity_workspace_switch(request: Request) -> JSONResponse:
     if not is_local_only_request(request, require_same_origin_post=True):
         return JSONResponse({"error": "forbidden"}, status_code=403)
+    ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    if ctype != "application/json":
+        return JSONResponse(
+            {"ok": False, "error": "unsupported_media_type", "message": "Content-Type 必须为 application/json。"},
+            status_code=415,
+        )
     try:
         payload = await request.json()
     except Exception:

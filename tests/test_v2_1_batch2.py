@@ -284,6 +284,86 @@ class TestV21Batch2(unittest.TestCase):
         self.assertEqual(data["access_mode"], "local")
         self.assertEqual(data["workspace"], str(safety.get_default_workspace()))
 
+    def test_workspace_pass2_hardening_regressions(self) -> None:
+        import skills_scanner
+
+        # 1a. Non-JSON simple Content-Type rejected by same-origin guard (403)
+        req_ct = _make_fake_request(
+            method="POST",
+            path="/activity/workspace",
+            headers={
+                "host": "127.0.0.1:8765",
+                "origin": "http://127.0.0.1:8765",
+                "content-type": "text/plain",
+            },
+            body=json.dumps({"path": "/tmp"}).encode("utf-8"),
+        )
+        resp_ct_403 = asyncio.run(server.activity_workspace_switch(req_ct))
+        self.assertEqual(resp_ct_403.status_code, 403)
+
+        # 1b. Route-level Content-Type guard rejects non-JSON with 415 even if same-origin guard passes
+        with mock.patch.object(server, "is_local_only_request", return_value=True):
+            resp_ct_415 = asyncio.run(server.activity_workspace_switch(req_ct))
+        self.assertEqual(resp_ct_415.status_code, 415)
+
+        # 2. safety.set_default_workspace rejects empty/whitespace, filesystem root, and non-directories
+        with self.assertRaises(ValueError):
+            safety.set_default_workspace("")
+        with self.assertRaises(ValueError):
+            safety.set_default_workspace("   ")
+        with self.assertRaises(ValueError):
+            safety.set_default_workspace("/")
+        with self.assertRaises(ValueError):
+            safety.set_default_workspace("/nonexistent_mcp_ws_123456")
+
+        # 3. Symlinked workspace matching in activity_monitor + validate_command protection update + memory write & restart 409
+        with tempfile.TemporaryDirectory() as tmpdir:
+            real_ws = (Path(tmpdir) / "real_ws").resolve()
+            proj = real_ws / "demo_proj"
+            proj.mkdir(parents=True)
+            (proj / "AGENTS.md").write_text("# demo\n", encoding="utf-8")
+            link_ws = Path(tmpdir) / "link_ws"
+            link_ws.symlink_to(real_ws)
+
+            with mock.patch.object(server, "_get_running_bg_jobs_summary", return_value=[]):
+                # Memory write lock held -> 409
+                with project_memory._MEMORY_WRITE_LOCK:
+                    req_mem = _make_fake_request(
+                        method="POST",
+                        path="/activity/workspace",
+                        headers={
+                            "host": "127.0.0.1:8765",
+                            "origin": "http://127.0.0.1:8765",
+                            "content-type": "application/json",
+                        },
+                        body=json.dumps({"path": str(link_ws)}).encode("utf-8"),
+                    )
+                    resp_mem = asyncio.run(server.activity_workspace_switch(req_mem))
+                self.assertEqual(resp_mem.status_code, 409)
+
+                # Restart pending -> 409
+                with mock.patch.object(server, "_RESTART_PENDING", True):
+                    resp_rst = asyncio.run(server.activity_workspace_switch(req_mem))
+                self.assertEqual(resp_rst.status_code, 409)
+
+                # Switch via symlink -> succeeds and resolves to real_ws
+                resp_ok = asyncio.run(server.activity_workspace_switch(req_mem))
+                self.assertEqual(resp_ok.status_code, 200)
+
+            # activity_monitor resolves symlinked path against real_ws
+            sym_file = str(link_ws / "demo_proj" / "main.py")
+            self.assertEqual(activity_monitor._shorten_path(sym_file), "demo_proj/main.py")
+            self.assertEqual(activity_monitor._infer_project_key(sym_file), "demo_proj")
+
+            # safety.validate_command protects the new workspace against rm -rf .
+            blocked = safety.validate_command("rm -rf .", cwd=real_ws)
+            self.assertIsNotNone(blocked)
+
+            # skills_scanner.discover_all picks up the hot-switched workspace dynamically
+            _, guides = skills_scanner.discover_all(include_builtin=False)
+            guide_names = {g.name for g in guides}
+            self.assertIn("demo_proj/AGENTS.md", guide_names)
+
 
 if __name__ == "__main__":
     unittest.main()
