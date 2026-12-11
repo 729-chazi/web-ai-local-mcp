@@ -2,13 +2,24 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import os
 import re
 import shlex
 import sys
+import threading
 from pathlib import Path
 
 HOME_DIR = Path.home().resolve()
+_WORKSPACE_LOCK = threading.RLock()
+
+
+@dataclass(frozen=True)
+class WorkspaceProtectionSnapshot:
+    workspace: Path
+    protected_roots: frozenset[str]
+    sensitive_rm_cwd: frozenset[Path]
+    protected_roots_lower: frozenset[str]
 
 
 def _resolve_default_workspace() -> Path:
@@ -22,9 +33,11 @@ def _resolve_default_workspace() -> Path:
 
 
 DEFAULT_WORKSPACE = _resolve_default_workspace()
+os.environ.setdefault("LOCAL_MCP_WORKSPACE", str(DEFAULT_WORKSPACE))
 
 
-def _build_protected_roots() -> tuple[set[str], set[Path]]:
+def _build_protected_roots(workspace: Path | None = None) -> tuple[set[str], set[Path]]:
+    ws = workspace if workspace is not None else DEFAULT_WORKSPACE
     roots: set[str] = {
         "/",
         "/*",
@@ -40,8 +53,8 @@ def _build_protected_roots() -> tuple[set[str], set[Path]]:
         "/Users/*",
         "/Volumes",
         "/Volumes/*",
-        str(DEFAULT_WORKSPACE),
-        f"{DEFAULT_WORKSPACE}/*",
+        str(ws),
+        f"{ws}/*",
         "/System",
         "/Applications",
         "/Library",
@@ -59,9 +72,9 @@ def _build_protected_roots() -> tuple[set[str], set[Path]]:
         HOME_DIR,
         Path("/Users"),
         Path("/Volumes"),
-        DEFAULT_WORKSPACE,
+        ws,
     }
-    parts = DEFAULT_WORKSPACE.parts
+    parts = ws.parts
     if len(parts) >= 3 and parts[0] == "/" and parts[1] == "Volumes":
         vol_root = Path("/Volumes") / parts[2]
         roots.add(str(vol_root))
@@ -70,8 +83,46 @@ def _build_protected_roots() -> tuple[set[str], set[Path]]:
     return roots, sensitive_cwd
 
 
-PROTECTED_ROOTS, SENSITIVE_RM_CWD = _build_protected_roots()
-_PROTECTED_ROOTS_LOWER = {r.lower() for r in PROTECTED_ROOTS}
+def _build_workspace_snapshot(workspace: Path) -> WorkspaceProtectionSnapshot:
+    roots, sensitive = _build_protected_roots(workspace)
+    return WorkspaceProtectionSnapshot(
+        workspace=workspace,
+        protected_roots=frozenset(roots),
+        sensitive_rm_cwd=frozenset(sensitive),
+        protected_roots_lower=frozenset(r.lower() for r in roots),
+    )
+
+
+_WORKSPACE_SNAPSHOT = _build_workspace_snapshot(DEFAULT_WORKSPACE)
+PROTECTED_ROOTS: set[str] = set(_WORKSPACE_SNAPSHOT.protected_roots)
+SENSITIVE_RM_CWD: set[Path] = set(_WORKSPACE_SNAPSHOT.sensitive_rm_cwd)
+_PROTECTED_ROOTS_LOWER: set[str] = set(_WORKSPACE_SNAPSHOT.protected_roots_lower)
+
+
+def get_workspace_protection_snapshot() -> WorkspaceProtectionSnapshot:
+    """Return an immutable snapshot of the active workspace and its protected roots."""
+    return _WORKSPACE_SNAPSHOT
+
+
+def get_default_workspace() -> Path:
+    """Return the active default workspace directory (thread-safe across hot switches)."""
+    return _WORKSPACE_SNAPSHOT.workspace
+
+
+def set_default_workspace(new_workspace: Path | str) -> tuple[Path, Path]:
+    """Hot-switch the active default workspace and atomically publish a new protection snapshot."""
+    global DEFAULT_WORKSPACE, PROTECTED_ROOTS, SENSITIVE_RM_CWD, _PROTECTED_ROOTS_LOWER, _WORKSPACE_SNAPSHOT
+    resolved = Path(os.path.expanduser(str(new_workspace))).resolve()
+    new_snap = _build_workspace_snapshot(resolved)
+    with _WORKSPACE_LOCK:
+        old_ws = _WORKSPACE_SNAPSHOT.workspace
+        _WORKSPACE_SNAPSHOT = new_snap
+        DEFAULT_WORKSPACE = resolved
+        PROTECTED_ROOTS = set(new_snap.protected_roots)
+        SENSITIVE_RM_CWD = set(new_snap.sensitive_rm_cwd)
+        _PROTECTED_ROOTS_LOWER = set(new_snap.protected_roots_lower)
+        os.environ["LOCAL_MCP_WORKSPACE"] = str(resolved)
+        return old_ws, resolved
 
 BLOCKED_REGEXES: list[tuple[re.Pattern[str], str]] = [
     (
@@ -161,9 +212,10 @@ BLOCKED_REGEXES: list[tuple[re.Pattern[str], str]] = [
 
 
 def _is_protected_root(candidate: str) -> bool:
+    snap = get_workspace_protection_snapshot()
     if sys.platform == "darwin":
-        return candidate.lower() in _PROTECTED_ROOTS_LOWER
-    return candidate in PROTECTED_ROOTS
+        return candidate.lower() in snap.protected_roots_lower
+    return candidate in snap.protected_roots
 
 
 def _normalize_target_token(token: str, cwd: Path) -> str:
@@ -389,8 +441,9 @@ def _check_rm_segments(command: str, cwd: Path) -> str | None:
         if not has_recursive_or_force:
             continue
 
+        snap = get_workspace_protection_snapshot()
         for target in targets:
-            if target in {".", "./", "..", "../"} and cwd.resolve() in SENSITIVE_RM_CWD:
+            if target in {".", "./", "..", "../"} and cwd.resolve() in snap.sensitive_rm_cwd:
                 return f"安全拦截：禁止在关键目录 ({cwd}) 下递归删除 '{target}'。"
             bad = _normalize_target_token(target, cwd)
             if bad:

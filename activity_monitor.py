@@ -18,7 +18,7 @@ from typing import Any
 
 from starlette.requests import Request
 
-from safety import DEFAULT_WORKSPACE
+from safety import get_default_workspace
 from secrets_guard import redact_secrets
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -255,13 +255,14 @@ def archive_old_logs_locked(today: date | None = None) -> int:
 
 
 def _shorten_path(raw_path: str) -> str:
-    """Shorten paths under DEFAULT_WORKSPACE or HOME for readable display."""
+    """Shorten paths under the active default workspace or HOME for readable display."""
     if not raw_path:
         return ""
     try:
         p = Path(raw_path)
-        if p.is_relative_to(DEFAULT_WORKSPACE):
-            return str(p.relative_to(DEFAULT_WORKSPACE))
+        ws = get_default_workspace()
+        if p.is_relative_to(ws):
+            return str(p.relative_to(ws))
         home = Path.home()
         if p.is_relative_to(home):
             return "~/" + str(p.relative_to(home))
@@ -288,6 +289,7 @@ def _infer_project_key(*paths: str) -> str:
     project/repository keeps parallel chats cleanly separated without creating a
     new tab on every tool call.
     """
+    ws = get_default_workspace()
     for raw in paths:
         if not raw:
             continue
@@ -295,10 +297,10 @@ def _infer_project_key(*paths: str) -> str:
             p = Path(raw)
             if not p.is_absolute():
                 continue
-            if not p.is_relative_to(DEFAULT_WORKSPACE):
+            if not p.is_relative_to(ws):
                 continue
 
-            rel = p.relative_to(DEFAULT_WORKSPACE)
+            rel = p.relative_to(ws)
             if not rel.parts:
                 continue
 
@@ -329,7 +331,7 @@ def _infer_project_key(*paths: str) -> str:
             rule_markers = ("AGENTS.md", "GEMINI.md", "CLAUDE.md")
             secondary_markers = ("package.json", "pyproject.toml")
 
-            cur = DEFAULT_WORKSPACE
+            cur = ws
             rule_hit = ""
             secondary_hit = ""
             for part in clean_parts:
@@ -555,6 +557,7 @@ def record_activity(
         "read_handoff": "🤝 读取接力",
         "write_handoff": "💾 保存接力",
         "hot_restart": "🔄 服务热重启",
+        "workspace_switch": "📂 切换工作区",
         "skills": "📚 本地 Skills",
         "list_skills": "📚 查看 Skills",
         "read_skill": "📘 读取 Skill",
@@ -750,6 +753,7 @@ _ACTION_CLEAN_LABELS = {
     "read_handoff": "读取接力",
     "write_handoff": "保存接力",
     "hot_restart": "服务热重启",
+    "workspace_switch": "切换工作区",
     "read_file": "读取文件",
     "batch_read_files": "批量读取",
     "get_file_info": "文件信息",
