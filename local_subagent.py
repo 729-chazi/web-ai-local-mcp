@@ -489,13 +489,14 @@ async def run_parallel_web_subagents(
                     if not text:
                         raise RuntimeError("AI Studio 网页端返回了空文本。")
                     elapsed = round(time.monotonic() - t0, 2)
+                    actual_acct = str(res.get("account_id") or cdp_acct or "default")
                     if callable(on_task_update):
                         try:
                             on_task_update(
                                 tid,
                                 role,
                                 "done",
-                                f"完成（aistudio_web/{cdp_acct or 'default'}，{elapsed}s，{len(text)} 字符）",
+                                f"完成（aistudio_web/{actual_acct}，{elapsed}s，{len(text)} 字符）",
                             )
                         except Exception:
                             pass
@@ -505,7 +506,7 @@ async def run_parallel_web_subagents(
                         "status": "ok",
                         "elapsed_seconds": elapsed,
                         "provider": "aistudio_web",
-                        "account_id": cdp_acct or "default",
+                        "account_id": actual_acct,
                         "text": text,
                         "thoughts_tokens": 0,
                     }

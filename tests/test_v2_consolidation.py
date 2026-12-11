@@ -52,9 +52,12 @@ class TestV2ToolMatrix(unittest.TestCase):
         }
         if server.ALLOW_GUI_SUDO:
             expected_rw.add("run_admin_command")
+        if getattr(server, "ENABLE_DELEGATE", False):
+            expected_ro.add("get_pending_task")
+            expected_rw.add("report_task_done")
 
         self.assertEqual(names, expected_ro | expected_rw)
-        self.assertEqual(server.SERVER_VERSION, "2.2.3")
+        self.assertEqual(server.SERVER_VERSION, "2.2.4")
 
         for t in tools:
             ann = t.annotations

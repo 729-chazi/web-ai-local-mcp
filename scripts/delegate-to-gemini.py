@@ -1630,6 +1630,7 @@ def _run_aistudio_web(
     out = {
         "ok": state == "passed",
         "backend": "aistudio-web",
+        "account_id": str(resp_json.get("account_id") or args.account or ""),
         "model": str(resp_json.get("model") or web_model),
         "thinking": str(resp_json.get("thinking") or args.thinking),
         "state": state,

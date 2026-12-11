@@ -2,6 +2,19 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v2.2.4] - 2026-12-11
+
+### Added & Fixed — Multi-Account AI Studio Web Rotation & Angular Input Reliability
+- **Multi-Account AI Studio Web Rotation (`headless_resume.py`, `local_subagent.py`, `scripts/delegate-to-gemini.py`, `.env.example`)**:
+  - Added automatic multi-account rotation for `run_aistudio_web_task` when `account_id` is empty or `"auto"`, resolving account order from `MCP_AISTUDIO_ACCOUNTS` -> `<LOCAL_MCP_EXTERNAL_ACCOUNTS_DIR>/accounts.json` (`accountOrder` -> `activeAccount` -> remaining enabled accounts without `aistudio-web`/`aistudio-web` in `disabledTiers`) -> `~/.gemini-local-mcp/watcher-profiles/*` -> default `acct-1`.
+  - Added Pacific-day (`America/Los_Angeles`) daily quota ledger (`_AISTUDIO_QUOTA_EXHAUSTED`) + read-only `<LOCAL_MCP_EXTERNAL_ACCOUNTS_DIR>/quota-state.json` checking, automatically failing over to the next healthy account on `quota_exceeded`, `auth_required`, `run_not_started`, `ui_not_ready`, or `timeout` within a unified wall-clock budget.
+  - Propagated the actual rotated `account_id` into `delegate-to-gemini.py` and `ask_local_ai` (`local_subagent.py`) outputs.
+- **AI Studio Web UI DOM Input & Run Detection Fix (`scripts/headless-resume-worker.mjs`)**:
+  - Replaced raw JS textarea `.value` assignment with native CDP `Input.insertText` so Angular Material change detection enables the Run button reliably.
+  - Expanded composer, Run button (`/^Run\b/i` / `/^运行/`), Stop/Running indicator, and `ms-chat-turn[data-turn-role="Model"]` selectors to eliminate false `run_not_started` failures.
+- **Startup `.env` Auto-Load (`server.py`)**:
+  - Auto-loads repo-local `.env` defaults (`if key not in os.environ`) before module imports so hot-restarts pick up newly added `.env` flags without overwriting live-switched workspace state.
+
 ## [v2.2.3] - 2026-12-11
 
 ### Added — `--auto-context` Cross-File Caller Packing & Zero-Token iOS Simulator Auto-Capture

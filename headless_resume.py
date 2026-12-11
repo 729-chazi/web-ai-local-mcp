@@ -20,8 +20,13 @@ import threading
 import time
 import uuid
 from collections import deque
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+try:
+    from zoneinfo import ZoneInfo
+except Exception:  # pragma: no cover - Python <3.9 fallback
+    ZoneInfo = None  # type: ignore[assignment]
 
 from secrets_guard import redact_secrets
 
@@ -52,6 +57,178 @@ _WATCHED_SESSIONS: dict[str, dict[str, Any]] = {}
 _RECENT_EVENTS: deque[dict[str, Any]] = deque(maxlen=_MAX_RECENT_EVENTS)
 _LAST_ERROR = ""
 _TOTAL_RESUMED = 0
+_AISTUDIO_QUOTA_EXHAUSTED: dict[str, str] = {}
+_AISTUDIO_DISABLED_TIERS = frozenset({"aistudio-web", "aistudio-web"})
+_AISTUDIO_ROTATABLE_FAILURES = frozenset(
+    {
+        "quota_exceeded",
+        "permission_denied",
+        "auth_required",
+        "login_in_progress",
+        "run_not_started",
+        "ui_not_ready",
+        "composer_lost",
+        "worker_error",
+        "timeout",
+    }
+)
+
+
+def _current_pt_day() -> str:
+    """Return current Pacific Time calendar day (YYYY-MM-DD) matching Google AI Studio daily quota reset."""
+    if ZoneInfo is not None:
+        try:
+            return datetime.now(ZoneInfo("America/Los_Angeles")).strftime("%Y-%m-%d")
+        except Exception:
+            pass
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def _is_external_aistudio_quota_exhausted(account_id: str, today_pt: str) -> bool:
+    """Best-effort read-only check of <LOCAL_MCP_EXTERNAL_ACCOUNTS_DIR>/quota-state.json if present."""
+    ext_dir = os.environ.get("LOCAL_MCP_EXTERNAL_ACCOUNTS_DIR", "").strip()
+    if not ext_dir:
+        return False
+    quota_file = Path(os.path.expanduser(ext_dir)) / "quota-state.json"
+    if not quota_file.is_file():
+        return False
+    try:
+        raw = json.loads(quota_file.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if not isinstance(raw, dict):
+        return False
+    accounts = raw.get("accounts")
+    if not isinstance(accounts, dict):
+        return False
+    acct_state = accounts.get(account_id)
+    if not isinstance(acct_state, dict):
+        return False
+    tiers = acct_state.get("tiers")
+    if not isinstance(tiers, dict):
+        return False
+    for tier_name in ("aistudio-web", "aistudio-web"):
+        entry = tiers.get(tier_name)
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("exhaustedDate") or "").strip() == today_pt:
+            return True
+        if entry.get("exhausted") is True and str(entry.get("date") or "").strip() == today_pt:
+            return True
+    return False
+
+
+def _is_aistudio_account_exhausted_today(account_id: str) -> bool:
+    today_pt = _current_pt_day()
+    with _LOCK:
+        if _AISTUDIO_QUOTA_EXHAUSTED.get(account_id) == today_pt:
+            return True
+    return _is_external_aistudio_quota_exhausted(account_id, today_pt)
+
+
+def _mark_aistudio_account_exhausted_today(account_id: str) -> None:
+    today_pt = _current_pt_day()
+    with _LOCK:
+        _AISTUDIO_QUOTA_EXHAUSTED[account_id] = today_pt
+
+
+def reset_aistudio_quota_state() -> None:
+    """Clear in-memory AI Studio Web daily quota exhaustion marks (primarily for tests/manual reset)."""
+    with _LOCK:
+        _AISTUDIO_QUOTA_EXHAUSTED.clear()
+
+
+def _resolve_aistudio_account_order(requested_account: str = "") -> list[str]:
+    """Resolve ordered candidate account IDs for AI Studio Web multi-account rotation.
+
+    Precedence:
+    1. Explicit non-empty `requested_account` (other than "auto") -> single validated account.
+    2. `MCP_AISTUDIO_ACCOUNTS` env var (comma-separated account IDs).
+    3. `<LOCAL_MCP_EXTERNAL_ACCOUNTS_DIR>/accounts.json` (enabled accounts without aistudio-web/aistudio-web
+       in `disabledTiers`, ordered by `accountOrder` -> `activeAccount` -> remaining `accounts[]`).
+    4. Existing isolated profiles under `~/.gemini-local-mcp/watcher-profiles/*`.
+    5. Fallback `[_DEFAULT_ACCOUNT_ID]`.
+    """
+    req = str(requested_account or "").strip()
+    if req and req.lower() != "auto":
+        return [_validate_account_id(req)]
+
+    env_list = os.environ.get("MCP_AISTUDIO_ACCOUNTS", "").strip()
+    if env_list:
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for raw_id in env_list.split(","):
+            cid = raw_id.strip()
+            if cid and _ACCOUNT_ID_RE.match(cid) and cid not in seen:
+                seen.add(cid)
+                ordered.append(cid)
+        if ordered:
+            return ordered
+
+    ext_dir = os.environ.get("LOCAL_MCP_EXTERNAL_ACCOUNTS_DIR", "").strip()
+    if ext_dir:
+        acc_file = Path(os.path.expanduser(ext_dir)) / "accounts.json"
+        if acc_file.is_file():
+            try:
+                data = json.loads(acc_file.read_text(encoding="utf-8"))
+            except Exception:
+                data = None
+            if isinstance(data, dict):
+                eligible_ids: list[str] = []
+                eligible_set: set[str] = set()
+                for item in data.get("accounts") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    cid = str(item.get("id") or "").strip()
+                    if not cid or not _ACCOUNT_ID_RE.match(cid) or cid in eligible_set:
+                        continue
+                    if item.get("enabled") is False:
+                        continue
+                    raw_disabled = item.get("disabledTiers") or []
+                    disabled_tiers = {
+                        str(t).strip().lower() for t in raw_disabled if isinstance(t, str) and t.strip()
+                    }
+                    if disabled_tiers & _AISTUDIO_DISABLED_TIERS:
+                        continue
+                    eligible_set.add(cid)
+                    eligible_ids.append(cid)
+                if eligible_ids:
+                    ordered = []
+                    seen = set()
+                    ask_order = data.get("accountOrder")
+                    if isinstance(ask_order, list):
+                        for raw_id in ask_order:
+                            cid = str(raw_id or "").strip()
+                            if cid in eligible_set and cid not in seen:
+                                seen.add(cid)
+                                ordered.append(cid)
+                    active_id = str(data.get("activeAccount") or "").strip()
+                    if active_id in eligible_set and active_id not in seen:
+                        seen.add(active_id)
+                        ordered.append(active_id)
+                    for cid in eligible_ids:
+                        if cid not in seen:
+                            seen.add(cid)
+                            ordered.append(cid)
+                    if ordered:
+                        return ordered
+
+    profiles_root = Path.home() / ".gemini-local-mcp" / "watcher-profiles"
+    if profiles_root.is_dir():
+        found: list[str] = []
+        try:
+            for child in sorted(profiles_root.iterdir(), key=lambda p: p.name):
+                if child.is_dir() and _ACCOUNT_ID_RE.match(child.name):
+                    found.append(child.name)
+        except OSError:
+            found = []
+        if found:
+            if _DEFAULT_ACCOUNT_ID in found:
+                found.remove(_DEFAULT_ACCOUNT_ID)
+                found.insert(0, _DEFAULT_ACCOUNT_ID)
+            return found
+
+    return [_DEFAULT_ACCOUNT_ID]
 
 
 def _validate_gemini_url(url: str) -> str:
@@ -1068,32 +1245,23 @@ def dispatch_delegate_task(
     return res
 
 
-def run_aistudio_web_task(
+def _run_aistudio_web_single(
     *,
-    prompt_text: str,
-    attachments: list[str] | None = None,
-    account_id: str = "",
-    model: str = "Pro",
-    thinking: str = "high",
-    timeout_seconds: float = 180.0,
+    acct: str,
+    clean_prompt: str,
+    attachments: list[str],
+    model: str,
+    thinking: str,
+    timeout_seconds: float,
 ) -> dict[str, Any]:
-    """Execute a prompt + optional attachments on aistudio.google.com Web UI via headless Chrome CDP."""
-    try:
-        acct = _validate_account_id(account_id or _DEFAULT_ACCOUNT_ID)
-    except ValueError as exc:
-        return {"ok": False, "reason": "invalid_account", "error": redact_secrets(str(exc))}
-
-    clean_prompt = redact_secrets(str(prompt_text or "").strip())
-    if not clean_prompt:
-        return {"ok": False, "reason": "empty_prompt", "error": "提示词不能为空"}
-
-    clamped_timeout = max(30.0, min(float(timeout_seconds or 180.0), 420.0))
+    """Execute a single-account AI Studio Web UI RPC against the headless Chrome worker."""
+    clamped_timeout = max(15.0, min(float(timeout_seconds or 180.0), 420.0))
     req_id = uuid.uuid4().hex[:10]
     cmd_payload = {
         "id": req_id,
         "cmd": "aistudio_web",
         "prompt_text": clean_prompt,
-        "attachments": [str(p) for p in (attachments or []) if str(p or "").strip()],
+        "attachments": attachments,
         "account_id": acct,
         "model": str(model or "Pro").strip()[:48] or "Pro",
         "thinking": str(thinking or "high").strip().lower() or "high",
@@ -1109,7 +1277,7 @@ def run_aistudio_web_task(
             err_text = redact_secrets(str(exc))
             with _LOCK:
                 _record_event("error", "https://aistudio.google.com/prompts/new_chat", f"AI Studio 无头浏览器启动失败：{err_text}", acct)
-            return {"ok": False, "reason": "worker_unavailable", "error": err_text}
+            return {"ok": False, "reason": "worker_unavailable", "error": err_text, "account_id": acct}
 
         try:
             if proc.stdin is None or proc.stdout is None:
@@ -1129,12 +1297,13 @@ def run_aistudio_web_task(
                 _record_event("error", "https://aistudio.google.com/prompts/new_chat", f"AI Studio 网页端调用失败：{err_text}", acct)
             if detached is not None:
                 _terminate_worker_proc(detached, io_lock_held=True)
-            return {"ok": False, "reason": "worker_error", "error": err_text}
+            return {"ok": False, "reason": "worker_error", "error": err_text, "account_id": acct}
 
     if res.get("error"):
         res["error"] = redact_secrets(str(res["error"]))
     if res.get("text"):
         res["text"] = redact_secrets(str(res["text"]))
+    res["account_id"] = acct
     if res.get("ok"):
         with _LOCK:
             _record_event(
@@ -1144,3 +1313,113 @@ def run_aistudio_web_task(
                 acct,
             )
     return res
+
+
+def run_aistudio_web_task(
+    *,
+    prompt_text: str,
+    attachments: list[str] | None = None,
+    account_id: str = "",
+    model: str = "Pro",
+    thinking: str = "high",
+    timeout_seconds: float = 180.0,
+) -> dict[str, Any]:
+    """Execute a prompt + optional attachments on aistudio.google.com Web UI with multi-account rotation."""
+    try:
+        candidates = _resolve_aistudio_account_order(account_id)
+    except ValueError as exc:
+        return {"ok": False, "reason": "invalid_account", "error": redact_secrets(str(exc))}
+
+    clean_prompt = redact_secrets(str(prompt_text or "").strip())
+    if not clean_prompt:
+        return {"ok": False, "reason": "empty_prompt", "error": "提示词不能为空"}
+
+    clean_attachments = [str(p) for p in (attachments or []) if str(p or "").strip()]
+    clamped_timeout = max(30.0, min(float(timeout_seconds or 180.0), 420.0))
+    total_deadline = time.monotonic() + clamped_timeout
+
+    attempts: list[dict[str, str]] = []
+    any_needs_human = False
+    all_quota = True
+    last_res: dict[str, Any] = {}
+    multi_account = len(candidates) > 1
+
+    for idx, acct in enumerate(candidates):
+        has_next = idx < len(candidates) - 1
+        if multi_account and _is_aistudio_account_exhausted_today(acct):
+            attempts.append({"account_id": acct, "status": "skipped", "reason": "quota_exhausted_today"})
+            continue
+
+        remaining = total_deadline - time.monotonic()
+        if attempts and remaining < 15.0:
+            attempts.append({"account_id": acct, "status": "skipped", "reason": "budget_exhausted"})
+            all_quota = False
+            break
+
+        if not multi_account:
+            per_attempt_timeout = clamped_timeout
+        elif has_next and remaining >= 45.0:
+            # Reserve at least 15s (up to 25% of remaining) so a hanging account can still rotate on timeout
+            per_attempt_timeout = min(clamped_timeout, max(30.0, remaining * 0.75))
+        else:
+            per_attempt_timeout = min(clamped_timeout, max(15.0, remaining))
+        res = _run_aistudio_web_single(
+            acct=acct,
+            clean_prompt=clean_prompt,
+            attachments=clean_attachments,
+            model=model,
+            thinking=thinking,
+            timeout_seconds=per_attempt_timeout,
+        )
+        if res.get("ok"):
+            attempts.append({"account_id": acct, "status": "ok"})
+            res["account_id"] = acct
+            res["attempts"] = attempts
+            return res
+
+        reason = str(res.get("reason") or "error")
+        attempts.append({"account_id": acct, "status": "failed", "reason": reason})
+        last_res = res
+
+        if reason == "quota_exceeded":
+            _mark_aistudio_account_exhausted_today(acct)
+            if multi_account and has_next:
+                with _LOCK:
+                    _record_event(
+                        "quota_rotate",
+                        "https://aistudio.google.com/prompts/new_chat",
+                        f"AI Studio 账号 {acct} 今日配额已满，尝试切换下一账号",
+                        acct,
+                    )
+            continue
+
+        all_quota = False
+        if res.get("needs_human") or reason in ("auth_required", "login_in_progress"):
+            any_needs_human = True
+
+        if not multi_account or reason not in _AISTUDIO_ROTATABLE_FAILURES:
+            break
+
+        if has_next:
+            with _LOCK:
+                _record_event(
+                    "account_rotate",
+                    "https://aistudio.google.com/prompts/new_chat",
+                    f"AI Studio 账号 {acct} 失败（{reason}），尝试切换下一账号",
+                    acct,
+                )
+
+    if attempts and all_quota:
+        return {
+            "ok": False,
+            "reason": "quota_exceeded",
+            "account_id": attempts[-1]["account_id"],
+            "error": f"所有 AI Studio 账号（{', '.join(candidates)}）今日免费额度均已用尽",
+            "attempts": attempts,
+        }
+
+    out = dict(last_res or {"ok": False, "reason": "all_accounts_failed", "error": "所有 AI Studio 账号均执行失败"})
+    out["attempts"] = attempts
+    if any_needs_human:
+        out["needs_human"] = True
+    return out
