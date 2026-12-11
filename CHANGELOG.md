@@ -2,6 +2,16 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v2.2.1] - 2026-12-11
+
+### Added — Google AI Studio Priority Routing & Auto-Fallback
+- **AI Studio First + Gemini Web CDP Fallback (`scripts/delegate-to-gemini.py`, `.env.example`)**:
+  - Added `--backend auto|ai-studio|gemini-web` (default `auto`), `--thinking low|medium|high|xhigh` (default `high`), `--model` (default `gemini-2.5-pro`, or `AI_STUDIO_MODEL` / `GEMINI_MODEL`), `--context-file` (up to 8 extra read-only files), and `--api-key` (or `GEMINI_API_KEY` / `GOOGLE_API_KEY` / `AI_STUDIO_API_KEY` / `AI_STUDIO_API_KEY_FILE` in env, `.env`, or `.env.secrets`).
+  - In `auto` / `ai-studio` mode, the CLI executes `--test-cmd` locally, captures bounded `git diff` + full changed source files + `--context-file`s, encodes `--attach` images/PDFs as `inlineData`, enforces `thinkingConfig` (`thinkingLevel` for Gemini 3/4, `thinkingBudget` for Gemini 2.5), and outputs a secret-redacted `<= 3 KiB` JSON report (overriding `status` to `failed` if local `--test-cmd` fails).
+  - Automatically falls back to Gemini Web CDP when no AI Studio key is configured, on HTTP `402`/`403`/`429`/`5xx`, network/timeout errors, or oversized inline payloads (`> 15 MiB`).
+- **Updated Claude Code Delegation Rules (`examples/CLAUDE_DELEGATE_RULE.md`)**:
+  - Documented AI Studio's no-MCP limitation and instructed Claude Code when to pass `--context-file` vs. `--backend gemini-web` for full-repo exploration.
+
 ## [v2.2.0] - 2026-12-11
 
 ### Added — Clean-Room Delegate Mode & Native CDP `--attach`
