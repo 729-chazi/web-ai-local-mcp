@@ -2044,6 +2044,25 @@ async def activity_delegate_get_task(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "task": task}, headers={"Cache-Control": "no-store"})
 
 
+def _resolve_delegate_cwd(raw: Any) -> tuple[Path | None, JSONResponse | None]:
+    """首轮与追问共用的 cwd 检查：拒控制字符，相对路径按默认工作区解析，必须是已存在的目录。"""
+    raw_cwd = str(raw or "").strip()
+    if not raw_cwd:
+        return get_default_workspace(), None
+    if "\x00" in raw_cwd or "\r" in raw_cwd or "\n" in raw_cwd:
+        return None, JSONResponse({"ok": False, "error": "invalid_cwd", "message": "cwd 包含非法控制字符。"}, status_code=400)
+    try:
+        cand = Path(os.path.expanduser(raw_cwd))
+        if not cand.is_absolute():
+            cand = get_default_workspace() / cand
+        cwd_path = cand.resolve()
+    except (ValueError, OSError):
+        return None, JSONResponse({"ok": False, "error": "invalid_cwd", "message": "cwd 路径无效。"}, status_code=400)
+    if not cwd_path.is_dir():
+        return None, JSONResponse({"ok": False, "error": "invalid_cwd", "message": f"cwd 目录不存在：{raw_cwd}"}, status_code=400)
+    return cwd_path, None
+
+
 @mcp.custom_route("/activity/delegate/aistudio-web", methods=["POST"])
 async def activity_delegate_aistudio_web(request: Request) -> JSONResponse:
     if not _is_delegate_authorized(request, require_same_origin_post=True):
@@ -2079,21 +2098,9 @@ async def activity_delegate_aistudio_web(request: Request) -> JSONResponse:
             status_code=400,
         )
 
-    raw_cwd = str(payload.get("cwd") or "").strip()
-    if raw_cwd:
-        if "\x00" in raw_cwd or "\r" in raw_cwd or "\n" in raw_cwd:
-            return JSONResponse({"ok": False, "error": "invalid_cwd", "message": "cwd 包含非法控制字符。"}, status_code=400)
-        try:
-            cand = Path(os.path.expanduser(raw_cwd))
-            if not cand.is_absolute():
-                cand = get_default_workspace() / cand
-            cwd_path = cand.resolve()
-        except (ValueError, OSError):
-            return JSONResponse({"ok": False, "error": "invalid_cwd", "message": "cwd 路径无效。"}, status_code=400)
-        if not cwd_path.is_dir():
-            return JSONResponse({"ok": False, "error": "invalid_cwd", "message": f"cwd 目录不存在：{raw_cwd}"}, status_code=400)
-    else:
-        cwd_path = get_default_workspace()
+    cwd_path, cwd_err = _resolve_delegate_cwd(payload.get("cwd"))
+    if cwd_err is not None:
+        return cwd_err
 
     raw_attachments = payload.get("attachments") or []
     if not isinstance(raw_attachments, list):
@@ -2177,11 +2184,27 @@ async def activity_delegate_aistudio_followup(request: Request) -> JSONResponse:
         timeout_seconds = max(15.0, min(float(payload.get("timeout_seconds") or 600.0), 1200.0))
     except (TypeError, ValueError):
         timeout_seconds = 600.0
+    raw_attachments = payload.get("attachments") or []
+    validated: list[str] = []
+    if raw_attachments:
+        # 复审方中途要看的图片：和首轮一样只收项目目录或临时目录里的非敏感文件
+        cwd_path, cwd_err = _resolve_delegate_cwd(payload.get("cwd"))
+        if cwd_err is not None:
+            return cwd_err
+        if not isinstance(raw_attachments, list):
+            return JSONResponse({"ok": False, "error": "invalid_attachments", "message": "attachments 必须为路径列表。"}, status_code=400)
+        try:
+            from task_bus import validate_attachment_paths as _bus_validate_attachments
+
+            validated = _bus_validate_attachments(raw_attachments, cwd_path)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": "invalid_attachments", "message": redact_secrets(str(exc))}, status_code=400)
     res = await asyncio.to_thread(
         aistudio_followup,
         session_id=str(payload.get("session_id") or ""),
         prompt_text=prompt_text,
         timeout_seconds=timeout_seconds,
+        attachments=validated,
     )
     return JSONResponse(res, status_code=200 if res.get("ok") else 502, headers={"Cache-Control": "no-store"})
 
