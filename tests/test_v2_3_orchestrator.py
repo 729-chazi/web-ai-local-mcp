@@ -501,6 +501,74 @@ class TestV23OrchestratorGuard(unittest.TestCase):
             self.assertIn("已修改文件", off_edit)
             self.assertNotIn("[Gate:", off_edit)
 
+    def test_stateless_http_session_continuity(self):
+        """v2.4.4 回归：无 mcp-session-id 的无状态 HTTP 请求跨次调用保持稳定会话，不丢失已读/搜索/计划状态。"""
+        from types import SimpleNamespace
+
+        def _make_ctx(headers=None, client_name=""):
+            cinfo = SimpleNamespace(name=client_name) if client_name else None
+            cparams = SimpleNamespace(clientInfo=cinfo) if cinfo else None
+            return SimpleNamespace(
+                headers=headers or {},
+                session=SimpleNamespace(client_params=cparams),
+            )
+
+        # 1. 无 mcp-session-id 时，不同 ctx.session 实例映射到同一稳定 sid
+        sid1, cname1 = server._extract_session_info(_make_ctx())
+        sid2, cname2 = server._extract_session_info(_make_ctx())
+        self.assertEqual(sid1, "default")
+        self.assertEqual(sid1, sid2)
+        self.assertEqual(cname1, "")
+        self.assertEqual(cname2, "")
+
+        # 带 client_name 时，映射到稳定 client:<name> 且不同客户端互相隔离
+        sid_g1, cname_g = server._extract_session_info(_make_ctx(client_name="gemini-web"))
+        sid_g2, _ = server._extract_session_info(_make_ctx(client_name="gemini-web"))
+        sid_c, _ = server._extract_session_info(_make_ctx(client_name="claude-web"))
+        self.assertEqual(sid_g1, "client:gemini-web")
+        self.assertEqual(sid_g1, sid_g2)
+        self.assertEqual(cname_g, "gemini-web")
+        self.assertNotEqual(sid_g1, sid_c)
+
+        # 有 mcp-session-id 请求头时，严格保留多会话隔离
+        sid_h1, _ = server._extract_session_info(_make_ctx(headers={"Mcp-Session-Id": "abc-123"}))
+        sid_h2, _ = server._extract_session_info(_make_ctx(headers={"mcp-session-id": "xyz-789"}))
+        self.assertEqual(sid_h1, "abc-123")
+        self.assertEqual(sid_h2, "xyz-789")
+
+        # 2. 端到端无状态工具流：每次调用传入全新 ctx.session 实例，仍能连贯通过 read -> search -> submit_plan -> edit
+        orch_guard.reset_all_sessions()
+        _run(server.read_file(path=str(self.py_file), ctx=_make_ctx()))
+        _run(server.read_file(path=str(self.other_file), ctx=_make_ctx()))
+        _run(server.search_files(query="VALUE", path=str(self.root), ctx=_make_ctx()))
+
+        with mock.patch.dict(os.environ, {"MCP_REDTEAM_ENABLED": "0"}):
+            plan_out = _run(
+                server.work_gate(
+                    action="submit_plan",
+                    goal="跨无状态调用更新两个文件",
+                    current_state="已读取 sample.py 与 other.py 并搜索 VALUE",
+                    alternatives="方案A 直接修改两处；方案B 抽取配置常量。选方案A 最小改动",
+                    sibling_scan="已全局检索 VALUE，仅 other.py 一处定义",
+                    planned_files=[str(self.py_file), str(self.other_file)],
+                    verify_plan="运行单元测试验证返回值",
+                    ctx=_make_ctx(),
+                )
+            )
+        self.assertIn("EXECUTE", plan_out)
+        self.assertNotIn("尚未阅读", plan_out)
+        self.assertNotIn("尚未调用 search_files", plan_out)
+
+        edit_out = _run(
+            server.edit_file(
+                path=str(self.other_file),
+                old_text="VALUE = 1",
+                new_text="VALUE = 42",
+                ctx=_make_ctx(),
+            )
+        )
+        self.assertIn("已修改文件", edit_out)
+
     def test_open_source_privacy_clean(self):
         """100% 开源隐私解耦校验：公开代码、文档与配置中绝不出现任何私有工具名或端口。"""
         forbidden = ("external-ai", "external_ai", "18000", "external-cli")
