@@ -891,6 +891,10 @@ class TestExploreUpgrades(unittest.TestCase):
         all_skipped = [{"account_id": f"acct-{i}", "status": "skipped", "reason": "quota_exhausted_today"} for i in (1, 2, 3)]
         self.assertTrue(self.cli._is_quota_exhausted(exc(all_skipped, "aistudio_web_quota_exceeded")))
         self.assertTrue(self.cli._is_quota_exhausted(self.cli.AiStudioFallbackError("aistudio_web_quota_exceeded", "no attempts")))
+        denied = [{"account_id": f"acct-{i}", "status": "failed", "reason": "permission_denied"} for i in (1, 2, 3)]
+        self.assertTrue(self.cli._is_quota_exhausted(exc(denied, "aistudio_web_permission_denied")))
+        denied_then_timeout = denied[:2] + [{"account_id": "acct-3", "status": "failed", "reason": "timeout"}]
+        self.assertFalse(self.cli._is_quota_exhausted(exc(denied_then_timeout, "aistudio_web_timeout")))
 
     def test_test_command_timeout_follows_timeout_flag(self):
         with mock.patch.object(self.cli.subprocess, "run") as run:

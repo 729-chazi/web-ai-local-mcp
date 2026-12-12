@@ -2310,8 +2310,9 @@ _JSON_ONLY_REMINDER = (
 
 
 def _is_quota_exhausted(exc: "AiStudioFallbackError") -> bool:
-    """True when every AI Studio account is unusable today: out of free quota, or (for a job with images)
-    still waiting for its media-upload terms to be acknowledged. Then the free Gemini Web tier takes over."""
+    """True when every AI Studio account is unusable for this job: out of free quota, (for a job with images)
+    still waiting for its media-upload terms, or refused by AI Studio with "permission denied".
+    Then the free Gemini Web tier takes over."""
     m = re.search(r"attempts=(\[.*\])", exc.message or "")
     attempts = None
     if m:
@@ -2329,7 +2330,8 @@ def _is_quota_exhausted(exc: "AiStudioFallbackError") -> bool:
             last[str(a.get("account_id") or "")] = str(a.get("reason") or "")
     if not last:
         return "quota" in exc.reason
-    return all("quota" in r or r == "media_terms_required" for r in last.values())
+    # 三个号同时报「权限遭拒」多半是 AI Studio 那边出状况（实测生成近 3 分钟后整批 403），等不来，换免费的 Gemini 网页
+    return all("quota" in r or r in ("media_terms_required", "permission_denied") for r in last.values())
 
 
 def _run_gemini_web(
@@ -2999,7 +3001,7 @@ def main(
                 _emit_output(_finalize_output(out), args.format)
                 return code
             except AiStudioFallbackError as exc:
-                # 只有 AI Studio 各号今天都用不上（额度用完，或要传图而号还没确认传图条款）才降到 Gemini 网页；别的失败如实报错，
+                # 只有 AI Studio 各号今天都用不上（额度用完、要传图而号还没确认传图条款、或整批权限遭拒）才降到 Gemini 网页；别的失败如实报错，
                 # 不往 Gemini 网页乱发半成品任务。设 DELEGATE_GEMINI_FALLBACK=any 可放开
                 allow_any = _delegate_fallback_setting() == "any"
                 if backend == "auto" and not allow_any and not _is_quota_exhausted(exc):
