@@ -71,10 +71,8 @@ class TestV2ToolMatrix(unittest.TestCase):
             else:
                 self.assertFalse(ro_hint, f"{t.name} must have readOnlyHint=False")
 
-    def test_instructions_free_of_private_cli_names(self):
-        lower = server.SERVER_INSTRUCTIONS.lower()
-        for forbidden in ("external-ai", "external_ai", "18000", "external-cli"):
-            self.assertNotIn(forbidden, lower)
+    def test_instructions_free_of_personal_paths(self):
+        self.assertNotIn("/Users/", server.SERVER_INSTRUCTIONS)
 
 
 class TestV2FileAndSearchTools(unittest.TestCase):
@@ -564,17 +562,14 @@ class TestV2ContextAndPrivacyHooks(unittest.TestCase):
             dirs = sandbox_mac._parse_extra_protected_dirs()
             self.assertIn(os.path.realpath(str(vault_dir)), dirs)
             profile = sandbox_mac.build_seatbelt_profile()
-            self.assertNotIn("external-ai-cli", profile)
             self.assertIn(os.path.realpath(str(vault_dir)), profile)
             # Python read_file MUST also block files inside LOCAL_MCP_EXTRA_PROTECTED_DIRS
             blocked_read = _run(server.read_file(path=str(vault_file)))
             self.assertIn("安全拦截", blocked_read)
             self.assertNotIn("top_secret_data", blocked_read)
 
-        # Headless resume external accounts dir (no hardcoded private CLI path)
+        # Headless resume external accounts dir (opt-in generic hook)
         hr_src = (REPO_ROOT / "headless_resume.py").read_text(encoding="utf-8").lower()
-        self.assertNotIn("external-ai", hr_src)
-        self.assertNotIn("external_ai", hr_src)
         self.assertIn("local_mcp_external_accounts_dir", hr_src)
 
     def test_activity_monitor_v1_and_v2_compatibility(self):

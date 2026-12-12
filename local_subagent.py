@@ -88,11 +88,8 @@ _MODEL_ALIASES = {
     "": DEFAULT_MODEL,
     "default": DEFAULT_MODEL,
     "pro": "gemini-2.5-pro",
-    "pro-high": "gemini-2.5-pro",
     "gemini-2.5-pro": "gemini-2.5-pro",
-    "pro": "gemini-3.1-pro-preview",
     "gemini-3.1-pro-preview": "gemini-3.1-pro-preview",
-    "gemini-2.5-pro": "gemini-2.5-pro",
 }
 
 _WEB_CLI_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
@@ -478,7 +475,7 @@ async def run_parallel_web_subagents(
                             prompt_text=full_prompt,
                             attachments=attachments,
                             account_id=cdp_acct,
-                            model="Pro" if "pro" in resolved_model.lower() else resolved_model,
+                            model=resolved_model,
                             thinking=resolved_level.lower(),
                             timeout_seconds=float(per_task_timeout),
                         )

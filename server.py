@@ -2121,7 +2121,8 @@ async def activity_delegate_aistudio_web(request: Request) -> JSONResponse:
     except ValueError as exc:
         return JSONResponse({"ok": False, "error": "invalid_attachments", "message": redact_secrets(str(exc))}, status_code=400)
 
-    model = str(payload.get("model") or "Pro").strip()[:48] or "Pro"
+    default_model = os.environ.get("AI_STUDIO_MODEL", "").strip() or "Pro"
+    model = str(payload.get("model") or default_model).strip()[:48] or default_model
     thinking = str(payload.get("thinking") or "high").strip().lower()
     if thinking not in {"low", "medium", "high", "xhigh"}:
         thinking = "high"

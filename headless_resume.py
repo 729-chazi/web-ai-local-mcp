@@ -57,7 +57,7 @@ _RECENT_EVENTS: deque[dict[str, Any]] = deque(maxlen=_MAX_RECENT_EVENTS)
 _LAST_ERROR = ""
 _TOTAL_RESUMED = 0
 _AISTUDIO_QUOTA_EXHAUSTED: dict[str, str] = {}
-_AISTUDIO_DISABLED_TIERS = frozenset({"aistudio-web", "aistudio-web"})
+_AISTUDIO_DISABLED_TIERS = frozenset({"aistudio-web"})
 _AISTUDIO_ROTATABLE_FAILURES = frozenset(
     {
         "quota_exceeded",
@@ -114,7 +114,7 @@ def _is_external_aistudio_quota_exhausted(account_id: str, today_pt: str) -> boo
     tiers = acct_state.get("tiers")
     if not isinstance(tiers, dict):
         return False
-    for tier_name in ("aistudio-web", "aistudio-web"):
+    for tier_name in ("aistudio-web",):
         entry = tiers.get(tier_name)
         if not isinstance(entry, dict):
             continue
@@ -151,7 +151,7 @@ def _resolve_aistudio_account_order(requested_account: str = "") -> list[str]:
     Precedence:
     1. Explicit non-empty `requested_account` (other than "auto") -> single validated account.
     2. `MCP_AISTUDIO_ACCOUNTS` env var (comma-separated account IDs).
-    3. `<LOCAL_MCP_EXTERNAL_ACCOUNTS_DIR>/accounts.json` (enabled accounts without aistudio-web/aistudio-web
+    3. `<LOCAL_MCP_EXTERNAL_ACCOUNTS_DIR>/accounts.json` (enabled accounts without aistudio-web
        in `disabledTiers`, ordered by `accountOrder` -> `activeAccount` -> remaining `accounts[]`).
     4. Existing isolated profiles under `~/.gemini-local-mcp/watcher-profiles/*`.
     5. Fallback `[_DEFAULT_ACCOUNT_ID]`.
@@ -202,9 +202,9 @@ def _resolve_aistudio_account_order(requested_account: str = "") -> list[str]:
                 if eligible_ids:
                     ordered = []
                     seen = set()
-                    ask_order = data.get("accountOrder")
-                    if isinstance(ask_order, list):
-                        for raw_id in ask_order:
+                    account_order = data.get("accountOrder")
+                    if isinstance(account_order, list):
+                        for raw_id in account_order:
                             cid = str(raw_id or "").strip()
                             if cid in eligible_set and cid not in seen:
                                 seen.add(cid)

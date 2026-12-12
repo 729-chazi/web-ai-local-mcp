@@ -25,7 +25,7 @@
   - 提供严格仅限本机同源 POST 的 `/activity/reveal` 路由，校验路径确实出现在历史操作记录中且文件存在后，调用系统原生文件管理器高亮选中该文件（macOS `open -R` / Windows `explorer /select` / Linux `xdg-open`）。
 
 ### ✅ 密钥隔离与输出自动脱敏（v1.6.0）
-- **目标**：让本地命令可以使用 `custom-cli`、`gh`、API Token 等密钥，同时确保明文密钥不泄漏进网页版 AI 对话上下文。
+- **目标**：让本地命令可以使用 `gh`、API Token 等密钥，同时确保明文密钥不泄漏进网页版 AI 对话上下文。
 - **核心设计**：
   - 支持可选 `.env.secrets`（默认忽略不入库，权限 `0600`），仅注入给 `run_command` / `start_background_command` 子进程使用。
   - 在 `read_file`、`search_files` 与命令输出回传前，对已注册密钥值执行自动脱敏替换（如 `[REDACTED:KEY_NAME]`）。

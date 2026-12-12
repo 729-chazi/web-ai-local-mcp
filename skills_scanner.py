@@ -270,8 +270,8 @@ def discover_global_rule_files() -> list[GuideEntry]:
             if cleaned:
                 _add(Path(os.path.expanduser(cleaned)), "custom-rule")
 
-    # 2. Universal wildcard discovery in HOME (~) for AGENTS.md, AGENTS*.md, CLAUDE*.md, GEMINI*.md
-    for pattern in ("AGENTS.md", "AGENTS*.md", "CLAUDE*.md", "GEMINI*.md"):
+    # 2. Universal wildcard discovery in HOME (~) for AGENTS*.md, CLAUDE*.md, GEMINI*.md
+    for pattern in ("AGENTS*.md", "CLAUDE*.md", "GEMINI*.md"):
         try:
             for match in sorted(HOME_DIR.glob(pattern)):
                 _add(match, "global-guide")
@@ -310,7 +310,7 @@ def discover_all(
     project_path: Path | None = None,
     include_builtin: bool = True,
 ) -> tuple[list[SkillEntry], list[GuideEntry]]:
-    """Discover all global and project skills plus AGENTS.md / CLAUDE.md / GEMINI.md / AGENTS.md files."""
+    """Discover all global and project skills plus AGENTS.md / CLAUDE.md / GEMINI.md files."""
     seen_skill_dirs: set[Path] = set()
     skills: list[SkillEntry] = []
     seen_guides: set[Path] = set()
