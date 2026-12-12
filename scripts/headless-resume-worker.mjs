@@ -1922,6 +1922,126 @@ async function attachAistudioFiles(cdp, safeFiles) {
   }
 }
 
+const AISTUDIO_RUN_LOG = new URL('../logs/aistudio-runs.log', import.meta.url);
+/** 每次发送前记一行实际用的模型与工具开关，查「为什么跑在别的模型上」时看 logs/aistudio-runs.log；超过 256 KB 从头写 */
+function noteAistudioRun(accountId, model, tools) {
+  try {
+    fs.mkdirSync(new URL('../logs/', import.meta.url), { recursive: true });
+    const line = `${new Date().toISOString()} ${accountId} model=${model} tools=${JSON.stringify(tools)}\n`;
+    let size = 0;
+    try { size = fs.statSync(AISTUDIO_RUN_LOG).size; } catch {}
+    if (size > 256 * 1024) fs.writeFileSync(AISTUDIO_RUN_LOG, line);
+    else fs.appendFileSync(AISTUDIO_RUN_LOG, line);
+  } catch {}
+}
+
+/** 右侧运行设置里当前模型卡片上的名字，读不到返回空串 */
+async function readAistudioModelLabel(cdp) {
+  return cdp
+    .evalJs(`(() => {
+      const sels = ['button.model-selector-card', 'ms-model-selector button', 'ms-model-selector-v3 button',
+        '[data-test-id*="model-selector" i] button'];
+      for (const sel of sels) {
+        for (const btn of document.querySelectorAll(sel)) {
+          const r = btn.getBoundingClientRect();
+          const text = (btn.innerText || btn.textContent || '').replace(/\\s+/g, ' ').trim();
+          if (r.width > 0 && r.height > 0 && text) return text;
+        }
+      }
+      return '';
+    })()`)
+    .catch(() => '');
+}
+
+function envSwitch(name, fallback) {
+  const raw = String(process.env[name] ?? '').trim().toLowerCase();
+  if (!raw) return fallback;
+  return !/^(?:0|off|false|no)$/.test(raw);
+}
+
+/**
+ * 按开关表拨运行设置里的工具开关，拨完再读一遍核对。
+ * 返回 { result: [{ key, status, on }], groundingStillOn }；找不到某个开关不算失败（页面改版时照常发送）。
+ */
+async function applyAistudioToolToggles(cdp) {
+  const wanted = [
+    { key: 'grounding', re: 'grounding with google search|google\\s*搜索', on: envSwitch('MCP_AISTUDIO_GROUNDING', false) },
+    { key: 'code_execution', re: 'code execution|代码执行', on: envSwitch('MCP_AISTUDIO_CODE_EXECUTION', true) },
+    { key: 'url_context', re: 'url context|url\\s*上下文|网址上下文', on: envSwitch('MCP_AISTUDIO_URL_CONTEXT', false) },
+  ];
+  const pass = (mode) =>
+    cdp
+      .evalJs(`(() => {
+        const wanted = ${JSON.stringify(wanted)};
+        const mode = ${JSON.stringify(mode)};
+        const vis = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+        const clean = (t) => String(t || '').replace(/\\s+/g, ' ').trim();
+        if (mode === 'expand') {
+          // 工具区收起时点开：标题是「Tools / 工具」，图标字和计数角标不算
+          const head = Array.from(document.querySelectorAll('[aria-expanded="false"]')).find((el) => {
+            if (!vis(el)) return false;
+            const copy = el.cloneNode(true);
+            copy.querySelectorAll('mat-icon, .material-symbols-outlined, .material-icons, [aria-hidden="true"]').forEach((n) => n.remove());
+            const label = clean(el.getAttribute('aria-label')) || clean(copy.textContent);
+            return /^(?:tools|工具)(?:\\s|\\d|\\(|$)/i.test(label);
+          });
+          if (head) head.click();
+          return { expanded: Boolean(head), out: [] };
+        }
+        const switches = Array.from(document.querySelectorAll('[role="switch"]')).filter(vis);
+        // 开关自己的名字：先看 aria-label / aria-labelledby，再往上找只含这一个开关的那一行的字
+        const ownLabel = (sw) => {
+          const parts = [sw.getAttribute('aria-label')];
+          for (const id of String(sw.getAttribute('aria-labelledby') || '').split(/\\s+/)) {
+            const el = id && document.getElementById(id);
+            if (el) parts.push(el.textContent);
+          }
+          return clean(parts.join(' '));
+        };
+        const rowLabel = (sw) => {
+          let n = sw.parentElement;
+          let text = '';
+          for (let i = 0; i < 6 && n; i += 1) {
+            if (Array.from(n.querySelectorAll('[role="switch"]')).filter(vis).length > 1) break;
+            text = clean(n.textContent);
+            n = n.parentElement;
+          }
+          return text;
+        };
+        const used = new Set();
+        const out = [];
+        for (const w of wanted) {
+          const re = new RegExp(w.re, 'i');
+          let hit = switches.find((sw) => !used.has(sw) && re.test(ownLabel(sw)));
+          if (!hit) hit = switches.find((sw) => !used.has(sw) && re.test(rowLabel(sw)));
+          if (!hit) { out.push({ key: w.key, status: 'not_found' }); continue; }
+          used.add(hit);
+          const on = hit.getAttribute('aria-checked') === 'true';
+          if (on === w.on) { out.push({ key: w.key, status: 'ok', on }); continue; }
+          const disabled = hit.disabled || hit.getAttribute('aria-disabled') === 'true';
+          if (mode === 'apply' && !disabled) { hit.click(); out.push({ key: w.key, status: 'clicked', on }); }
+          else out.push({ key: w.key, status: disabled ? 'disabled' : 'mismatch', on });
+        }
+        return { expanded: false, out };
+      })()`)
+      .catch(() => ({ expanded: false, out: [] }));
+  let first = await pass('apply');
+  // 一个工具开关都没找到：多半是工具区收起了，点开再来一遍
+  if (first.out.length && first.out.every((r) => r.status === 'not_found')) {
+    const opened = await pass('expand');
+    if (opened.expanded) {
+      await sleep(500);
+      first = await pass('apply');
+    }
+  }
+  if (first.out.some((r) => r.status === 'clicked')) await sleep(600);
+  const check = await pass('check');
+  // 核对那一遍读不到时按拨之前看到的算，宁可拦下也不带着搜索开关发出去
+  const grounding = check.out.find((r) => r.key === 'grounding') || first.out.find((r) => r.key === 'grounding');
+  // 只有要求关掉搜索却还开着时才拦（MCP_AISTUDIO_GROUNDING=1 时本来就该开着）
+  return { result: check.out, groundingStillOn: Boolean(!wanted[0].on && grounding && grounding.on) };
+}
+
 async function runAiStudioWebInHeadless({
   promptText,
   attachments = [],
@@ -2199,9 +2319,10 @@ async function runAiStudioWebInHeadless({
       await waitForAistudioSettled(cdp, navStartedAt, Math.min(totalDeadline, Date.now() + 30000));
 
       // 1. Best-effort select model (e.g. Pro) in AI Studio right-side settings panel
-      const modelMatchTokens = targetModel.toLowerCase().includes('pro')
-        ? ['pro', 'gemini 4']
-        : [targetModel.toLowerCase()];
+      // 只认模型名本身：以前把「gemini 4」也算 Pro，结果默认的「Gemini 2.5 Flash」被当成已选好，整单跑在别的模型上
+      // 「gemini-2.5-pro」这类写法也认成 Pro
+      const lowModel = targetModel.toLowerCase();
+      const modelMatchTokens = lowModel.includes('pro') ? ['pro'] : Array.from(new Set([lowModel, lowModel.replace(/-/g, ' ')]));
       const modelRes = await cdp
         .evalJs(`(() => {
           const tokens = ${JSON.stringify(modelMatchTokens)};
@@ -2279,6 +2400,23 @@ async function runAiStudioWebInHeadless({
             .catch(() => {});
         }
         await sleep(300);
+      }
+
+      // 1b. 核对模型真的换成了目标模型；没换上就不发（这个号可能今天没有这个模型），交给换号
+      // 刚点过的模型名可能还没换上，最多等 2.5 秒
+      let modelNow = '';
+      for (let i = 0; i < 10; i += 1) {
+        modelNow = await readAistudioModelLabel(cdp);
+        if (modelNow && modelMatchTokens.some((tok) => modelNow.toLowerCase().includes(tok))) break;
+        await sleep(250);
+      }
+      if (!modelNow || !modelMatchTokens.some((tok) => modelNow.toLowerCase().includes(tok))) {
+        const evidence = await captureAistudioEvidence(cdp, accountId, netFailures);
+        return {
+          ok: false,
+          reason: 'model_not_set',
+          error: `AI Studio 网页端没能把模型换成「${targetModel}」，已停止发送（看到：${JSON.stringify(modelNow).slice(0, 200)}）${evidence}`,
+        };
       }
 
       // 2. Best-effort select thinking level (e.g. High) in AI Studio settings panel
@@ -2394,6 +2532,19 @@ async function runAiStudioWebInHeadless({
           ok: false,
           reason: 'thinking_not_set',
           error: `AI Studio 网页端没能核对思考档位为「${targetThinking}」，已停止发送（看到：${JSON.stringify(thinkingNow).slice(0, 600)}）${evidence}`,
+        };
+      }
+
+      // 2c. 运行设置里的工具开关：「用 Google 搜索」默认开着，模型半路去搜索时免费号会整单报「权限遭拒」，一律关掉；
+      //     复审要核算时用得上代码执行，默认打开；网址读取用不上，关掉。环境变量可改
+      const toggles = await applyAistudioToolToggles(cdp);
+      noteAistudioRun(accountId, modelNow, toggles.result);
+      if (toggles.groundingStillOn) {
+        const evidence = await captureAistudioEvidence(cdp, accountId, netFailures);
+        return {
+          ok: false,
+          reason: 'tools_not_set',
+          error: `AI Studio 网页端没能关掉「用 Google 搜索」，已停止发送（看到：${JSON.stringify(toggles.result).slice(0, 400)}）${evidence}`,
         };
       }
 

@@ -71,6 +71,8 @@ _AISTUDIO_ROTATABLE_FAILURES = frozenset(
         "timeout",
         "account_busy",
         "media_terms_required",
+        "model_not_set",
+        "tools_not_set",
     }
 )
 # 浏览器层面的偶发故障：整轮换号都失败时再从头试一轮
