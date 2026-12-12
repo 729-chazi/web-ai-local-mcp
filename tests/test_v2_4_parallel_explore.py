@@ -40,10 +40,12 @@ _FAKE_WORKER = textwrap.dedent(
 )
 
 
-def _load_cli():
+def _load_cli(real_rules: bool = False):
     spec = importlib.util.spec_from_file_location("delegate_cli_v24", REPO_ROOT / "scripts" / "delegate-to-gemini.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    if not real_rules:
+        mod._configured_rule_files = lambda: []  # 不读开发机 .env 里的全局规则文件
     return mod
 
 
@@ -540,6 +542,142 @@ class TestCliExploreLoop(unittest.TestCase):
         payload = http.call_args.kwargs["payload"]
         self.assertFalse(payload["keep_session"])
         self.assertNotIn("read-only repo tools", payload["prompt"])
+
+
+class TestRuleFiles(unittest.TestCase):
+    def setUp(self):
+        self.cli = _load_cli(real_rules=True)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "proj"
+        self.root.mkdir()
+        (self.root / "AGENTS.md").write_text("# Project rules\n- 颜色只取设计令牌\n", encoding="utf-8")
+        (self.root / "app.py").write_text("x = 1\n", encoding="utf-8")
+        self.global_rule = Path(self.tmp.name) / "team-rules.md"
+        self.global_rule.write_text("# Team rules\n- 中文界面禁中英混排\n", encoding="utf-8")
+        (Path(self.tmp.name) / ".env").write_text("SECRET=1\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_project_then_global_rules_and_sensitive_refused(self):
+        env_file = str(Path(self.tmp.name) / ".env")
+        with mock.patch.object(self.cli, "_configured_rule_files", return_value=[str(self.global_rule), env_file]):
+            text, labels = self.cli._rules_section(self.root, [])
+        self.assertEqual(labels[0], "project: AGENTS.md")
+        self.assertTrue(labels[1].startswith("global: "))
+        self.assertEqual(len(labels), 2, "敏感文件不能当规则发出去")
+        self.assertLess(text.index("颜色只取设计令牌"), text.index("中文界面禁中英混排"))
+        self.assertNotIn("SECRET=1", text)
+        off, none = self.cli._rules_section(self.root, [], enabled=False)
+        self.assertEqual((off, none), ("", []))
+
+    def test_env_var_wins_and_big_file_is_capped(self):
+        big = Path(self.tmp.name) / "big.md"
+        big.write_text("r" * (self.cli.MAX_RULE_FILE_BYTES + 5000), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"DELEGATE_RULE_FILES": os.pathsep.join([str(big), str(self.global_rule)])}):
+            self.assertEqual(self.cli._configured_rule_files(), [str(big), str(self.global_rule)])
+            text, labels = self.cli._rules_section(self.root, [])
+        self.assertEqual(len(labels), 3)
+        self.assertLess(len(text.encode("utf-8")), self.cli.MAX_RULES_TOTAL_BYTES + 4096)
+
+    def test_env_file_fallback_is_read_from_repo_then_home(self):
+        repo = Path(self.tmp.name) / "repo"
+        home = Path(self.tmp.name) / "home"
+        (home / "gemini-local-mcp").mkdir(parents=True)
+        repo.mkdir()
+        (home / "gemini-local-mcp" / ".env").write_text(f"DELEGATE_RULE_FILES={self.global_rule}\n", encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if k != "DELEGATE_RULE_FILES"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(self.cli, "_REPO_ROOT", repo), mock.patch.object(
+            self.cli.Path, "home", return_value=home
+        ):
+            self.assertEqual(self.cli._configured_rule_files(), [str(self.global_rule)])
+            (repo / ".env").write_text("DELEGATE_RULE_FILES=/repo-first.md\n", encoding="utf-8")
+            self.assertEqual(self.cli._configured_rule_files(), ["/repo-first.md"])
+
+    def test_git_root_rules_from_a_subdirectory_use_relative_labels(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        sub = self.root / "pkg"
+        sub.mkdir()
+        with mock.patch.object(self.cli, "_configured_rule_files", return_value=[]):
+            _text, labels = self.cli._rules_section(sub, [])
+        self.assertEqual(labels, [f"project: {os.path.join('..', 'AGENTS.md')}"])
+
+    def test_api_path_and_text_output_report_rules(self):
+        args = argparse.Namespace(
+            host="127.0.0.1", port=8765, test_cmd="", auto_context=False, max_auto_context=0, mode="review",
+            account="", thinking="high", timeout=60.0, base="", path=[], no_rules=False,
+        )
+        api_reply = {"candidates": [{"content": {"parts": [{"text": json.dumps({"status": "passed", "summary": "ok"})}]}}]}
+        with mock.patch.object(self.cli, "_configured_rule_files", return_value=[]), mock.patch.object(
+            self.cli, "_http_json", return_value=(200, api_reply)
+        ) as http:
+            _code, out = self.cli._run_ai_studio(
+                args=args, prompt_text="review", cwd=self.root, validated_attachments=[], context_files=[],
+                api_key="k", model="gemini-x", opener=None, extra_secrets=[],
+            )
+        self.assertIn("颜色只取设计令牌", json.dumps(http.call_args.kwargs.get("payload") or http.call_args.args, ensure_ascii=False))
+        self.assertEqual(out["rules"], ["project: AGENTS.md"])
+        buf = io.StringIO()
+        with mock.patch.object(sys, "stdout", buf):
+            self.cli._emit_output(out, "text")
+        self.assertIn("rules=project: AGENTS.md", buf.getvalue())
+
+    def test_project_rule_symlink_outside_is_refused_and_fences_hold(self):
+        outside = Path(self.tmp.name) / "outside.md"
+        outside.write_text("leak\n", encoding="utf-8")
+        (self.root / "AGENTS.md").unlink()
+        (self.root / "AGENTS.md").symlink_to(outside)
+        (self.root / "CLAUDE.md").write_text("````\ninner ``` fence\n````\n", encoding="utf-8")
+        with mock.patch.object(self.cli, "_configured_rule_files", return_value=[]):
+            text, labels = self.cli._rules_section(self.root, [])
+        self.assertEqual(labels, ["project: CLAUDE.md"])
+        self.assertNotIn("leak", text)
+        fence = re.search(r"(`{3,})markdown", text).group(1)
+        self.assertGreater(len(fence), 4, "外层围栏要比文件里最长的反引号串还长")
+
+    def test_budget_overflow_is_reported(self):
+        big = Path(self.tmp.name) / "big2.md"
+        big.write_text("r" * (self.cli.MAX_RULE_FILE_BYTES - 100), encoding="utf-8")
+        files = [str(big)] * 1
+        extra = []
+        for i in range(3):
+            p = Path(self.tmp.name) / f"b{i}.md"
+            p.write_text("s" * (self.cli.MAX_RULE_FILE_BYTES - 100), encoding="utf-8")
+            extra.append(str(p))
+        with mock.patch.object(self.cli, "_configured_rule_files", return_value=files + extra):
+            text, labels = self.cli._rules_section(self.root, [])
+        self.assertIn("omitted", text)
+        self.assertTrue(any("omitted" in lab for lab in labels))
+
+    def test_reviewer_prompt_carries_rules_and_report_lists_them(self):
+        args = argparse.Namespace(
+            host="127.0.0.1", port=8765, test_cmd="", auto_context=False, max_auto_context=0, mode="review",
+            account="", thinking="high", timeout=60.0, base="", path=[], explore_rounds=0, no_rules=False,
+        )
+        with mock.patch.object(self.cli, "_configured_rule_files", return_value=[str(self.global_rule)]), mock.patch.object(
+            self.cli, "_http_json",
+            return_value=(200, {"ok": True, "text": json.dumps({"status": "passed", "summary": "ok"})}),
+        ) as http:
+            code, out = self.cli._run_aistudio_web(
+                args=args, prompt_text="review", cwd=self.root, validated_attachments=[], context_files=[],
+                model="Pro", http_opener=None, secret="", extra_secrets=[],
+            )
+        prompt = http.call_args.kwargs["payload"]["prompt"]
+        self.assertIn("Project and team rules", prompt)
+        self.assertIn("中文界面禁中英混排", prompt)
+        self.assertLess(prompt.index("Project and team rules"), prompt.index("## Repository Context"))
+        self.assertEqual(out["rules"][0], "project: AGENTS.md")
+        args.no_rules = True
+        with mock.patch.object(self.cli, "_configured_rule_files", return_value=[str(self.global_rule)]), mock.patch.object(
+            self.cli, "_http_json",
+            return_value=(200, {"ok": True, "text": json.dumps({"status": "passed", "summary": "ok"})}),
+        ) as http2:
+            _code, out2 = self.cli._run_aistudio_web(
+                args=args, prompt_text="review", cwd=self.root, validated_attachments=[], context_files=[],
+                model="Pro", http_opener=None, secret="", extra_secrets=[],
+            )
+        self.assertNotIn("Project and team rules", http2.call_args.kwargs["payload"]["prompt"])
+        self.assertNotIn("rules", out2)
 
 
 class TestSimShots(unittest.TestCase):

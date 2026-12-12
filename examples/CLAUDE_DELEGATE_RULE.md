@@ -49,6 +49,7 @@ python3 /path/to/web-ai-local-mcp/scripts/delegate-to-gemini.py \
 - Add `--sim-save ./screenshots/settings.png` if you want to keep the PNG on disk (otherwise a temp file is auto-cleaned).
 - Several screens in one review: repeat `--sim-shot 'list@light: -ui-screen list'` / `--sim-shot 'list-dark@dark: -ui-screen list'` (max 6, needs `--sim-device <UDID>`); add `--sim-save-dir ./screenshots` to keep them.
 - Reviews may read and grep the repo over several turns before answering (`--explore-rounds`, default 4; `0` turns it off). Independent reviews can run in parallel: each one takes a free account.
+- The project `AGENTS.md` / `CLAUDE.md` and the global rule files in `DELEGATE_RULE_FILES` are sent automatically, so findings cite your own rules (`--no-rules` to skip).
 - For non-Simulator images/PDFs, pass up to 6 local files via `--attach ./path/to/file.png`.
 
 ### 3. Interpreting the Compact JSON Report & Exit Codes

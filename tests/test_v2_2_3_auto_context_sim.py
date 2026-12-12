@@ -24,6 +24,8 @@ def _load_delegate_cli():
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    # 测试不读开发机 .env 里的全局规则文件（v2.4.1 起每次复审会带上）
+    mod._configured_rule_files = lambda: []
     return mod
 
 

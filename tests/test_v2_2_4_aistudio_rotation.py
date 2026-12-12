@@ -216,6 +216,7 @@ class TestAiStudioMultiAccountRotation(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("delegate_cli", REPO_ROOT / "scripts" / "delegate-to-gemini.py")
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
+        mod._configured_rule_files = lambda: []  # 不读开发机 .env 里的全局规则文件
         args = argparse.Namespace(
             host="127.0.0.1",
             port=8765,

@@ -2,6 +2,11 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v2.4.1] - 2026-12-12
+
+### Added
+- **Reviews judge against your own rules**: every delegated review now carries the project's `AGENTS.md` / `CLAUDE.md` (working directory and git root) plus any global rule files listed in `DELEGATE_RULE_FILES` (env or `.env`, `:`-separated). They go before the repository context so prompt truncation never drops them, are redacted and size-capped (64 KiB each, 160 KiB total; the file that crosses the total is shortened and later ones are listed as omitted), sensitive files are refused, a project rule file that links outside its repo is skipped, and the reviewer is told to cite the rule it applies and to ignore rules about how the assistant talks to the user. The report lists the files under `rules`. Gemini Web fallback gets the same files as a read-first list. `--no-rules` turns it off for one run.
+
 ## [v2.4.0] - 2026-12-12
 
 ### Added — Delegation that works like a native sub-agent
