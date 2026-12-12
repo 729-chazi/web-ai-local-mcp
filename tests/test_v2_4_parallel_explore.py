@@ -680,6 +680,202 @@ class TestRuleFiles(unittest.TestCase):
         self.assertNotIn("rules", out2)
 
 
+class TestExploreUpgrades(unittest.TestCase):
+    """v2.4.2: adaptive rounds, limit flags, image/diff/test-log tools, untracked files, pre-run test logs."""
+
+    def setUp(self):
+        self.cli = _load_cli()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        (self.root / "app.py").write_text("def total():\n    return 41 + 1\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        subprocess.run(["git", "add", "app.py"], cwd=self.root, check=True)
+        subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init"], cwd=self.root, check=True)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _args(self, **kw):
+        base = dict(host="127.0.0.1", port=8765, test_cmd="", auto_context=False, max_auto_context=0, mode="review",
+                    account="", thinking="high", timeout=600.0, base="", path=[], explore_rounds=None, no_rules=True)
+        base.update(kw)
+        return argparse.Namespace(**base)
+
+    def _tools(self, **kw):
+        return self.cli.delegate_explore.RepoTools(
+            self.root, is_sensitive=self.cli._is_sensitive_path_local, redact=lambda t: t, **kw
+        )
+
+    def test_budget_doubles_for_big_changes_and_explicit_is_hard(self):
+        self.assertEqual(self.cli._explore_budget(self._args(), self.root), (4, 8))
+        for i in range(10):
+            (self.root / "new" / f"f{i}.py").parent.mkdir(exist_ok=True)
+            (self.root / "new" / f"f{i}.py").write_text("x = 1\n", encoding="utf-8")
+        self.assertEqual(self.cli._explore_budget(self._args(), self.root), (8, 8))
+        self.assertEqual(self.cli._explore_budget(self._args(explore_rounds=3), self.root), (3, 3))
+        self.assertEqual(self.cli._explore_budget(self._args(mode="visual-acceptance"), self.root), (4, 8))
+
+    def _run_loop(self, replies, **kw):
+        calls = []
+
+        def fake_http(opener, method, url, origin, payload=None, timeout=30.0, secret="", extra_headers=None):
+            calls.append((url, payload))
+            return replies.pop(0)
+
+        with mock.patch.object(self.cli, "_http_json", side_effect=fake_http):
+            code, out = self.cli._run_aistudio_web(
+                args=self._args(**kw), prompt_text="review", cwd=self.root, validated_attachments=[], context_files=[],
+                model="Pro", http_opener=None, secret="", extra_secrets=[],
+            )
+        return code, out, calls
+
+    def test_reviewer_may_go_past_the_planned_rounds_and_report_says_so(self):
+        req = {"ok": True, "text": json.dumps({"requests": [{"tool": "read", "path": "app.py"}]})}
+        replies = [(200, {**req, "session_id": "s-5"})] + [(200, req)] * 5 + [
+            (200, {"ok": True, "text": json.dumps({"status": "passed", "summary": "ok"})}),
+            (200, {"ok": True, "closed": True}),
+        ]
+        code, out, calls = self._run_loop(replies)
+        self.assertEqual(out["explore_rounds"], {"used": 6, "planned": 4, "max": 8})
+        self.assertNotIn("explore_limit_hit", out)
+        self.assertIn("extra round", calls[4][1]["prompt"])
+
+    def test_hitting_the_hard_cap_is_flagged(self):
+        req = {"ok": True, "text": json.dumps({"requests": [{"tool": "read", "path": "app.py"}]})}
+        replies = [(200, {**req, "session_id": "s-6"})] + [(200, req)] * 2 + [
+            (200, {"ok": True, "text": json.dumps({"status": "failed", "summary": "partial"})}),
+            (200, {"ok": True, "closed": True}),
+        ]
+        code, out, calls = self._run_loop(replies, explore_rounds=2)
+        self.assertEqual(out["explore_limit_hit"], "rounds")
+        self.assertTrue(any("--path" in x for x in out["next_actions"]))
+
+    def test_view_attaches_images_to_the_next_turn(self):
+        png = self.root / "mock.png"
+        png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+        replies = [
+            (200, {"ok": True, "session_id": "s-8", "text": json.dumps({"requests": [{"tool": "view", "path": "mock.png"}]})}),
+            (200, {"ok": True, "text": json.dumps({"status": "passed", "summary": "looks right"})}),
+            (200, {"ok": True, "closed": True}),
+        ]
+        code, out, calls = self._run_loop(replies)
+        self.assertEqual(calls[1][1]["attachments"], [str(png.resolve())])
+        self.assertEqual(calls[1][1]["cwd"], str(self.root))
+        with self.assertRaises(ValueError):
+            self._tools().view({"path": "app.py"})
+
+    def test_unacknowledged_media_terms_retry_followup_without_images(self):
+        png = self.root / "mock.png"
+        png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+        replies = [
+            (200, {"ok": True, "session_id": "s-9", "text": json.dumps({"requests": [{"tool": "view", "path": "mock.png"}]})}),
+            (502, {"ok": False, "reason": "media_terms_required", "needs_human": True, "keep_session": True}),
+            (200, {"ok": True, "text": json.dumps({"status": "passed", "summary": "code only"})}),
+            (200, {"ok": True, "closed": True}),
+        ]
+        code, out, calls = self._run_loop(replies)
+        self.assertEqual(calls[2][1]["attachments"], [])
+        self.assertEqual(calls[2][1]["session_id"], "s-9")
+        self.assertIn("could not be attached", calls[2][1]["prompt"])
+        self.assertTrue(out["images_blocked"])
+        self.assertEqual(out["status"], "passed")
+
+    def test_screenshot_tool_only_with_a_simulator_app(self):
+        with self.assertRaises(ValueError):
+            self._tools().screenshot({"shot": "a"})
+        waits = []
+        tools = self._tools(screenshot=lambda spec, wait: waits.append(wait) or f"/tmp/{spec.split(':')[0]}.png")
+        tools.run([{"tool": "screenshot", "shot": "list@dark: -page list"},
+                   {"tool": "screenshot", "shot": "late: -page late", "wait": 99}])
+        self.assertEqual(tools.pending_images, ["/tmp/list@dark.png", "/tmp/late.png"])
+        self.assertEqual(waits, [None, 20.0])
+        self.assertIn("screenshot {shot, wait?}", self.cli.delegate_explore.protocol_text(2, can_screenshot=True))
+        self.assertNotIn("screenshot {shot", self.cli.delegate_explore.protocol_text(2))
+
+    def test_diff_tool_tracked_and_new_files_and_grep_sees_new_files(self):
+        (self.root / "app.py").write_text("def total():\n    return 43\n", encoding="utf-8")
+        (self.root / "fresh.py").write_text("NEW_SYMBOL = 1\n", encoding="utf-8")
+        tools = self._tools()
+        self.assertIn("+    return 43", tools.diff({"path": "app.py"}))
+        self.assertIn("new untracked file", tools.diff({"path": "fresh.py"}))
+        self.assertIn("fresh.py:1:", tools.grep({"pattern": "new_symbol", "ignore_case": True}))
+
+    def test_test_log_searches_the_full_output(self):
+        log = "\n".join(f"line {i}" for i in range(5000)) + "\nerror: boom in Foo.swift:12\n" + "\n".join("tail" for _ in range(3000))
+        tools = self._tools(test_log=lambda: log)
+        self.assertIn("Foo.swift:12", tools.test_log({"pattern": "error:"}))
+        self.assertIn("line 10", tools.test_log({"start": 10, "end": 12}))
+        with self.assertRaises(ValueError):
+            self._tools().test_log({"pattern": "x"})
+
+    def test_new_folder_files_are_packed_and_unshown_files_are_listed(self):
+        (self.root / "pkg").mkdir()
+        (self.root / "pkg" / "inner.py").write_text("INNER = 1\n", encoding="utf-8")
+        (self.root / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00binary")
+        ctx = self.cli._collect_git_and_file_context(self.root, [], auto_context=False, extra_secrets=[])
+        self.assertIn("#### pkg/inner.py", ctx)
+        self.assertIn("logo.png (binary; use view", ctx)
+
+    def test_prerun_test_log_is_used_without_running_again(self):
+        log = self.root / "test.log"
+        log.write_text("Executed 289 tests, with 0 failures\n", encoding="utf-8")
+        with mock.patch.object(self.cli, "_run_local_test_cmd") as runner, mock.patch.object(
+            self.cli, "_run_aistudio_web", return_value=(0, {"ok": True, "status": "passed"})
+        ) as web, mock.patch.object(sys, "stdout", io.StringIO()):
+            code = self.cli.main(["--cwd", str(self.root), "--prompt", "p", "--test-output-file", str(log),
+                                  "--test-exit-code", "0", "--test-cmd", "xcodebuild test"])
+        self.assertEqual(code, 0)
+        runner.assert_not_called()
+        passed_args = web.call_args.kwargs["args"]
+        self.assertEqual(passed_args._test_result[:2], (True, 0))
+        self.assertIn("289 tests", self.cli._LAST_TEST_FULL_OUTPUT)
+
+    def test_review_round_fixes(self):
+        # grep hits through a symlink pointing outside the repo are dropped
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        Path(outside.name, "leak.py").write_text("NEW_SYMBOL = 2\n", encoding="utf-8")
+        os.symlink(Path(outside.name, "leak.py"), self.root / "link.py")
+        self.assertFalse(self._tools()._hit_allowed("link.py"))
+        os.symlink(self.root / ".git" / "config", self.root / "gitcfg")
+        self.assertFalse(self._tools()._hit_allowed("gitcfg"))
+        self.assertEqual(self._tools(diff_base="HEAD..main")._diff_base, "")
+        self.assertEqual(self._tools(diff_base="nosuchrev")._diff_base, "")
+        self.assertEqual(self._tools(diff_base="HEAD")._diff_base, "HEAD")
+        # design token tables are readable; real token files stay blocked
+        sens = self.cli._is_sensitive_path_local
+        self.assertFalse(sens(self.root / "DesignTokens.swift"))
+        self.assertFalse(sens(self.root / "design-tokens.json"))
+        self.assertTrue(sens(self.root / "AuthToken.swift"))
+        self.assertTrue(sens(self.root / "design-tokens-secret.json"))
+        self.assertTrue(self._tools()._hit_allowed("app.py"))
+        # test_log edge cases
+        self.assertEqual(self._tools(test_log=lambda: "").test_log({}), "test output is empty")
+        self.assertIn("only 2 lines", self._tools(test_log=lambda: "a\nb").test_log({"start": 9}))
+        with self.assertRaises(ValueError):
+            self._tools(test_log=lambda: "a").test_log({"pattern": "x" * 201})
+        # a base that looks like a git option is ignored when sizing the change
+        self.assertEqual(self.cli._change_size(self.root, "--output=/tmp/x"), self.cli._change_size(self.root, ""))
+
+    def test_prerun_log_keeps_the_tail_of_huge_logs(self):
+        log = self.root / "big.log"
+        with log.open("w", encoding="utf-8") as fh:
+            fh.write("HEAD_MARKER\n")
+            fh.write("x" * (self.cli.MAX_TEST_FULL_OUTPUT_CHARS + 100))
+            fh.write("\nTAIL_MARKER Executed 9 tests\n")
+        with mock.patch.object(self.cli, "_run_aistudio_web", return_value=(0, {"ok": True, "status": "passed"})), \
+                mock.patch.object(sys, "stdout", io.StringIO()):
+            self.cli.main(["--cwd", str(self.root), "--prompt", "p", "--test-output-file", str(log), "--test-exit-code", "0"])
+        self.assertIn("TAIL_MARKER", self.cli._LAST_TEST_FULL_OUTPUT)
+        self.assertNotIn("HEAD_MARKER", self.cli._LAST_TEST_FULL_OUTPUT)
+
+    def test_test_command_timeout_follows_timeout_flag(self):
+        with mock.patch.object(self.cli.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess("x", 0, stdout="ok", stderr="")
+            self.cli._run_local_test_cmd("true", self.root, 1500.0)
+        self.assertEqual(run.call_args.kwargs["timeout"], 1500.0)
+
+
 class TestSimShots(unittest.TestCase):
     def setUp(self):
         self.cli = _load_cli()
@@ -754,6 +950,36 @@ class TestWorkerSource(unittest.TestCase):
     def test_kept_session_flag_only_lives_in_aistudio_runner(self):
         self.assertNotIn("keptSession", self._function("dispatchDelegateTaskInHeadless"))
         self.assertIn("keptSession", self._function("runAiStudioWebInHeadless"))
+
+    def test_orphan_chromes_are_cleaned_and_never_left_behind(self):
+        ensure = self._function("ensureWatcherBrowser")
+        self.assertIn("killOrphanHeadlessOnProfile(watcherDir)", ensure)
+        self.assertIn("liveChromes.add(proc)", ensure)
+        orphan = self._function("killOrphanHeadlessOnProfile")
+        for guard in ("ppid !== 1", "--headless", "ownedByPool"):
+            self.assertIn(guard, orphan)
+        self.assertIn("killAllChromes()", self._function("gracefulExit"))
+        self.assertIn("liveChromes", self._function("killAllChromes"))
+
+    def test_media_terms_are_never_accepted_without_opt_in(self):
+        fn = self._function("handleMediaTermsDialog")
+        self.assertIn("process.env.MCP_AISTUDIO_ACK_MEDIA_TERMS === '1'", fn)
+        self.assertIn("if (allowAck)", fn)
+        self.assertIn("handleMediaTermsDialog(cdp)", self._function("attachAistudioFiles"))
+        self.assertIn("handleMediaTermsDialog(cdp)", self._function("sendAistudioTurn"))
+        self.assertIn("keep_session: true", self._function("followupAistudioSession"))
+
+    def test_late_media_terms_keep_the_followup_session(self):
+        fn = self._function("followupAistudioSession")
+        self.assertIn("res.reason === 'media_terms_required'", fn)
+        attach = self._function("attachAistudioFiles")
+        self.assertIn("setInterceptFileChooserDialog', { enabled: true }", attach)
+        self.assertIn("setInterceptFileChooserDialog', { enabled: false }", attach)
+
+    def test_followup_can_attach_files(self):
+        fn = self._function("followupAistudioSession")
+        self.assertIn("attachAistudioFiles(sess.cdp", fn)
+        self.assertIn("validateAttachmentList(attachments)", fn)
 
     def test_resume_and_dispatch_respect_kept_sessions(self):
         for cmd in ("dispatch", "resume"):

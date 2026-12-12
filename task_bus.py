@@ -187,7 +187,8 @@ def _is_sensitive_attachment_path(resolved: Path) -> bool:
         or resolved.suffix.lower() in _SENSITIVE_EXTS
     ):
         return True
-    if any(tok in name_low for tok in _SENSITIVE_NAME_TOKENS):
+    # 设计令牌文件（DesignTokens.swift、design-tokens.json）是配色表，不是凭据
+    if any(tok in re.sub(r"design[-_]?tokens?", "", name_low) for tok in _SENSITIVE_NAME_TOKENS):
         return True
     return False
 

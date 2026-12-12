@@ -2,6 +2,24 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v2.4.2] - 2026-12-12
+
+### Added
+- **Exploration budget that fits the change**: the reviewer is told 4 rounds (2 for visual acceptance), doubled for big changes (more than 8 files or 40 KiB of diff), and may continue up to 8 rounds when it still needs files; rounds only cost quota when it asks. An explicit `--explore-rounds` stays a hard limit. The report now has `explore_rounds` (`used` / `planned` / `max`) and `explore_limit_hit` (`rounds` or `time`) with a matching next action, so a review cut short is never mistaken for a complete one. When the run's time is nearly used, the reviewer is asked for its verdict instead of the run timing out.
+- **New reviewer tools**: `view` attaches an image or PDF from the repo to the next turn; `screenshot` captures the app in the iOS Simulator on request (only when `--sim-bundle-id` and an explicit `--sim-device` are given); `diff` shows the full uncommitted diff of one file (or a new file's content) when the packed diff was truncated; `test_log` searches or pages through the full test output, not just the 12K tail; `grep` takes `ignore_case` and now also searches new untracked files. Kept chats accept attachments on follow-up turns.
+- **`--test-output-file` + `--test-exit-code`**: hand over a test run you already did instead of running `--test-cmd` again.
+
+### Fixed
+- Files inside a new, untracked folder were invisible to the reviewer (`git status` listed only the folder); they are now packed individually.
+- Changed files left out of the prompt (binary, over budget, very large, truncated) are now listed under "Changed Files Not Shown In Full" so the reviewer knows to fetch them.
+- `--test-cmd` was killed after 5 minutes regardless of `--timeout`, failing normal iOS test suites; it now follows `--timeout` (up to 1 hour). The default `--timeout` is 1500 s for the whole run.
+- Repo tools run git with `--no-ext-diff` / `--no-textconv` instead of a blank `GIT_EXTERNAL_DIFF`, which broke `git diff`.
+- **AI Studio media-upload terms dialog**: the first image upload on an account shows a terms dialog that used to block the run until timeout (and its "Generating" illustration was mistaken for a running answer). It is now detected at once: the turn fails over to the next account, and a follow-up keeps its chat and continues without the image (`images_blocked` in the report). The dialog is never accepted for you unless you set `MCP_AISTUDIO_ACK_MEDIA_TERMS=1`.
+- **Orphaned headless Chrome**: a worker killed hard could leave headless Chrome holding an account's profile, so the account was reported as "login in progress" for hours. The worker now clears such orphans at start-up and before each launch (headless, parent gone, exact profile only; visible login windows are never touched), tracks every Chrome it starts, refuses new launches while shutting down, and closes all of them in one pass on exit. The server gives the worker 10 s to exit cleanly.
+- `run_not_started` and `ui_not_ready` failures now save a debug screenshot like timeouts do; only the newest 40 are kept.
+- Accounts whose quota is used up no longer block the whole-rotation retry on transient browser failures.
+- Design token files (`DesignTokens.swift`, `design-tokens.json`) are no longer refused as "sensitive" because their name contains "token".
+
 ## [v2.4.1] - 2026-12-12
 
 ### Added

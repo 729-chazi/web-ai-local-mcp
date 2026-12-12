@@ -461,24 +461,30 @@ class CdpClient {
   }
 }
 
-function isProfileLockedByLiveProcess(profileDir) {
-  const lockPath = path.join(profileDir, 'SingletonLock');
-  let target = '';
+// 读资料夹锁：没锁返回 null；锁格式怪或在别的机器上返回 { pid: 0 }（当成被占用，但不认领）
+function readProfileLock(profileDir) {
+  let str = '';
   try {
-    target = fs.readlinkSync(lockPath);
+    str = String(fs.readlinkSync(path.join(profileDir, 'SingletonLock')));
   } catch {
-    return false;
+    return null;
   }
-  const str = String(target);
   const idx = str.lastIndexOf('-');
-  if (idx <= 0) return true;
+  if (idx <= 0) return { pid: 0 };
   const lockHost = str.slice(0, idx);
   const pidStr = str.slice(idx + 1);
-  if (!/^\d+$/.test(pidStr)) return true;
+  if (!/^\d+$/.test(pidStr)) return { pid: 0 };
   const localHost = os.hostname();
-  if (localHost && lockHost && lockHost !== localHost) return true;
+  if (localHost && lockHost && lockHost !== localHost) return { pid: 0 };
   const pid = Number(pidStr);
-  if (!Number.isInteger(pid) || pid <= 0) return true;
+  return { pid: Number.isInteger(pid) && pid > 0 ? pid : 0 };
+}
+
+function isProfileLockedByLiveProcess(profileDir) {
+  const lock = readProfileLock(profileDir);
+  if (!lock) return false;
+  if (!lock.pid) return true;
+  const pid = lock.pid;
   try {
     process.kill(pid, 0);
     return true;
@@ -486,6 +492,51 @@ function isProfileLockedByLiveProcess(profileDir) {
     // EPERM means the process exists (owned by another user); ESRCH means stale symlink
     return err && err.code === 'EPERM';
   }
+}
+
+// 上一个工作进程被强杀时留下的无头 Chrome 会一直占着资料夹，这个号就被误报成「正在登录」。
+// 只认无头、父进程已是 1（没人管）、且用的正是这个资料夹的 Chrome；用户开的可见登录窗口不碰。
+async function killOrphanHeadlessOnProfile(profileDir) {
+  const pid = readProfileLock(profileDir)?.pid || 0;
+  if (!pid) return false;
+  let info = '';
+  try {
+    info = execFileSync('ps', ['-o', 'ppid=,command=', '-p', String(pid)], { encoding: 'utf8', timeout: 3000 }).trim();
+  } catch {
+    return false;
+  }
+  const m = info.match(/^(\d+)\s+(.*)$/s);
+  if (!m) return false;
+  const ppid = Number(m[1]);
+  const cmd = m[2];
+  const ownedByPool =
+    Array.from(browserPool.values()).some((e) => e.proc && e.proc.pid === pid) ||
+    Array.from(liveChromes).some((p) => p.pid === pid);
+  // chrome-headless-shell 不带 --headless 参数，按程序名认
+  const headless = /(?:^|\s)--headless(?:=|\s|$)/.test(cmd) || /chrome-headless-shell/i.test(cmd);
+  const dirArg = `--user-data-dir=${profileDir}`;
+  const at = cmd.indexOf(dirArg);
+  const exactDir = at >= 0 && /^(\s|$)/.test(cmd.slice(at + dirArg.length, at + dirArg.length + 1));
+  if (ownedByPool || ppid !== 1 || !headless || !exactDir) return false;
+  try {
+    process.kill(-pid, 'SIGTERM');
+  } catch {
+    try {
+      process.kill(pid, 'SIGTERM');
+    } catch {}
+  }
+  for (let i = 0; i < 30 && isProfileLockedByLiveProcess(profileDir); i += 1) await sleep(100);
+  if (isProfileLockedByLiveProcess(profileDir)) {
+    try {
+      process.kill(-pid, 'SIGKILL');
+    } catch {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {}
+    }
+    await sleep(300);
+  }
+  return !isProfileLockedByLiveProcess(profileDir);
 }
 
 async function extractGoogleCookiesFromProfile(accountId) {
@@ -499,6 +550,7 @@ async function extractGoogleCookiesFromProfile(accountId) {
   }
   const chromeBin = findChromeBinary({ preferHeadlessShell: true });
   const freePort = await pickFreePort();
+  if (exiting) throw new Error('无头浏览器工作进程正在退出');
   let proc = null;
   try {
     proc = spawn(
@@ -511,6 +563,10 @@ async function extractGoogleCookiesFromProfile(accountId) {
       }),
       { stdio: 'ignore', detached: true }
     );
+    const spawned = proc;
+    liveChromes.add(spawned);
+    spawned.on('exit', () => liveChromes.delete(spawned));
+    spawned.on('error', () => liveChromes.delete(spawned));
     const target = await waitForTarget(freePort, 12000);
     const cdp = new CdpClient(target.webSocketDebuggerUrl);
     await cdp.connect();
@@ -538,6 +594,8 @@ async function extractGoogleCookiesFromProfile(accountId) {
 
 // Per-account warm headless Chrome pool
 const browserPool = new Map(); // accountId -> { proc, port, lastUsedAt, cookiesSynced }
+// 本进程拉起、还活着的每一个无头 Chrome（含还没进 browserPool 的）：退出时逐个关掉，不留没人管的 Chrome
+const liveChromes = new Set();
 
 async function ensureWatcherBrowser(accountId, forceSyncCookies = false) {
   let entry = browserPool.get(accountId);
@@ -556,8 +614,10 @@ async function ensureWatcherBrowser(accountId, forceSyncCookies = false) {
     }
   }
 
+  if (exiting) throw new Error('无头浏览器工作进程正在退出');
   const chromeBin = findChromeBinary({ preferHeadlessShell: true });
   const watcherDir = getWatcherProfileDir(accountId);
+  if (isProfileLockedByLiveProcess(watcherDir)) await killOrphanHeadlessOnProfile(watcherDir);
   if (isProfileLockedByLiveProcess(watcherDir)) {
     const lockErr = new Error(`账号 ${accountId} 正在进行登录或被其他 Chrome 窗口占用，请完成登录后关闭该窗口`);
     lockErr.code = 'LOGIN_IN_PROGRESS';
@@ -565,6 +625,7 @@ async function ensureWatcherBrowser(accountId, forceSyncCookies = false) {
   }
   const hasExistingCookies = fs.existsSync(path.join(watcherDir, 'Default', 'Cookies'));
   const port = await pickFreePort();
+  if (exiting) throw new Error('无头浏览器工作进程正在退出');
   const proc = spawn(
     chromeBin,
     buildHeadlessLaunchArgs({
@@ -575,6 +636,9 @@ async function ensureWatcherBrowser(accountId, forceSyncCookies = false) {
     }),
     { stdio: 'ignore', detached: true }
   );
+  liveChromes.add(proc);
+  proc.on('exit', () => liveChromes.delete(proc));
+  proc.on('error', () => liveChromes.delete(proc));
   try {
     await waitForTarget(port, 15000);
     entry = { proc, port, lastUsedAt: Date.now(), cookiesSynced: hasExistingCookies };
@@ -1743,6 +1807,121 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
   return first;
 }
 
+// 附件路径检查：只收绝对路径的常规文件，最多 6 个（首轮发送与追问共用）
+function validateAttachmentList(attachments) {
+  const safeFiles = [];
+  if (Array.isArray(attachments)) {
+    for (const raw of attachments.slice(0, 6)) {
+      const p = String(raw || '').trim();
+      if (!p) continue;
+      if (!path.isAbsolute(p)) {
+        return { ok: false, reason: 'attachment_missing', error: `附件路径必须为绝对路径：${p}` };
+      }
+      let st = null;
+      try {
+        st = fs.statSync(p);
+      } catch {}
+      if (!st || !st.isFile()) {
+        return { ok: false, reason: 'attachment_missing', error: `附件文件不存在或不是常规文件：${p}` };
+      }
+      safeFiles.push(p);
+    }
+  }
+  return { ok: true, files: safeFiles };
+}
+
+// 每个号第一次往 AI Studio 传图会弹「Start creating with media」上传条款框。
+// 同意条款要用户本人拍板：默认不点，取消弹框并返回 blocked，让上层换号或不带图继续；
+// 用户明确同意后在 .env 设 MCP_AISTUDIO_ACK_MEDIA_TERMS=1，才替他点「Acknowledge」。
+const MEDIA_TERMS_FAILURE = {
+  ok: false,
+  needs_human: true,
+  reason: 'media_terms_required',
+  error: '这个号第一次在 AI Studio 传图，要先确认一次上传条款（Acknowledge）；确认后不再弹',
+};
+
+async function handleMediaTermsDialog(cdp) {
+  const allowAck = process.env.MCP_AISTUDIO_ACK_MEDIA_TERMS === '1';
+  return cdp
+    .evalJs(`((allowAck) => {
+      for (const d of document.querySelectorAll('mat-dialog-container, [role="dialog"], [role="alertdialog"]')) {
+        const txt = d.innerText || '';
+        if (!/Start creating with media|rights to any images you upload/i.test(txt)) continue;
+        const buttons = Array.from(d.querySelectorAll('button'));
+        const label = (b) => (b.innerText || '').trim();
+        if (allowAck) {
+          const ack = buttons.find((b) => ['Acknowledge', '确认', '我知道了'].includes(label(b)));
+          if (ack) { ack.click(); return 'acknowledged'; }
+        }
+        const cancel = buttons.find((b) => ['Cancel', '取消'].includes(label(b)));
+        if (cancel) cancel.click();
+        return 'blocked';
+      }
+      return 'none';
+    })(${allowAck ? 'true' : 'false'})`)
+    .catch(() => 'none');
+}
+
+// 把文件挂进 AI Studio 输入框（首轮发送与追问共用）
+async function attachAistudioFiles(cdp, safeFiles) {
+  // 点「上传」按钮时不让系统文件选择框弹出来卡住无头浏览器（追问时页面上可能已关掉拦截）
+  await cdp.send('Page.setInterceptFileChooserDialog', { enabled: true }, 5000).catch(() => {});
+  try {
+    const findFileInputNodeId = async () => {
+      const doc = await cdp.send('DOM.getDocument', { depth: -1, pierce: true }, 10000);
+      const rootId = doc?.root?.nodeId;
+      if (!rootId) return 0;
+      const q = await cdp
+        .send('DOM.querySelectorAll', { nodeId: rootId, selector: 'input[type="file"]' }, 10000)
+        .catch(() => ({ nodeIds: [] }));
+      const ids = Array.isArray(q?.nodeIds) ? q.nodeIds : [];
+      return ids.length > 0 ? ids[ids.length - 1] : 0;
+    };
+    let fileNodeId = await findFileInputNodeId();
+    if (!fileNodeId) {
+      await cdp
+        .evalJs(`(() => {
+          const sels = [
+            'button[aria-label*="Insert" i]',
+            'button[aria-label*="Add" i]',
+            'button[aria-label*="Upload" i]',
+            'button[aria-label*="上传"]',
+            'ms-add-media-button button',
+          ];
+          for (const sel of sels) {
+            for (const btn of document.querySelectorAll(sel)) {
+              const r = btn.getBoundingClientRect();
+              if (r.width > 0 && r.height > 0 && !btn.disabled) {
+                btn.click();
+                return true;
+              }
+            }
+          }
+          return false;
+        })()`)
+        .catch(() => false);
+      await sleep(500);
+      fileNodeId = await findFileInputNodeId();
+    }
+    if (!fileNodeId) {
+      return { ok: false, reason: 'attach_input_not_found', error: 'AI Studio 网页端未找到文件上传控件' };
+    }
+    await cdp.send('DOM.setFileInputFiles', { nodeId: fileNodeId, files: safeFiles }, 15000);
+    await sleep(900);
+    if ((await handleMediaTermsDialog(cdp)) === 'blocked') return { ...MEDIA_TERMS_FAILURE };
+    await cdp
+      .send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+      .catch(() => {});
+    await cdp
+      .send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+      .catch(() => {});
+    await sleep(1400);
+    return { ok: true, count: safeFiles.length };
+  } finally {
+    await cdp.send('Page.setInterceptFileChooserDialog', { enabled: false }, 2000).catch(() => {});
+  }
+}
+
 async function runAiStudioWebInHeadless({
   promptText,
   attachments = [],
@@ -1766,24 +1945,9 @@ async function runAiStudioWebInHeadless({
   }
   const targetModel = String(model || 'Pro').trim().slice(0, 48) || 'Pro';
   const targetThinking = String(thinking || 'high').trim().toLowerCase() || 'high';
-  const safeFiles = [];
-  if (Array.isArray(attachments)) {
-    for (const raw of attachments.slice(0, 6)) {
-      const p = String(raw || '').trim();
-      if (!p) continue;
-      if (!path.isAbsolute(p)) {
-        return { ok: false, reason: 'attachment_missing', error: `附件路径必须为绝对路径：${p}` };
-      }
-      let st = null;
-      try {
-        st = fs.statSync(p);
-      } catch {}
-      if (!st || !st.isFile()) {
-        return { ok: false, reason: 'attachment_missing', error: `附件文件不存在或不是常规文件：${p}` };
-      }
-      safeFiles.push(p);
-    }
-  }
+  const checked = validateAttachmentList(attachments);
+  if (!checked.ok) return checked;
+  const safeFiles = checked.files;
 
   const clampedTimeout = Math.max(15000, Math.min(Number(timeoutMs) || 180000, 1200000));
   const totalDeadline = Date.now() + clampedTimeout;
@@ -2026,7 +2190,8 @@ async function runAiStudioWebInHeadless({
         return { ok: false, reason: 'timeout', error: '等待 AI Studio 网页端就绪超时' };
       }
       if (!state || !state.composerFound) {
-        return { ok: false, reason: 'ui_not_ready', error: '未在 aistudio.google.com 找到输入框' };
+        const evidence = await captureAistudioEvidence(cdp, accountId, netFailures);
+        return { ok: false, reason: 'ui_not_ready', error: `未在 aistudio.google.com 找到输入框${evidence}` };
       }
 
       // 0. 输入框出现不等于页面就绪：模型列表、运行设置还在加载时就发送，AI Studio 会回「权限遭拒」。
@@ -2235,54 +2400,9 @@ async function runAiStudioWebInHeadless({
       // 3. Optional native CDP file attachments
       let attachedCount = 0;
       if (safeFiles.length > 0) {
-        const findFileInputNodeId = async () => {
-          const doc = await cdp.send('DOM.getDocument', { depth: -1, pierce: true }, 10000);
-          const rootId = doc?.root?.nodeId;
-          if (!rootId) return 0;
-          const q = await cdp
-            .send('DOM.querySelectorAll', { nodeId: rootId, selector: 'input[type="file"]' }, 10000)
-            .catch(() => ({ nodeIds: [] }));
-          const ids = Array.isArray(q?.nodeIds) ? q.nodeIds : [];
-          return ids.length > 0 ? ids[ids.length - 1] : 0;
-        };
-        let fileNodeId = await findFileInputNodeId();
-        if (!fileNodeId) {
-          await cdp
-            .evalJs(`(() => {
-              const sels = [
-                'button[aria-label*="Insert" i]',
-                'button[aria-label*="Add" i]',
-                'button[aria-label*="Upload" i]',
-                'button[aria-label*="上传"]',
-                'ms-add-media-button button',
-              ];
-              for (const sel of sels) {
-                for (const btn of document.querySelectorAll(sel)) {
-                  const r = btn.getBoundingClientRect();
-                  if (r.width > 0 && r.height > 0 && !btn.disabled) {
-                    btn.click();
-                    return true;
-                  }
-                }
-              }
-              return false;
-            })()`)
-            .catch(() => false);
-          await sleep(500);
-          fileNodeId = await findFileInputNodeId();
-        }
-        if (!fileNodeId) {
-          return { ok: false, reason: 'attach_input_not_found', error: 'AI Studio 网页端未找到文件上传控件' };
-        }
-        await cdp.send('DOM.setFileInputFiles', { nodeId: fileNodeId, files: safeFiles }, 15000);
-        attachedCount = safeFiles.length;
-        await cdp
-          .send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
-          .catch(() => {});
-        await cdp
-          .send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
-          .catch(() => {});
-        await sleep(1400);
+        const att = await attachAistudioFiles(cdp, safeFiles);
+        if (!att.ok) return att;
+        attachedCount = att.count;
       }
 
       // 选完模型与思考档位后页面会重算运行设置，稍等再打字
@@ -2554,6 +2674,8 @@ async function sendAistudioTurn({
     if (cur.isLogin) {
       return { ok: false, needs_human: true, reason: 'auth_required', error: 'AI Studio 登录态在执行期间失效' };
     }
+    // 上传条款框晚弹出来时也立刻停：它挡着发送，框里的「Generating」示意图还会被误认成正在生成
+    if ((await handleMediaTermsDialog(cdp)) === 'blocked') return { ...MEDIA_TERMS_FAILURE };
     if (cur.quotaHit) {
       return { ok: false, reason: 'quota_exceeded', error: `AI Studio 网页端配额受限：${cur.quotaHit}` };
     }
@@ -2569,10 +2691,12 @@ async function sendAistudioTurn({
       sawActivity = true;
     }
     if (!sawActivity && Date.now() > startGraceDeadline) {
+      // 带上截图与失败请求：没开始生成的原因多半就在页面上（弹框、没登录、按钮灰着）
+      const evidence = await captureAistudioEvidence(cdp, accountId, netFailures);
       return {
         ok: false,
         reason: 'run_not_started',
-        error: 'AI Studio 网页端未检测到生成开始（可能未登录、配额受限或 UI 变更）',
+        error: `AI Studio 网页端未检测到生成开始（可能未登录、配额受限或 UI 变更）${evidence}`,
       };
     }
     if (sawActivity && !cur.generating && cur.modelTurnCount > preCount && cur.latestTurnText) {
@@ -2715,6 +2839,21 @@ async function captureAistudioEvidence(cdp, accountId, netFailures) {
     const file = path.join(dir, `aistudio-${accountId}-${Date.now()}.png`);
     fs.writeFileSync(file, Buffer.from(shot.data, 'base64'));
     parts.push(`截图 ${file}`);
+    // 取证截图只留最近 40 张，不让它们一直堆在用户主目录里
+    const old = fs
+      .readdirSync(dir)
+      .filter((n) => /^aistudio-.*\.png$/.test(n))
+      .map((n) => {
+        try {
+          return { n, t: fs.statSync(path.join(dir, n)).mtimeMs };
+        } catch {
+          return null; // 别的号刚删掉了这张
+        }
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.t - a.t)
+      .slice(40);
+    for (const { n } of old) fs.rmSync(path.join(dir, n), { force: true });
   } catch {}
   for (const f of netFailures.slice(-4)) {
     let body = '';
@@ -2820,7 +2959,7 @@ async function closeAistudioSession(sessionId) {
   return { ok: true, closed: true };
 }
 
-async function followupAistudioSession({ sessionId, promptText, timeoutMs = 180000 }) {
+async function followupAistudioSession({ sessionId, promptText, timeoutMs = 180000, attachments = [] }) {
   const sess = aistudioSessions.get(sessionId);
   if (!sess) {
     return { ok: false, reason: 'session_gone', error: '这个追问对话已经关掉或过期' };
@@ -2829,8 +2968,21 @@ async function followupAistudioSession({ sessionId, promptText, timeoutMs = 1800
   if (!cleanPrompt) return { ok: false, reason: 'empty_prompt', error: '追问内容不能为空' };
   const clampedTimeout = Math.max(15000, Math.min(Number(timeoutMs) || 180000, 1200000));
   sess.lastUsedAt = Date.now();
+  const checked = validateAttachmentList(attachments);
+  if (!checked.ok) return { ...checked, session_id: sessionId, account_id: sess.accountId };
   let res;
   try {
+    let attachedCount = 0;
+    if (checked.files.length > 0) {
+      // 复审方要看的图片或截图：挂进同一个对话的输入框再发这一轮
+      const att = await attachAistudioFiles(sess.cdp, checked.files);
+      if (!att.ok) {
+        // 图没挂上：对话本身还好好的，不关，交给上层决定不带图再问
+        sess.lastUsedAt = Date.now();
+        return { ...att, session_id: sessionId, account_id: sess.accountId, keep_session: true };
+      }
+      attachedCount = att.count;
+    }
     res = await sendAistudioTurn({
       cdp: sess.cdp,
       cleanPrompt,
@@ -2841,12 +2993,16 @@ async function followupAistudioSession({ sessionId, promptText, timeoutMs = 1800
       accountId: sess.accountId,
       targetModel: sess.targetModel,
       targetThinking: sess.targetThinking,
-      attachedCount: 0,
+      attachedCount,
     });
   } catch (err) {
     res = { ok: false, reason: 'error', error: String(err?.message || err) };
   }
   sess.lastUsedAt = Date.now();
+  if (!res.ok && res.reason === 'media_terms_required') {
+    // 条款框已被取消、这轮没发出去：对话还能用，留给上层不带图再问
+    return { ...res, session_id: sessionId, account_id: sess.accountId, keep_session: true };
+  }
   if (!res.ok) await closeAistudioSession(sessionId);
   return { ...res, session_id: res.ok ? sessionId : '', account_id: sess.accountId };
 }
@@ -2887,10 +3043,12 @@ setInterval(() => {
   }
 }, 30 * 1000).unref();
 
-async function shutdownAllAndWait() {
-  const entries = Array.from(browserPool.values());
+// 一次并行关掉本进程拉起的所有 Chrome（池里的和还没进池的），控制在 Python 侧的等待时限内
+async function killAllChromes() {
+  const procs = new Set(Array.from(browserPool.values()).map((e) => e.proc).filter(Boolean));
+  for (const p of liveChromes) procs.add(p);
   browserPool.clear();
-  await Promise.all(entries.map((entry) => killProcessGroupAndWait(entry.proc, 1500)));
+  await Promise.all(Array.from(procs).map((p) => killProcessGroupAndWait(p, 1500))).catch(() => {});
 }
 
 let exiting = false;
@@ -2898,10 +3056,23 @@ async function gracefulExit(code = 0) {
   if (exiting) return;
   exiting = true;
   try {
-    await shutdownAllAndWait();
+    await killAllChromes();
   } catch {}
   process.exit(code);
 }
+
+// 启动时清掉上一个工作进程被强杀后留下的无头 Chrome，免得它们占着号的资料夹
+(async () => {
+  try {
+    const base = path.join(os.homedir(), '.gemini-local-mcp', 'watcher-profiles');
+    for (const name of fs.readdirSync(base)) {
+      // 排进这个号自己的队列：和刚进来的任务不抢同一个资料夹
+      if (ACCOUNT_ID_RE.test(name)) {
+        enqueueForAccount(name, () => killOrphanHeadlessOnProfile(path.join(base, name))).catch(() => {});
+      }
+    }
+  } catch {}
+})();
 
 process.on('SIGTERM', () => {
   gracefulExit(0);
@@ -2924,8 +3095,10 @@ rl.on('line', (line) => {
   const run = async () => {
     try {
       if (req.cmd === 'shutdown') {
-        await waitAllAccountQueues().catch(() => {});
-        await shutdownAllAndWait();
+        // 先挡住新的 Chrome，再给手上的活最多 6 秒收尾（Python 侧只等 10 秒）
+        exiting = true;
+        await Promise.race([waitAllAccountQueues().catch(() => {}), sleep(6000)]);
+        await killAllChromes();
         process.stdout.write(JSON.stringify({ id, ok: true, reason: 'shutdown' }) + '\n');
         process.exit(0);
       }
@@ -2961,6 +3134,7 @@ rl.on('line', (line) => {
           sessionId: String(req.session_id || ''),
           promptText: String(req.prompt_text || ''),
           timeoutMs: Number(req.timeout_ms || 180000),
+          attachments: Array.isArray(req.attachments) ? req.attachments : [],
         });
         process.stdout.write(JSON.stringify({ id, ...res }) + '\n');
         return;

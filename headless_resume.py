@@ -70,6 +70,7 @@ _AISTUDIO_ROTATABLE_FAILURES = frozenset(
         "worker_error",
         "timeout",
         "account_busy",
+        "media_terms_required",
     }
 )
 # 浏览器层面的偶发故障：整轮换号都失败时再从头试一轮
@@ -287,7 +288,8 @@ def _terminate_worker_proc(proc: subprocess.Popen[str] | None) -> None:
         if acquired:
             _RPC_WRITE_LOCK.release()
     try:
-        proc.wait(timeout=3)
+        # 给工作进程足够时间先关掉它开的无头 Chrome；太早强杀会留下没人管的 Chrome 一直占着号的资料夹
+        proc.wait(timeout=10)
         return
     except Exception:
         pass
@@ -1561,7 +1563,8 @@ def run_aistudio_web_task(
         keep_session=keep_session,
     )
     attempts = res.get("attempts") or []
-    tried = [a for a in attempts if a.get("status") == "failed"]
+    # 额度用完的号不算：剩下的号全是浏览器偶发故障时再整轮试一次
+    tried = [a for a in attempts if a.get("status") == "failed" and a.get("reason") != "quota_exceeded"]
     remaining = deadline - time.monotonic()
     if (
         not res.get("ok")
@@ -1591,8 +1594,10 @@ def run_aistudio_web_task(
     return res
 
 
-def aistudio_followup(*, session_id: str, prompt_text: str, timeout_seconds: float = 600.0) -> dict[str, Any]:
-    """Send one more turn into a kept AI Studio chat (same account, same conversation)."""
+def aistudio_followup(
+    *, session_id: str, prompt_text: str, timeout_seconds: float = 600.0, attachments: list[str] | None = None
+) -> dict[str, Any]:
+    """Send one more turn into a kept AI Studio chat (same account, same conversation), optionally with images."""
     sid = str(session_id or "").strip()
     with _LOCK:
         _expire_stale_sessions_locked()
@@ -1610,7 +1615,13 @@ def aistudio_followup(*, session_id: str, prompt_text: str, timeout_seconds: flo
         return {"ok": False, "reason": "session_gone", "error": "留着对话的浏览器进程已经退出", "account_id": acct}
     try:
         res = _worker_rpc(
-            {"cmd": "aistudio_followup", "session_id": sid, "prompt_text": clean_prompt, "timeout_ms": int(clamped * 1000)},
+            {
+                "cmd": "aistudio_followup",
+                "session_id": sid,
+                "prompt_text": clean_prompt,
+                "timeout_ms": int(clamped * 1000),
+                "attachments": [str(p) for p in (attachments or []) if str(p or "").strip()][:6],
+            },
             clamped + 25.0,
             proc=owner,
         )
@@ -1621,7 +1632,8 @@ def aistudio_followup(*, session_id: str, prompt_text: str, timeout_seconds: flo
         _drop_dead_worker(owner)
     if res.get("reason") == "quota_exceeded":
         _mark_aistudio_account_exhausted_today(acct)
-    if res.get("ok"):
+    if res.get("ok") or (res.get("keep_session") and res.get("reason") == "media_terms_required"):
+        # 只是图没挂上（上传条款没确认）：对话还能用，留着让调用方不带图再问
         with _LOCK:
             if sid in _AISTUDIO_SESSIONS:
                 _AISTUDIO_SESSIONS[sid]["last_used"] = time.monotonic()
