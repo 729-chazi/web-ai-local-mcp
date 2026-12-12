@@ -6,7 +6,7 @@ All notable changes to `web-ai-local-mcp` are documented in this file.
 
 ### Fixed
 - **Root cause of the whole-batch "permission denied" on AI Studio**: the worker never touched the Run settings tool switches, so "Grounding with Google Search" stayed on (AI Studio's default). When the model decided to search mid-generation, the free tier answered HTTP 403 after minutes of work. The worker now turns Google Search grounding off, Code execution on and URL context off before every send (override with `MCP_AISTUDIO_GROUNDING`, `MCP_AISTUDIO_CODE_EXECUTION`, `MCP_AISTUDIO_URL_CONTEXT`), re-reads the switches, expands a collapsed Tools section when needed, and refuses to send with `tools_not_set` if grounding is still on.
-- **Wrong model**: "gemini 4" counted as a Pro match, so a default "Gemini 2.5 Flash" was accepted as Pro. Only the target model name matches now (`gemini-2.5-pro` still normalizes to Pro), and the label is verified after selection; a mismatch stops with `model_not_set` and rotates to the next account.
+- **Wrong model**: broad generation-prefix matching could accept a different default model of the same generation. Only the specific target model name matches now, and the label is verified after selection; a mismatch stops with `model_not_set` and rotates to the next account.
 - `model_not_set` and `tools_not_set` on every account fall back to the free Gemini Web tier.
 
 ### Added
@@ -111,7 +111,7 @@ All notable changes to `web-ai-local-mcp` are documented in this file.
 
 ### Added & Fixed — Multi-Account AI Studio Web Rotation & Angular Input Reliability
 - **Multi-Account AI Studio Web Rotation (`headless_resume.py`, `local_subagent.py`, `scripts/delegate-to-gemini.py`, `.env.example`)**:
-  - Added automatic multi-account rotation for `run_aistudio_web_task` when `account_id` is empty or `"auto"`, resolving account order from `MCP_AISTUDIO_ACCOUNTS` -> `<LOCAL_MCP_EXTERNAL_ACCOUNTS_DIR>/accounts.json` (`accountOrder` -> `activeAccount` -> remaining enabled accounts without `aistudio-web`/`aistudio-web` in `disabledTiers`) -> `~/.gemini-local-mcp/watcher-profiles/*` -> default `acct-1`.
+  - Added automatic multi-account rotation for `run_aistudio_web_task` when `account_id` is empty or `"auto"`, resolving account order from `MCP_AISTUDIO_ACCOUNTS` -> `<LOCAL_MCP_EXTERNAL_ACCOUNTS_DIR>/accounts.json` (`accountOrder` -> `activeAccount` -> remaining enabled accounts without `aistudio-web` in `disabledTiers`) -> `~/.gemini-local-mcp/watcher-profiles/*` -> default `acct-1`.
   - Added Pacific-day (`America/Los_Angeles`) daily quota ledger (`_AISTUDIO_QUOTA_EXHAUSTED`) + read-only `<LOCAL_MCP_EXTERNAL_ACCOUNTS_DIR>/quota-state.json` checking, automatically failing over to the next healthy account on `quota_exceeded`, `auth_required`, `run_not_started`, `ui_not_ready`, or `timeout` within a unified wall-clock budget.
   - Propagated the actual rotated `account_id` into `delegate-to-gemini.py` and `ask_local_ai` (`local_subagent.py`) outputs.
 - **AI Studio Web UI DOM Input & Run Detection Fix (`scripts/headless-resume-worker.mjs`)**:
@@ -138,7 +138,7 @@ All notable changes to `web-ai-local-mcp` are documented in this file.
   - Added a dedicated **Model Lock** toggle pill (`锁模型：Pro`, click to toggle, `Shift+Click` to customize target model, cross-tab `localStorage` sync) with serialized in-flight locking, active-typing/overlay deferral, consecutive `option_not_found` backoff, upgrade-CTA skipping, and safe `Escape` cleanup.
   - Added `ensureLockedModelInHeadless(cdp, lockModel)` invoked before background auto-resume and CDP delegate task dispatch, persisting per-session `lock_model` (including explicit `"off"` overrides over `MCP_HEADLESS_LOCK_MODEL`) across restarts.
 - **Built-In Google AI Studio Web UI (`aistudio-web`) Pro Daily Quota Backend (`scripts/headless-resume-worker.mjs`, `headless_resume.py`, `server.py`, `scripts/delegate-to-gemini.py`, `local_subagent.py`)**:
-  - Added native headless Chrome CDP automation for `https://aistudio.google.com/prompts/new_chat` (`runAiStudioWebInHeadless` / `run_aistudio_web_task` / `POST /activity/delegate/aistudio-web`) using the user's logged-in Google AI Pro account daily **Pro + High thinking** quota with **zero API key required** and native CDP `--attach` upload.
+  - Added native headless Chrome CDP automation for `https://aistudio.google.com/prompts/new_chat` (`runAiStudioWebInHeadless` / `run_aistudio_web_task` / `POST /activity/delegate/aistudio-web`) using the user's logged-in Google AI Pro account daily **High thinking** quota with **zero API key required** and native CDP `--attach` upload.
   - Updated `delegate-to-gemini.py --backend auto` to prioritize **`aistudio-web` -> `gemini-web`** automatically (retaining `--backend ai-studio` for explicit Developer REST API usage).
   - Updated `ask_local_ai` (`local_subagent.py`) to automatically fall back to built-in headless `aistudio-web` when `LOCAL_MCP_EXTERNAL_AI_CMD` is not configured.
 
@@ -513,7 +513,7 @@ All notable changes to `web-ai-local-mcp` are documented in this file.
 ## [v1.4.1] - 2026-12-06
 
 ### Added
-- **全局规则通配探测与首次进入项目自动提醒读规则**：支持 `.env` 配置 `LOCAL_MCP_RULE_FILES` 自定义规则文件，默认自动探测用户主目录下的 `AGENTS.md`、`AGENTS*.md`、`CLAUDE*.md`、`GEMINI*.md`；网页版 AI 首次调用 `list_files` 或 `read_file` 接触某个项目目录时，自动在返回末尾附带一行规范文档路径提醒。
+- **全局规则通配探测与首次进入项目自动提醒读规则**：支持 `.env` 配置 `LOCAL_MCP_RULE_FILES` 自定义规则文件，默认自动探测用户主目录下的 `AGENTS*.md`、`CLAUDE*.md`、`GEMINI*.md`；网页版 AI 首次调用 `list_files` 或 `read_file` 接触某个项目目录时，自动在返回末尾附带一行规范文档路径提醒。
 
 ### Security & Bug Fixes
 - **修复并发文件写竞态**：为 `write_file` 与 `edit_file` 增加按文件路径粒度的互斥锁与同目录临时文件 + `os.replace` 原子写，`overwrite=False` 采用 `os.O_CREAT | os.O_EXCL` 防 TOCTOU 竞态。

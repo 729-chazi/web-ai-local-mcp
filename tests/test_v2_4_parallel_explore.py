@@ -583,9 +583,9 @@ class TestRuleFiles(unittest.TestCase):
     def test_env_file_fallback_is_read_from_repo_then_home(self):
         repo = Path(self.tmp.name) / "repo"
         home = Path(self.tmp.name) / "home"
-        (home / "gemini-local-mcp").mkdir(parents=True)
+        (home / ".web-ai-local-mcp").mkdir(parents=True)
         repo.mkdir()
-        (home / "gemini-local-mcp" / ".env").write_text(f"DELEGATE_RULE_FILES={self.global_rule}\n", encoding="utf-8")
+        (home / ".web-ai-local-mcp" / ".env").write_text(f"DELEGATE_RULE_FILES={self.global_rule}\n", encoding="utf-8")
         env = {k: v for k, v in os.environ.items() if k != "DELEGATE_RULE_FILES"}
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(self.cli, "_REPO_ROOT", repo), mock.patch.object(
             self.cli.Path, "home", return_value=home

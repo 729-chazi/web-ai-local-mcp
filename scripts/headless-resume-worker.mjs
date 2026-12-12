@@ -827,7 +827,7 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
 
   const checkAndOpenExpr = `(() => {
     const target = ${JSON.stringify(target)};
-    const knownRe = /(?:^|[^a-z0-9])(?:pro|flash|flash|argon|fast|thinking|pro|flash|ultra|2\\.5|3\\.0|3\\.1)(?:$|[^a-z0-9])|(?:快速|思考|推理|模型)/i;
+    const knownRe = /(?:^|[^a-z0-9])(?:fast|thinking|pro|flash|ultra|gemini|2\\.5|3\\.0|3\\.1|4\\.0)(?:$|[^a-z0-9])|(?:快速|思考|推理|模型)/i;
     const forbiddenRe = /(?:send|stop|upload|attach|settings|sign\\s*out|delete|share|new\\s*chat|rename|pin|help|feedback|upgrade|subscribe|account|profile|conversation|more\\s*options|发送|停止|上传|附件|设置|退出|删除|分享|新对话|重命名|帮助|反馈|升级|订阅|账号|账户|更多|选项)/i;
     const matchesTarget = (txt) => {
       const clean = String(txt || '').replace(/\\s+/g, ' ').trim();
@@ -1002,7 +1002,7 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
           return (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
         }
       };
-      const knownRe = /(?:^|[^a-z0-9])(?:pro|flash|flash|argon|fast|thinking|pro|flash|ultra|2\\.5|3\\.0|3\\.1)(?:$|[^a-z0-9])|(?:快速|思考|推理|模型)/i;
+      const knownRe = /(?:^|[^a-z0-9])(?:fast|thinking|pro|flash|ultra|gemini|2\\.5|3\\.0|3\\.1|4\\.0)(?:$|[^a-z0-9])|(?:快速|思考|推理|模型)/i;
       const forbiddenRe = /(?:send|stop|upload|attach|settings|sign\\s*out|delete|share|new\\s*chat|rename|pin|help|feedback|upgrade|subscribe|account|profile|conversation|more\\s*options|发送|停止|上传|附件|设置|退出|删除|分享|新对话|重命名|帮助|反馈|升级|订阅|账号|账户|更多|选项)/i;
       const isVis = (el) => {
         if (!el) return false;
@@ -2318,11 +2318,18 @@ async function runAiStudioWebInHeadless({
       //    像人一样等：导航后至少 10 秒，且右侧模型名已加载、页面不再有加载圈，再选模型、打字、发送
       await waitForAistudioSettled(cdp, navStartedAt, Math.min(totalDeadline, Date.now() + 30000));
 
-      // 1. Best-effort select model (e.g. Pro) in AI Studio right-side settings panel
-      // 只认模型名本身：以前把「gemini 4」也算 Pro，结果默认的「Gemini 2.5 Flash」被当成已选好，整单跑在别的模型上
-      // 「gemini-2.5-pro」这类写法也认成 Pro
+      // 1. Best-effort select target model in AI Studio right-side settings panel
+      // 只认目标模型名本身，避免按代际前缀误匹配同代默认模型
       const lowModel = targetModel.toLowerCase();
-      const modelMatchTokens = lowModel.includes('pro') ? ['pro'] : Array.from(new Set([lowModel, lowModel.replace(/-/g, ' ')]));
+      const normalizedModel = lowModel.replace(/-/g, ' ');
+      const modelParts = normalizedModel.split(/\s+/).filter(Boolean);
+      const genericTierWords = new Set(['gemini', 'pro', 'flash', 'ultra', 'preview', 'exp', 'latest', 'thinking', 'fast']);
+      const tokenList = [lowModel, normalizedModel];
+      if (modelParts.length >= 3 && modelParts[0] === 'gemini' && /^\d+(?:\.\d+)?$/.test(modelParts[1])) {
+        const suffix = modelParts.slice(2).join(' ');
+        if (suffix && !genericTierWords.has(suffix)) tokenList.push(suffix);
+      }
+      const modelMatchTokens = Array.from(new Set(tokenList));
       const modelRes = await cdp
         .evalJs(`(() => {
           const tokens = ${JSON.stringify(modelMatchTokens)};
@@ -2499,7 +2506,7 @@ async function runAiStudioWebInHeadless({
         await sleep(250);
       }
 
-      // 2b. 核对思考档位真的是目标档（Pro 必须是「高」）；核对不上就不发，并把页面上和思考有关的控件留证
+      // 2b. 核对思考档位真的是目标档；核对不上就不发，并把页面上和思考有关的控件留证
       const thinkingNow = await cdp
         .evalJs(`(() => {
           const vis = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
@@ -3035,7 +3042,7 @@ async function waitForAistudioSettled(cdp, navStartedAt, deadline) {
   let readyTicks = 0;
   while (Date.now() < deadline) {
     const st = await cdp.evalJs(probe).catch(() => null);
-    const ready = st && st.label && /gemini|pro|flash|pro/i.test(st.label) && !st.loading;
+    const ready = st && st.label && /gemini|flash|pro|ultra/i.test(st.label) && !st.loading;
     readyTicks = ready ? readyTicks + 1 : 0;
     if (readyTicks >= 2 && Date.now() - navStartedAt >= 10000) return true;
     await sleep(800);

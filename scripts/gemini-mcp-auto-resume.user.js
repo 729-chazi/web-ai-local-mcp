@@ -2,7 +2,7 @@
 // @name         Gemini Web MCP 自动续接 (Web AI Local MCP Auto-Resume)
 // @namespace    https://github.com/729-chazi/web-ai-local-mcp
 // @version      1.7.0
-// @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号自动续接，支持发送前自动附带 @Web AI Local MCP 蓝标、模型锁定（默认锁定 Pro，防止偶发切回 Flash）、自动点击 MCP 工具调用权限确认（优先「始终允许」，回退「允许一次」/「允许」），并支持后台标签页交由本机无头 Chrome 守护自动续接。
+// @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号自动续接，支持发送前自动附带 @Web AI Local MCP 蓝标、模型锁定（默认锁定 Pro，可按需修改目标模型）、自动点击 MCP 工具调用权限确认（优先「始终允许」，回退「允许一次」/「允许」），并支持后台标签页交由本机无头 Chrome 守护自动续接。
 // @author       web-ai-local-mcp
 // @match        https://gemini.google.com/*
 // @grant        GM_xmlhttpRequest
@@ -330,7 +330,7 @@
   }
 
   const MODEL_PICKER_KNOWN_RE =
-    /(?:^|[^a-z0-9])(?:pro|flash|flash|argon|fast|thinking|pro|flash|ultra|2\.5|3\.0|3\.1)(?:$|[^a-z0-9])|(?:快速|思考|推理|模型)/i;
+    /(?:^|[^a-z0-9])(?:fast|thinking|pro|flash|ultra|gemini|2\.5|3\.0|3\.1|4\.0)(?:$|[^a-z0-9])|(?:快速|思考|推理|模型)/i;
   const MODEL_PICKER_FORBIDDEN_RE =
     /(?:send|stop|upload|attach|settings|sign\s*out|delete|share|new\s*chat|rename|pin|help|feedback|upgrade|subscribe|account|profile|conversation|more\s*options|发送|停止|上传|附件|设置|退出|删除|分享|新对话|重命名|帮助|反馈|升级|订阅|账号|账户|更多|选项)/i;
   const MODEL_UPGRADE_RE = /(?:upgrade|subscribe|升级|订阅)/i;
@@ -1101,13 +1101,13 @@
     modelLockBtn.type = 'button';
     modelLockBtn.tabIndex = -1;
     modelLockBtn.style.cssText = baseBtnCss;
-    modelLockBtn.title = '开启后，发送前及空闲时自动锁定目标模型（默认 Pro），防止偶发切回 Flash；Shift+点击可修改目标模型名';
+    modelLockBtn.title = '开启后，发送前及空闲时自动锁定目标模型（默认 Pro）；Shift+点击可修改目标模型名';
     modelLockBtn.addEventListener('mousedown', (ev) => {
       ev.preventDefault();
     });
     modelLockBtn.addEventListener('click', (ev) => {
       if (ev.shiftKey) {
-        const nextName = window.prompt('请输入要锁定的 Gemini 模型名称（如 Pro / Flash / Pro）：', modelLockTarget);
+        const nextName = window.prompt('请输入要锁定的 Gemini 模型名称（如 Pro / Thinking / Flash）：', modelLockTarget);
         if (nextName !== null && nextName.trim()) {
           modelLockTarget = nextName.trim().slice(0, 32);
           localStorage.setItem(CONFIG.modelLockTargetStorageKey, modelLockTarget);
