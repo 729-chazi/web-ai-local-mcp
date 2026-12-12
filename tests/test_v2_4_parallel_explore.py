@@ -869,6 +869,29 @@ class TestExploreUpgrades(unittest.TestCase):
         self.assertIn("TAIL_MARKER", self.cli._LAST_TEST_FULL_OUTPUT)
         self.assertNotIn("HEAD_MARKER", self.cli._LAST_TEST_FULL_OUTPUT)
 
+    def test_media_terms_on_the_last_free_account_falls_back_to_gemini_web(self):
+        def exc(attempts, reason="aistudio_web_media_terms_required"):
+            return self.cli.AiStudioFallbackError(reason, "x | attempts=" + json.dumps(attempts))
+        mixed = [{"account_id": "acct-3", "status": "skipped", "reason": "quota_exhausted_today"},
+                 {"account_id": "acct-1", "status": "failed", "reason": "quota_exceeded"},
+                 {"account_id": "acct-2", "status": "failed", "reason": "account_busy"},
+                 {"account_id": "acct-2", "status": "failed", "reason": "media_terms_required"}]
+        self.assertTrue(self.cli._is_quota_exhausted(exc(mixed)))
+        busy = mixed[:3]
+        self.assertFalse(self.cli._is_quota_exhausted(exc(busy, "aistudio_web_account_busy")))
+        timeout = [{"account_id": "acct-1", "status": "failed", "reason": "quota_exceeded"},
+                   {"account_id": "acct-2", "status": "failed", "reason": "timeout"}]
+        self.assertFalse(self.cli._is_quota_exhausted(exc(timeout, "aistudio_web_timeout")))
+        budget = [{"account_id": "acct-1", "status": "failed", "reason": "media_terms_required"},
+                  {"account_id": "acct-2", "status": "skipped", "reason": "budget_exhausted"}]
+        self.assertFalse(self.cli._is_quota_exhausted(exc(budget)))
+        late_quota = [{"account_id": "acct-1", "status": "failed", "reason": "timeout"},
+                      {"account_id": "acct-2", "status": "failed", "reason": "quota_exceeded"}]
+        self.assertFalse(self.cli._is_quota_exhausted(exc(late_quota, "aistudio_web_quota_exceeded")))
+        all_skipped = [{"account_id": f"acct-{i}", "status": "skipped", "reason": "quota_exhausted_today"} for i in (1, 2, 3)]
+        self.assertTrue(self.cli._is_quota_exhausted(exc(all_skipped, "aistudio_web_quota_exceeded")))
+        self.assertTrue(self.cli._is_quota_exhausted(self.cli.AiStudioFallbackError("aistudio_web_quota_exceeded", "no attempts")))
+
     def test_test_command_timeout_follows_timeout_flag(self):
         with mock.patch.object(self.cli.subprocess, "run") as run:
             run.return_value = subprocess.CompletedProcess("x", 0, stdout="ok", stderr="")

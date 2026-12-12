@@ -2310,18 +2310,26 @@ _JSON_ONLY_REMINDER = (
 
 
 def _is_quota_exhausted(exc: "AiStudioFallbackError") -> bool:
-    """True only when AI Studio Web said every tried account is out of free quota."""
-    if "quota" in exc.reason:
-        return True
+    """True when every AI Studio account is unusable today: out of free quota, or (for a job with images)
+    still waiting for its media-upload terms to be acknowledged. Then the free Gemini Web tier takes over."""
     m = re.search(r"attempts=(\[.*\])", exc.message or "")
-    if not m:
-        return False
-    try:
-        attempts = json.loads(m.group(1))
-    except json.JSONDecodeError:
-        return False
-    tried = [a for a in attempts if isinstance(a, dict) and a.get("status") != "skipped"]
-    return bool(tried) and all("quota" in str(a.get("reason") or "") for a in tried)
+    attempts = None
+    if m:
+        try:
+            attempts = json.loads(m.group(1))
+        except json.JSONDecodeError:
+            attempts = None
+    if not isinstance(attempts, list):
+        return "quota" in exc.reason
+    # 每个号看它最后一条记录（跳过的也算）：今天额度满了、或要传图而它还没确认传图条款，才算用不上；
+    # 时间不够没轮到（budget_exhausted）、忙、超时都是偶发，不降级
+    last: dict[str, str] = {}
+    for a in attempts:
+        if isinstance(a, dict):
+            last[str(a.get("account_id") or "")] = str(a.get("reason") or "")
+    if not last:
+        return "quota" in exc.reason
+    return all("quota" in r or r == "media_terms_required" for r in last.values())
 
 
 def _run_gemini_web(
@@ -2991,7 +2999,7 @@ def main(
                 _emit_output(_finalize_output(out), args.format)
                 return code
             except AiStudioFallbackError as exc:
-                # 只有 AI Studio 免费额度全用完才降到 Gemini 网页；别的失败如实报错，
+                # 只有 AI Studio 各号今天都用不上（额度用完，或要传图而号还没确认传图条款）才降到 Gemini 网页；别的失败如实报错，
                 # 不往 Gemini 网页乱发半成品任务。设 DELEGATE_GEMINI_FALLBACK=any 可放开
                 allow_any = _delegate_fallback_setting() == "any"
                 if backend == "auto" and not allow_any and not _is_quota_exhausted(exc):
