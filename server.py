@@ -440,7 +440,16 @@ SERVER_INSTRUCTIONS = (
 )
 
 def _extract_session_info(ctx: Context | None) -> tuple[str, str]:
-    """Extract a stable session identifier and optional client name from MCP Context."""
+    """Extract a stable session identifier and optional client name from MCP Context.
+
+    In stateless HTTP mode (``stateless_http=True``), clients may omit
+    ``mcp-session-id`` and each HTTP request constructs a fresh ``ctx.session``
+    instance. Falling back to ``id(ctx.session)`` would mint a new ephemeral
+    session ID on every tool call and break cross-call state (Read-Before-Edit,
+    work_gate PLAN/EXECUTE continuity, action-rule deduplication, and background
+    job notifications). When ``mcp-session-id`` is absent, fall back to a stable
+    key derived from ``client_name`` (or ``"default"``).
+    """
     if ctx is None:
         return "default", ""
     sid = ""
@@ -457,16 +466,16 @@ def _extract_session_info(ctx: Context | None) -> tuple[str, str]:
     try:
         sess = ctx.session
         if sess is not None:
-            if not sid:
-                sid = f"sess-{id(sess) & 0xFFFF:04x}"
             cparams = getattr(sess, "client_params", None)
             cinfo = getattr(cparams, "clientInfo", None) if cparams else None
             cname = getattr(cinfo, "name", "") if cinfo else ""
             if cname:
-                client_name = str(cname)
+                client_name = str(cname).strip()
     except Exception:
         pass
-    return sid or "default", client_name
+    if not sid:
+        sid = f"client:{client_name}" if client_name else "default"
+    return sid, client_name
 
 
 _ICON_FILE = Path(__file__).resolve().parent / "assets" / "icon.png"
@@ -502,7 +511,7 @@ def _build_server_icons() -> list[Icon]:
     return icons
 
 
-SERVER_VERSION = "2.3.0"
+SERVER_VERSION = "2.4.4"
 
 mcp = MCPServer(
     name="web-ai-local-mcp",
