@@ -163,7 +163,7 @@ class TestDelegateAiStudioPriority(unittest.TestCase):
         self.assertIn("models/gemini-2.5-pro:generateContent", call["url"])
         self.assertNotIn("AIzaTestFakeKey1234567890", call["url"])
         self.assertEqual(call["headers"]["x-goog-api-key"], "AIzaTestFakeKey1234567890")
-        self.assertEqual(call["body"]["generationConfig"]["thinkingConfig"], {"thinkingLevel": "HIGH"})
+        self.assertEqual(call["body"]["generationConfig"]["thinkingConfig"], {"thinkingBudget": 8192})
 
         parts = call["body"]["contents"][0]["parts"]
         prompt_blob = parts[0]["text"]

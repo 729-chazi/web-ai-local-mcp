@@ -129,7 +129,7 @@ def run_plan_redteam(
             prompt_text=prompt,
             attachments=None,
             account_id="",
-            model="Pro",
+            model=os.environ.get("AI_STUDIO_MODEL", "").strip() or "Pro",
             thinking="high",
             timeout_seconds=eff_timeout,
         )

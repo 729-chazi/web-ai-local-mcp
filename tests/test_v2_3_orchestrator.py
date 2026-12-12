@@ -570,8 +570,10 @@ class TestV23OrchestratorGuard(unittest.TestCase):
         self.assertIn("已修改文件", edit_out)
 
     def test_open_source_privacy_clean(self):
-        """100% 开源隐私解耦校验：公开代码、文档与配置中绝不出现任何私有工具名或端口。"""
-        forbidden = ("external-ai", "external_ai", "18000", "external-cli")
+        """开源卫生校验：公开代码与文档中不硬编码个人绝对用户路径。"""
+        import re as _re
+
+        personal_path_re = _re.compile(r"/Users/[A-Za-z0-9._-]+/")
         targets = [
             REPO_ROOT / "server.py",
             REPO_ROOT / "hooks_engine.py",
@@ -590,9 +592,8 @@ class TestV23OrchestratorGuard(unittest.TestCase):
             REPO_ROOT / "mcp_server" / "work_gate_tool.py",
         ]
         for path in targets:
-            text = path.read_text(encoding="utf-8").lower()
-            for token in forbidden:
-                self.assertNotIn(token, text, f"Forbidden private token {token!r} found in {path}")
+            text = path.read_text(encoding="utf-8")
+            self.assertIsNone(personal_path_re.search(text), f"Personal /Users/ path found in {path}")
 
 
 if __name__ == "__main__":

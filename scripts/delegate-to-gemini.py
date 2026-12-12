@@ -375,17 +375,23 @@ def _read_key_file(path_str: str) -> str:
     return ""
 
 
+def _config_file_candidates(filename: str) -> list[Path]:
+    """Candidate config paths: repo root first, then optional LOCAL_MCP_HOME, then ~/.web-ai-local-mcp."""
+    out = [_REPO_ROOT / filename]
+    custom_home = os.environ.get("LOCAL_MCP_HOME", "").strip()
+    if custom_home:
+        out.append(Path(custom_home).expanduser() / filename)
+    out.append(Path.home() / ".web-ai-local-mcp" / filename)
+    return out
+
+
 def _resolve_secret(explicit: str = "") -> str:
     if explicit and explicit.strip():
         return explicit.strip()
     env_val = os.environ.get("MCP_SECRET", "").strip()
     if env_val:
         return env_val
-    candidates = [
-        _REPO_ROOT / ".mcp_secret",
-        Path.home() / "gemini-local-mcp" / ".mcp_secret",
-    ]
-    for path in candidates:
+    for path in _config_file_candidates(".mcp_secret"):
         try:
             if path.is_file():
                 val = path.read_text(encoding="utf-8").strip()
@@ -411,12 +417,7 @@ def _resolve_ai_studio_api_key(explicit: str = "") -> str:
         if val:
             return val
 
-    env_files = [
-        _REPO_ROOT / ".env.secrets",
-        _REPO_ROOT / ".env",
-        Path.home() / "gemini-local-mcp" / ".env.secrets",
-        Path.home() / "gemini-local-mcp" / ".env",
-    ]
+    env_files = _config_file_candidates(".env.secrets") + _config_file_candidates(".env")
     for ef in env_files:
         parsed = _parse_env_file_map(ef)
         for env_key in _KEY_ENV_NAMES:
@@ -435,7 +436,7 @@ def _delegate_fallback_setting() -> str:
     val = os.environ.get("DELEGATE_GEMINI_FALLBACK", "").strip()
     if val:
         return val.lower()
-    for ef in (_REPO_ROOT / ".env", Path.home() / "gemini-local-mcp" / ".env"):
+    for ef in _config_file_candidates(".env"):
         val = _parse_env_file_map(ef).get("DELEGATE_GEMINI_FALLBACK", "").strip()
         if val:
             return val.lower()
@@ -459,7 +460,7 @@ def _configured_rule_files() -> list[str]:
     """DELEGATE_RULE_FILES (os.pathsep-separated, ~ allowed) from the env, else from the repo / home .env."""
     raw = os.environ.get("DELEGATE_RULE_FILES", "").strip()
     if not raw:
-        for ef in (_REPO_ROOT / ".env", Path.home() / "gemini-local-mcp" / ".env"):
+        for ef in _config_file_candidates(".env"):
             raw = _parse_env_file_map(ef).get("DELEGATE_RULE_FILES", "").strip()
             if raw:
                 break
@@ -549,7 +550,7 @@ def _resolve_ai_studio_model(explicit_model: str = "") -> str:
         val = os.environ.get(key, "").strip()
         if val:
             return _normalize_model_id(val)
-    for ef in (_REPO_ROOT / ".env", Path.home() / "gemini-local-mcp" / ".env"):
+    for ef in _config_file_candidates(".env"):
         parsed = _parse_env_file_map(ef)
         for key in ("AI_STUDIO_MODEL", "GEMINI_MODEL"):
             if parsed.get(key):
@@ -2090,7 +2091,7 @@ def _run_aistudio_web(
     rules_text, rule_labels = _rules_section(cwd, extra_secrets, not getattr(args, "no_rules", False))
     full_prompt = _truncate_utf8_bytes(_compose(rounds > 0), MAX_AISTUDIO_WEB_PROMPT_BYTES)
 
-    web_model = "Pro" if "pro" in model.lower() else model
+    web_model = model
     req_timeout = max(30.0, min(float(args.timeout), 1200.0))
     # 多轮查代码共用一个总时限，不让每轮各拿满 --timeout
     total_budget = max(req_timeout, float(args.timeout))
@@ -2332,7 +2333,7 @@ def _is_quota_exhausted(exc: "AiStudioFallbackError") -> bool:
     if not last:
         return "quota" in exc.reason
     # 三个号同时报「权限遭拒」多半是 AI Studio 那边出状况（实测生成近 3 分钟后整批 403），等不来，换免费的 Gemini 网页
-    # 号今天没有 Pro（模型换不上）、或页面改版拨不掉搜索开关，也算这个号用不上
+    # 目标模型选不上、或页面改版拨不掉搜索开关，也算这个号用不上
     unusable = ("media_terms_required", "permission_denied", "model_not_set", "tools_not_set")
     return all("quota" in r or r in unusable for r in last.values())
 
@@ -2583,7 +2584,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=VALID_BACKENDS,
         default="auto",
         help=(
-            "Execution backend: 'auto' (aistudio.google.com Web UI Pro daily Pro High quota first, "
+            "Execution backend: 'auto' (aistudio.google.com Web UI daily High thinking quota first, "
             "auto-fallback to Gemini Web), 'aistudio-web', 'ai-studio' (Developer REST API), "
             "or 'gemini-web' (default: auto)"
         ),
@@ -3013,7 +3014,7 @@ def main(
                     err_out = {
                         "ok": False,
                         "backend": "aistudio-web",
-                        "model": "Pro" if "pro" in model.lower() else model,
+                        "model": model,
                         "error": exc.reason,
                         "message": exc.message,
                     }
