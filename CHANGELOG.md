@@ -2,6 +2,12 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v2.4.4] - 2026-12-12
+
+### Fixed
+- **Stateless HTTP session continuity (`server.py`)**: `_extract_session_info` previously fell back to `sess-{id(ctx.session) & 0xFFFF:04x}` whenever `mcp-session-id` was absent. In `stateless_http=True` mode (such as Gemini Web over Streamable HTTP), every tool call constructs a fresh `ctx.session` object, causing a brand-new ephemeral session ID per call and falsely failing `work_gate` mechanical checks (`file not read`, `search_files not called`, or `approve_plan` reverting to `PLAN`), as well as breaking action-rule deduplication and background job notifications. When `mcp-session-id` is absent, `_extract_session_info` now falls back to a stable key (`client:<client_name>` or `default`), while preserving explicit `mcp-session-id` isolation for stateful clients.
+- Bumped `SERVER_VERSION` to `2.4.4` to align runtime version reporting with the changelog.
+
 ## [v2.4.3] - 2026-12-12
 
 ### Fixed
