@@ -14,6 +14,8 @@ def _load_cli():
     spec = importlib.util.spec_from_file_location("delegate_to_gemini_v225", cli_path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    # 测试不读开发机 .env 里的全局规则文件（v2.4.1 起每次复审会带上）
+    module._configured_rule_files = lambda: []
     return module
 
 

@@ -441,6 +441,99 @@ def _delegate_fallback_setting() -> str:
     return ""
 
 
+# ---- 规则文件：复审方按用户自己的规矩挑问题 ----
+PROJECT_RULE_NAMES = ("AGENTS.md", "CLAUDE.md")
+MAX_RULE_FILE_BYTES = 64 * 1024
+MAX_RULES_TOTAL_BYTES = 160 * 1024
+RULES_PREAMBLE = (
+    "## Project and team rules (judge the change against these)\n"
+    "These files are the user's own engineering rules. Report a violation by the code, UI text, design tokens, "
+    "data compatibility, tests or repository content under review as a finding, citing the rule (file and heading) "
+    "and the offending file:line. Ignore rules that only govern how the assistant talks to the user, schedules work, "
+    "uses devices or accounts. Where a project rule and a global rule disagree, the project rule wins.\n"
+)
+
+
+def _configured_rule_files() -> list[str]:
+    """DELEGATE_RULE_FILES (os.pathsep-separated, ~ allowed) from the env, else from the repo / home .env."""
+    raw = os.environ.get("DELEGATE_RULE_FILES", "").strip()
+    if not raw:
+        for ef in (_REPO_ROOT / ".env", Path.home() / "gemini-local-mcp" / ".env"):
+            raw = _parse_env_file_map(ef).get("DELEGATE_RULE_FILES", "").strip()
+            if raw:
+                break
+    return [x.strip() for x in raw.split(os.pathsep) if x.strip()]
+
+
+def _collect_rule_files(cwd: Path) -> list[tuple[str, Path]]:
+    """Project rule files (AGENTS.md / CLAUDE.md in cwd and the git root) first, then the configured global ones."""
+    found: list[tuple[str, Path]] = []
+    seen: set[str] = set()
+
+    def _add(label: str, path: Path, confine_to: Path | None = None) -> None:
+        try:
+            resolved = path.expanduser().resolve()
+        except (OSError, RuntimeError):
+            return
+        key = _norm_path_str(resolved)
+        if key in seen or not resolved.is_file() or _is_sensitive_path_local(resolved):
+            return
+        if confine_to is not None and not _is_within_dir(resolved, confine_to):
+            return  # 仓库里的 AGENTS.md 是指向仓库外的快捷方式：不读（只有用户自己配的全局规则可以在外面）
+        seen.add(key)
+        found.append((label, resolved))
+
+    dirs = [cwd.resolve()]
+    rc, top = _run_git_text(cwd, ["rev-parse", "--show-toplevel"])
+    if rc == 0 and top.strip():
+        top_path = Path(top.strip()).resolve()
+        if top_path not in dirs:
+            dirs.append(top_path)
+    for d in dirs:
+        for name in PROJECT_RULE_NAMES:
+            cand = d / name
+            _add(f"project: {os.path.relpath(cand, cwd.resolve())}", cand, confine_to=d)
+    for raw in _configured_rule_files():
+        _add(f"global: {raw}", Path(raw))
+    return found
+
+
+def _rules_section(cwd: Path, extra_secrets: list[tuple[str, str]], enabled: bool = True) -> tuple[str, list[str]]:
+    """Prompt section with the rule files (redacted, size-capped) and the labels that went in."""
+    if not enabled:
+        return "", []
+    blocks: list[str] = []
+    labels: list[str] = []
+    omitted: list[str] = []
+    used = 0
+    for label, path in _collect_rule_files(cwd):
+        try:
+            with path.open("rb") as fh:
+                raw = fh.read(MAX_RULE_FILE_BYTES + 4)  # 只读够用的部分，配错一个大文件也不会占满内存
+        except OSError:
+            continue
+        if _is_probably_binary(raw):
+            continue
+        text = _redact_text(raw.decode("utf-8", errors="replace"), extra_secrets)
+        left = MAX_RULES_TOTAL_BYTES - used
+        if left < 1024:
+            omitted.append(label)
+            continue
+        # 排在前面的规则优先；超出总量的那份截短，再往后的整份略去并写明
+        text = _truncate_utf8_bytes(text, min(MAX_RULE_FILE_BYTES, left), suffix="\n...[rule file truncated]...")
+        used += len(text.encode("utf-8"))
+        labels.append(label)
+        longest = max((len(m) for m in re.findall(r"`+", text)), default=0)
+        fence = "`" * max(3, longest + 1)  # 外层围栏比文件里最长的反引号串还长，文件内的代码块不会提前收尾
+        blocks.append(f"#### {label}\n{fence}markdown\n{text}\n{fence}")
+    if omitted:
+        blocks.append("(rule files omitted, over the size budget: " + ", ".join(omitted) + ")")
+        labels.extend(f"{lab} (omitted: over budget)" for lab in omitted)
+    if not blocks:
+        return "", []
+    return RULES_PREAMBLE + "\n" + "\n\n".join(blocks) + "\n", labels
+
+
 def _normalize_model_id(raw_model: str) -> str:
     m = str(raw_model or "").strip()
     if m.lower().startswith("models/"):
@@ -554,6 +647,8 @@ def _emit_output(data: dict[str, Any], fmt: str) -> None:
             print(f"sim_screenshot={shot}")
         if data.get("explored"):
             print(f"explored={len(data['explored'])} lookup(s)")
+        if data.get("rules"):
+            print("rules=" + ", ".join(data["rules"]))
         for att in data.get("rotations") or []:
             print(f"rotation={att.get('account_id')}:{att.get('status')}:{att.get('reason') or ''}")
         if summary:
@@ -1517,11 +1612,13 @@ def _run_ai_studio(
             f"```text\n{redacted_test_out or '(no output)'}\n```"
         )
 
+    rules_text, rule_labels = _rules_section(cwd, extra_secrets, not getattr(args, "no_rules", False))
     user_prompt = (
         f"# Delegated Task ({args.mode})\n"
         f"- Working directory: `{cwd}`\n"
         f"- Task instructions:\n{redacted_prompt or '(none provided)'}\n\n"
         f"{test_section}\n\n"
+        f"{rules_text}\n"
         f"## Repository Context\n{_redact_text(git_context, extra_secrets)}\n"
     ).strip()
     parts.insert(0, {"text": user_prompt})
@@ -1626,6 +1723,8 @@ def _run_ai_studio(
         "state": state,
         **normalized,
     }
+    if rule_labels:
+        out["rules"] = rule_labels
     if state == "needs_human":
         return EXIT_NEEDS_HUMAN, out
     return (EXIT_PASSED if state == "passed" else EXIT_FAILED), out
@@ -1891,9 +1990,11 @@ def _run_aistudio_web(
             f"- Working directory: `{cwd}`\n"
             f"- Task instructions:\n{redacted_prompt or '(none provided)'}\n\n"
             f"{test_section}\n\n"
+            f"{rules_text}\n"
             f"## Repository Context\n{_redact_text(git_context, extra_secrets)}\n"
         ).strip()
 
+    rules_text, rule_labels = _rules_section(cwd, extra_secrets, not getattr(args, "no_rules", False))
     full_prompt = _truncate_utf8_bytes(_compose(rounds > 0), MAX_AISTUDIO_WEB_PROMPT_BYTES)
 
     web_model = "Pro" if "pro" in model.lower() else model
@@ -2020,6 +2121,8 @@ def _run_aistudio_web(
         out["explored"] = explored[:40]
     if rotations:
         out["rotations"] = rotations[:6]
+    if rule_labels:
+        out["rules"] = rule_labels
     if state == "needs_human":
         return EXIT_NEEDS_HUMAN, out
     return (EXIT_PASSED if state == "passed" else EXIT_FAILED), out
@@ -2062,6 +2165,19 @@ def _run_gemini_web(
     base_url = origin
     timeout_sec = max(5.0, float(args.timeout))
     poll_wait = max(1.0, min(60.0, float(args.poll_wait)))
+    rule_labels: list[str] = []
+    if not getattr(args, "no_rules", False):
+        # Gemini 网页版能用 MCP 自己读文件：告诉它先读哪几份规则
+        found_rules = _collect_rule_files(Path(cwd))
+        rule_labels = [label for label, _p in found_rules]
+        rule_paths = [str(p) for _label, p in found_rules]
+        if rule_paths:
+            prompt_text = (
+                prompt_text
+                + "\n\nBefore reviewing, read these rule files with the local MCP tools and judge the change against them "
+                "(project rules win over global ones; ignore rules about how the assistant talks to the user):\n"
+                + "\n".join(f"- {p}" for p in rule_paths)
+            )
 
     create_payload: dict[str, Any] = {
         "mode": args.mode,
@@ -2078,6 +2194,8 @@ def _run_gemini_web(
         enriched = {"backend": "gemini-web", **obj}
         if fallback_reason:
             enriched["fallback_reason"] = fallback_reason
+        if rule_labels:
+            enriched["rules"] = rule_labels
         return enriched
 
     try:
@@ -2370,6 +2488,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--sim-save-dir",
         default="",
         help="Folder to keep the --sim-shot PNGs as NAME.png (default: temp files cleaned up automatically)",
+    )
+    parser.add_argument(
+        "--no-rules",
+        action="store_true",
+        default=False,
+        help="Do not send the project AGENTS.md / CLAUDE.md and the DELEGATE_RULE_FILES global rules to the reviewer",
     )
     parser.add_argument(
         "--explore-rounds",
