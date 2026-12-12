@@ -2311,7 +2311,8 @@ _JSON_ONLY_REMINDER = (
 
 def _is_quota_exhausted(exc: "AiStudioFallbackError") -> bool:
     """True when every AI Studio account is unusable for this job: out of free quota, (for a job with images)
-    still waiting for its media-upload terms, or refused by AI Studio with "permission denied".
+    still waiting for its media-upload terms, refused by AI Studio with "permission denied", without the
+    target model today, or with a tool switch (Google Search grounding) that could not be turned off.
     Then the free Gemini Web tier takes over."""
     m = re.search(r"attempts=(\[.*\])", exc.message or "")
     attempts = None
@@ -2331,7 +2332,9 @@ def _is_quota_exhausted(exc: "AiStudioFallbackError") -> bool:
     if not last:
         return "quota" in exc.reason
     # 三个号同时报「权限遭拒」多半是 AI Studio 那边出状况（实测生成近 3 分钟后整批 403），等不来，换免费的 Gemini 网页
-    return all("quota" in r or r in ("media_terms_required", "permission_denied") for r in last.values())
+    # 号今天没有 Pro（模型换不上）、或页面改版拨不掉搜索开关，也算这个号用不上
+    unusable = ("media_terms_required", "permission_denied", "model_not_set", "tools_not_set")
+    return all("quota" in r or r in unusable for r in last.values())
 
 
 def _run_gemini_web(

@@ -2,6 +2,16 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v2.4.7] - 2026-12-12
+
+### Fixed
+- **Root cause of the whole-batch "permission denied" on AI Studio**: the worker never touched the Run settings tool switches, so "Grounding with Google Search" stayed on (AI Studio's default). When the model decided to search mid-generation, the free tier answered HTTP 403 after minutes of work. The worker now turns Google Search grounding off, Code execution on and URL context off before every send (override with `MCP_AISTUDIO_GROUNDING`, `MCP_AISTUDIO_CODE_EXECUTION`, `MCP_AISTUDIO_URL_CONTEXT`), re-reads the switches, expands a collapsed Tools section when needed, and refuses to send with `tools_not_set` if grounding is still on.
+- **Wrong model**: "gemini 4" counted as a Pro match, so a default "Gemini 2.5 Flash" was accepted as Pro. Only the target model name matches now (`gemini-2.5-pro` still normalizes to Pro), and the label is verified after selection; a mismatch stops with `model_not_set` and rotates to the next account.
+- `model_not_set` and `tools_not_set` on every account fall back to the free Gemini Web tier.
+
+### Added
+- `logs/aistudio-runs.log`: one line per send with the model label and tool switch states (capped at 256 KB).
+
 ## [v2.4.6] - 2026-12-12
 
 ### Fixed
