@@ -44,6 +44,20 @@ def _make_watcher_req(path: str, body_obj: dict):
     return Request(scope, _receive)
 
 
+
+def _rpc_from_readline(fake_readline):
+    """把旧式「写一行、读一行」的假工作进程接到 headless_resume._worker_rpc 上（v2.4 起按 id 多路调用）。"""
+
+    def rpc(payload, timeout_s, proc=None, guard_account=""):
+        payload = {"id": "rpc-test", **payload}
+        proc.stdin.write(json.dumps(payload) + "\n")
+        res = json.loads(fake_readline(proc, timeout_s))
+        if str(res.get("id") or "") != payload["id"]:
+            raise RuntimeError("无头浏览器工作进程响应 ID 不匹配")
+        return res
+
+    return rpc
+
 class TestModelLockV222(unittest.TestCase):
     def setUp(self):
         self._orig_sessions = dict(headless_resume._WATCHED_SESSIONS)
@@ -80,7 +94,7 @@ class TestModelLockV222(unittest.TestCase):
 
         headless_resume._ENABLED = True
         with mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=fake_proc), mock.patch.object(
-            headless_resume, "_readline_with_timeout", side_effect=_fake_readline
+            headless_resume, "_worker_rpc", side_effect=_rpc_from_readline(_fake_readline)
         ), mock.patch.object(headless_resume, "_save_watcher_config_locked"):
             res = headless_resume.trigger_headless_resume(url, source="poll")
         self.assertTrue(res["ok"])
@@ -102,7 +116,7 @@ class TestModelLockV222(unittest.TestCase):
 
         with mock.patch.dict(os.environ, {"MCP_HEADLESS_LOCK_MODEL": "Pro"}), mock.patch.object(
             headless_resume, "_ensure_worker_locked", return_value=fake_proc2
-        ), mock.patch.object(headless_resume, "_readline_with_timeout", side_effect=_fake_readline2), mock.patch.object(
+        ), mock.patch.object(headless_resume, "_worker_rpc", side_effect=_rpc_from_readline(_fake_readline2)), mock.patch.object(
             headless_resume, "_save_watcher_config_locked"
         ):
             headless_resume._WATCHED_SESSIONS[url]["last_resumed_at"] = 0
@@ -140,7 +154,7 @@ class TestModelLockV222(unittest.TestCase):
 
         with mock.patch.dict(os.environ, {"MCP_HEADLESS_LOCK_MODEL": "Pro"}), mock.patch.object(
             headless_resume, "_ensure_worker_locked", return_value=fake_proc
-        ), mock.patch.object(headless_resume, "_readline_with_timeout", side_effect=_fake_readline):
+        ), mock.patch.object(headless_resume, "_worker_rpc", side_effect=_rpc_from_readline(_fake_readline)):
             res = headless_resume.dispatch_delegate_task(task_id="dlg_m1", prompt_text="Check")
             res_off = headless_resume.dispatch_delegate_task(task_id="dlg_m2", prompt_text="Check", lock_model="off")
         self.assertTrue(res["ok"])
@@ -170,7 +184,7 @@ class TestModelLockV222(unittest.TestCase):
             )
 
         with mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=fake_proc), mock.patch.object(
-            headless_resume, "_readline_with_timeout", side_effect=_fake_readline
+            headless_resume, "_worker_rpc", side_effect=_rpc_from_readline(_fake_readline)
         ):
             res = headless_resume.run_aistudio_web_task(prompt_text="Review code", model="Pro", thinking="high")
         self.assertTrue(res["ok"])

@@ -58,6 +58,20 @@ def _make_req(
     return Request(scope, _receive)
 
 
+
+def _rpc_from_readline(fake_readline):
+    """把旧式「写一行、读一行」的假工作进程接到 headless_resume._worker_rpc 上（v2.4 起按 id 多路调用）。"""
+
+    def rpc(payload, timeout_s, proc=None, guard_account=""):
+        payload = {"id": "rpc-test", **payload}
+        proc.stdin.write(json.dumps(payload) + "\n")
+        res = json.loads(fake_readline(proc, timeout_s))
+        if str(res.get("id") or "") != payload["id"]:
+            raise RuntimeError("无头浏览器工作进程响应 ID 不匹配")
+        return res
+
+    return rpc
+
 class _FakeHttpResponse:
     def __init__(self, status: int, body: dict):
         self.status = status
@@ -229,8 +243,8 @@ class TestDelegateDispatchAndCli(unittest.TestCase):
 
         with mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=fake_proc), mock.patch.object(
             headless_resume,
-            "_readline_with_timeout",
-            side_effect=_fake_readline,
+            "_worker_rpc",
+            side_effect=_rpc_from_readline(_fake_readline),
         ):
             res = headless_resume.dispatch_delegate_task(
                 task_id="dlg_123",
@@ -258,8 +272,8 @@ class TestDelegateDispatchAndCli(unittest.TestCase):
         fake_proc2 = type("FakeProc", (), {"stdin": fake_stdin2, "stdout": io.StringIO()})()
         with mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=fake_proc2), mock.patch.object(
             headless_resume,
-            "_readline_with_timeout",
-            return_value=json.dumps({"id": "wrong_id", "ok": True}),
+            "_worker_rpc",
+            side_effect=_rpc_from_readline(lambda _p, _t: json.dumps({"id": "wrong_id", "ok": True})),
         ):
             res_mismatch = headless_resume.dispatch_delegate_task(task_id="dlg_mis", prompt_text="hi")
         self.assertFalse(res_mismatch["ok"])
