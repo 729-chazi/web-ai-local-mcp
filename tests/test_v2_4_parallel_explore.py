@@ -1,0 +1,629 @@
+"""v2.4: parallel accounts, multi-turn repo exploration, whole-rotation retry, multi-screen capture."""
+
+import argparse
+import importlib.util
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import textwrap
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import headless_resume
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+# A stand-in worker: answers each command after the delay it asks for, so replies come back out of order.
+_FAKE_WORKER = textwrap.dedent(
+    """
+    import json, sys, threading, time
+    lock = threading.Lock()
+    def handle(req):
+        time.sleep(float(req.get("delay", 0)))
+        if req.get("cmd") == "die":
+            import os; os._exit(3)
+        with lock:
+            sys.stdout.write(json.dumps({"id": req["id"], "ok": True, "echo": req.get("tag")}) + "\\n")
+            sys.stdout.flush()
+    for line in sys.stdin:
+        line = line.strip()
+        if line:
+            threading.Thread(target=handle, args=(json.loads(line),), daemon=True).start()
+    """
+)
+
+
+def _load_cli():
+    spec = importlib.util.spec_from_file_location("delegate_cli_v24", REPO_ROOT / "scripts" / "delegate-to-gemini.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestWorkerRpcMultiplexing(unittest.TestCase):
+    def setUp(self):
+        self.proc = subprocess.Popen(
+            [sys.executable, "-c", _FAKE_WORKER],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+        )
+
+    def tearDown(self):
+        try:
+            self.proc.kill()
+            self.proc.wait(timeout=2)
+        except Exception:
+            pass
+        for pipe in (self.proc.stdin, self.proc.stdout):
+            try:
+                pipe.close()
+            except Exception:
+                pass
+
+    def test_two_calls_overlap_and_get_their_own_replies(self):
+        results = {}
+
+        def call(tag, delay):
+            results[tag] = headless_resume._worker_rpc(
+                {"cmd": "aistudio_web", "tag": tag, "delay": delay}, 10.0, proc=self.proc
+            )
+
+        t0 = time.monotonic()
+        threads = [threading.Thread(target=call, args=("slow", 1.2)), threading.Thread(target=call, args=("fast", 0.2))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        elapsed = time.monotonic() - t0
+        self.assertEqual(results["slow"]["echo"], "slow")
+        self.assertEqual(results["fast"]["echo"], "fast")
+        self.assertLess(elapsed, 2.0, "两个号的任务应同时跑，而不是排队相加")
+
+    def test_timeout_leaves_worker_alive_and_dead_worker_fails_fast(self):
+        with self.assertRaises(TimeoutError):
+            headless_resume._worker_rpc({"cmd": "x", "delay": 2}, 0.3, proc=self.proc)
+        self.assertIsNone(self.proc.poll(), "超时不能杀掉工作进程：别的号可能正在里面跑")
+        t0 = time.monotonic()
+        with self.assertRaises(RuntimeError):
+            headless_resume._worker_rpc({"cmd": "die"}, 10.0, proc=self.proc)
+        self.assertLess(time.monotonic() - t0, 5.0)
+
+
+class TestBusyAccountsAndRetry(unittest.TestCase):
+    def tearDown(self):
+        headless_resume._AISTUDIO_BUSY.clear()
+        headless_resume._AISTUDIO_SESSIONS.clear()
+
+    def test_idle_accounts_go_first(self):
+        headless_resume._AISTUDIO_BUSY["acct-3"] = 1
+        self.assertEqual(headless_resume._order_by_idle(["acct-3", "acct-1", "acct-2"]), ["acct-1", "acct-2", "acct-3"])
+
+    def test_concurrent_tasks_take_different_accounts(self):
+        seen = []
+        gate = threading.Event()
+
+        def fake_single(*, acct, clean_prompt, attachments, model, thinking, timeout_seconds, keep_session=False):
+            seen.append(acct)
+            gate.wait(2)
+            return {"ok": True, "text": "{}", "account_id": acct}
+
+        with mock.patch.dict(os.environ, {"MCP_AISTUDIO_ACCOUNTS": "acct-3,acct-1,acct-2"}), mock.patch.object(
+            headless_resume, "_run_aistudio_web_single", side_effect=fake_single
+        ):
+            threads = [
+                threading.Thread(target=headless_resume.run_aistudio_web_task, kwargs={"prompt_text": f"p{i}"})
+                for i in range(3)
+            ]
+            for t in threads:
+                t.start()
+                time.sleep(0.15)
+            gate.set()
+            for t in threads:
+                t.join()
+        self.assertEqual(sorted(seen), ["acct-1", "acct-2", "acct-3"])
+        self.assertEqual(headless_resume._AISTUDIO_BUSY, {})
+
+    def test_all_accounts_flaky_get_one_more_full_rotation(self):
+        calls = []
+
+        def fake_single(*, acct, clean_prompt, attachments, model, thinking, timeout_seconds, keep_session=False):
+            calls.append(acct)
+            if len(calls) <= 2:
+                return {"ok": False, "reason": "ui_not_ready", "error": "no composer", "account_id": acct}
+            return {"ok": True, "text": "{}", "account_id": acct}
+
+        with mock.patch.dict(os.environ, {"MCP_AISTUDIO_ACCOUNTS": "acct-3,acct-1"}), mock.patch.object(
+            headless_resume, "_run_aistudio_web_single", side_effect=fake_single
+        ):
+            res = headless_resume.run_aistudio_web_task(prompt_text="review", timeout_seconds=600)
+        self.assertTrue(res["ok"])
+        self.assertEqual(calls, ["acct-3", "acct-1", "acct-3"])
+        self.assertEqual([a["status"] for a in res["attempts"]], ["failed", "failed", "ok"])
+
+    def test_quota_on_every_account_is_not_retried(self):
+        with mock.patch.dict(os.environ, {"MCP_AISTUDIO_ACCOUNTS": "acct-3,acct-1"}), mock.patch.object(
+            headless_resume,
+            "_run_aistudio_web_single",
+            side_effect=lambda **kw: {"ok": False, "reason": "quota_exceeded", "account_id": kw["acct"]},
+        ), mock.patch.object(headless_resume, "_mark_aistudio_account_exhausted_today"):
+            res = headless_resume.run_aistudio_web_task(prompt_text="review", timeout_seconds=600)
+        self.assertEqual(res["reason"], "quota_exceeded")
+        self.assertEqual(len(res["attempts"]), 2)
+
+    def test_kept_session_holds_account_until_closed(self):
+        live = mock.Mock()
+        live.poll.return_value = None
+        with mock.patch.object(headless_resume, "_WORKER_PROC", live), mock.patch.dict(
+            os.environ, {"MCP_AISTUDIO_ACCOUNTS": "acct-3,acct-1"}
+        ), mock.patch.object(
+            headless_resume,
+            "_run_aistudio_web_single",
+            side_effect=lambda **kw: {"ok": True, "text": "{}", "session_id": "s-1", "account_id": kw["acct"], "_proc": live},
+        ):
+            res = headless_resume.run_aistudio_web_task(prompt_text="review", keep_session=True)
+        self.assertEqual(res["session_id"], "s-1")
+        self.assertEqual(headless_resume._AISTUDIO_BUSY.get("acct-3"), 1)
+        self.assertEqual(headless_resume._order_by_idle(["acct-3", "acct-1"]), ["acct-1", "acct-3"])
+
+        with mock.patch.object(headless_resume, "_worker_rpc", return_value={"ok": True, "text": "more", "id": "x"}):
+            fu = headless_resume.aistudio_followup(session_id="s-1", prompt_text="here are the files")
+        self.assertTrue(fu["ok"])
+        self.assertEqual(fu["account_id"], "acct-3")
+
+        with mock.patch.object(headless_resume, "_worker_rpc", return_value={"ok": True, "closed": True}):
+            headless_resume.aistudio_close_session(session_id="s-1")
+        self.assertEqual(headless_resume._AISTUDIO_BUSY, {})
+        gone = headless_resume.aistudio_followup(session_id="s-1", prompt_text="again")
+        self.assertEqual(gone["reason"], "session_gone")
+
+    def test_worker_death_frees_kept_sessions(self):
+        dead = mock.Mock()
+        dead.poll.return_value = 1
+        headless_resume._AISTUDIO_SESSIONS["s-2"] = {"account_id": "acct-2", "last_used": time.monotonic(), "proc": dead}
+        headless_resume._AISTUDIO_BUSY["acct-2"] = 1
+        self.assertEqual(headless_resume._order_by_idle(["acct-2", "acct-1"]), ["acct-2", "acct-1"])
+        self.assertEqual(headless_resume._AISTUDIO_BUSY, {})
+        res = headless_resume.aistudio_followup(session_id="s-2", prompt_text="x")
+        self.assertEqual(res["reason"], "session_gone")
+
+    def test_reservation_is_atomic_and_explicit_dead_proc_is_not_replaced(self):
+        picks = []
+        barrier = threading.Barrier(3)
+
+        def grab():
+            barrier.wait()
+            picks.append(headless_resume._reserve_next_account(["acct-3", "acct-1", "acct-2"]))
+
+        threads = [threading.Thread(target=grab) for _ in range(3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(sorted(picks), ["acct-1", "acct-2", "acct-3"])
+        dead = mock.Mock()
+        dead.poll.return_value = 0
+        with mock.patch.object(headless_resume, "_ensure_worker_locked") as spawn:
+            with self.assertRaises(RuntimeError):
+                headless_resume._worker_rpc({"cmd": "x"}, 1.0, proc=dead)
+        spawn.assert_not_called()
+
+    def test_login_close_clears_that_accounts_sessions(self):
+        headless_resume._AISTUDIO_SESSIONS["s-9"] = {"account_id": "acct-1", "last_used": time.monotonic(), "proc": None}
+        headless_resume._AISTUDIO_BUSY["acct-1"] = 1
+        live = mock.Mock()
+        live.poll.return_value = None
+        with tempfile.TemporaryDirectory() as cfg, mock.patch.object(
+            headless_resume, "_WATCHER_CONFIG_DIR", Path(cfg)
+        ), mock.patch.object(headless_resume, "_WORKER_PROC", live), mock.patch.object(
+            headless_resume, "_worker_rpc", return_value={"ok": True}
+        ), mock.patch.object(headless_resume, "_find_chrome_binary", return_value="/bin/true"), mock.patch.object(
+            headless_resume, "_is_profile_locked_by_live_process", return_value=True
+        ):
+            headless_resume.launch_watcher_login("acct-1")
+        self.assertEqual(headless_resume._AISTUDIO_SESSIONS, {})
+        self.assertEqual(headless_resume._AISTUDIO_BUSY, {})
+
+    def test_guard_is_checked_under_the_write_lock(self):
+        live = mock.Mock()
+        live.poll.return_value = None
+        with headless_resume._login_window("acct-2"):
+            with self.assertRaises(headless_resume._AccountBusy):
+                headless_resume._worker_rpc({"cmd": "x"}, 1.0, proc=live, guard_account="acct-2")
+        live.stdin.write.assert_not_called()
+
+    def test_session_not_kept_when_login_opened_during_the_task(self):
+        live = mock.Mock()
+        live.poll.return_value = None
+
+        def single(**kw):
+            with headless_resume._login_window(kw["acct"]):
+                pass  # 任务进行中有人开过登录窗口，关掉了这个号的浏览器
+            return {"ok": True, "text": "{}", "session_id": "s-7", "account_id": kw["acct"], "_proc": live}
+
+        with mock.patch.dict(os.environ, {"MCP_AISTUDIO_ACCOUNTS": "acct-3"}), mock.patch.object(
+            headless_resume, "_run_aistudio_web_single", side_effect=single
+        ):
+            res = headless_resume.run_aistudio_web_task(prompt_text="review", keep_session=True)
+        self.assertTrue(res["ok"])
+        self.assertNotIn("session_id", res)
+        self.assertEqual(headless_resume._AISTUDIO_SESSIONS, {})
+        self.assertEqual(headless_resume._AISTUDIO_BUSY, {})
+
+    def test_login_window_blocks_the_account(self):
+        with headless_resume._login_window("acct-1"):
+            res = headless_resume._run_aistudio_web_single(
+                acct="acct-1", clean_prompt="p", attachments=[], model="Pro", thinking="high", timeout_seconds=30
+            )
+        self.assertEqual(res["reason"], "account_busy")
+
+
+class TestRepoTools(unittest.TestCase):
+    def setUp(self):
+        self.cli = _load_cli()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        (self.root / "src").mkdir()
+        (self.root / "src" / "a.py").write_text("".join(f"line {i}\n" for i in range(1, 901)), encoding="utf-8")
+        (self.root / "src" / "b.py").write_text("def handle_add_plan():\n    pass\n", encoding="utf-8")
+        (self.root / ".env").write_text("SECRET=1\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        subprocess.run(["git", "add", "src"], cwd=self.root, check=True)
+        subprocess.run(
+            ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init"], cwd=self.root, check=True
+        )
+        self.tools = self.cli.delegate_explore.RepoTools(
+            self.root, is_sensitive=self.cli._is_sensitive_path_local, redact=lambda t: t
+        )
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_read_is_numbered_and_capped(self):
+        out = self.tools.read({"path": "src/a.py", "start": 10, "end": 2000})
+        self.assertIn("   10  line 10", out)
+        self.assertIn("lines 10-409 of 900", out)
+
+    def test_escape_and_sensitive_paths_are_refused(self):
+        text, summary = self.tools.run(
+            [
+                {"tool": "read", "path": "../../etc/passwd"},
+                {"tool": "read", "path": ".env"},
+                {"tool": "rm", "path": "src"},
+            ]
+        )
+        self.assertEqual(text.count("ERROR:"), 3)
+        self.assertTrue(all(s.endswith("(error)") for s in summary))
+        self.assertTrue((self.root / "src").exists())
+
+    def test_grep_ls_and_git(self):
+        self.assertIn("src/b.py:1:def handle_add_plan", self.tools.grep({"pattern": "handle_add_plan"}))
+        self.assertIn("a.py", self.tools.ls({"path": "src"}))
+        self.assertNotIn(".env", self.tools.ls({"path": "."}))
+        self.assertIn("init", self.tools.git_log({}))
+        with self.assertRaises(ValueError):
+            self.tools.git_show({"rev": "--output=/tmp/x"})
+
+    def test_review_fixes_symlink_git_internals_bounds_and_redaction(self):
+        outside = Path(self.tmp.name).parent / f"outside-{os.getpid()}.txt"
+        outside.write_text("leak-me\n", encoding="utf-8")
+        try:
+            (self.root / "src" / "link.txt").symlink_to(outside)
+            plain = self.cli.delegate_explore.RepoTools(
+                self.root, is_sensitive=self.cli._is_sensitive_path_local, redact=lambda t: t
+            )
+            plain._is_git = False
+            self.assertNotIn("leak-me", plain.grep({"pattern": "leak"}))
+            text, _ = self.tools.run([{"tool": "read", "path": "src/link.txt"}])
+            self.assertIn("ERROR", text)
+        finally:
+            outside.unlink()
+        text, _ = self.tools.run(
+            [
+                {"tool": "read", "path": ".git/config"},
+                {"tool": "read", "path": "src/b.py", "start": 99},
+                {"tool": "read", "path": "src/b.py", "start": [1]},
+                {"tool": "grep", "pattern": "("},
+                {"tool": "git_show", "rev": "HEAD~5..HEAD"},
+            ]
+        )
+        self.assertEqual(text.count("ERROR:"), 4)
+        self.assertIn("past the end", text)
+        blob = subprocess.run(["git", "rev-parse", "HEAD:src/b.py"], cwd=self.root, capture_output=True, text=True).stdout.strip()
+        with self.assertRaises(ValueError):
+            self.tools.git_show({"rev": blob})
+        # 先打码再截断：跨越截断点的密钥也要被认出来
+        secret = "sk-" + "A" * 40
+        redacting = self.cli.delegate_explore.RepoTools(
+            self.root, is_sensitive=self.cli._is_sensitive_path_local, redact=lambda t: t.replace(secret, "[X]")
+        )
+        # 让密钥正好跨在 40 KiB 截断点上：表头 26 字节 + 两行行号前缀 14 字节 + 换行 1 字节，密钥从截断点前 20 字节开始
+        filler = "x" * (self.cli.delegate_explore.MAX_ITEM_BYTES - 26 - 15 - 20)
+        (self.root / "src" / "big.py").write_text(filler + "\n" + secret + "\n", encoding="utf-8")
+        text, _ = redacting.run([{"tool": "read", "path": "src/big.py"}])
+        self.assertNotIn("sk-AAAA", text)
+
+    def test_git_show_withholds_sensitive_patch(self):
+        (self.root / "id_rsa").write_text("PRIVATE\n", encoding="utf-8")
+        (self.root / "src" / "c.py").write_text("ok = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-f", "id_rsa", "src/c.py"], cwd=self.root, check=True)
+        subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "two"], cwd=self.root, check=True)
+        out = self.tools.git_show({"rev": "HEAD"})
+        self.assertIn("ok = 1", out)
+        self.assertNotIn("PRIVATE", out)
+
+    def test_ls_hides_bad_symlinks(self):
+        (self.root / "src" / "loop").symlink_to(self.root / "src" / "loop")
+        (self.root / "src" / "out").symlink_to("/etc")
+        (self.root / "src" / "gitcfg").symlink_to(self.root / ".git" / "config")
+        (self.root / "src" / "dangling").symlink_to(self.root / "src" / "missing.py")
+        listing = self.tools.ls({"path": "src"})
+        for name in ("loop", "out", "gitcfg", "dangling"):
+            self.assertNotIn(name, listing)
+        self.assertIn("a.py", listing)
+
+    def test_root_glob_grep_and_diff_header_with_spaces(self):
+        self.assertIn("src/b.py:1:", self.tools.grep({"pattern": "handle_add_plan", "glob": "*.py"}))
+        ex = self.cli.delegate_explore
+        self.assertEqual(ex._diff_header_paths("diff --git a/my dir/id_rsa b/my dir/id_rsa"), ["my dir/id_rsa"])
+        self.assertIn("new.env", ex._diff_header_paths("diff --git a/old b/new.env"))
+        self.assertEqual(ex._diff_header_paths('diff --git "a/x\\"y.pem" "b/x\\"y.pem"'), ['x"y.pem', 'x"y.pem'])
+        self.assertIsNone(ex._diff_header_paths('diff --git "a/broken'))
+        self.assertIsNone(ex._diff_header_paths('diff --git a/my dir/foo.txt "b/dir/a\\"b/.env"'))
+        self.assertIsNone(ex._diff_header_paths("diff --git id_rsa id_rsa"))
+
+    def test_request_block_vs_final_report(self):
+        ex = self.cli.delegate_explore
+        self.assertEqual(ex.extract_requests({"requests": [{"tool": "read", "path": "a"}]})[0]["tool"], "read")
+        self.assertIsNone(ex.extract_requests({"status": "passed", "requests": [{"tool": "read"}]}))
+        self.assertIsNone(ex.extract_requests({"requests": []}))
+
+
+class TestCliExploreLoop(unittest.TestCase):
+    def setUp(self):
+        self.cli = _load_cli()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        (self.root / "app.py").write_text("def total():\n    return 41 + 1\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _args(self, rounds):
+        return argparse.Namespace(
+            host="127.0.0.1", port=8765, test_cmd="", auto_context=False, max_auto_context=0, mode="review",
+            account="", thinking="high", timeout=60.0, base="", path=[], explore_rounds=rounds,
+        )
+
+    def test_reviewer_reads_a_file_then_answers(self):
+        calls = []
+        replies = [
+            (200, {"ok": True, "session_id": "s-9", "account_id": "acct-1",
+                   "text": json.dumps({"requests": [{"tool": "read", "path": "app.py"}], "why": "check total"})}),
+            (200, {"ok": True, "account_id": "acct-1",
+                   "text": json.dumps({"status": "passed", "summary": "total is fine", "tests_passed": True})}),
+            (200, {"ok": True, "closed": True}),
+        ]
+
+        def fake_http(opener, method, url, origin, payload=None, timeout=30.0, secret="", extra_headers=None):
+            calls.append((url, payload))
+            return replies.pop(0)
+
+        with mock.patch.object(self.cli, "_http_json", side_effect=fake_http):
+            code, out = self.cli._run_aistudio_web(
+                args=self._args(3), prompt_text="review", cwd=self.root, validated_attachments=[], context_files=[],
+                model="Pro", http_opener=None, secret="", extra_secrets=[],
+            )
+        self.assertEqual(code, self.cli.EXIT_PASSED)
+        self.assertEqual(out["explored"], ["read app.py"])
+        self.assertTrue(calls[0][1]["keep_session"])
+        self.assertIn("read-only repo tools", calls[0][1]["prompt"])
+        self.assertTrue(calls[1][0].endswith("/aistudio-web/followup"))
+        self.assertIn("return 41 + 1", calls[1][1]["prompt"])
+        self.assertTrue(calls[2][0].endswith("/aistudio-web/close"))
+
+    def test_lost_session_replays_findings_in_a_new_chat(self):
+        calls = []
+        replies = [
+            (200, {"ok": True, "session_id": "s-1", "text": json.dumps({"requests": [{"tool": "read", "path": "app.py"}]})}),
+            (502, {"ok": False, "reason": "session_gone", "error": "gone"}),
+            (200, {"ok": True, "text": json.dumps({"status": "failed", "summary": "off by one", "mediums": ["app.py:2 x"]}),
+                   "attempts": [{"account_id": "acct-2", "status": "failed", "reason": "timeout"}, {"account_id": "acct-1", "status": "ok"}]}),
+        ]
+
+        def fake_http(opener, method, url, origin, payload=None, timeout=30.0, secret="", extra_headers=None):
+            calls.append((url, payload))
+            return replies.pop(0)
+
+        with mock.patch.object(self.cli, "_http_json", side_effect=fake_http):
+            code, out = self.cli._run_aistudio_web(
+                args=self._args(3), prompt_text="review", cwd=self.root, validated_attachments=[], context_files=[],
+                model="Pro", http_opener=None, secret="", extra_secrets=[],
+            )
+        self.assertEqual(out["status"], "failed")
+        self.assertEqual(len(calls), 3, "会话丢了以后不再去关它")
+        self.assertFalse(calls[2][1]["keep_session"])
+        self.assertEqual(out["rotations"], [{"account_id": "acct-2", "status": "failed", "reason": "timeout"}])
+        self.assertIn("return 41 + 1", calls[2][1]["prompt"])
+
+    def test_no_verdict_after_last_round_forces_one_more_turn_then_errors(self):
+        req = json.dumps({"requests": [{"tool": "read", "path": "app.py"}]})
+        replies = [
+            (200, {"ok": True, "session_id": "s-3", "text": req}),
+            (200, {"ok": True, "text": req}),
+            (200, {"ok": True, "text": "thinking {\"a\": 1} still not done"}),
+            (200, {"ok": True, "closed": True}),
+        ]
+        calls = []
+
+        def fake_http(opener, method, url, origin, payload=None, timeout=30.0, secret="", extra_headers=None):
+            calls.append((url, payload))
+            return replies.pop(0)
+
+        with mock.patch.object(self.cli, "_http_json", side_effect=fake_http):
+            with self.assertRaises(self.cli.AiStudioFallbackError) as ctx:
+                self.cli._run_aistudio_web(
+                    args=self._args(1), prompt_text="review", cwd=self.root, validated_attachments=[], context_files=[],
+                    model="Pro", http_opener=None, secret="", extra_secrets=[],
+                )
+        self.assertEqual(ctx.exception.reason, "ai_studio_invalid_json")
+        self.assertIn("No more tool rounds", calls[2][1]["prompt"])
+        self.assertTrue(calls[3][0].endswith("/close"))
+
+    def test_timeout_during_exploration_stops_without_replay(self):
+        calls = []
+        replies = [
+            (200, {"ok": True, "session_id": "s-4", "text": json.dumps({"requests": [{"tool": "read", "path": "app.py"}]}),
+                   "attempts": [{"account_id": "acct-3", "status": "failed", "reason": "ui_not_ready"},
+                                {"account_id": "acct-1", "status": "ok"}]}),
+            (502, {"ok": False, "reason": "timeout", "error": "slow"}),
+            (200, {"ok": True, "closed": True}),
+        ]
+
+        def fake_http(opener, method, url, origin, payload=None, timeout=30.0, secret="", extra_headers=None):
+            calls.append((url, payload))
+            return replies.pop(0)
+
+        with mock.patch.object(self.cli, "_http_json", side_effect=fake_http):
+            with self.assertRaises(self.cli.AiStudioFallbackError) as ctx:
+                self.cli._run_aistudio_web(
+                    args=self._args(3), prompt_text="review", cwd=self.root, validated_attachments=[], context_files=[],
+                    model="Pro", http_opener=None, secret="", extra_secrets=[],
+                )
+        self.assertEqual(ctx.exception.reason, "aistudio_web_timeout")
+        self.assertEqual([c[0].rsplit("/", 1)[-1] for c in calls], ["aistudio-web", "followup", "close"])
+        self.assertLessEqual(calls[1][1]["timeout_seconds"], 60.0, "追问只能用剩下的时间")
+
+    def test_rotations_reported_and_retry_reuses_test_result(self):
+        reply = {"ok": True, "text": json.dumps({"status": "passed", "summary": "ok"}),
+                 "attempts": [{"account_id": "acct-3", "status": "failed", "reason": "ui_not_ready"},
+                              {"account_id": "acct-1", "status": "ok"}]}
+        args = self._args(0)
+        args.test_cmd = "true"
+        with mock.patch.object(self.cli, "_http_json", return_value=(200, reply)), mock.patch.object(
+            self.cli, "_run_local_test_cmd", return_value=(True, 0, "ok")
+        ) as tests:
+            for _ in range(2):
+                code, out = self.cli._run_aistudio_web(
+                    args=args, prompt_text="review", cwd=self.root, validated_attachments=[], context_files=[],
+                    model="Pro", http_opener=None, secret="", extra_secrets=[],
+                )
+        self.assertEqual(tests.call_count, 1)
+        self.assertEqual(out["rotations"], [{"account_id": "acct-3", "status": "failed", "reason": "ui_not_ready"}])
+        buf = io.StringIO()
+        with mock.patch.object(sys, "stdout", buf):
+            self.cli._emit_output(out, "text")
+        self.assertIn("rotation=acct-3:failed:ui_not_ready", buf.getvalue())
+
+    def test_requests_block_after_prose_with_braces_is_recognised(self):
+        text = 'I will check {"x": 1} first.\n{"requests": [{"tool": "ls", "path": "."}]}'
+        self.assertIn("requests", self.cli._extract_json_object_from_text(text))
+
+    def test_zero_rounds_keeps_the_old_single_shot_path(self):
+        with mock.patch.object(
+            self.cli, "_http_json",
+            return_value=(200, {"ok": True, "text": json.dumps({"status": "passed", "summary": "ok"})}),
+        ) as http:
+            self.cli._run_aistudio_web(
+                args=self._args(0), prompt_text="review", cwd=self.root, validated_attachments=[], context_files=[],
+                model="Pro", http_opener=None, secret="", extra_secrets=[],
+            )
+        payload = http.call_args.kwargs["payload"]
+        self.assertFalse(payload["keep_session"])
+        self.assertNotIn("read-only repo tools", payload["prompt"])
+
+
+class TestSimShots(unittest.TestCase):
+    def setUp(self):
+        self.cli = _load_cli()
+
+    def test_parse(self):
+        self.assertEqual(self.cli._parse_sim_shot("map-dark@dark: -a 'b c'"), ("map-dark", "dark", ["-a", "b c"]))
+        self.assertEqual(self.cli._parse_sim_shot("list"), ("list", "", []))
+        with self.assertRaises(ValueError):
+            self.cli._parse_sim_shot("bad name: -x")
+        with self.assertRaises(ValueError):
+            self.cli._parse_sim_shot("x@sepia: -x")
+
+    def test_partial_failure_removes_temp_pngs(self):
+        udid = "C4343717-B4BD-4B10-BAA6-58AD7B511372"
+        made = []
+
+        def cap(**kw):
+            if made:
+                raise RuntimeError("launch failed")
+            fd, path = tempfile.mkstemp(suffix=".png")
+            os.close(fd)
+            made.append(path)
+            return path, True
+
+        with mock.patch.object(self.cli, "_capture_ios_simulator", side_effect=cap):
+            with self.assertRaises(RuntimeError):
+                self.cli._capture_sim_shots(cwd=Path("."), device=udid, bundle_id="a.b", common_args=[],
+                                            shots=["one", "two"], wait_seconds=0, save_dir="")
+        self.assertFalse(Path(made[0]).exists())
+        with self.assertRaises(ValueError):
+            self.cli._capture_sim_shots(cwd=Path("."), device=udid, bundle_id="", common_args=[],
+                                        shots=["one"], wait_seconds=0, save_dir="")
+
+    def test_shots_need_explicit_device_and_restore_appearance(self):
+        with self.assertRaises(ValueError):
+            self.cli._capture_sim_shots(cwd=Path("."), device="booted", bundle_id="a.b", common_args=[],
+                                        shots=["a"], wait_seconds=0, save_dir="")
+        ran = []
+
+        def fake_run(cmd, **kw):
+            ran.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="light\n", stderr="")
+
+        udid = "C4343717-B4BD-4B10-BAA6-58AD7B511372"
+        with mock.patch.object(self.cli.subprocess, "run", side_effect=fake_run), mock.patch.object(
+            self.cli, "_capture_ios_simulator", side_effect=lambda **kw: (f"/tmp/{len(ran)}.png", True)
+        ) as cap:
+            paths, temps = self.cli._capture_sim_shots(
+                cwd=Path("."), device=udid, bundle_id="a.b", common_args=["-seed"],
+                shots=["m@light", "m2@dark: -page list"], wait_seconds=0, save_dir="",
+            )
+        self.assertEqual(len(paths), 2)
+        self.assertEqual(cap.call_args_list[1].kwargs["launch_args"], ["-seed", "-page", "list"])
+        self.assertEqual(ran[-1][-1], "light", "截完要把模拟器外观改回原样")
+
+
+class TestWorkerSource(unittest.TestCase):
+    """The node worker needs Chrome to run end to end, so guard its session rules at the source level."""
+
+    @classmethod
+    def setUpClass(cls):
+        raw = (REPO_ROOT / "scripts" / "headless-resume-worker.mjs").read_text(encoding="utf-8")
+        # 先去掉注释再匹配，免得注释里的字样冒充代码
+        no_block = re.sub(r"/\*.*?\*/", "", raw, flags=re.DOTALL)
+        cls.src = re.sub(r"(?m)^\s*//.*$|(?<=[;{}),])\s*//[^\n]*", "", no_block)
+
+    def _function(self, name):
+        start = self.src.index(f"async function {name}(")
+        nxt = re.search(r"\n(?:async )?function |\nconst [A-Za-z]+ = ", self.src[start + 10:])
+        return self.src[start : start + 10 + (nxt.start() if nxt else len(self.src))]
+
+    def test_kept_session_flag_only_lives_in_aistudio_runner(self):
+        self.assertNotIn("keptSession", self._function("dispatchDelegateTaskInHeadless"))
+        self.assertIn("keptSession", self._function("runAiStudioWebInHeadless"))
+
+    def test_resume_and_dispatch_respect_kept_sessions(self):
+        for cmd in ("dispatch", "resume"):
+            block = self.src[self.src.index(f"if (req.cmd === '{cmd}')") :]
+            block = block[: block.index("return;\n      }") + 1]
+            self.assertIn("accountHasKeptSession(acctId)", block.split("activeAccounts.add")[0], cmd)
+            self.assertNotRegex(block, r"\n\s*activeAccounts\.delete\(acctId\)", cmd)
+
+
+if __name__ == "__main__":
+    unittest.main()

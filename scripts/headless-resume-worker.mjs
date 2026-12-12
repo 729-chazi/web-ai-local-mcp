@@ -1718,10 +1718,12 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
       try {
         await cdp.send('Page.setInterceptFileChooserDialog', { enabled: false }, 2000);
       } catch {}
-      try {
-        await cdp.send('Page.navigate', { url: 'about:blank' }, 4000);
-      } catch {}
-      cdp.close();
+      {
+        try {
+          await cdp.send('Page.navigate', { url: 'about:blank' }, 4000);
+        } catch {}
+        cdp.close();
+      }
     }
   };
 
@@ -1748,10 +1750,16 @@ async function runAiStudioWebInHeadless({
   model = 'Pro',
   thinking = 'high',
   timeoutMs = 180000,
+  keepSession = false,
 }) {
   if (!ACCOUNT_ID_RE.test(accountId)) {
     throw new Error(`无效的账号 ID: ${accountId}`);
   }
+  // 这个号还留着上一个追问对话：同一个浏览器只有一个页面，不能同时开第二个对话
+  if (accountHasKeptSession(accountId)) {
+    return { ok: false, reason: 'account_busy', error: `账号 ${accountId} 正在进行另一个追问对话` };
+  }
+  let keptSession = false;
   const cleanPrompt = String(promptText || '').trim();
   if (!cleanPrompt) {
     return { ok: false, reason: 'empty_prompt', error: 'AI Studio 网页端提示词不能为空' };
@@ -1978,7 +1986,12 @@ async function runAiStudioWebInHeadless({
       });
       await cdp.send('Network.enable').catch(() => {});
       const navStartedAt = Date.now();
-      await cdp.send('Page.navigate', { url: 'https://aistudio.google.com/prompts/new_chat' }, 20000);
+      try {
+        await cdp.send('Page.navigate', { url: 'https://aistudio.google.com/prompts/new_chat' }, 20000);
+      } catch (navErr) {
+        // 这个号的浏览器卡在打开页面这一步：报成可换号的失败，让上层换下一个号，而不是整次复审直接失败
+        return { ok: false, reason: 'ui_not_ready', error: `打开 aistudio.google.com 超时：${String(navErr?.message || navErr).slice(0, 120)}` };
+      }
 
       let state = null;
       const loadDeadline = Math.min(totalDeadline, Date.now() + 25000);
@@ -2275,267 +2288,45 @@ async function runAiStudioWebInHeadless({
       // 选完模型与思考档位后页面会重算运行设置，稍等再打字
       await sleep(1500);
 
-      // 4. Focus composer and insert prompt via native CDP Input.insertText (triggers Angular change detection)
-      const preCount = (await cdp.evalJs(inspectExpr).catch(() => ({ modelTurnCount: 0 })))?.modelTurnCount || 0;
-      const focusedComposer = await cdp
-        .evalJs(`(() => {
-          const sels = [
-            'textarea[aria-label="Enter a prompt"]',
-            'ms-autosize-textarea textarea',
-            'textarea[aria-label*="Type something" i]',
-            'textarea[aria-label*="prompt" i]',
-            'textarea[placeholder*="Type something" i]',
-            'textarea[placeholder*="Start typing" i]',
-            'main textarea',
-            'footer textarea',
-            'ms-prompt-input-wrapper textarea',
-            '[contenteditable="true"][role="textbox"]',
-          ];
-          for (const sel of sels) {
-            for (const el of document.querySelectorAll(sel)) {
-              const r = el.getBoundingClientRect();
-              if (r.width <= 0 || r.height <= 0 || el.closest('mat-dialog-container, [role="dialog"]')) continue;
-              el.focus();
-              el.click();
-              if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
-                if (typeof el.select === 'function') el.select();
-              }
-              return true;
-            }
-          }
-          return false;
-        })()`)
-        .catch(() => false);
-
-      if (!focusedComposer) {
-        return { ok: false, reason: 'composer_lost', error: 'AI Studio 输入框定位失败' };
-      }
-      await sleep(150);
-      // 长提示词（代码复审常见几百 KB）逐字 insertText 会超时：先用原生 value 写入整段并发 input 事件，
-      // 再补插一个空格让 Angular 走真实输入链路；写不进去才退回 insertText，并按长度放宽超时
-      let filledByValue = false;
-      let fillDiag = '';
-      if (cleanPrompt.length > 8000) {
-        filledByValue = await cdp
-          .evalJs(
-            `(() => {
-              let el = document.activeElement;
-              if (!el || (el.tagName !== 'TEXTAREA' && el.tagName !== 'INPUT')) {
-                el = Array.from(document.querySelectorAll('ms-prompt-input-wrapper textarea, ms-autosize-textarea textarea, textarea'))
-                  .find((t) => { const r = t.getBoundingClientRect(); return r.width > 0 && r.height > 0 && !t.closest('mat-dialog-container, [role="dialog"]'); });
-                if (!el) return 'no-textarea:' + (document.activeElement && document.activeElement.tagName);
-                el.focus();
-              }
-              const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-              Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, ${JSON.stringify(cleanPrompt.slice(0, -1))});
-              el.dispatchEvent(new Event('input', { bubbles: true }));
-              el.setSelectionRange(el.value.length, el.value.length);
-              return el.value.length;
-            })()`,
-            30000
-          )
-          .then((len) => {
-            fillDiag = `fill=${len}/${cleanPrompt.length}`;
-            return Number(len) >= Math.floor((cleanPrompt.length - 1) * 0.98);
-          })
-          .catch((err) => {
-            fillDiag = `fill-error=${String(err?.message || err).slice(0, 120)}`;
-            return false;
-          });
-        if (filledByValue) {
-          // 整段写入后页面要重排、数词元，渲染进程可能忙十几秒：末字符补插失败不算失败，改用 value 补上
-          const typed = await cdp
-            .send('Input.insertText', { text: cleanPrompt.slice(-1) }, 45000)
-            .then(() => true)
-            .catch(() => false);
-          if (!typed) {
-            await cdp
-              .evalJs(
-                `(() => {
-                  const el = document.activeElement && document.activeElement.tagName === 'TEXTAREA'
-                    ? document.activeElement
-                    : document.querySelector('ms-prompt-input-wrapper textarea, ms-autosize-textarea textarea, textarea');
-                  if (!el) return false;
-                  Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, el.value + ${JSON.stringify(cleanPrompt.slice(-1))});
-                  el.dispatchEvent(new Event('input', { bubbles: true }));
-                  return true;
-                })()`,
-                45000
-              )
-              .catch(() => false);
-          }
-        }
-      }
-      if (!filledByValue) {
-        const insertTimeout = Math.min(180000, 25000 + Math.ceil(cleanPrompt.length / 2000) * 1000);
-        try {
-          await cdp.send('Input.insertText', { text: cleanPrompt }, insertTimeout);
-        } catch (err) {
-          throw new Error(`${err?.message || err}（${fillDiag || 'fill=skipped'}）`);
-        }
-      }
-      // 长提示词写进去后页面要数词元，等它算完再点运行
-      await sleep(cleanPrompt.length > 8000 ? 4000 : 1200);
-
-      // 5. Click Run button (poll briefly for Angular to enable it, then Cmd+Enter fallback)
-      let clickedRun = false;
-      const runBtnDeadline = Math.min(totalDeadline, Date.now() + (cleanPrompt.length > 8000 ? 15000 : 5000));
-      while (Date.now() < runBtnDeadline) {
-        clickedRun = await cdp
-          .evalJs(`(() => {
-            const sels = [
-              'run-button button',
-              'button.run-button',
-              'button[aria-label="Run"]',
-              'button[aria-label="Run prompt"]',
-              'button[aria-label="运行"]',
-            ];
-            for (const sel of sels) {
-              for (const btn of document.querySelectorAll(sel)) {
-                const r = btn.getBoundingClientRect();
-                if (r.width > 0 && r.height > 0 && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
-                  btn.click();
-                  return true;
-                }
-              }
-            }
-            for (const btn of document.querySelectorAll('button')) {
-              const r = btn.getBoundingClientRect();
-              if (r.width <= 0 || r.height <= 0 || btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
-              const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
-              if (aria.includes('close') || aria.includes('settings') || aria.includes('panel')) continue;
-              const txt = (btn.innerText || btn.textContent || '').trim();
-              if (/^Run\\b/i.test(txt) || /^运行/.test(txt)) {
-                btn.click();
-                return true;
-              }
-            }
-            return false;
-          })()`)
-          .catch(() => false);
-        if (clickedRun) break;
-        await sleep(250);
-      }
-
-      if (!clickedRun) {
-        await cdp.send('Input.dispatchKeyEvent', {
-          type: 'keyDown',
-          key: 'Enter',
-          code: 'Enter',
-          modifiers: 4, // Meta / Cmd on macOS
-          windowsVirtualKeyCode: 13,
+      const turnRes = await sendAistudioTurn({
+        cdp,
+        cleanPrompt,
+        totalDeadline,
+        clampedTimeout,
+        inspectExpr,
+        netFailures,
+        accountId,
+        targetModel,
+        targetThinking,
+        attachedCount,
+      });
+      if (turnRes.ok && keepSession) {
+        // 留住这个对话页，委派方可以接着追问（要文件、要搜索结果），不必每轮重开对话
+        const sessionId = `s-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+        aistudioSessions.set(sessionId, {
+          cdp,
+          accountId,
+          inspectExpr,
+          netFailures,
+          targetModel,
+          targetThinking,
+          lastUsedAt: Date.now(),
         });
-        await cdp.send('Input.dispatchKeyEvent', {
-          type: 'keyUp',
-          key: 'Enter',
-          code: 'Enter',
-          modifiers: 4,
-          windowsVirtualKeyCode: 13,
-        });
+        activeAccounts.add(accountId);
+        keptSession = true;
+        return { ...turnRes, session_id: sessionId };
       }
-
-      // 6. Wait for generation to start and finish cleanly
-      let sawActivity = false;
-      let lastText = '';
-      let stableTicks = 0;
-      let lastCur = null;
-      const startGraceDeadline = Math.min(totalDeadline, Date.now() + 25000);
-      while (!isTimedOut()) {
-        await sleep(900);
-        let cur = null;
-        try {
-          cur = await cdp.evalJs(inspectExpr);
-        } catch {
-          continue;
-        }
-        if (!cur) continue;
-        lastCur = cur;
-        // AI Studio 首次保存对话时弹「存到 Google Drive」：选不存盘的「临时对话」，不开 Drive，也不挡住结果
-        await cdp
-          .evalJs(`(() => {
-            for (const d of document.querySelectorAll('mat-dialog-container, [role="dialog"]')) {
-              const txt = d.innerText || '';
-              if (!/Google Drive|云端硬盘/i.test(txt)) continue;
-              const btn = Array.from(d.querySelectorAll('button')).find((b) => /Temporary chat|临时/i.test(b.innerText || ''));
-              if (btn) { btn.click(); return true; }
-            }
-            return false;
-          })()`)
-          .catch(() => false);
-        if (cur.isLogin) {
-          return { ok: false, needs_human: true, reason: 'auth_required', error: 'AI Studio 登录态在执行期间失效' };
-        }
-        if (cur.quotaHit) {
-          return { ok: false, reason: 'quota_exceeded', error: `AI Studio 网页端配额受限：${cur.quotaHit}` };
-        }
-        if (cur.permHit) {
-          const evidence = await captureAistudioEvidence(cdp, accountId, netFailures);
-          return {
-            ok: false,
-            reason: 'permission_denied',
-            error: `AI Studio 账号 ${accountId} 权限遭拒：${cur.permHit}${evidence}`,
-          };
-        }
-        if (cur.generating || cur.modelTurnCount > preCount) {
-          sawActivity = true;
-        }
-        if (!sawActivity && Date.now() > startGraceDeadline) {
-          return {
-            ok: false,
-            reason: 'run_not_started',
-            error: 'AI Studio 网页端未检测到生成开始（可能未登录、配额受限或 UI 变更）',
-          };
-        }
-        if (sawActivity && !cur.generating && cur.modelTurnCount > preCount && cur.latestTurnText) {
-          if (cur.latestTurnText === lastText) {
-            stableTicks += 1;
-            if (stableTicks >= 2) {
-              return {
-                ok: true,
-                reason: 'completed',
-                text: cur.latestTurnText,
-                model: targetModel,
-                thinking: targetThinking,
-                attachedCount,
-                url: cur.href,
-              };
-            }
-          } else {
-            lastText = cur.latestTurnText;
-            stableTicks = 1;
-          }
-        }
-      }
-
-      // 到点时如果已有完整回答（只是稳定判定没赶上），照样交回；否则留证说明卡在哪
-      if (lastCur && !lastCur.generating && lastCur.modelTurnCount > preCount && lastCur.latestTurnText) {
-        return {
-          ok: true,
-          reason: 'completed_at_deadline',
-          text: lastCur.latestTurnText,
-          model: targetModel,
-          thinking: targetThinking,
-          attachedCount,
-          url: lastCur.href,
-        };
-      }
-      const evidence = await captureAistudioEvidence(cdp, accountId, netFailures);
-      const where = lastCur
-        ? `生成中=${Boolean(lastCur.generating)}，模型回合 ${lastCur.modelTurnCount}（发送前 ${preCount}），已出字 ${String(lastCur.latestTurnText || '').length}`
-        : '页面无状态';
-      return {
-        ok: false,
-        reason: 'timeout',
-        error: `AI Studio 网页端生成超时（>${Math.round(clampedTimeout / 1000)}s，${where}）${evidence}`,
-      };
+      return turnRes;
     } finally {
       try {
         await cdp.send('Page.setInterceptFileChooserDialog', { enabled: false }, 2000);
       } catch {}
-      try {
-        await cdp.send('Page.navigate', { url: 'about:blank' }, 4000);
-      } catch {}
-      cdp.close();
+      if (!keptSession) {
+        try {
+          await cdp.send('Page.navigate', { url: 'about:blank' }, 4000);
+        } catch {}
+        cdp.close();
+      }
     }
   };
 
@@ -2554,6 +2345,278 @@ async function runAiStudioWebInHeadless({
     }
   }
   return first;
+}
+
+/**
+ * 在已就绪的 AI Studio 对话页里发一轮：写进输入框、点运行、等这一轮回答稳定。
+ * 首轮和追问共用（追问时页面还是同一个对话，回合数从当前值往上数）。
+ */
+async function sendAistudioTurn({
+  cdp,
+  cleanPrompt,
+  totalDeadline,
+  clampedTimeout,
+  inspectExpr,
+  netFailures,
+  accountId,
+  targetModel,
+  targetThinking,
+  attachedCount = 0,
+}) {
+  const isTimedOut = () => Date.now() >= totalDeadline;
+  // 4. Focus composer and insert prompt via native CDP Input.insertText (triggers Angular change detection)
+  const preCount = (await cdp.evalJs(inspectExpr).catch(() => ({ modelTurnCount: 0 })))?.modelTurnCount || 0;
+  const focusedComposer = await cdp
+    .evalJs(`(() => {
+      const sels = [
+        'textarea[aria-label="Enter a prompt"]',
+        'ms-autosize-textarea textarea',
+        'textarea[aria-label*="Type something" i]',
+        'textarea[aria-label*="prompt" i]',
+        'textarea[placeholder*="Type something" i]',
+        'textarea[placeholder*="Start typing" i]',
+        'main textarea',
+        'footer textarea',
+        'ms-prompt-input-wrapper textarea',
+        '[contenteditable="true"][role="textbox"]',
+      ];
+      for (const sel of sels) {
+        for (const el of document.querySelectorAll(sel)) {
+          const r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0 || el.closest('mat-dialog-container, [role="dialog"]')) continue;
+          el.focus();
+          el.click();
+          if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+            if (typeof el.select === 'function') el.select();
+          }
+          return true;
+        }
+      }
+      return false;
+    })()`)
+    .catch(() => false);
+
+  if (!focusedComposer) {
+    return { ok: false, reason: 'composer_lost', error: 'AI Studio 输入框定位失败' };
+  }
+  await sleep(150);
+  // 长提示词（代码复审常见几百 KB）逐字 insertText 会超时：先用原生 value 写入整段并发 input 事件，
+  // 再补插一个空格让 Angular 走真实输入链路；写不进去才退回 insertText，并按长度放宽超时
+  let filledByValue = false;
+  let fillDiag = '';
+  if (cleanPrompt.length > 8000) {
+    filledByValue = await cdp
+      .evalJs(
+        `(() => {
+          let el = document.activeElement;
+          if (!el || (el.tagName !== 'TEXTAREA' && el.tagName !== 'INPUT')) {
+            el = Array.from(document.querySelectorAll('ms-prompt-input-wrapper textarea, ms-autosize-textarea textarea, textarea'))
+              .find((t) => { const r = t.getBoundingClientRect(); return r.width > 0 && r.height > 0 && !t.closest('mat-dialog-container, [role="dialog"]'); });
+            if (!el) return 'no-textarea:' + (document.activeElement && document.activeElement.tagName);
+            el.focus();
+          }
+          const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+          Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, ${JSON.stringify(cleanPrompt.slice(0, -1))});
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.setSelectionRange(el.value.length, el.value.length);
+          return el.value.length;
+        })()`,
+        30000
+      )
+      .then((len) => {
+        fillDiag = `fill=${len}/${cleanPrompt.length}`;
+        return Number(len) >= Math.floor((cleanPrompt.length - 1) * 0.98);
+      })
+      .catch((err) => {
+        fillDiag = `fill-error=${String(err?.message || err).slice(0, 120)}`;
+        return false;
+      });
+    if (filledByValue) {
+      // 整段写入后页面要重排、数词元，渲染进程可能忙十几秒：末字符补插失败不算失败，改用 value 补上
+      const typed = await cdp
+        .send('Input.insertText', { text: cleanPrompt.slice(-1) }, 45000)
+        .then(() => true)
+        .catch(() => false);
+      if (!typed) {
+        await cdp
+          .evalJs(
+            `(() => {
+              const el = document.activeElement && document.activeElement.tagName === 'TEXTAREA'
+                ? document.activeElement
+                : document.querySelector('ms-prompt-input-wrapper textarea, ms-autosize-textarea textarea, textarea');
+              if (!el) return false;
+              Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, el.value + ${JSON.stringify(cleanPrompt.slice(-1))});
+              el.dispatchEvent(new Event('input', { bubbles: true }));
+              return true;
+            })()`,
+            45000
+          )
+          .catch(() => false);
+      }
+    }
+  }
+  if (!filledByValue) {
+    const insertTimeout = Math.min(180000, 25000 + Math.ceil(cleanPrompt.length / 2000) * 1000);
+    try {
+      await cdp.send('Input.insertText', { text: cleanPrompt }, insertTimeout);
+    } catch (err) {
+      throw new Error(`${err?.message || err}（${fillDiag || 'fill=skipped'}）`);
+    }
+  }
+  // 长提示词写进去后页面要数词元，等它算完再点运行
+  await sleep(cleanPrompt.length > 8000 ? 4000 : 1200);
+
+  // 5. Click Run button (poll briefly for Angular to enable it, then Cmd+Enter fallback)
+  let clickedRun = false;
+  const runBtnDeadline = Math.min(totalDeadline, Date.now() + (cleanPrompt.length > 8000 ? 15000 : 5000));
+  while (Date.now() < runBtnDeadline) {
+    clickedRun = await cdp
+      .evalJs(`(() => {
+        const sels = [
+          'run-button button',
+          'button.run-button',
+          'button[aria-label="Run"]',
+          'button[aria-label="Run prompt"]',
+          'button[aria-label="运行"]',
+        ];
+        for (const sel of sels) {
+          for (const btn of document.querySelectorAll(sel)) {
+            const r = btn.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0 && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
+              btn.click();
+              return true;
+            }
+          }
+        }
+        for (const btn of document.querySelectorAll('button')) {
+          const r = btn.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0 || btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
+          const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+          if (aria.includes('close') || aria.includes('settings') || aria.includes('panel')) continue;
+          const txt = (btn.innerText || btn.textContent || '').trim();
+          if (/^Run\\b/i.test(txt) || /^运行/.test(txt)) {
+            btn.click();
+            return true;
+          }
+        }
+        return false;
+      })()`)
+      .catch(() => false);
+    if (clickedRun) break;
+    await sleep(250);
+  }
+
+  if (!clickedRun) {
+    await cdp.send('Input.dispatchKeyEvent', {
+      type: 'keyDown',
+      key: 'Enter',
+      code: 'Enter',
+      modifiers: 4, // Meta / Cmd on macOS
+      windowsVirtualKeyCode: 13,
+    });
+    await cdp.send('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      key: 'Enter',
+      code: 'Enter',
+      modifiers: 4,
+      windowsVirtualKeyCode: 13,
+    });
+  }
+
+  // 6. Wait for generation to start and finish cleanly
+  let sawActivity = false;
+  let lastText = '';
+  let stableTicks = 0;
+  let lastCur = null;
+  const startGraceDeadline = Math.min(totalDeadline, Date.now() + 25000);
+  while (!isTimedOut()) {
+    await sleep(900);
+    let cur = null;
+    try {
+      cur = await cdp.evalJs(inspectExpr);
+    } catch {
+      continue;
+    }
+    if (!cur) continue;
+    lastCur = cur;
+    // AI Studio 首次保存对话时弹「存到 Google Drive」：选不存盘的「临时对话」，不开 Drive，也不挡住结果
+    await cdp
+      .evalJs(`(() => {
+        for (const d of document.querySelectorAll('mat-dialog-container, [role="dialog"]')) {
+          const txt = d.innerText || '';
+          if (!/Google Drive|云端硬盘/i.test(txt)) continue;
+          const btn = Array.from(d.querySelectorAll('button')).find((b) => /Temporary chat|临时/i.test(b.innerText || ''));
+          if (btn) { btn.click(); return true; }
+        }
+        return false;
+      })()`)
+      .catch(() => false);
+    if (cur.isLogin) {
+      return { ok: false, needs_human: true, reason: 'auth_required', error: 'AI Studio 登录态在执行期间失效' };
+    }
+    if (cur.quotaHit) {
+      return { ok: false, reason: 'quota_exceeded', error: `AI Studio 网页端配额受限：${cur.quotaHit}` };
+    }
+    if (cur.permHit) {
+      const evidence = await captureAistudioEvidence(cdp, accountId, netFailures);
+      return {
+        ok: false,
+        reason: 'permission_denied',
+        error: `AI Studio 账号 ${accountId} 权限遭拒：${cur.permHit}${evidence}`,
+      };
+    }
+    if (cur.generating || cur.modelTurnCount > preCount) {
+      sawActivity = true;
+    }
+    if (!sawActivity && Date.now() > startGraceDeadline) {
+      return {
+        ok: false,
+        reason: 'run_not_started',
+        error: 'AI Studio 网页端未检测到生成开始（可能未登录、配额受限或 UI 变更）',
+      };
+    }
+    if (sawActivity && !cur.generating && cur.modelTurnCount > preCount && cur.latestTurnText) {
+      if (cur.latestTurnText === lastText) {
+        stableTicks += 1;
+        if (stableTicks >= 2) {
+          return {
+            ok: true,
+            reason: 'completed',
+            text: cur.latestTurnText,
+            model: targetModel,
+            thinking: targetThinking,
+            attachedCount,
+            url: cur.href,
+          };
+        }
+      } else {
+        lastText = cur.latestTurnText;
+        stableTicks = 1;
+      }
+    }
+  }
+
+  // 到点时如果已有完整回答（只是稳定判定没赶上），照样交回；否则留证说明卡在哪
+  if (lastCur && !lastCur.generating && lastCur.modelTurnCount > preCount && lastCur.latestTurnText) {
+    return {
+      ok: true,
+      reason: 'completed_at_deadline',
+      text: lastCur.latestTurnText,
+      model: targetModel,
+      thinking: targetThinking,
+      attachedCount,
+      url: lastCur.href,
+    };
+  }
+  const evidence = await captureAistudioEvidence(cdp, accountId, netFailures);
+  const where = lastCur
+    ? `生成中=${Boolean(lastCur.generating)}，模型回合 ${lastCur.modelTurnCount}（发送前 ${preCount}），已出字 ${String(lastCur.latestTurnText || '').length}`
+    : '页面无状态';
+  return {
+    ok: false,
+    reason: 'timeout',
+    error: `AI Studio 网页端生成超时（>${Math.round(clampedTimeout / 1000)}s，${where}）${evidence}`,
+  };
 }
 
 /**
@@ -2694,6 +2757,11 @@ async function closeWatcherAccount(accountId) {
   if (!ACCOUNT_ID_RE.test(accountId)) {
     throw new Error(`无效的账号 ID: ${accountId}`);
   }
+  // 关浏览器前先关掉这个号上留着追问的对话，免得它们空占着号直到超时
+  for (const [sid, sess] of Array.from(aistudioSessions.entries())) {
+    if (sess.accountId === accountId) await closeAistudioSession(sid);
+  }
+  activeAccounts.delete(accountId);
   const entry = browserPool.get(accountId);
   if (!entry) return { ok: true, closed: false };
   browserPool.delete(accountId);
@@ -2714,16 +2782,96 @@ async function closeWatcherAccount(accountId) {
 
 const activeAccounts = new Set();
 const pendingIdleCloses = new Set();
-let queue = Promise.resolve();
+// 每个号各排各的队：三个号各有一个无头 Chrome，互不干扰，可以同时跑；同一个号内仍按先后执行
+const accountQueues = new Map();
+function enqueueForAccount(acctId, task) {
+  const prev = accountQueues.get(acctId) || Promise.resolve();
+  const next = prev.then(task, task);
+  const settled = next.catch(() => {});
+  accountQueues.set(acctId, settled);
+  settled.then(() => {
+    if (accountQueues.get(acctId) === settled) accountQueues.delete(acctId);
+  });
+  return next;
+}
+async function waitAllAccountQueues() {
+  await Promise.all(Array.from(accountQueues.values()));
+}
 
-// 定期回收空闲超过 IDLE_SHUTDOWN_MS（默认 3 分钟）的无头 Chrome，所有关闭均经串行 queue 排队避免与 resume 竞态
+// 留着可以追问的 AI Studio 对话页：sessionId -> { cdp, accountId, inspectExpr, ... }，空闲超过 SESSION_IDLE_MS 自动关
+const aistudioSessions = new Map();
+// 这个号上是否有留着追问的 AI Studio 对话：有就不能被续接、投递抢走同一个浏览器，也不能被空闲回收
+const accountHasKeptSession = (acctId) => Array.from(aistudioSessions.values()).some((x) => x.accountId === acctId);
+const SESSION_IDLE_MS = 10 * 60 * 1000;
+
+async function closeAistudioSession(sessionId) {
+  const sess = aistudioSessions.get(sessionId);
+  if (!sess) return { ok: true, closed: false };
+  aistudioSessions.delete(sessionId);
+  try {
+    await sess.cdp.send('Page.navigate', { url: 'about:blank' }, 4000);
+  } catch {}
+  try {
+    sess.cdp.close();
+  } catch {}
+  activeAccounts.delete(sess.accountId);
+  const poolEntry = browserPool.get(sess.accountId);
+  if (poolEntry) poolEntry.lastUsedAt = Date.now();
+  return { ok: true, closed: true };
+}
+
+async function followupAistudioSession({ sessionId, promptText, timeoutMs = 180000 }) {
+  const sess = aistudioSessions.get(sessionId);
+  if (!sess) {
+    return { ok: false, reason: 'session_gone', error: '这个追问对话已经关掉或过期' };
+  }
+  const cleanPrompt = String(promptText || '').trim();
+  if (!cleanPrompt) return { ok: false, reason: 'empty_prompt', error: '追问内容不能为空' };
+  const clampedTimeout = Math.max(15000, Math.min(Number(timeoutMs) || 180000, 1200000));
+  sess.lastUsedAt = Date.now();
+  let res;
+  try {
+    res = await sendAistudioTurn({
+      cdp: sess.cdp,
+      cleanPrompt,
+      totalDeadline: Date.now() + clampedTimeout,
+      clampedTimeout,
+      inspectExpr: sess.inspectExpr,
+      netFailures: sess.netFailures,
+      accountId: sess.accountId,
+      targetModel: sess.targetModel,
+      targetThinking: sess.targetThinking,
+      attachedCount: 0,
+    });
+  } catch (err) {
+    res = { ok: false, reason: 'error', error: String(err?.message || err) };
+  }
+  sess.lastUsedAt = Date.now();
+  if (!res.ok) await closeAistudioSession(sessionId);
+  return { ...res, session_id: res.ok ? sessionId : '', account_id: sess.accountId };
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [sid, sess] of Array.from(aistudioSessions.entries())) {
+    if (now - sess.lastUsedAt > SESSION_IDLE_MS) {
+      // 排到队里时可能刚追问完：轮到它时再看一眼，确实还闲着才关
+      enqueueForAccount(sess.accountId, async () => {
+        const cur = aistudioSessions.get(sid);
+        if (cur && Date.now() - cur.lastUsedAt > SESSION_IDLE_MS) await closeAistudioSession(sid);
+      }).catch(() => {});
+    }
+  }
+}, 30 * 1000).unref();
+
+// 定期回收空闲超过 IDLE_SHUTDOWN_MS（默认 3 分钟）的无头 Chrome，关闭排在该号自己的队列里，避免与正在跑的任务竞态
 setInterval(() => {
   const now = Date.now();
   for (const [acctId, entry] of Array.from(browserPool.entries())) {
     if (activeAccounts.has(acctId) || pendingIdleCloses.has(acctId)) continue;
     if (now - entry.lastUsedAt > IDLE_SHUTDOWN_MS) {
       pendingIdleCloses.add(acctId);
-      queue = queue.then(async () => {
+      enqueueForAccount(acctId, async () => {
         try {
           const current = browserPool.get(acctId);
           if (!current || current !== entry || activeAccounts.has(acctId)) return;
@@ -2773,9 +2921,10 @@ rl.on('line', (line) => {
     return;
   }
   const id = req.id || '';
-  queue = queue.then(async () => {
+  const run = async () => {
     try {
       if (req.cmd === 'shutdown') {
+        await waitAllAccountQueues().catch(() => {});
         await shutdownAllAndWait();
         process.stdout.write(JSON.stringify({ id, ok: true, reason: 'shutdown' }) + '\n');
         process.exit(0);
@@ -2796,17 +2945,37 @@ rl.on('line', (line) => {
             model: String(req.model || 'Pro'),
             thinking: String(req.thinking || 'high'),
             timeoutMs: Number(req.timeout_ms || 180000),
+            keepSession: Boolean(req.keep_session),
           });
           process.stdout.write(JSON.stringify({ id, ...res }) + '\n');
         } finally {
           const poolEntry = browserPool.get(acctId);
           if (poolEntry) poolEntry.lastUsedAt = Date.now();
-          activeAccounts.delete(acctId);
+          // 留着追问对话的号仍算在用，不让空闲回收把它的浏览器关掉
+          if (!accountHasKeptSession(acctId)) activeAccounts.delete(acctId);
         }
+        return;
+      }
+      if (req.cmd === 'aistudio_followup') {
+        const res = await followupAistudioSession({
+          sessionId: String(req.session_id || ''),
+          promptText: String(req.prompt_text || ''),
+          timeoutMs: Number(req.timeout_ms || 180000),
+        });
+        process.stdout.write(JSON.stringify({ id, ...res }) + '\n');
+        return;
+      }
+      if (req.cmd === 'aistudio_close') {
+        const res = await closeAistudioSession(String(req.session_id || ''));
+        process.stdout.write(JSON.stringify({ id, ...res }) + '\n');
         return;
       }
       if (req.cmd === 'dispatch') {
         const acctId = String(req.account_id || 'acct-1');
+        if (accountHasKeptSession(acctId)) {
+          process.stdout.write(JSON.stringify({ id, ok: false, reason: 'account_busy', error: '这个号正被一次多轮复审占用', accountId: acctId }) + '\n');
+          return;
+        }
         activeAccounts.add(acctId);
         try {
           const res = await dispatchDelegateTaskInHeadless({
@@ -2821,12 +2990,16 @@ rl.on('line', (line) => {
         } finally {
           const poolEntry = browserPool.get(acctId);
           if (poolEntry) poolEntry.lastUsedAt = Date.now();
-          activeAccounts.delete(acctId);
+          if (!accountHasKeptSession(acctId)) activeAccounts.delete(acctId);
         }
         return;
       }
       if (req.cmd === 'resume') {
         const acctId = String(req.account_id || 'acct-1');
+        if (accountHasKeptSession(acctId)) {
+          process.stdout.write(JSON.stringify({ id, ok: false, reason: 'account_busy', error: '这个号正被一次多轮复审占用', accountId: acctId }) + '\n');
+          return;
+        }
         activeAccounts.add(acctId);
         try {
           const res = await performResumeInHeadless({
@@ -2840,7 +3013,7 @@ rl.on('line', (line) => {
         } finally {
           const poolEntry = browserPool.get(acctId);
           if (poolEntry) poolEntry.lastUsedAt = Date.now();
-          activeAccounts.delete(acctId);
+          if (!accountHasKeptSession(acctId)) activeAccounts.delete(acctId);
         }
         return;
       }
@@ -2850,7 +3023,16 @@ rl.on('line', (line) => {
         JSON.stringify({ id, ok: false, reason: 'error', error: String(err?.message || err) }) + '\n'
       );
     }
-  });
+  };
+  // 按号排队：追问和关闭对话排在这个对话所在的号上；不带号的命令（关机）单独跑
+  let acctKey = '';
+  if (req.cmd === 'aistudio_followup' || req.cmd === 'aistudio_close') {
+    acctKey = aistudioSessions.get(String(req.session_id || ''))?.accountId || '';
+  } else if (req.cmd !== 'shutdown') {
+    acctKey = String(req.account_id || 'acct-1');
+  }
+  if (acctKey) enqueueForAccount(acctKey, run);
+  else run();
 });
 
 rl.on('close', () => {

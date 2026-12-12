@@ -13,7 +13,6 @@ import atexit
 import json
 import os
 import re
-import select
 import signal
 import subprocess
 import threading
@@ -70,7 +69,12 @@ _AISTUDIO_ROTATABLE_FAILURES = frozenset(
         "composer_lost",
         "worker_error",
         "timeout",
+        "account_busy",
     }
+)
+# 浏览器层面的偶发故障：整轮换号都失败时再从头试一轮
+_AISTUDIO_TRANSIENT_FAILURES = frozenset(
+    {"ui_not_ready", "composer_lost", "worker_error", "timeout", "run_not_started", "account_busy"}
 )
 
 
@@ -264,17 +268,15 @@ def _record_event(kind: str, url: str, message: str, account_id: str = "") -> No
     )
 
 
-def _terminate_worker_proc(proc: subprocess.Popen[str] | None, *, io_lock_held: bool = False) -> None:
+def _terminate_worker_proc(proc: subprocess.Popen[str] | None) -> None:
     """Safely shut down a specific worker process without interleaving stdin JSON."""
     if proc is None or proc.poll() is not None:
         return
     # Only write graceful shutdown JSON when we can serialize stdin access;
     # otherwise go straight to SIGTERM so we never corrupt an in-flight JSON line.
-    acquired = False
-    if not io_lock_held:
-        acquired = _WORKER_IO_LOCK.acquire(blocking=False)
+    acquired = _RPC_WRITE_LOCK.acquire(blocking=False)
     try:
-        if io_lock_held or acquired:
+        if acquired:
             try:
                 if proc.stdin and not proc.stdin.closed:
                     proc.stdin.write(json.dumps({"id": "stop", "cmd": "shutdown"}) + "\n")
@@ -283,7 +285,7 @@ def _terminate_worker_proc(proc: subprocess.Popen[str] | None, *, io_lock_held: 
                 pass
     finally:
         if acquired:
-            _WORKER_IO_LOCK.release()
+            _RPC_WRITE_LOCK.release()
     try:
         proc.wait(timeout=3)
         return
@@ -315,7 +317,21 @@ def _detach_worker_locked(expected_proc: subprocess.Popen[str] | None = None) ->
         return None
     proc = _WORKER_PROC
     _WORKER_PROC = None
+    _forget_sessions_of_locked(proc)
     return proc
+
+
+def _forget_sessions_of_locked(proc: subprocess.Popen[str] | None) -> None:
+    """工作进程没了，它里面留着的追问对话也跟着没了：清掉并放开这些号。Caller holds _LOCK."""
+    for sid, sess in list(_AISTUDIO_SESSIONS.items()):
+        if sess.get("proc") is proc or proc is None:
+            _AISTUDIO_SESSIONS.pop(sid, None)
+            acct = str(sess.get("account_id") or "")
+            n = _AISTUDIO_BUSY.get(acct, 0) - 1
+            if n > 0:
+                _AISTUDIO_BUSY[acct] = n
+            else:
+                _AISTUDIO_BUSY.pop(acct, None)
 
 
 def _ensure_worker_locked() -> subprocess.Popen[str]:
@@ -336,32 +352,131 @@ def _ensure_worker_locked() -> subprocess.Popen[str]:
     return _WORKER_PROC
 
 
-def _readline_with_timeout(proc: subprocess.Popen[str], timeout_s: float) -> str:
-    """Read a single JSON response line from worker stdout with a strict wall-clock timeout."""
-    assert proc.stdout is not None
-    fd = proc.stdout.fileno()
-    buf = bytearray()
-    deadline = time.monotonic() + timeout_s
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError(f"无头续接超时（超过 {int(timeout_s)} 秒未响应）")
-        ready, _, _ = select.select([fd], [], [], min(remaining, 1.0))
-        if not ready:
-            if proc.poll() is not None:
-                break
-            continue
-        chunk = os.read(fd, 4096)
-        if not chunk:
-            break
-        nl_idx = chunk.find(b"\n")
-        if nl_idx != -1:
-            buf.extend(chunk[: nl_idx + 1])
-            break
-        buf.extend(chunk)
-        if len(buf) > 256 * 1024:
-            raise RuntimeError("无头续接工作进程返回数据过大")
-    return buf.decode("utf-8", errors="replace")
+# ---- 与无头浏览器工作进程的多路调用 ----
+# 工作进程按号各排各的队，可以同时跑三个号；这里用一条读线程按 id 把回复分给各自的调用方，
+# 写入单独加锁，等待回复时不再占着整条通道，所以不同号的任务能并行。
+_RPC_WRITE_LOCK = threading.Lock()
+_RPC_PENDING_LOCK = threading.Lock()
+_RPC_PENDING: dict[str, dict[str, Any]] = {}
+_RPC_READER_FOR: subprocess.Popen[str] | None = None
+
+
+def _rpc_reader_loop(proc: subprocess.Popen[str]) -> None:
+    global _RPC_READER_FOR
+    try:
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            rid = str(obj.get("id") or "")
+            with _RPC_PENDING_LOCK:
+                slot = _RPC_PENDING.get(rid)
+                if slot is not None:
+                    slot["res"] = obj
+                    slot["event"].set()
+            if slot is None and obj.get("session_id"):
+                # 调用方已经超时走了，工作进程却在之后留下了对话：没人会再用它，马上关掉放开这个号
+                threading.Thread(
+                    target=_close_orphan_session, args=(proc, str(obj["session_id"])), daemon=True
+                ).start()
+    except Exception:
+        pass
+    finally:
+        # 工作进程退出：还在等它回复的调用全部当失败放行，它里面留着的追问对话也一并作废
+        with _RPC_PENDING_LOCK:
+            for slot in _RPC_PENDING.values():
+                if slot.get("proc") is proc and not slot["event"].is_set():
+                    slot["res"] = None
+                    slot["event"].set()
+        with _LOCK:
+            if _RPC_READER_FOR is proc:
+                _RPC_READER_FOR = None
+            _forget_sessions_of_locked(proc)
+
+
+def _close_orphan_session(proc: subprocess.Popen[str], session_id: str) -> None:
+    try:
+        _worker_rpc({"cmd": "aistudio_close", "session_id": session_id}, 20.0, proc=proc)
+    except Exception:
+        pass
+
+
+def _start_rpc_reader_locked(proc: subprocess.Popen[str]) -> None:
+    """Caller holds _LOCK."""
+    global _RPC_READER_FOR
+    if _RPC_READER_FOR is proc:
+        return
+    _RPC_READER_FOR = proc
+    threading.Thread(target=_rpc_reader_loop, args=(proc,), daemon=True, name="worker-rpc-reader").start()
+
+
+class _AccountBusy(RuntimeError):
+    """The account's login window is being opened; nothing was sent to the worker."""
+
+
+def _worker_rpc(
+    payload: dict[str, Any],
+    timeout_s: float,
+    proc: subprocess.Popen[str] | None = None,
+    guard_account: str = "",
+) -> dict[str, Any]:
+    """Send one JSON command to the worker and wait for the reply with the same id.
+
+    guard_account: refuse (RuntimeError "account_busy") when that account's login window is being opened; the
+    check and the write happen under the same lock that _login_window takes, so a task either reaches the worker
+    queue before close_account or sees the flag.
+
+    Raises TimeoutError when no reply arrives in time (the worker keeps running: other accounts may be busy
+    in it), RuntimeError when the worker is gone or the pipe is broken.
+    """
+    with _LOCK:
+        if proc is None:
+            proc = _ensure_worker_locked()
+        elif proc.poll() is not None:
+            # 调用方指定的工作进程已经退出：不偷偷换一个新的，免得对着不认识这次任务的新进程发命令
+            raise RuntimeError("无头浏览器工作进程意外退出")
+        _start_rpc_reader_locked(proc)
+    rid = str(payload.get("id") or uuid.uuid4().hex[:10])
+    payload = {**payload, "id": rid}
+    slot: dict[str, Any] = {"event": threading.Event(), "res": None, "proc": proc}
+    with _RPC_PENDING_LOCK:
+        _RPC_PENDING[rid] = slot
+    try:
+        if proc.poll() is not None:
+            raise RuntimeError("无头浏览器工作进程意外退出")
+        if proc.stdin is None:
+            raise RuntimeError("无头浏览器工作进程管道不可用")
+        with _RPC_WRITE_LOCK:
+            if guard_account and _login_launching(guard_account):
+                raise _AccountBusy(guard_account)
+            proc.stdin.write(json.dumps(payload) + "\n")
+            proc.stdin.flush()
+        if not slot["event"].wait(timeout_s):
+            raise TimeoutError(f"无头浏览器超过 {int(timeout_s)} 秒未响应")
+        res = slot["res"]
+        if not isinstance(res, dict):
+            raise RuntimeError("无头浏览器工作进程意外退出")
+        return res
+    finally:
+        with _RPC_PENDING_LOCK:
+            _RPC_PENDING.pop(rid, None)
+
+
+def _drop_dead_worker(proc: subprocess.Popen[str] | None) -> None:
+    """Only a dead or pipe-broken worker is detached; a slow one is left alone for the other accounts."""
+    if proc is None:
+        return
+    with _LOCK:
+        detached = _detach_worker_locked(expected_proc=proc)
+    if detached is not None:
+        _terminate_worker_proc(detached)
 
 
 def _cleanup_on_exit() -> None:
@@ -621,6 +736,32 @@ def _refresh_global_last_error_locked() -> None:
     _LAST_ERROR = ""
 
 
+# 正在关无头实例、拉起可见登录窗口的号：这段时间里别的任务不许再用它，免得抢同一个浏览器资料夹
+_LOGIN_LAUNCHING: set[str] = set()
+# 每个号开过几次登录窗口：任务开始和结束时次数不同，说明中间开过登录窗口、它留的对话已被关掉
+_LOGIN_EPOCH: dict[str, int] = {}
+
+
+class _login_window:
+    def __init__(self, acct: str) -> None:
+        self.acct = acct
+
+    def __enter__(self) -> None:
+        # 和 _worker_rpc 的写入用同一把锁：已经写进工作进程的任务排在 close_account 前面，没写进去的会看到标记
+        with _RPC_WRITE_LOCK, _LOCK:
+            _LOGIN_LAUNCHING.add(self.acct)
+            _LOGIN_EPOCH[self.acct] = _LOGIN_EPOCH.get(self.acct, 0) + 1
+
+    def __exit__(self, *exc: Any) -> None:
+        with _LOCK:
+            _LOGIN_LAUNCHING.discard(self.acct)
+
+
+def _login_launching(acct: str) -> bool:
+    with _LOCK:
+        return acct in _LOGIN_LAUNCHING
+
+
 def launch_watcher_login(account_id: str | None = None) -> dict[str, Any]:
     """Close headless Chrome for account_id and open a visible Chrome window on its isolated watcher profile."""
     with _LOCK:
@@ -642,33 +783,32 @@ def launch_watcher_login(account_id: str | None = None) -> dict[str, Any]:
     except OSError:
         pass
 
-    # 全程持有 _WORKER_IO_LOCK 串行化 close_account + 锁检查 + 可见 Chrome 启动，
-    # 既避免后台巡检在窗口期重新拉起无头实例，也防止双击并发拉起多个可见登录窗口。
+    # _WORKER_IO_LOCK 只防双击并发拉起多个可见登录窗口；别的任务靠 _login_window：
+    # 窗口期内它们发不进工作进程（见 _worker_rpc 的 guard_account），已经发进去的排在 close_account 前面先跑完。
     already_open = False
-    with _WORKER_IO_LOCK:
+    with _WORKER_IO_LOCK, _login_window(target_account):
         with _LOCK:
             proc = _WORKER_PROC if (_WORKER_PROC is not None and _WORKER_PROC.poll() is None) else None
 
         if proc is not None:
-            detached_on_err: subprocess.Popen[str] | None = None
             try:
-                if proc.poll() is None and proc.stdin is not None and proc.stdout is not None:
-                    req_id = uuid.uuid4().hex[:10]
-                    proc.stdin.write(
-                        json.dumps({"id": req_id, "cmd": "close_account", "account_id": target_account}) + "\n"
-                    )
-                    proc.stdin.flush()
-                    resp_line = _readline_with_timeout(proc, 10.0)
-                    if not resp_line:
-                        raise RuntimeError("close_account_eof")
-                    resp_obj = json.loads(resp_line)
-                    if str(resp_obj.get("id") or "") != req_id or not resp_obj.get("ok"):
-                        raise RuntimeError("close_account_failed")
+                resp_obj = _worker_rpc({"cmd": "close_account", "account_id": target_account}, 10.0, proc=proc)
+                if not resp_obj.get("ok"):
+                    raise RuntimeError("close_account_failed")
+            except TimeoutError:
+                pass  # 慢不等于坏：别的号可能正在这个工作进程里跑
             except Exception:
-                with _LOCK:
-                    detached_on_err = _detach_worker_locked(expected_proc=proc)
-                if detached_on_err is not None:
-                    _terminate_worker_proc(detached_on_err, io_lock_held=True)
+                _drop_dead_worker(proc)
+            # 工作进程关浏览器时已把这个号留着的对话关掉，这边的记录也一起清掉
+            with _LOCK:
+                for sid, sess in list(_AISTUDIO_SESSIONS.items()):
+                    if sess.get("account_id") == target_account:
+                        _AISTUDIO_SESSIONS.pop(sid, None)
+                        n = _AISTUDIO_BUSY.get(target_account, 0) - 1
+                        if n > 0:
+                            _AISTUDIO_BUSY[target_account] = n
+                        else:
+                            _AISTUDIO_BUSY.pop(target_account, None)
 
         if _is_profile_locked_by_live_process(profile_dir):
             already_open = True
@@ -934,6 +1074,8 @@ def trigger_headless_resume(
             return {"ok": False, "reason": "unregistered_account", "error": err_msg}
 
         target_account = sess.get("account_id") or _DEFAULT_ACCOUNT_ID
+        if target_account in _LOGIN_LAUNCHING:
+            return {"ok": False, "reason": "login_in_progress", "account_id": target_account}
         last_fp = str(sess.get("last_fingerprint") or "")
         if fp and last_fp == fp:
             return {"ok": True, "reason": "already_resumed", "account_id": target_account}
@@ -961,27 +1103,25 @@ def trigger_headless_resume(
         "lock_model": effective_lock_model,
     }
 
-    with _WORKER_IO_LOCK:
-        try:
-            assert proc.stdin is not None and proc.stdout is not None
-            proc.stdin.write(json.dumps(cmd_payload) + "\n")
-            proc.stdin.flush()
-            resp_line = _readline_with_timeout(proc, _WORKER_RPC_TIMEOUT_SECONDS)
-            if not resp_line:
-                raise RuntimeError("无头续接工作进程意外退出")
-            res = json.loads(resp_line)
-        except Exception as exc:
-            err_text = redact_secrets(str(exc))
-            with _LOCK:
-                _LAST_ERROR = err_text
-                if norm_url in _WATCHED_SESSIONS:
-                    _WATCHED_SESSIONS[norm_url]["last_status"] = f"error: {err_text[:80]}"
-                    _WATCHED_SESSIONS[norm_url]["resuming_started_at"] = 0.0
-                detached = _detach_worker_locked(expected_proc=proc)
-                _record_event("error", norm_url, f"无头续接失败：{err_text}", target_account)
-            if detached is not None:
-                _terminate_worker_proc(detached, io_lock_held=True)
-            return {"ok": False, "reason": "worker_error", "error": err_text}
+    try:
+        res = _worker_rpc(cmd_payload, _WORKER_RPC_TIMEOUT_SECONDS, proc=proc, guard_account=target_account)
+    except _AccountBusy:
+        with _LOCK:
+            if norm_url in _WATCHED_SESSIONS:
+                _WATCHED_SESSIONS[norm_url]["resuming_started_at"] = 0.0
+                _WATCHED_SESSIONS[norm_url]["last_status"] = "login_in_progress"
+        return {"ok": False, "reason": "login_in_progress", "account_id": target_account}
+    except Exception as exc:
+        err_text = redact_secrets(str(exc))
+        with _LOCK:
+            _LAST_ERROR = err_text
+            if norm_url in _WATCHED_SESSIONS:
+                _WATCHED_SESSIONS[norm_url]["last_status"] = f"error: {err_text[:80]}"
+                _WATCHED_SESSIONS[norm_url]["resuming_started_at"] = 0.0
+            _record_event("error", norm_url, f"无头续接失败：{err_text}", target_account)
+        if not isinstance(exc, TimeoutError):
+            _drop_dead_worker(proc)
+        return {"ok": False, "reason": "worker_error", "error": err_text}
 
     with _LOCK:
         sess = _WATCHED_SESSIONS.get(norm_url)
@@ -1219,36 +1359,29 @@ def dispatch_delegate_task(
         "account_id": acct,
         "lock_model": effective_lock_model,
     }
-    with _WORKER_IO_LOCK:
-        proc = None
-        try:
-            with _LOCK:
-                proc = _ensure_worker_locked()
-        except Exception as exc:
-            err_text = redact_secrets(str(exc))
-            with _LOCK:
-                _record_event("error", "https://gemini.google.com/app", f"无头浏览器启动失败：{err_text}", acct)
-            return {"ok": False, "reason": "worker_unavailable", "error": err_text}
+    if _login_launching(acct):
+        return {"ok": False, "reason": "account_busy", "error": "这个号正在打开登录窗口", "account_id": acct}
+    proc = None
+    try:
+        with _LOCK:
+            proc = _ensure_worker_locked()
+    except Exception as exc:
+        err_text = redact_secrets(str(exc))
+        with _LOCK:
+            _record_event("error", "https://gemini.google.com/app", f"无头浏览器启动失败：{err_text}", acct)
+        return {"ok": False, "reason": "worker_unavailable", "error": err_text}
 
-        try:
-            if proc.stdin is None or proc.stdout is None:
-                raise RuntimeError("无头浏览器工作进程管道不可用")
-            proc.stdin.write(json.dumps(cmd_payload) + "\n")
-            proc.stdin.flush()
-            resp_line = _readline_with_timeout(proc, 125.0)
-            if not resp_line:
-                raise RuntimeError("无头浏览器工作进程意外退出")
-            res = json.loads(resp_line)
-            if not isinstance(res, dict) or str(res.get("id") or "") != req_id:
-                raise RuntimeError("无头浏览器工作进程响应 ID 不匹配")
-        except Exception as exc:
-            err_text = redact_secrets(str(exc))
-            with _LOCK:
-                detached = _detach_worker_locked(expected_proc=proc)
-                _record_event("error", "https://gemini.google.com/app", f"委派投递失败：{err_text}", acct)
-            if detached is not None:
-                _terminate_worker_proc(detached, io_lock_held=True)
-            return {"ok": False, "reason": "worker_error", "error": err_text}
+    try:
+        res = _worker_rpc(cmd_payload, 125.0, proc=proc, guard_account=acct)
+    except _AccountBusy:
+        return {"ok": False, "reason": "account_busy", "error": "这个号正在打开登录窗口", "account_id": acct}
+    except Exception as exc:
+        err_text = redact_secrets(str(exc))
+        with _LOCK:
+            _record_event("error", "https://gemini.google.com/app", f"委派投递失败：{err_text}", acct)
+        if not isinstance(exc, TimeoutError):
+            _drop_dead_worker(proc)
+        return {"ok": False, "reason": "worker_error", "error": err_text}
 
     if res.get("error"):
         res["error"] = redact_secrets(str(res["error"]))
@@ -1272,6 +1405,7 @@ def _run_aistudio_web_single(
     model: str,
     thinking: str,
     timeout_seconds: float,
+    keep_session: bool = False,
 ) -> dict[str, Any]:
     """Execute a single-account AI Studio Web UI RPC against the headless Chrome worker."""
     clamped_timeout = max(15.0, min(float(timeout_seconds or 180.0), 1200.0))
@@ -1285,38 +1419,35 @@ def _run_aistudio_web_single(
         "model": str(model or "Pro").strip()[:48] or "Pro",
         "thinking": str(thinking or "high").strip().lower() or "high",
         "timeout_ms": int(clamped_timeout * 1000),
+        "keep_session": bool(keep_session),
     }
 
-    with _WORKER_IO_LOCK:
-        proc = None
-        try:
-            with _LOCK:
-                proc = _ensure_worker_locked()
-        except Exception as exc:
-            err_text = redact_secrets(str(exc))
-            with _LOCK:
-                _record_event("error", "https://aistudio.google.com/prompts/new_chat", f"AI Studio 无头浏览器启动失败：{err_text}", acct)
-            return {"ok": False, "reason": "worker_unavailable", "error": err_text, "account_id": acct}
+    if _login_launching(acct):
+        return {"ok": False, "reason": "account_busy", "error": "这个号正在打开登录窗口", "account_id": acct}
+    proc = None
+    try:
+        with _LOCK:
+            proc = _ensure_worker_locked()
+    except Exception as exc:
+        err_text = redact_secrets(str(exc))
+        with _LOCK:
+            _record_event("error", "https://aistudio.google.com/prompts/new_chat", f"AI Studio 无头浏览器启动失败：{err_text}", acct)
+        return {"ok": False, "reason": "worker_unavailable", "error": err_text, "account_id": acct}
 
-        try:
-            if proc.stdin is None or proc.stdout is None:
-                raise RuntimeError("无头浏览器工作进程管道不可用")
-            proc.stdin.write(json.dumps(cmd_payload) + "\n")
-            proc.stdin.flush()
-            resp_line = _readline_with_timeout(proc, clamped_timeout + 25.0)
-            if not resp_line:
-                raise RuntimeError("无头浏览器工作进程意外退出")
-            res = json.loads(resp_line)
-            if not isinstance(res, dict) or str(res.get("id") or "") != req_id:
-                raise RuntimeError("无头浏览器工作进程响应 ID 不匹配")
-        except Exception as exc:
-            err_text = redact_secrets(str(exc))
-            with _LOCK:
-                detached = _detach_worker_locked(expected_proc=proc)
-                _record_event("error", "https://aistudio.google.com/prompts/new_chat", f"AI Studio 网页端调用失败：{err_text}", acct)
-            if detached is not None:
-                _terminate_worker_proc(detached, io_lock_held=True)
-            return {"ok": False, "reason": "worker_error", "error": err_text, "account_id": acct}
+    try:
+        res = _worker_rpc(cmd_payload, clamped_timeout + 25.0, proc=proc, guard_account=acct)
+    except _AccountBusy:
+        return {"ok": False, "reason": "account_busy", "error": "这个号正在打开登录窗口", "account_id": acct}
+    except Exception as exc:
+        err_text = redact_secrets(str(exc))
+        with _LOCK:
+            _record_event("error", "https://aistudio.google.com/prompts/new_chat", f"AI Studio 网页端调用失败：{err_text}", acct)
+        if not isinstance(exc, TimeoutError):
+            _drop_dead_worker(proc)
+        return {"ok": False, "reason": "worker_error", "error": err_text, "account_id": acct}
+    else:
+        if res.get("session_id"):
+            res["_proc"] = proc  # 留着的对话记在真正跑它的那个工作进程上
 
     if res.get("error"):
         res["error"] = redact_secrets(str(res["error"]))
@@ -1334,6 +1465,76 @@ def _run_aistudio_web_single(
     return res
 
 
+# ---- 并行与追问对话 ----
+# 同时跑的任务各占一个号；留着追问的对话一直占着它的号，直到关掉或空闲超时
+_AISTUDIO_BUSY: dict[str, int] = {}
+_AISTUDIO_SESSIONS: dict[str, dict[str, Any]] = {}
+_AISTUDIO_SESSION_IDLE_SECONDS = 11 * 60  # 比工作进程的 10 分钟回收略长
+
+
+def _aistudio_busy_add(acct: str, delta: int) -> None:
+    with _LOCK:
+        n = _AISTUDIO_BUSY.get(acct, 0) + delta
+        if n > 0:
+            _AISTUDIO_BUSY[acct] = n
+        else:
+            _AISTUDIO_BUSY.pop(acct, None)
+
+
+def _expire_stale_sessions_locked() -> None:
+    if not _AISTUDIO_SESSIONS:
+        return
+    now = time.monotonic()
+    for sid, sess in list(_AISTUDIO_SESSIONS.items()):
+        owner = sess.get("proc")
+        dead = owner is not None and owner.poll() is not None
+        if dead or now - float(sess.get("last_used") or 0) > _AISTUDIO_SESSION_IDLE_SECONDS:
+            _AISTUDIO_SESSIONS.pop(sid, None)
+            acct = str(sess.get("account_id") or "")
+            n = _AISTUDIO_BUSY.get(acct, 0) - 1
+            if n > 0:
+                _AISTUDIO_BUSY[acct] = n
+            else:
+                _AISTUDIO_BUSY.pop(acct, None)
+
+
+def _order_by_idle(candidates: list[str]) -> list[str]:
+    """空着的号排前面，原有先后不变；全都在忙时原样返回，由工作进程按号排队。"""
+    with _LOCK:
+        _expire_stale_sessions_locked()
+        busy = {a for a, n in _AISTUDIO_BUSY.items() if n > 0}
+    return [a for a in candidates if a not in busy] + [a for a in candidates if a in busy]
+
+
+def _reserve_next_account(candidates: list[str]) -> str:
+    """在锁里挑第一个空着的号（都忙就挑第一个）并立刻记为在用。"""
+    with _LOCK:
+        _expire_stale_sessions_locked()
+        pick = next((a for a in candidates if _AISTUDIO_BUSY.get(a, 0) <= 0), candidates[0])
+        _AISTUDIO_BUSY[pick] = _AISTUDIO_BUSY.get(pick, 0) + 1
+    return pick
+
+
+def _wait_for_idle_account(candidates: list[str], deadline: float, max_wait: float = 300.0) -> None:
+    """全部号都在忙时最多等 max_wait 秒，等出一个空号再开始，免得排在忙号后面干等。"""
+    usable = [a for a in candidates if not _is_aistudio_account_exhausted_today(a)]
+    if not usable:
+        return
+
+    def _has_idle() -> bool:
+        with _LOCK:
+            _expire_stale_sessions_locked()
+            return any(_AISTUDIO_BUSY.get(a, 0) <= 0 for a in usable)
+
+    if _has_idle():
+        return
+    stop = min(deadline - 30.0, time.monotonic() + max_wait)
+    while time.monotonic() < stop:
+        time.sleep(1.0)
+        if _has_idle():
+            return
+
+
 def run_aistudio_web_task(
     *,
     prompt_text: str,
@@ -1342,8 +1543,134 @@ def run_aistudio_web_task(
     model: str = "Pro",
     thinking: str = "high",
     timeout_seconds: float = 180.0,
+    keep_session: bool = False,
 ) -> dict[str, Any]:
-    """Execute a prompt + optional attachments on aistudio.google.com Web UI with multi-account rotation."""
+    """Execute a prompt on aistudio.google.com Web UI with multi-account rotation.
+
+    Browser-level transient failures on every account get one more full rotation while time remains.
+    keep_session=True keeps the chat page open and returns session_id for aistudio_followup().
+    """
+    deadline = time.monotonic() + max(15.0, min(float(timeout_seconds or 180.0), 1200.0))
+    res = _run_aistudio_web_rotation(
+        prompt_text=prompt_text,
+        attachments=attachments,
+        account_id=account_id,
+        model=model,
+        thinking=thinking,
+        timeout_seconds=timeout_seconds,
+        keep_session=keep_session,
+    )
+    attempts = res.get("attempts") or []
+    tried = [a for a in attempts if a.get("status") == "failed"]
+    remaining = deadline - time.monotonic()
+    if (
+        not res.get("ok")
+        and not res.get("needs_human")
+        and tried
+        and all(str(a.get("reason") or "") in _AISTUDIO_TRANSIENT_FAILURES for a in tried)
+        and remaining >= 90.0
+    ):
+        with _LOCK:
+            _record_event(
+                "account_rotate",
+                "https://aistudio.google.com/prompts/new_chat",
+                "AI Studio 各号都碰到浏览器偶发故障，整轮再试一次",
+                "",
+            )
+        retry = _run_aistudio_web_rotation(
+            prompt_text=prompt_text,
+            attachments=attachments,
+            account_id=account_id,
+            model=model,
+            thinking=thinking,
+            timeout_seconds=remaining,
+            keep_session=keep_session,
+        )
+        retry["attempts"] = attempts + list(retry.get("attempts") or [])
+        return retry
+    return res
+
+
+def aistudio_followup(*, session_id: str, prompt_text: str, timeout_seconds: float = 600.0) -> dict[str, Any]:
+    """Send one more turn into a kept AI Studio chat (same account, same conversation)."""
+    sid = str(session_id or "").strip()
+    with _LOCK:
+        _expire_stale_sessions_locked()
+        sess = _AISTUDIO_SESSIONS.get(sid)
+    if not sess:
+        return {"ok": False, "reason": "session_gone", "error": "这个追问对话已经关掉或过期"}
+    clean_prompt = redact_secrets(str(prompt_text or "").strip())
+    if not clean_prompt:
+        return {"ok": False, "reason": "empty_prompt", "error": "追问内容不能为空"}
+    clamped = max(15.0, min(float(timeout_seconds or 600.0), 1200.0))
+    acct = str(sess.get("account_id") or "")
+    owner = sess.get("proc")
+    if owner is None or owner.poll() is not None:
+        _forget_session(sid)
+        return {"ok": False, "reason": "session_gone", "error": "留着对话的浏览器进程已经退出", "account_id": acct}
+    try:
+        res = _worker_rpc(
+            {"cmd": "aistudio_followup", "session_id": sid, "prompt_text": clean_prompt, "timeout_ms": int(clamped * 1000)},
+            clamped + 25.0,
+            proc=owner,
+        )
+    except TimeoutError as exc:
+        res = {"ok": False, "reason": "timeout", "error": redact_secrets(str(exc))}
+    except Exception as exc:
+        res = {"ok": False, "reason": "worker_error", "error": redact_secrets(str(exc))}
+        _drop_dead_worker(owner)
+    if res.get("reason") == "quota_exceeded":
+        _mark_aistudio_account_exhausted_today(acct)
+    if res.get("ok"):
+        with _LOCK:
+            if sid in _AISTUDIO_SESSIONS:
+                _AISTUDIO_SESSIONS[sid]["last_used"] = time.monotonic()
+    else:
+        # 追问失败后这页对话不再可靠：让工作进程关掉它，再放开这个号
+        aistudio_close_session(session_id=sid)
+    if res.get("error"):
+        res["error"] = redact_secrets(str(res["error"]))
+    if res.get("text"):
+        res["text"] = redact_secrets(str(res["text"]))
+    res["account_id"] = acct
+    return res
+
+
+def _forget_session(sid: str) -> None:
+    with _LOCK:
+        sess = _AISTUDIO_SESSIONS.pop(sid, None)
+    if sess:
+        _aistudio_busy_add(str(sess.get("account_id") or ""), -1)
+
+
+def aistudio_close_session(*, session_id: str) -> dict[str, Any]:
+    sid = str(session_id or "").strip()
+    with _LOCK:
+        sess = _AISTUDIO_SESSIONS.get(sid)
+    if not sess:
+        return {"ok": True, "closed": False}
+    owner = sess.get("proc")
+    res: dict[str, Any] = {"ok": True, "closed": False}
+    if owner is not None and owner.poll() is None:
+        try:
+            res = _worker_rpc({"cmd": "aistudio_close", "session_id": sid}, 20.0, proc=owner)
+        except Exception as exc:
+            res = {"ok": False, "reason": "worker_error", "error": redact_secrets(str(exc))}
+    _forget_session(sid)
+    return res
+
+
+def _run_aistudio_web_rotation(
+    *,
+    prompt_text: str,
+    attachments: list[str] | None = None,
+    account_id: str = "",
+    model: str = "Pro",
+    thinking: str = "high",
+    timeout_seconds: float = 180.0,
+    keep_session: bool = False,
+) -> dict[str, Any]:
+    """One pass over the accounts (idle ones first)."""
     try:
         candidates = _resolve_aistudio_account_order(account_id)
     except ValueError as exc:
@@ -1356,21 +1683,31 @@ def run_aistudio_web_task(
     clean_attachments = [str(p) for p in (attachments or []) if str(p or "").strip()]
     clamped_timeout = max(15.0, min(float(timeout_seconds or 180.0), 1200.0))
     total_deadline = time.monotonic() + clamped_timeout
+    if len(candidates) > 1:
+        _wait_for_idle_account(candidates, total_deadline)
 
     attempts: list[dict[str, str]] = []
     any_needs_human = False
     all_quota = True
     last_res: dict[str, Any] = {}
     multi_account = len(candidates) > 1
+    remaining_accts = list(candidates)
 
-    for idx, acct in enumerate(candidates):
-        has_next = idx < len(candidates) - 1
+    while remaining_accts:
+        # 选号和占号在同一把锁里做完：同时起的几个任务不会挑中同一个空号
+        acct = _reserve_next_account(remaining_accts) if multi_account else remaining_accts[0]
+        remaining_accts.remove(acct)
+        has_next = bool(remaining_accts)
+        reserved = multi_account
         if multi_account and _is_aistudio_account_exhausted_today(acct):
+            _aistudio_busy_add(acct, -1)
             attempts.append({"account_id": acct, "status": "skipped", "reason": "quota_exhausted_today"})
             continue
 
         remaining = total_deadline - time.monotonic()
         if attempts and remaining < 15.0:
+            if reserved:
+                _aistudio_busy_add(acct, -1)
             attempts.append({"account_id": acct, "status": "skipped", "reason": "budget_exhausted"})
             all_quota = False
             break
@@ -1382,14 +1719,36 @@ def run_aistudio_web_task(
             per_attempt_timeout = min(clamped_timeout, max(30.0, remaining * 0.75))
         else:
             per_attempt_timeout = min(clamped_timeout, max(15.0, remaining))
-        res = _run_aistudio_web_single(
-            acct=acct,
-            clean_prompt=clean_prompt,
-            attachments=clean_attachments,
-            model=model,
-            thinking=thinking,
-            timeout_seconds=per_attempt_timeout,
-        )
+        if not reserved:
+            _aistudio_busy_add(acct, 1)
+        kept = False
+        with _LOCK:
+            epoch_before = _LOGIN_EPOCH.get(acct, 0)
+        try:
+            res = _run_aistudio_web_single(
+                acct=acct,
+                clean_prompt=clean_prompt,
+                attachments=clean_attachments,
+                model=model,
+                thinking=thinking,
+                timeout_seconds=per_attempt_timeout,
+                keep_session=keep_session,
+            )
+            owner = res.pop("_proc", None)
+            sid = str(res.get("session_id") or "") if res.get("ok") else ""
+            if sid and owner is not None and owner.poll() is None:
+                # 留着的对话继续占着这个号，关掉或过期时再放开；这期间号被拿去开登录窗口，对话已被关掉，不再记
+                with _LOCK:
+                    if acct not in _LOGIN_LAUNCHING and _LOGIN_EPOCH.get(acct, 0) == epoch_before:
+                        _AISTUDIO_SESSIONS[sid] = {"account_id": acct, "last_used": time.monotonic(), "proc": owner}
+                        kept = True
+                if not kept:
+                    res.pop("session_id", None)
+            elif sid:
+                res.pop("session_id", None)  # 跑它的工作进程已经没了，这个对话不能再追问
+        finally:
+            if not kept:
+                _aistudio_busy_add(acct, -1)
         if res.get("ok"):
             attempts.append({"account_id": acct, "status": "ok"})
             res["account_id"] = acct

@@ -111,6 +111,8 @@ from headless_resume import (
     dispatch_delegate_task,
     get_watcher_snapshot,
     launch_watcher_login,
+    aistudio_close_session,
+    aistudio_followup,
     register_watched_session,
     restore_watcher_config,
     run_aistudio_web_task,
@@ -2122,6 +2124,7 @@ async def activity_delegate_aistudio_web(request: Request) -> JSONResponse:
         model=model,
         thinking=thinking,
         timeout_seconds=timeout_seconds,
+        keep_session=bool(payload.get("keep_session")),
     )
     dur_ms = max(0, int((time.monotonic() - t0) * 1000))
     ok = bool(res.get("ok"))
@@ -2136,6 +2139,61 @@ async def activity_delegate_aistudio_web(request: Request) -> JSONResponse:
     )
     status_code = 200 if ok else (200 if res.get("needs_human") else 502)
     return JSONResponse(res, status_code=status_code, headers={"Cache-Control": "no-store"})
+
+
+async def _read_delegate_json(request: Request) -> tuple[dict[str, Any] | None, JSONResponse | None]:
+    if not _is_delegate_authorized(request, require_same_origin_post=True):
+        return None, JSONResponse({"error": "forbidden"}, status_code=403)
+    ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    if ctype != "application/json":
+        return None, JSONResponse(
+            {"ok": False, "error": "unsupported_media_type", "message": "Content-Type 必须为 application/json。"},
+            status_code=415,
+        )
+    if not ENABLE_DELEGATE:
+        return None, JSONResponse({"ok": False, "error": "delegate_disabled", "message": "委派模式未开启。"}, status_code=503)
+    try:
+        payload = await request.json()
+    except Exception:
+        return None, JSONResponse({"ok": False, "error": "invalid_json", "message": "请求体必须为合法 JSON。"}, status_code=400)
+    if not isinstance(payload, dict):
+        return None, JSONResponse({"ok": False, "error": "invalid_json", "message": "请求体必须为 JSON 对象。"}, status_code=400)
+    return payload, None
+
+
+@mcp.custom_route("/activity/delegate/aistudio-web/followup", methods=["POST"])
+async def activity_delegate_aistudio_followup(request: Request) -> JSONResponse:
+    """在留着的 AI Studio 对话里追问一轮（委派方的多轮查证：要文件内容、搜索结果后接着审）。"""
+    payload, err = await _read_delegate_json(request)
+    if err is not None:
+        return err
+    assert payload is not None
+    prompt_text = redact_secrets(str(payload.get("prompt") or "").strip())
+    if not prompt_text:
+        return JSONResponse({"ok": False, "error": "empty_prompt", "message": "prompt 不能为空。"}, status_code=400)
+    if len(prompt_text.encode("utf-8")) > 512 * 1024:
+        return JSONResponse({"ok": False, "error": "prompt_too_large", "message": "prompt 超过 512 KiB 上限。"}, status_code=400)
+    try:
+        timeout_seconds = max(15.0, min(float(payload.get("timeout_seconds") or 600.0), 1200.0))
+    except (TypeError, ValueError):
+        timeout_seconds = 600.0
+    res = await asyncio.to_thread(
+        aistudio_followup,
+        session_id=str(payload.get("session_id") or ""),
+        prompt_text=prompt_text,
+        timeout_seconds=timeout_seconds,
+    )
+    return JSONResponse(res, status_code=200 if res.get("ok") else 502, headers={"Cache-Control": "no-store"})
+
+
+@mcp.custom_route("/activity/delegate/aistudio-web/close", methods=["POST"])
+async def activity_delegate_aistudio_close(request: Request) -> JSONResponse:
+    payload, err = await _read_delegate_json(request)
+    if err is not None:
+        return err
+    assert payload is not None
+    res = await asyncio.to_thread(aistudio_close_session, session_id=str(payload.get("session_id") or ""))
+    return JSONResponse(res, status_code=200, headers={"Cache-Control": "no-store"})
 
 
 @mcp.custom_route("/activity/delegate/tasks/{task_id}/cancel", methods=["POST"])

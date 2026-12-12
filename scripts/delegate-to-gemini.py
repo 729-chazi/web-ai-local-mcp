@@ -7,7 +7,7 @@ Supports two backends with automatic priority routing (`--backend auto`, default
      - Runs `--test-cmd` locally, captures bounded `git diff` + changed files +
        optional `--context-file`s, encodes `--attach` images/PDFs as inlineData,
        and calls Gemini (default `gemini-2.5-pro` with `high` thinking level) for a
-       strict <= 3 KiB structured JSON report.
+       strict <= 8 KiB structured JSON report.
      - Automatically falls back to Gemini Web CDP if AI Studio has no key, hits
        quota/rate limits (HTTP 402/403/429/5xx), exceeds inline payload limits, or
        encounters network errors.
@@ -42,6 +42,9 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import delegate_explore  # noqa: E402  只读查代码工具，与本脚本同目录
+
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
@@ -62,7 +65,10 @@ VALID_THINKING_LEVELS = ("low", "medium", "high", "xhigh")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 DEFAULT_AI_STUDIO_MODEL = "gemini-2.5-pro"
-MAX_REPORT_BYTES = 3072
+# 报告上限：每条问题要能写清证据（哪个文件哪一行、为什么），3 KiB 常被截断；8 KiB 仍远小于读一个大文件
+MAX_REPORT_BYTES = 8192
+# 复审方追问的默认轮数：代码复审最需要自己翻代码，截图验收偶尔要查一下源码
+DEFAULT_EXPLORE_ROUNDS = {"review": 4, "verify-and-review": 4, "visual-acceptance": 2}
 MAX_CONTEXT_FILES = 20
 MAX_CONTEXT_FILE_BYTES = 256 * 1024
 MAX_AUTO_CONTEXT_FILES_DEFAULT = 12
@@ -544,6 +550,12 @@ def _emit_output(data: dict[str, Any], fmt: str) -> None:
             print(f"fallback_reason={data['fallback_reason']}")
         if data.get("sim_screenshot"):
             print(f"sim_screenshot={data['sim_screenshot']}")
+        for shot in data.get("sim_screenshots") or []:
+            print(f"sim_screenshot={shot}")
+        if data.get("explored"):
+            print(f"explored={len(data['explored'])} lookup(s)")
+        for att in data.get("rotations") or []:
+            print(f"rotation={att.get('account_id')}:{att.get('status')}:{att.get('reason') or ''}")
         if summary:
             print(summary)
         for label, key in (
@@ -1017,6 +1029,102 @@ def _capture_ios_simulator(
         raise
 
 
+_SHOT_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
+
+
+def _parse_sim_shot(spec: str) -> tuple[str, str, list[str]]:
+    """'map-dark@dark: -a b' -> ('map-dark', 'dark', ['-a', 'b'])."""
+    import shlex
+
+    head, _, tail = str(spec or "").partition(":")
+    name, _, appearance = head.strip().partition("@")
+    name = name.strip()
+    appearance = appearance.strip().lower()
+    if not _SHOT_NAME_RE.match(name):
+        raise ValueError(f"Invalid --sim-shot name (letters, digits, . _ - only): {name!r}")
+    if appearance not in ("", "light", "dark"):
+        raise ValueError(f"--sim-shot appearance must be light or dark, got: {appearance!r}")
+    try:
+        extra = shlex.split(tail)
+    except ValueError as exc:
+        raise ValueError(f"Invalid --sim-shot launch args for {name}: {exc}") from exc
+    return name, appearance, extra
+
+
+def _capture_sim_shots(
+    *,
+    cwd: Path,
+    device: str,
+    bundle_id: str,
+    common_args: list[str],
+    shots: list[str],
+    wait_seconds: float,
+    save_dir: str,
+) -> tuple[list[str], list[str]]:
+    """Capture several screens one after another; returns (png paths, temp paths to clean up).
+
+    Appearance changes are restored afterwards so the Simulator is left as found.
+    """
+    dev = str(device or "").strip()
+    if dev == "booted" or not _SIM_DEVICE_RE.match(dev):
+        raise ValueError("--sim-shot needs an explicit --sim-device UDID (never 'booted')")
+    if not str(bundle_id or "").strip():
+        raise ValueError("--sim-shot needs --sim-bundle-id (each shot relaunches the app with its own arguments)")
+    parsed = [_parse_sim_shot(x) for x in shots]
+    names = [p[0] for p in parsed]
+    if len(set(names)) != len(names):
+        raise ValueError("--sim-shot names must be unique")
+    original = ""
+    if any(p[1] for p in parsed):
+        try:
+            cur = subprocess.run(["xcrun", "simctl", "ui", dev, "appearance"], capture_output=True, text=True, timeout=20)
+            original = cur.stdout.strip().lower() if cur.returncode == 0 else ""
+        except (OSError, subprocess.TimeoutExpired):
+            original = ""
+    paths: list[str] = []
+    temps: list[str] = []
+    current = original
+    ok = False
+    try:
+        for name, appearance, extra in parsed:
+            if appearance and appearance != current:
+                sw = subprocess.run(
+                    ["xcrun", "simctl", "ui", dev, "appearance", appearance], capture_output=True, text=True, timeout=20
+                )
+                if sw.returncode != 0:
+                    raise RuntimeError(f"Could not switch Simulator to {appearance}: {(sw.stderr or '').strip()[:200]}")
+                current = appearance
+            save_path = ""
+            if save_dir and str(save_dir).strip():
+                save_path = str(Path(os.path.expanduser(str(save_dir).strip())) / f"{name}.png")
+            png, is_temp = _capture_ios_simulator(
+                cwd=cwd,
+                device=dev,
+                bundle_id=bundle_id,
+                launch_args=[*common_args, *extra],
+                wait_seconds=wait_seconds,
+                save_path=save_path,
+            )
+            paths.append(png)
+            if is_temp:
+                temps.append(png)
+        ok = True
+    finally:
+        if original in ("light", "dark") and current != original:
+            try:
+                subprocess.run(["xcrun", "simctl", "ui", dev, "appearance", original], capture_output=True, timeout=20)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if not ok:
+            # 中途失败：已经截好的临时图在这里删，调用方拿不到它们的路径
+            for tmp_png in temps:
+                try:
+                    Path(tmp_png).unlink(missing_ok=True)
+                except OSError:
+                    pass
+    return paths, temps
+
+
 def _collect_git_and_file_context(
     cwd: Path,
     context_files: list[Path],
@@ -1203,7 +1311,7 @@ def _collect_git_and_file_context(
 
 
 def _fit_report_to_budget(report: dict[str, Any], max_bytes: int = MAX_REPORT_BYTES) -> dict[str, Any]:
-    """Ensure structured report fits strictly within <= 3 KiB UTF-8 JSON."""
+    """Ensure structured report fits strictly within max_bytes of UTF-8 JSON."""
 
     def _encode_len(obj: dict[str, Any]) -> int:
         return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
@@ -1376,9 +1484,15 @@ def _run_ai_studio(
     test_exit_code: int | None = None
     test_output = ""
     if args.test_cmd:
-        local_tests_passed, test_exit_code, test_output = _run_local_test_cmd(
-            args.test_cmd, cwd, float(args.timeout)
-        )
+        cached = getattr(args, "_test_result", None)
+        if cached is not None:
+            # 「只回 JSON」重试沿用第一次的测试结果，不再把整套测试跑第二遍
+            local_tests_passed, test_exit_code, test_output = cached
+        else:
+            local_tests_passed, test_exit_code, test_output = _run_local_test_cmd(
+                args.test_cmd, cwd, float(args.timeout)
+            )
+            args._test_result = (local_tests_passed, test_exit_code, test_output)
 
     git_context = _collect_git_and_file_context(
         cwd,
@@ -1417,7 +1531,7 @@ def _run_ai_studio(
         "and/or visual acceptance. Note: you do NOT have local MCP file tools in this mode; rely strictly on "
         "the provided test output, git diff, full changed files, context files, and attached images/PDFs. "
         "Never fabricate test results or file paths. Cite exact file:line for every blocker/medium/minor. "
-        "Return ONLY valid JSON matching the schema and keep the total report concise (<= 3 KiB)."
+        "Return ONLY valid JSON matching the schema and keep the total report concise (<= 8 KiB)."
     )
 
     request_body: dict[str, Any] = {
@@ -1604,7 +1718,9 @@ def _extract_json_object_from_text(raw_text: str) -> dict[str, Any]:
                 parsed, _ = decoder.raw_decode(candidate, m.start())
             except json.JSONDecodeError:
                 continue
-            if isinstance(parsed, dict) and ("status" in parsed or "summary" in parsed or "blockers" in parsed):
+            if isinstance(parsed, dict) and (
+                "status" in parsed or "summary" in parsed or "blockers" in parsed or isinstance(parsed.get("requests"), list)
+            ):
                 return parsed
             if isinstance(parsed, dict) and best is None:
                 best = parsed
@@ -1625,92 +1741,50 @@ def _extract_json_object_from_text(raw_text: str) -> dict[str, Any]:
     )
 
 
-def _run_aistudio_web(
-    *,
-    args: argparse.Namespace,
-    prompt_text: str,
-    cwd: Path,
-    validated_attachments: list[str],
-    context_files: list[Path],
-    model: str,
+_REPLAY_TRANSCRIPT_BUDGET = 200 * 1024
+
+
+def _replay_prompt(base_prompt: str, transcript: list[str]) -> str:
+    """Fresh-chat prompt after a lost session: the task without the tool protocol, then what was read, then the stop line."""
+    stop = "\n\nThe tool session ended. Using everything above, give the final report JSON now (it must contain \"status\")."
+    found = "\n\n".join(transcript)
+    raw = found.encode("utf-8")
+    if len(raw) > _REPLAY_TRANSCRIPT_BUDGET:
+        found = "...[earlier tool results truncated]...\n" + raw[-_REPLAY_TRANSCRIPT_BUDGET:].decode("utf-8", errors="ignore")
+    head_budget = MAX_AISTUDIO_WEB_PROMPT_BYTES - len(found.encode("utf-8")) - len(stop.encode("utf-8")) - 64
+    head = _truncate_utf8_bytes(base_prompt, max(4096, head_budget))
+    return f"{head}\n\n# What you already read\n{found}{stop}"
+
+
+def _explore_rounds(args: argparse.Namespace) -> int:
+    raw = getattr(args, "explore_rounds", None)
+    if raw is None:
+        return DEFAULT_EXPLORE_ROUNDS.get(str(getattr(args, "mode", "") or ""), 0)
+    return max(0, min(int(raw), 8))
+
+
+def _try_parse(text: str) -> dict[str, Any]:
+    try:
+        return _extract_json_object_from_text(text)
+    except AiStudioFallbackError:
+        return {}
+
+
+def _post_aistudio(
     http_opener: urllib.request.OpenerDirector,
+    base_url: str,
+    origin: str,
+    route: str,
+    payload: dict[str, Any],
+    req_timeout: float,
     secret: str,
     extra_secrets: list[tuple[str, str]],
-) -> tuple[int, dict[str, Any]]:
-    host = str(args.host or "127.0.0.1").strip().lower()
-    host_port = _format_host_port(host, int(args.port))
-    origin = f"http://{host_port}"
-    base_url = origin
-
-    local_tests_passed: bool | None = None
-    test_exit_code: int | None = None
-    test_output = ""
-    if args.test_cmd:
-        local_tests_passed, test_exit_code, test_output = _run_local_test_cmd(
-            args.test_cmd, cwd, float(args.timeout)
-        )
-
-    git_context = _collect_git_and_file_context(
-        cwd,
-        context_files,
-        auto_context=bool(getattr(args, "auto_context", True)),
-        max_auto_context=int(getattr(args, "max_auto_context", MAX_AUTO_CONTEXT_FILES_DEFAULT)),
-        extra_secrets=extra_secrets,
-        base_rev=str(getattr(args, "base", "") or "").strip(),
-        pathspecs=[str(x) for x in (getattr(args, "path", None) or []) if str(x).strip()],
-    )
-    redacted_prompt = _redact_text(prompt_text, extra_secrets)
-    redacted_test_cmd = _redact_text(args.test_cmd, extra_secrets)
-
-    test_section = ""
-    if args.test_cmd:
-        redacted_test_out = _redact_text(test_output, extra_secrets)
-        test_section = (
-            f"## Local Test Execution\n"
-            f"- Command: `{redacted_test_cmd}`\n"
-            f"- Exit code: {test_exit_code} (passed={local_tests_passed})\n"
-            f"```text\n{redacted_test_out or '(no output)'}\n```"
-        )
-
-    schema_hint = (
-        'Return ONLY a single valid JSON object (no markdown prose outside JSON, total <= 3 KiB) with keys:\n'
-        '{"status":"passed"|"failed"|"needs_human","summary":"...","tests_passed":true|false,'
-        '"blockers":["file:line ..."],"mediums":["file:line ..."],"minors":["file:line ..."],'
-        '"next_actions":["..."],"artifacts":["..."]}'
-    )
-    full_prompt = _truncate_utf8_bytes(
-        (
-            "You are an independent, strict senior software engineer performing code review, test verification, "
-            "and/or visual acceptance. Rely strictly on the provided test output, git diff, full changed files, "
-            "auto-discovered cross-file callers, context files, and attached images/PDFs. Never fabricate test results or file paths. "
-            "Cite exact file:line for every blocker/medium/minor.\n\n"
-            f"{schema_hint}\n\n"
-            f"# Delegated Task ({args.mode})\n"
-            f"- Working directory: `{cwd}`\n"
-            f"- Task instructions:\n{redacted_prompt or '(none provided)'}\n\n"
-            f"{test_section}\n\n"
-            f"## Repository Context\n{_redact_text(git_context, extra_secrets)}\n"
-        ).strip(),
-        MAX_AISTUDIO_WEB_PROMPT_BYTES,
-    )
-
-    web_model = "Pro" if "pro" in model.lower() else model
-    req_timeout = max(30.0, min(float(args.timeout), 1200.0))
-    payload = {
-        "prompt": full_prompt,
-        "cwd": str(cwd),
-        "attachments": validated_attachments,
-        "account_id": args.account,
-        "model": web_model,
-        "thinking": args.thinking,
-        "timeout_seconds": req_timeout,
-    }
-
+) -> dict[str, Any]:
     try:
         http_status, resp_json = _http_json(
             http_opener,
             "POST",
-            f"{base_url}/activity/delegate/aistudio-web",
+            f"{base_url}{route}",
             origin,
             payload=payload,
             timeout=req_timeout + 35.0,
@@ -1738,8 +1812,193 @@ def _run_aistudio_web(
             http_status=http_status,
             needs_human=bool(resp_json.get("needs_human")),
         )
+    return resp_json
 
-    parsed_report = _extract_json_object_from_text(str(resp_json.get("text") or ""))
+
+def _run_aistudio_web(
+    *,
+    args: argparse.Namespace,
+    prompt_text: str,
+    cwd: Path,
+    validated_attachments: list[str],
+    context_files: list[Path],
+    model: str,
+    http_opener: urllib.request.OpenerDirector,
+    secret: str,
+    extra_secrets: list[tuple[str, str]],
+) -> tuple[int, dict[str, Any]]:
+    host = str(args.host or "127.0.0.1").strip().lower()
+    host_port = _format_host_port(host, int(args.port))
+    origin = f"http://{host_port}"
+    base_url = origin
+
+    local_tests_passed: bool | None = None
+    test_exit_code: int | None = None
+    test_output = ""
+    if args.test_cmd:
+        cached = getattr(args, "_test_result", None)
+        if cached is not None:
+            # 「只回 JSON」重试沿用第一次的测试结果，不再把整套测试跑第二遍
+            local_tests_passed, test_exit_code, test_output = cached
+        else:
+            local_tests_passed, test_exit_code, test_output = _run_local_test_cmd(
+                args.test_cmd, cwd, float(args.timeout)
+            )
+            args._test_result = (local_tests_passed, test_exit_code, test_output)
+
+    git_context = _collect_git_and_file_context(
+        cwd,
+        context_files,
+        auto_context=bool(getattr(args, "auto_context", True)),
+        max_auto_context=int(getattr(args, "max_auto_context", MAX_AUTO_CONTEXT_FILES_DEFAULT)),
+        extra_secrets=extra_secrets,
+        base_rev=str(getattr(args, "base", "") or "").strip(),
+        pathspecs=[str(x) for x in (getattr(args, "path", None) or []) if str(x).strip()],
+    )
+    redacted_prompt = _redact_text(prompt_text, extra_secrets)
+    redacted_test_cmd = _redact_text(args.test_cmd, extra_secrets)
+
+    test_section = ""
+    if args.test_cmd:
+        redacted_test_out = _redact_text(test_output, extra_secrets)
+        test_section = (
+            f"## Local Test Execution\n"
+            f"- Command: `{redacted_test_cmd}`\n"
+            f"- Exit code: {test_exit_code} (passed={local_tests_passed})\n"
+            f"```text\n{redacted_test_out or '(no output)'}\n```"
+        )
+
+    rounds = _explore_rounds(args)
+    schema_hint = (
+        'Final answer: ONLY a single valid JSON object (no markdown prose outside JSON, total <= 8 KiB) with keys:\n'
+        '{"status":"passed"|"failed"|"needs_human","summary":"...","tests_passed":true|false,'
+        '"blockers":["file:line what is wrong, evidence, fix"],"mediums":["file:line ..."],"minors":["file:line ..."],'
+        '"next_actions":["..."],"artifacts":["..."]}'
+    )
+    explore_section = delegate_explore.protocol_text(rounds) if rounds > 0 else ""
+
+    def _compose(with_tools: bool) -> str:
+        return (
+            "You are an independent, strict senior software engineer performing code review, test verification, "
+            "and/or visual acceptance. Rely strictly on the provided test output, git diff, full changed files, "
+            "auto-discovered cross-file callers, context files, attached images/PDFs"
+            + (", and what you read with the repo tools below" if with_tools else "")
+            + ". Never fabricate test results or file paths. "
+            "Cite exact file:line for every blocker/medium/minor.\n\n"
+            f"{schema_hint}\n\n"
+            + (f"{explore_section}\n" if with_tools else "")
+            + f"# Delegated Task ({args.mode})\n"
+            f"- Working directory: `{cwd}`\n"
+            f"- Task instructions:\n{redacted_prompt or '(none provided)'}\n\n"
+            f"{test_section}\n\n"
+            f"## Repository Context\n{_redact_text(git_context, extra_secrets)}\n"
+        ).strip()
+
+    full_prompt = _truncate_utf8_bytes(_compose(rounds > 0), MAX_AISTUDIO_WEB_PROMPT_BYTES)
+
+    web_model = "Pro" if "pro" in model.lower() else model
+    req_timeout = max(30.0, min(float(args.timeout), 1200.0))
+    # 多轮查代码共用一个总时限，不让每轮各拿满 --timeout
+    deadline = time.monotonic() + max(req_timeout, float(args.timeout))
+    payload = {
+        "prompt": full_prompt,
+        "cwd": str(cwd),
+        "attachments": validated_attachments,
+        "account_id": args.account,
+        "model": web_model,
+        "thinking": args.thinking,
+        "timeout_seconds": req_timeout,
+        "keep_session": rounds > 0,
+    }
+
+    def _round_timeout() -> float:
+        left_s = deadline - time.monotonic()
+        if left_s < 30.0:
+            raise AiStudioFallbackError("aistudio_web_timeout", "Exploration rounds used up the --timeout budget.")
+        return min(req_timeout, left_s)
+
+    def _close(sid: str) -> None:
+        try:
+            _post_aistudio(http_opener, base_url, origin, "/activity/delegate/aistudio-web/close",
+                           {"session_id": sid}, 30.0, secret, extra_secrets)
+        except AiStudioFallbackError:
+            pass
+
+    resp_json = _post_aistudio(http_opener, base_url, origin, "/activity/delegate/aistudio-web", payload,
+                               req_timeout, secret, extra_secrets)
+    text = str(resp_json.get("text") or "")
+    session_id = str(resp_json.get("session_id") or "")
+    # 换过号才记下来：哪个号因为什么失败，排查时不用翻服务端日志
+    rotations = [a for a in (resp_json.get("attempts") or []) if isinstance(a, dict) and a.get("status") != "ok"]
+    explored: list[str] = []
+    transcript: list[str] = []
+    try:
+        if not rounds:
+            parsed_report = _extract_json_object_from_text(text)
+        else:
+            parsed_report = _try_parse(text)
+            tools = delegate_explore.RepoTools(
+                cwd, is_sensitive=_is_sensitive_path_local, redact=lambda t: _redact_text(t, extra_secrets)
+            )
+            left = rounds
+            forced = False
+            while True:
+                requests = delegate_explore.extract_requests(parsed_report)
+                if not requests or forced:
+                    break
+                if left > 0:
+                    results, summary = tools.run(requests)
+                    explored.extend(summary)
+                    left -= 1
+                    tail = (
+                        "Give the final report JSON now (no more tool rounds)."
+                        if left <= 0
+                        else f"Reply with another request block ({left} round(s) left) or the final report JSON."
+                    )
+                    followup = f"## Tool results\n{results}\n\n{tail}"
+                    transcript.append(f"## Your request\n{json.dumps(requests, ensure_ascii=False)}\n\n{followup}")
+                else:
+                    # 轮数用完还在要文件：不再执行，明确要最终结论，只追这一次
+                    forced = True
+                    followup = "No more tool rounds are available. Reply with the final report JSON only (it must contain \"status\")."
+                try:
+                    if not session_id:
+                        raise AiStudioFallbackError("aistudio_web_session_gone", "no session")
+                    rt = _round_timeout()
+                    resp_json = _post_aistudio(
+                        http_opener, base_url, origin, "/activity/delegate/aistudio-web/followup",
+                        {"session_id": session_id, "prompt": followup, "timeout_seconds": rt},
+                        rt, secret, extra_secrets,
+                    )
+                except AiStudioFallbackError as exc:
+                    if exc.reason == "aistudio_web_timeout":
+                        raise  # 总时限用完：不再新开对话，finally 会关掉旧对话
+                    # 对话页丢了或这轮出错：关掉旧对话放开号，新开一个对话把原任务和已经查到的结果一次带上，要最终结论
+                    if session_id and exc.reason != "aistudio_web_session_gone":
+                        _close(session_id)
+                    session_id = ""
+                    rt = _round_timeout()
+                    resp_json = _post_aistudio(
+                        http_opener, base_url, origin, "/activity/delegate/aistudio-web",
+                        {**payload, "prompt": _replay_prompt(_compose(False), transcript), "keep_session": False,
+                         "timeout_seconds": rt},
+                        rt, secret, extra_secrets,
+                    )
+                    rotations.extend(
+                        a for a in (resp_json.get("attempts") or []) if isinstance(a, dict) and a.get("status") != "ok"
+                    )
+                    forced = True
+                parsed_report = _try_parse(str(resp_json.get("text") or ""))
+            if not (isinstance(parsed_report, dict) and "status" in parsed_report):
+                # 没拿到带 status 的结论：严格解析一次，仍不是结论就交给上层「只回 JSON」重试
+                parsed_report = _extract_json_object_from_text(str(resp_json.get("text") or ""))
+                if "status" not in parsed_report:
+                    raise AiStudioFallbackError(
+                        "ai_studio_invalid_json", "Reviewer reply had no final report (missing \"status\")."
+                    )
+    finally:
+        if session_id:
+            _close(session_id)
     normalized = _normalize_ai_studio_report(
         parsed_report,
         has_test_cmd=bool(args.test_cmd),
@@ -1757,6 +2016,10 @@ def _run_aistudio_web(
         "state": state,
         **normalized,
     }
+    if explored:
+        out["explored"] = explored[:40]
+    if rotations:
+        out["rotations"] = rotations[:6]
     if state == "needs_human":
         return EXIT_NEEDS_HUMAN, out
     return (EXIT_PASSED if state == "passed" else EXIT_FAILED), out
@@ -2096,6 +2359,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional .png path to persist the Simulator screenshot (default: temp file cleaned up automatically)",
     )
     parser.add_argument(
+        "--sim-shot",
+        action="append",
+        default=[],
+        help="Capture several screens in one run and review them together (repeatable, max 6 with --attach): "
+        "'NAME[@light|@dark]: extra launch args', e.g. --sim-shot 'map-dark@dark: -debugTrips library'. "
+        "Shared --sim-launch-arg values are added to every shot; needs --sim-bundle-id and an explicit --sim-device UDID",
+    )
+    parser.add_argument(
+        "--sim-save-dir",
+        default="",
+        help="Folder to keep the --sim-shot PNGs as NAME.png (default: temp files cleaned up automatically)",
+    )
+    parser.add_argument(
+        "--explore-rounds",
+        type=int,
+        default=None,
+        help="Rounds in which the reviewer may read files / grep / git log in this repo before answering "
+        "(0-8; default 4 for review modes, 2 for visual-acceptance; 0 disables)",
+    )
+    parser.add_argument(
         "--api-key",
         default="",
         help="Optional Google AI Studio API key (prefer GEMINI_API_KEY / GOOGLE_API_KEY / AI_STUDIO_API_KEY_FILE)",
@@ -2234,7 +2517,18 @@ def main(
         _emit_output({"ok": False, "error": "invalid_attachment", "message": str(exc)}, args.format)
         return EXIT_ERROR
 
-    sim_enabled = bool(args.sim_capture or (args.sim_bundle_id and str(args.sim_bundle_id).strip()))
+    sim_shots = [str(x) for x in (args.sim_shot or []) if str(x).strip()]
+    sim_enabled = not sim_shots and bool(args.sim_capture or (args.sim_bundle_id and str(args.sim_bundle_id).strip()))
+    if sim_shots and len(validated_attachments) + len(sim_shots) > 6:
+        _emit_output(
+            {
+                "ok": False,
+                "error": "invalid_attachment",
+                "message": f"Too many attachments: {len(sim_shots)} --sim-shot + {len(validated_attachments)} --attach > 6.",
+            },
+            args.format,
+        )
+        return EXIT_ERROR
     if sim_enabled and len(validated_attachments) >= 6:
         _emit_output(
             {
@@ -2248,13 +2542,43 @@ def main(
 
     sim_png_path = ""
     sim_is_temp = False
+    shot_paths: list[str] = []
+    shot_temps: list[str] = []
 
     def _finalize_output(out_obj: dict[str, Any]) -> dict[str, Any]:
         if sim_png_path and not sim_is_temp:
             return {**out_obj, "sim_screenshot": sim_png_path}
+        kept = [p for p in shot_paths if p not in shot_temps]
+        if kept:
+            return {**out_obj, "sim_screenshots": kept}
         return out_obj
 
     try:
+        if sim_shots:
+            try:
+                shot_paths, shot_temps = _capture_sim_shots(
+                    cwd=cwd_path,
+                    device=args.sim_device,
+                    bundle_id=args.sim_bundle_id,
+                    common_args=args.sim_launch_arg,
+                    shots=sim_shots,
+                    wait_seconds=args.sim_wait,
+                    save_dir=args.sim_save_dir,
+                )
+                validated_attachments = _validate_attachments_local([*validated_attachments, *shot_paths], cwd_path)
+                # 告诉复审方每张图是哪一屏，按顺序对应附件
+                n_before = len(validated_attachments) - len(shot_paths)
+                prompt_text = (
+                    prompt_text
+                    + (f"\n\nThe first {n_before} attachment(s) are the --attach files; after them come the" if n_before else "\n\n")
+                    + ("" if not n_before else " ")
+                    + "Attached screenshots, in order: "
+                    + ", ".join(_parse_sim_shot(x)[0] for x in sim_shots)
+                    + "."
+                )
+            except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                _emit_output({"ok": False, "error": "sim_capture_failed", "message": str(exc)}, args.format)
+                return EXIT_ERROR
         if sim_enabled:
             try:
                 sim_png_path, sim_is_temp = _capture_ios_simulator(
@@ -2306,8 +2630,10 @@ def main(
                         raise
                     # 回答写坏了格式：同样免费额度再要一次，明确只回 JSON（比降到 Gemini 网页丢信息少）
                     print(f"[aistudio-web retry] {first.reason}: {first.message}", file=sys.stderr)
+                    # 重试只要一份结论，不再开查代码的多轮
+                    retry_args = argparse.Namespace(**{**vars(args), "explore_rounds": 0})
                     code, out = _run_aistudio_web(
-                        args=args,
+                        args=retry_args,
                         prompt_text=prompt_text + _JSON_ONLY_REMINDER,
                         cwd=cwd_path,
                         validated_attachments=validated_attachments,
@@ -2397,9 +2723,9 @@ def main(
         _emit_output(_finalize_output(out), args.format)
         return code
     finally:
-        if sim_is_temp and sim_png_path:
+        for tmp_png in ([sim_png_path] if sim_is_temp and sim_png_path else []) + shot_temps:
             try:
-                Path(sim_png_path).unlink(missing_ok=True)
+                Path(tmp_png).unlink(missing_ok=True)
             except OSError:
                 pass
 

@@ -410,7 +410,7 @@ class TestDelegateAiStudioPriority(unittest.TestCase):
             for k in ("status", "summary", "tests_passed", "blockers", "mediums", "minors", "next_actions", "artifacts")
         }
         encoded = json.dumps(report_only, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        self.assertLessEqual(len(encoded), 3072)
+        self.assertLessEqual(len(encoded), self.cli.MAX_REPORT_BYTES)
 
     def test_sensitive_context_file_rejected_before_backend(self):
         env_file = self.cwd / ".env"

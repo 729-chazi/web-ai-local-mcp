@@ -2,6 +2,20 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v2.4.0] - 2026-12-12
+
+### Added — Delegation that works like a native sub-agent
+- **Parallel accounts**: the headless worker now keeps one queue per Google account instead of one global queue, and the Python side routes worker replies by request id through a reader thread (`_worker_rpc`). Three delegated reviews on three accounts now run at the same time instead of back to back. A slow job no longer kills the worker on timeout; only a dead or broken worker is restarted.
+- **Idle accounts first**: rotation tries accounts that are not busy before busy ones, and waits up to 5 minutes for a free account when all are busy. `account_busy` is a rotatable failure.
+- **Multi-turn repo exploration** (`--explore-rounds`, default 4 for review modes, 2 for visual acceptance): the reviewer can answer with `{"requests":[...]}` and the CLI runs read-only tools (`read`, `grep`, `ls`, `git_log`, `git_show`, `git_blame` in `scripts/delegate_explore.py`) inside the working directory, then sends the results back in the same AI Studio chat. Tools refuse paths outside the repo and sensitive files, cap output, and redact secrets. If the chat is lost, the task and everything already read are replayed once into a fresh chat. The report lists what was read under `explored`.
+- **Kept chats**: `POST /activity/delegate/aistudio-web` accepts `keep_session`; new `POST /activity/delegate/aistudio-web/followup` and `/close` endpoints continue or close that chat. A kept chat holds its account until closed or idle for 10 minutes.
+- **Multi-screen Simulator capture**: `--sim-shot 'NAME[@light|@dark]: launch args'` (repeatable) captures several screens in one run, switches light/dark per shot and restores the Simulator's appearance afterwards. Requires an explicit `--sim-device` UDID. `--sim-save-dir` keeps the PNGs.
+
+### Changed
+- One extra full rotation when every account failed for browser-level transient reasons (`ui_not_ready`, `composer_lost`, `timeout`, …) and at least 90 s remain. Quota failures are never retried.
+- Opening aistudio.google.com timing out now counts as `ui_not_ready` and rotates to the next account.
+- Report budget for the AI Studio paths raised from 3 KiB to 8 KiB so each finding can carry file:line evidence (the Gemini Web task-bus fallback keeps its 3 KiB cap).
+
 ## [v2.3.0] - 2026-12-12
 
 ### Added — Auto-Orchestrator Guardrail System & Modular Server Refactoring
