@@ -18,6 +18,7 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import stat
 import subprocess
 from pathlib import Path
 from typing import Any, Callable
@@ -28,6 +29,9 @@ MAX_ITEM_BYTES = 40 * 1024
 MAX_ROUND_BYTES = 160 * 1024
 MAX_GREP_LINES = 120
 MAX_LS_ENTRIES = 200
+MAX_IMAGES_PER_ROUND = 4
+MAX_IMAGE_BYTES = 12 * 1024 * 1024
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".pdf"}
 _REV_RE = re.compile(r"^[A-Za-z0-9_.~^/@{}-]{1,80}$")
 
 EXPLORE_PROTOCOL = """\
@@ -37,23 +41,40 @@ You may inspect the repository before giving the final report. To do so, reply w
 {"requests": [{"tool": "read", "path": "<repo-relative file>", "start": 1, "end": 200}, ...], "why": "<one line>"}
 Tools (up to %(per_round)d requests per round, %(rounds)d round(s) left):
 - read {path, start?, end?}: file lines with numbers, at most %(read_lines)d lines per request.
-- grep {pattern, path?, glob?}: extended regex over tracked files (git grep -n), at most %(grep_lines)d hits.
+- grep {pattern, path?, glob?, ignore_case?}: extended regex over tracked and new files (git grep -n), at most %(grep_lines)d hits.
 - ls {path?}: files and folders under a directory.
 - git_log {path?}: the last 15 commits (optionally touching path).
 - git_show {rev, path?}: a commit (or one file at that commit), truncated.
 - git_blame {path, start, end}: who last changed those lines.
-Use them when the diff alone cannot settle a finding: callers of a changed function, the code a test exercises,
+- diff {path}: the full uncommitted diff of one file (or the whole file if it is new), when the diff above was truncated.
+- view {path}: look at an image or PDF in the repo (design mock, asset, saved screenshot); it is attached to the next turn.
+%(test_log_line)s%(screenshot_line)sUse them when the diff alone cannot settle a finding: callers of a changed function, the code a test exercises,
 the definition of a type or token. Do not request files that are already shown in full above.
 When you have enough, reply with the final report JSON instead (it must contain "status").
 """
 
 
-def protocol_text(rounds_left: int) -> str:
+SCREENSHOT_LINE = (
+    "- screenshot {shot, wait?}: capture the app in the iOS Simulator and attach it to the next turn; shot is "
+    "'NAME[@light|@dark]: launch args', e.g. 'list-dark@dark: -debugTrips library'; wait = seconds after launch "
+    "(default from the run, max 20) for screens that appear after a delay. Ask only for screens the task is about."
+)
+
+
+TEST_LOG_LINE = (
+    "- test_log {pattern?, start?, end?}: search the FULL output of the local test command (only its tail is shown "
+    "above) with a regex, or read a line range of it."
+)
+
+
+def protocol_text(rounds_left: int, *, can_screenshot: bool = False, has_test_log: bool = False) -> str:
     return EXPLORE_PROTOCOL % {
         "per_round": MAX_REQUESTS_PER_ROUND,
         "rounds": max(0, rounds_left),
         "read_lines": MAX_READ_LINES,
         "grep_lines": MAX_GREP_LINES,
+        "screenshot_line": (SCREENSHOT_LINE + "\n") if can_screenshot else "",
+        "test_log_line": (TEST_LOG_LINE + "\n") if has_test_log else "",
     }
 
 
@@ -106,6 +127,11 @@ def _truncate(text: str, limit: int = MAX_ITEM_BYTES) -> str:
     return raw[:limit].decode("utf-8", errors="ignore") + "\n...[truncated]..."
 
 
+def _has_git_part(parts: tuple[str, ...]) -> bool:
+    # 苹果磁盘默认不分大小写：.GIT 也是 .git
+    return any(p.lower() == ".git" for p in parts)
+
+
 class RepoTools:
     def __init__(
         self,
@@ -113,10 +139,21 @@ class RepoTools:
         *,
         is_sensitive: Callable[[Path], bool],
         redact: Callable[[str], str],
+        screenshot: Callable[[str, float | None], str] | None = None,
+        test_log: Callable[[], str] | None = None,
+        diff_base: str = "",
     ) -> None:
         self.root = root.resolve()
         self._is_sensitive = is_sensitive
         self._redact = redact
+        self._screenshot = screenshot
+        self._test_log = test_log
+        self._diff_base = ""
+        if diff_base and _REV_RE.match(diff_base) and not diff_base.startswith("-") and ".." not in diff_base:
+            code, _ = self._git(["rev-parse", "--verify", "--quiet", f"{diff_base}^{{commit}}"])
+            self._diff_base = diff_base if code == 0 else ""  # 不是提交就和打包上下文一样退回 HEAD
+        # 这一轮要挂给复审方看的图片（view 与 screenshot 产生），run() 结束时交给调用方
+        self.pending_images: list[str] = []
         self._is_git = (self.root / ".git").exists() or self._git(["rev-parse", "--is-inside-work-tree"])[0] == 0
 
     # ---- helpers ----
@@ -130,7 +167,7 @@ class RepoTools:
                 text=True,
                 errors="replace",
                 timeout=timeout,
-                env={**os.environ, "GIT_PAGER": "cat", "GIT_EXTERNAL_DIFF": ""},
+                env={k: v for k, v in {**os.environ, "GIT_PAGER": "cat"}.items() if k != "GIT_EXTERNAL_DIFF"},
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             return 1, str(exc)
@@ -147,7 +184,7 @@ class RepoTools:
             cand = (self.root / cand).resolve()
         if cand != self.root and self.root not in cand.parents:
             raise ValueError(f"path outside the repository: {rel}")
-        if cand != self.root and ".git" in cand.relative_to(self.root).parts:
+        if cand != self.root and _has_git_part(cand.relative_to(self.root).parts):
             raise ValueError(f"refusing git internals: {rel}")
         if self._is_sensitive(cand):
             raise ValueError(f"refusing sensitive file: {rel}")
@@ -190,19 +227,35 @@ class RepoTools:
             if target.is_dir():
                 spec = f"**/{glob}" if spec == "." else f"{spec}/**/{glob}"
         if self._is_git:
-            code, out = self._git(["grep", "-n", "-I", "-E", "-e", pattern, "--", f":(glob){spec}" if glob else spec])
+            # --untracked：还没 git add 的新文件也要搜得到（忽略列表里的照旧不搜）
+            flags = ["-i"] if req.get("ignore_case") else []
+            code, out = self._git(
+                ["grep", "--untracked", "-n", "-I", "-E", *flags, "-e", pattern, "--", f":(glob){spec}" if glob else spec]
+            )
             if code not in (0, 1):
                 raise ValueError(_truncate(out, 400))
         else:
-            out = self._python_grep(pattern, target, glob)
-        hits = [ln for ln in out.splitlines() if ln and not self._is_sensitive(self.root / ln.split(":", 1)[0])]
+            out = self._python_grep(pattern, target, glob, bool(req.get("ignore_case")))
+        hits = [ln for ln in out.splitlines() if ln and self._hit_allowed(ln.split(":", 1)[0])]
         shown = hits[:MAX_GREP_LINES]
         more = f"\n...({len(hits) - len(shown)} more hits)" if len(hits) > len(shown) else ""
         return f"grep -E {pattern!r} in {spec}: {len(hits)} hit(s)\n" + "\n".join(shown) + more
 
-    def _python_grep(self, pattern: str, target: Path, glob: str) -> str:
+    def _hit_allowed(self, rel: str) -> bool:
+        raw = self.root / rel
         try:
-            rx = re.compile(pattern)
+            real = raw.resolve()
+        except (OSError, RuntimeError):
+            return False
+        # 链接指到仓库外或敏感文件的命中一律不给
+        inside = real == self.root or self.root in real.parents
+        if not inside or _has_git_part(Path(rel).parts) or (real != self.root and _has_git_part(real.relative_to(self.root).parts)):
+            return False  # .git 里的东西（含 config 里的令牌）不给
+        return not self._is_sensitive(raw) and not self._is_sensitive(real)
+
+    def _python_grep(self, pattern: str, target: Path, glob: str, ignore_case: bool = False) -> str:
+        try:
+            rx = re.compile(pattern, re.IGNORECASE if ignore_case else 0)
         except re.error as exc:
             raise ValueError(f"invalid regex: {exc}") from exc
         files = [target] if target.is_file() else sorted(target.rglob(glob or "*"))
@@ -240,7 +293,7 @@ class RepoTools:
                     continue  # 断链或循环链接：跳过这一项，不让整次 ls 失败
                 if (real != self.root and self.root not in real.parents) or self._is_sensitive(real):
                     continue
-                if ".git" in real.relative_to(self.root).parts:
+                if _has_git_part(real.relative_to(self.root).parts):
                     continue
             entries.append(child.name + ("/" if child.is_dir() else ""))
         shown = entries[:MAX_LS_ENTRIES]
@@ -269,9 +322,9 @@ class RepoTools:
             rel = self._rel(self._resolve(req.get("path"), must_exist=False))
             if rel == ".":
                 raise ValueError("path must be a file")
-            code, out = self._git(["show", "--no-color", f"{sha}:./{rel}"])
+            code, out = self._git(["show", "--no-color", "--no-textconv", f"{sha}:./{rel}"])
         else:
-            code, out = self._git(["show", "--no-color", "--stat", "--patch", sha, "--", "."])
+            code, out = self._git(["show", "--no-color", "--no-ext-diff", "--no-textconv", "--stat", "--patch", sha, "--", "."])
             out = self._drop_sensitive_patches(out)
         if code != 0:
             raise ValueError(_truncate(out, 400))
@@ -299,8 +352,82 @@ class RepoTools:
             raise ValueError(_truncate(out, 400))
         return out
 
+    def diff(self, req: dict[str, Any]) -> str:
+        p = self._resolve(req.get("path"), must_exist=False)
+        rel = self._rel(p)
+        if rel == ".":
+            raise ValueError("diff takes one file path")
+        base = self._diff_base or "HEAD"
+        code, out = self._git(["diff", "--no-color", "--no-ext-diff", "--no-textconv", base, "--", rel])
+        if code != 0:
+            raise ValueError(_truncate(out, 400))
+        if not out.strip():
+            code_t, tracked = self._git(["ls-files", "--", rel])
+            if code_t == 0 and not tracked.strip() and p.is_file():
+                return f"{rel} is a new untracked file; its full content:\n" + self.read({"path": rel, "start": 1, "end": MAX_READ_LINES})
+            return f"{rel}: no changes against {base}"
+        return out
+
+    def test_log(self, req: dict[str, Any]) -> str:
+        if self._test_log is None:
+            raise ValueError("no local test command was run in this review")
+        lines = self._test_log().splitlines()
+        if not lines:
+            return "test output is empty"
+        pattern = str(req.get("pattern") or "").strip()
+        if len(pattern) > 200:
+            raise ValueError("pattern too long (max 200 chars)")
+        if pattern:
+            try:
+                rx = re.compile(pattern, re.IGNORECASE)
+            except re.error as exc:
+                raise ValueError(f"invalid regex: {exc}") from exc
+            hits = [f"{i:>6}  {ln}" for i, ln in enumerate(lines, 1) if rx.search(ln)]
+            shown = hits[:MAX_GREP_LINES]
+            more = f"\n...({len(hits) - len(shown)} more hits)" if len(hits) > len(shown) else ""
+            return f"test output ({len(lines)} lines), {len(hits)} hit(s) for {pattern!r}\n" + "\n".join(shown) + more
+        start = max(1, _as_int(req.get("start"), max(1, len(lines) - MAX_READ_LINES + 1)))
+        if start > len(lines):
+            return f"test output has only {len(lines)} lines"
+        end = min(len(lines), max(start, _as_int(req.get("end"), start + MAX_READ_LINES - 1)), start + MAX_READ_LINES - 1)
+        body = "\n".join(f"{i:>6}  {lines[i - 1]}" for i in range(start, end + 1))
+        return f"test output lines {start}-{end} of {len(lines)}\n{body}"
+
+    def view(self, req: dict[str, Any]) -> str:
+        p = self._resolve(req.get("path"))
+        if p.suffix.lower() not in IMAGE_EXTS:
+            raise ValueError(f"view takes images or PDF ({', '.join(sorted(IMAGE_EXTS))}); use read for text")
+        st = p.stat()
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("not a regular file")
+        if st.st_size > MAX_IMAGE_BYTES:
+            raise ValueError("file too large to attach")
+        if len(self.pending_images) >= MAX_IMAGES_PER_ROUND:
+            raise ValueError(f"at most {MAX_IMAGES_PER_ROUND} images per round; ask again next round")
+        self.pending_images.append(str(p))
+        return f"{self._rel(p)} will be attached to the next turn (image #{len(self.pending_images)})."
+
+    def screenshot(self, req: dict[str, Any]) -> str:
+        if self._screenshot is None:
+            raise ValueError("screenshots are not available in this review (no Simulator app configured)")
+        if len(self.pending_images) >= MAX_IMAGES_PER_ROUND:
+            raise ValueError(f"at most {MAX_IMAGES_PER_ROUND} images per round; ask again next round")
+        shot = str(req.get("shot") or "").strip()
+        if not shot or len(shot) > 300:
+            raise ValueError("shot required, e.g. 'name@dark: -launchArg value'")
+        wait: float | None = None
+        if req.get("wait") is not None:
+            try:
+                wait = max(0.5, min(float(req.get("wait")), 20.0))
+            except (TypeError, ValueError) as exc:
+                raise ValueError("wait must be a number of seconds") from exc
+        png = self._screenshot(shot, wait)
+        self.pending_images.append(png)
+        return f"screenshot {shot.split(':', 1)[0].strip()} will be attached to the next turn (image #{len(self.pending_images)})."
+
     def run(self, requests: list[dict[str, Any]]) -> tuple[str, list[str]]:
         """Execute one round; return the text to send back and one-line summaries for the caller's log."""
+        self.pending_images = []
         handlers = {
             "read": self.read,
             "grep": self.grep,
@@ -308,13 +435,17 @@ class RepoTools:
             "git_log": self.git_log,
             "git_show": self.git_show,
             "git_blame": self.git_blame,
+            "diff": self.diff,
+            "test_log": self.test_log,
+            "view": self.view,
+            "screenshot": self.screenshot,
         }
         parts: list[str] = []
         summary: list[str] = []
         used = 0
         for idx, req in enumerate(requests[:MAX_REQUESTS_PER_ROUND], 1):
             tool = str(req.get("tool") or "").strip()
-            label = f"{tool} {req.get('path') or req.get('pattern') or req.get('rev') or ''}".strip()[:120]
+            label = f"{tool} {req.get('path') or req.get('pattern') or req.get('rev') or req.get('shot') or ''}".strip()[:120]
             handler = handlers.get(tool)
             try:
                 if handler is None:
@@ -322,7 +453,7 @@ class RepoTools:
                 # 先打码再截断：截断点不会把一段密钥切成认不出的两半
                 body = _truncate(self._redact(handler(req)))
                 summary.append(label)
-            except (ValueError, TypeError, OSError) as exc:
+            except (ValueError, TypeError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
                 body = self._redact(f"ERROR: {exc}")[:400]
                 summary.append(f"{label} (error)")
             block = f"### Result {idx}: {label}\n```text\n{body}\n```"

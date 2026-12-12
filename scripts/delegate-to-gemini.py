@@ -32,6 +32,7 @@ import math
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -647,6 +648,13 @@ def _emit_output(data: dict[str, Any], fmt: str) -> None:
             print(f"sim_screenshot={shot}")
         if data.get("explored"):
             print(f"explored={len(data['explored'])} lookup(s)")
+        if data.get("explore_rounds"):
+            r = data["explore_rounds"]
+            print(f"explore_rounds={r.get('used')}/{r.get('planned')} (max {r.get('max')})")
+        if data.get("explore_limit_hit"):
+            print(f"explore_limit_hit={data['explore_limit_hit']}  <- review was cut short")
+        if data.get("images_blocked"):
+            print("images_blocked=true  <- some requested images were not delivered")
         if data.get("rules"):
             print("rules=" + ", ".join(data["rules"]))
         for att in data.get("rotations") or []:
@@ -722,7 +730,8 @@ def _is_sensitive_path_local(resolved: Path) -> bool:
         or resolved.suffix.lower() in _SENSITIVE_EXTS
     ):
         return True
-    return any(tok in name_low for tok in _SENSITIVE_NAME_TOKENS)
+    # 设计令牌文件（DesignTokens.swift、design-tokens.json）是配色表，不是凭据：只为它把「token」字样拿掉再查
+    return any(tok in re.sub(r"design[-_]?tokens?", "", name_low) for tok in _SENSITIVE_NAME_TOKENS)
 
 
 def _allowed_roots(base_cwd: Path) -> list[Path]:
@@ -799,11 +808,23 @@ def _validate_context_files(raw_paths: list[str], cwd: Path) -> list[Path]:
     return out
 
 
+# 最近一次测试命令的完整输出（提示词里只放末尾 12K 字）：复审方可用 test_log 工具搜全文
+_LAST_TEST_FULL_OUTPUT = ""
+MAX_TEST_FULL_OUTPUT_CHARS = 8 * 1024 * 1024
+
+
+def _remember_test_output(text: str) -> None:
+    global _LAST_TEST_FULL_OUTPUT
+    _LAST_TEST_FULL_OUTPUT = text[-MAX_TEST_FULL_OUTPUT_CHARS:]
+
+
 def _run_local_test_cmd(test_cmd: str, cwd: Path, timeout_sec: float) -> tuple[bool | None, int | None, str]:
     cmd = str(test_cmd or "").strip()
+    _remember_test_output("")  # 不让上一次的日志冒充这一次
     if not cmd:
         return None, None, ""
-    effective_timeout = max(5.0, min(float(timeout_sec), 300.0))
+    # iOS 整套测试常要 5 到 15 分钟：跟随 --timeout，最长 1 小时（以前封顶 5 分钟，会把正常的测试误杀成失败）
+    effective_timeout = max(5.0, min(float(timeout_sec), 3600.0))
     try:
         proc = subprocess.run(
             cmd,
@@ -821,6 +842,7 @@ def _run_local_test_cmd(test_cmd: str, cwd: Path, timeout_sec: float) -> tuple[b
             if combined and not combined.endswith("\n"):
                 combined += "\n"
             combined += "[stderr]\n" + proc.stderr
+        _remember_test_output(combined)
         if len(combined) > MAX_TEST_OUTPUT_CHARS:
             combined = "...[truncated head]...\n" + combined[-MAX_TEST_OUTPUT_CHARS:]
         return proc.returncode == 0, proc.returncode, combined.strip()
@@ -831,6 +853,7 @@ def _run_local_test_cmd(test_cmd: str, cwd: Path, timeout_sec: float) -> tuple[b
         if exc.stderr:
             err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else str(exc.stderr)
             out += ("\n[stderr]\n" if out else "[stderr]\n") + err
+        _remember_test_output(out)
         if len(out) > MAX_TEST_OUTPUT_CHARS:
             out = "...[truncated head]...\n" + out[-MAX_TEST_OUTPUT_CHARS:]
         msg = f"Command timed out after {int(effective_timeout)}s.\n{out}".strip()
@@ -1277,7 +1300,10 @@ def _collect_git_and_file_context(
             title = f"git diff {base_rev}" if base_ok else "git diff"
             sections.append(f"### {title}\n```diff\n{diff_redacted}\n```")
 
-        _, porcelain = _run_git_text(cwd, ["status", "--porcelain", *(["--", *pathspecs] if pathspecs else [])])
+        # -uall：新建文件夹里的新文件逐个列出，否则只给一个文件夹名，新文件整份看不到
+        _, porcelain = _run_git_text(
+            cwd, ["status", "--porcelain", "--untracked-files=all", *(["--", *pathspecs] if pathspecs else [])]
+        )
         for line in porcelain.splitlines():
             if len(line) < 4:
                 continue
@@ -1295,9 +1321,8 @@ def _collect_git_and_file_context(
         # Include full source of changed/untracked text files within budget for deeper review accuracy
         budget = MAX_CHANGED_FILES_BUDGET_CHARS
         included_files: list[str] = []
+        not_included: list[str] = []  # 没整份放进来的改动文件：明确告诉复审方，让它按需用工具去读或看
         for rel in changed_rel_paths:
-            if budget <= 0:
-                break
             cand_raw = repo_root / rel
             if cand_raw.is_symlink():
                 continue
@@ -1307,18 +1332,35 @@ def _collect_git_and_file_context(
             if _is_sensitive_path_local(cand):
                 continue
             try:
-                raw = cand.read_bytes()
+                size = cand.stat().st_size
+                with cand.open("rb") as fh:
+                    # 大文件或预算已满只读开头 4K 判断是不是二进制，不把整个文件读进内存
+                    raw = fh.read(4096 if (size > 128 * 1024 or budget <= 0) else size + 1)
             except OSError:
                 continue
-            if len(raw) > 128 * 1024 or _is_probably_binary(raw):
+            if _is_probably_binary(raw):
+                not_included.append(f"{rel} (binary; use view if it is an image/PDF)")
+                continue
+            if budget <= 0:
+                not_included.append(f"{rel} (over the context budget; use read)")
+                continue
+            if size > 128 * 1024:
+                not_included.append(f"{rel} (large file, {size // 1024} KiB; use read with line ranges)")
                 continue
             text = _redact_text(raw.decode("utf-8", errors="replace"), extra_secrets)
             if len(text) > budget:
-                text = text[:budget] + "\n...[file truncated]..."
+                text = text[:budget] + "\n...[file truncated; use read for the rest]..."
+                not_included.append(f"{rel} (truncated; use read for the rest)")
             budget -= len(text)
-            included_files.append(f"#### {rel}\n```\n{text}\n```")
+            longest = max((len(m) for m in re.findall(r"`+", text)), default=0)
+            fence = "`" * max(3, longest + 1)
+            included_files.append(f"#### {rel}\n{fence}\n{text}\n{fence}")
         if included_files:
             sections.append("### Changed Files (Full Source Within Budget)\n" + "\n\n".join(included_files))
+        if not_included:
+            sections.append(
+                "### Changed Files Not Shown In Full\n" + "\n".join(f"- {x}" for x in not_included[:200])
+            )
 
         if auto_context:
             if max_auto_context > 0:
@@ -1855,11 +1897,55 @@ def _replay_prompt(base_prompt: str, transcript: list[str]) -> str:
     return f"{head}\n\n# What you already read\n{found}{stop}"
 
 
-def _explore_rounds(args: argparse.Namespace) -> int:
+EXPLORE_HARD_CAP = 8
+# 改动算「大」：文件多或差异长，复审方要补查的东西多，默认轮数翻倍
+BIG_CHANGE_FILES = 8
+BIG_CHANGE_DIFF_CHARS = 40 * 1024
+
+
+def _change_size(cwd: Path, base_rev: str = "", pathspecs: list[str] | None = None) -> tuple[int, int]:
+    """(changed file count incl. untracked, diff length in chars) for picking the exploration budget."""
+    spec = ["--", *pathspecs] if pathspecs else []
+    if base_rev:
+        # 和打包上下文同一口径：基准不许当成 git 选项，且必须是这个仓库里的提交
+        rc_base, _ = (1, "") if base_rev.startswith("-") else _run_git_text(
+            cwd, ["rev-parse", "--verify", f"{base_rev}^{{commit}}"]
+        )
+        if rc_base != 0:
+            base_rev = ""
+    target = base_rev or "HEAD"
+    rc, names = _run_git_text(cwd, ["diff", "--name-only", target, *spec])
+    if rc != 0:
+        return 0, 0
+    files = {n.strip() for n in names.splitlines() if n.strip()}
+    if not base_rev:
+        _, untracked = _run_git_text(cwd, ["ls-files", "--others", "--exclude-standard", *spec])
+        files |= {n.strip() for n in untracked.splitlines() if n.strip()}
+    _, diff = _run_git_text(cwd, ["diff", target, *spec])
+    return len(files), len(diff)
+
+
+def _explore_budget(args: argparse.Namespace, cwd: Path) -> tuple[int, int]:
+    """(rounds announced to the reviewer, rounds it may actually use).
+
+    An explicit --explore-rounds is a hard limit. Otherwise the mode default (doubled for big changes) is announced,
+    and a reviewer that still needs files may continue up to EXPLORE_HARD_CAP: rounds cost only when it asks.
+    """
     raw = getattr(args, "explore_rounds", None)
-    if raw is None:
-        return DEFAULT_EXPLORE_ROUNDS.get(str(getattr(args, "mode", "") or ""), 0)
-    return max(0, min(int(raw), 8))
+    if raw is not None:
+        n = max(0, min(int(raw), EXPLORE_HARD_CAP))
+        return n, n
+    soft = DEFAULT_EXPLORE_ROUNDS.get(str(getattr(args, "mode", "") or ""), 0)
+    if soft <= 0:
+        return 0, 0
+    files, diff_chars = _change_size(
+        cwd,
+        str(getattr(args, "base", "") or "").strip(),
+        [str(x) for x in (getattr(args, "path", None) or []) if str(x).strip()],
+    )
+    if files > BIG_CHANGE_FILES or diff_chars > BIG_CHANGE_DIFF_CHARS:
+        soft = min(EXPLORE_HARD_CAP, soft * 2)
+    return soft, EXPLORE_HARD_CAP
 
 
 def _try_parse(text: str) -> dict[str, Any]:
@@ -1967,14 +2053,21 @@ def _run_aistudio_web(
             f"```text\n{redacted_test_out or '(no output)'}\n```"
         )
 
-    rounds = _explore_rounds(args)
+    rounds, hard_rounds = _explore_budget(args, cwd)
+    sim_bundle = str(getattr(args, "sim_bundle_id", "") or "").strip()
+    sim_device = str(getattr(args, "sim_device", "") or "").strip()
+    can_screenshot = bool(sim_bundle) and sim_device != "booted" and bool(_SIM_DEVICE_RE.match(sim_device))
     schema_hint = (
         'Final answer: ONLY a single valid JSON object (no markdown prose outside JSON, total <= 8 KiB) with keys:\n'
         '{"status":"passed"|"failed"|"needs_human","summary":"...","tests_passed":true|false,'
         '"blockers":["file:line what is wrong, evidence, fix"],"mediums":["file:line ..."],"minors":["file:line ..."],'
         '"next_actions":["..."],"artifacts":["..."]}'
     )
-    explore_section = delegate_explore.protocol_text(rounds) if rounds > 0 else ""
+    explore_section = (
+        delegate_explore.protocol_text(rounds, can_screenshot=can_screenshot, has_test_log=bool(args.test_cmd))
+        if rounds > 0
+        else ""
+    )
 
     def _compose(with_tools: bool) -> str:
         return (
@@ -2000,7 +2093,10 @@ def _run_aistudio_web(
     web_model = "Pro" if "pro" in model.lower() else model
     req_timeout = max(30.0, min(float(args.timeout), 1200.0))
     # 多轮查代码共用一个总时限，不让每轮各拿满 --timeout
-    deadline = time.monotonic() + max(req_timeout, float(args.timeout))
+    total_budget = max(req_timeout, float(args.timeout))
+    deadline = time.monotonic() + total_budget
+    # 剩这么多时间就不再查、直接要结论：默认 1500 秒时是 150 秒，时限很短时按比例缩
+    low_time = min(150.0, max(30.0, total_budget * 0.2))
     payload = {
         "prompt": full_prompt,
         "cwd": str(cwd),
@@ -2012,9 +2108,9 @@ def _run_aistudio_web(
         "keep_session": rounds > 0,
     }
 
-    def _round_timeout() -> float:
+    def _round_timeout(min_left: float = 30.0) -> float:
         left_s = deadline - time.monotonic()
-        if left_s < 30.0:
+        if left_s < min_left:
             raise AiStudioFallbackError("aistudio_web_timeout", "Exploration rounds used up the --timeout budget.")
         return min(req_timeout, left_s)
 
@@ -2033,44 +2129,101 @@ def _run_aistudio_web(
     rotations = [a for a in (resp_json.get("attempts") or []) if isinstance(a, dict) and a.get("status") != "ok"]
     explored: list[str] = []
     transcript: list[str] = []
+    rounds_used = 0
+    limit_hit = ""
+    images_blocked = False
+    shot_temps: list[str] = []
+    last_images: list[str] = []
+
+    def _shoot(spec: str, wait: float | None = None) -> str:
+        # 复审方中途要的模拟器截图：同一套截图流程，临时图在收尾时删掉
+        paths, temps = _capture_sim_shots(
+            cwd=cwd,
+            device=sim_device,
+            bundle_id=sim_bundle,
+            common_args=list(getattr(args, "sim_launch_arg", None) or []),
+            shots=[spec],
+            wait_seconds=wait if wait is not None else float(
+                2.5 if getattr(args, "sim_wait", None) is None else args.sim_wait
+            ),
+            save_dir="",
+        )
+        shot_temps.extend(temps)
+        return paths[0]
+
     try:
         if not rounds:
             parsed_report = _extract_json_object_from_text(text)
         else:
             parsed_report = _try_parse(text)
             tools = delegate_explore.RepoTools(
-                cwd, is_sensitive=_is_sensitive_path_local, redact=lambda t: _redact_text(t, extra_secrets)
+                cwd,
+                is_sensitive=_is_sensitive_path_local,
+                redact=lambda t: _redact_text(t, extra_secrets),
+                screenshot=_shoot if can_screenshot else None,
+                test_log=(lambda: _LAST_TEST_FULL_OUTPUT) if args.test_cmd else None,
+                diff_base=str(getattr(args, "base", "") or "").strip(),
             )
-            left = rounds
             forced = False
             while True:
                 requests = delegate_explore.extract_requests(parsed_report)
                 if not requests or forced:
                     break
-                if left > 0:
+                images: list[str] = []
+                if deadline - time.monotonic() < low_time:
+                    # 总时限快到了：不再查，直接要结论，免得整次复审因超时作废
+                    forced = True
+                    limit_hit = "time"
+                    followup = "Time is almost up. Reply with the final report JSON only (it must contain \"status\")."
+                elif rounds_used < hard_rounds:
                     results, summary = tools.run(requests)
+                    images = list(tools.pending_images)
                     explored.extend(summary)
-                    left -= 1
-                    tail = (
-                        "Give the final report JSON now (no more tool rounds)."
-                        if left <= 0
-                        else f"Reply with another request block ({left} round(s) left) or the final report JSON."
-                    )
+                    rounds_used += 1
+                    if rounds_used >= hard_rounds:
+                        tail = "Give the final report JSON now (no more tool rounds)."
+                    elif rounds_used >= rounds:
+                        tail = (
+                            f"The planned {rounds} round(s) are used; up to {hard_rounds - rounds_used} extra round(s) "
+                            "are allowed if you still need files, otherwise give the final report JSON."
+                        )
+                    else:
+                        tail = f"Reply with another request block ({rounds - rounds_used} round(s) left) or the final report JSON."
                     followup = f"## Tool results\n{results}\n\n{tail}"
                     transcript.append(f"## Your request\n{json.dumps(requests, ensure_ascii=False)}\n\n{followup}")
+                    if images:
+                        last_images = images
                 else:
                     # 轮数用完还在要文件：不再执行，明确要最终结论，只追这一次
                     forced = True
+                    limit_hit = "rounds"
                     followup = "No more tool rounds are available. Reply with the final report JSON only (it must contain \"status\")."
                 try:
                     if not session_id:
                         raise AiStudioFallbackError("aistudio_web_session_gone", "no session")
-                    rt = _round_timeout()
-                    resp_json = _post_aistudio(
-                        http_opener, base_url, origin, "/activity/delegate/aistudio-web/followup",
-                        {"session_id": session_id, "prompt": followup, "timeout_seconds": rt},
-                        rt, secret, extra_secrets,
-                    )
+                    # 只要结论的一轮很快：剩 15 秒也发，别让整次复审白跑
+                    rt = _round_timeout(15.0 if forced else 30.0)
+                    fu_payload = {"session_id": session_id, "prompt": followup, "timeout_seconds": rt,
+                                  "cwd": str(cwd), "attachments": images}
+                    try:
+                        resp_json = _post_aistudio(
+                            http_opener, base_url, origin, "/activity/delegate/aistudio-web/followup",
+                            fu_payload, rt, secret, extra_secrets,
+                        )
+                    except AiStudioFallbackError as img_exc:
+                        if not images or img_exc.reason != "aistudio_web_media_terms_required":
+                            raise
+                        # 这个号还没确认过传图条款：同一个对话不带图接着问，并告诉复审方图没送到
+                        images_blocked = True
+                        last_images = []
+                        rt = _round_timeout()
+                        resp_json = _post_aistudio(
+                            http_opener, base_url, origin, "/activity/delegate/aistudio-web/followup",
+                            {**fu_payload, "attachments": [], "timeout_seconds": rt,
+                             "prompt": followup + "\n\n(The requested images could not be attached on this account; "
+                             "judge from code and say which visual checks remain unverified.)"},
+                            rt, secret, extra_secrets,
+                        )
                 except AiStudioFallbackError as exc:
                     if exc.reason == "aistudio_web_timeout":
                         raise  # 总时限用完：不再新开对话，finally 会关掉旧对话
@@ -2079,10 +2232,11 @@ def _run_aistudio_web(
                         _close(session_id)
                     session_id = ""
                     rt = _round_timeout()
+                    replay_attachments = (list(validated_attachments) + last_images)[:6]
                     resp_json = _post_aistudio(
                         http_opener, base_url, origin, "/activity/delegate/aistudio-web",
                         {**payload, "prompt": _replay_prompt(_compose(False), transcript), "keep_session": False,
-                         "timeout_seconds": rt},
+                         "timeout_seconds": rt, "attachments": replay_attachments},
                         rt, secret, extra_secrets,
                     )
                     rotations.extend(
@@ -2100,6 +2254,11 @@ def _run_aistudio_web(
     finally:
         if session_id:
             _close(session_id)
+        for tmp_png in shot_temps:
+            try:
+                Path(tmp_png).unlink(missing_ok=True)
+            except OSError:
+                pass
     normalized = _normalize_ai_studio_report(
         parsed_report,
         has_test_cmd=bool(args.test_cmd),
@@ -2118,7 +2277,23 @@ def _run_aistudio_web(
         **normalized,
     }
     if explored:
-        out["explored"] = explored[:40]
+        out["explored"] = explored[:64]
+    if rounds:
+        out["explore_rounds"] = {"used": rounds_used, "planned": rounds, "max": hard_rounds}
+    if images_blocked:
+        out["images_blocked"] = True
+        out["next_actions"] = list(out.get("next_actions") or []) + [
+            "Some requested images were not delivered: this AI Studio account has not acknowledged the media upload terms."
+        ]
+    if limit_hit:
+        # 复审方还想查却被轮数或时间截住：报告里写明，主会话据此决定是否加大 --explore-rounds / --timeout 重审
+        out["explore_limit_hit"] = limit_hit
+        hint = (
+            "Reviewer ran out of time while still exploring; rerun with a larger --timeout."
+            if limit_hit == "time"
+            else "Reviewer used every exploration round and still wanted files; split the review with --path."
+        )
+        out["next_actions"] = list(out.get("next_actions") or []) + [hint]
     if rotations:
         out["rotations"] = rotations[:6]
     if rule_labels:
@@ -2165,6 +2340,12 @@ def _run_gemini_web(
     base_url = origin
     timeout_sec = max(5.0, float(args.timeout))
     poll_wait = max(1.0, min(60.0, float(args.poll_wait)))
+    if getattr(args, "_test_prerun", False):
+        passed, code, tail = args._test_result
+        prompt_text += (
+            f"\n\nThe tests were already run locally: `{args.test_cmd}` exited {code} (passed={passed}). "
+            f"Tail of the log:\n```text\n{tail[-6000:]}\n```"
+        )
     rule_labels: list[str] = []
     if not getattr(args, "no_rules", False):
         # Gemini 网页版能用 MCP 自己读文件：告诉它先读哪几份规则
@@ -2183,7 +2364,7 @@ def _run_gemini_web(
         "mode": args.mode,
         "prompt": prompt_text,
         "cwd": cwd,
-        "test_cmd": args.test_cmd,
+        "test_cmd": "" if getattr(args, "_test_prerun", False) else args.test_cmd,
         "attachments": attachments,
         "mention": args.mention,
         "account_id": args.account,
@@ -2524,6 +2705,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Verification/test command to execute (e.g. 'pytest -q')",
     )
     parser.add_argument(
+        "--test-output-file",
+        default="",
+        help="Use the log of a test run you already did instead of running --test-cmd again "
+        "(pair with --test-exit-code; --test-cmd then only labels it)",
+    )
+    parser.add_argument(
+        "--test-exit-code",
+        type=int,
+        default=None,
+        help="Exit code of the run whose log is in --test-output-file (0 = passed)",
+    )
+    parser.add_argument(
         "--prompt",
         default="",
         help="Inline task instructions or acceptance criteria",
@@ -2563,8 +2756,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--timeout",
         type=float,
-        default=600.0,
-        help="Max seconds to wait for completion (default: 600)",
+        default=1500.0,
+        help="Max seconds for the whole run incl. exploration rounds; one browser turn is capped at 1200 (default: 1500)",
     )
     parser.add_argument(
         "--poll-wait",
@@ -2617,6 +2810,34 @@ def main(
     except OSError as exc:
         _emit_output({"ok": False, "error": "task_file_error", "message": str(exc)}, args.format)
         return EXIT_ERROR
+
+    if str(args.test_output_file or "").strip():
+        # 已经跑过的测试：读它的日志当结果，不再重跑一遍（iOS 整套测试动辄几分钟）
+        if args.test_exit_code is None:
+            _emit_output({"ok": False, "error": "invalid_argument",
+                          "message": "--test-output-file needs --test-exit-code"}, args.format)
+            return EXIT_ERROR
+        try:
+            log_path = Path(os.path.expanduser(str(args.test_output_file).strip())).resolve(strict=True)
+            if _is_sensitive_path_local(log_path):
+                raise OSError("refusing sensitive file")
+            st = log_path.stat()
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError("not a regular file")
+            with log_path.open("rb") as fh:
+                # 大日志只读末尾：汇总与失败信息都在最后
+                fh.seek(max(0, st.st_size - MAX_TEST_FULL_OUTPUT_CHARS))
+                full_log = fh.read(MAX_TEST_FULL_OUTPUT_CHARS).decode("utf-8", errors="replace")
+        except OSError as exc:
+            _emit_output({"ok": False, "error": "test_output_file_error", "message": str(exc)}, args.format)
+            return EXIT_ERROR
+        _remember_test_output(full_log)
+        tail = full_log if len(full_log) <= MAX_TEST_OUTPUT_CHARS else (
+            "...[truncated head]...\n" + full_log[-MAX_TEST_OUTPUT_CHARS:]
+        )
+        args.test_cmd = str(args.test_cmd or "").strip() or f"(already run; log: {log_path.name})"
+        args._test_result = (args.test_exit_code == 0, args.test_exit_code, tail.strip())
+        args._test_prerun = True
 
     cwd = os.path.abspath(args.cwd) if args.cwd else os.getcwd()
     cwd_path = Path(cwd)
