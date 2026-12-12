@@ -2,6 +2,24 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v2.3.0] - 2026-12-12
+
+### Added — Auto-Orchestrator Guardrail System & Modular Server Refactoring
+- **Pre-Action Guardrails (`orchestrator/guard.py`, `orchestrator/redteam.py`, `mcp_server/work_gate_tool.py`)**:
+  - **Read-Before-Edit**: Tracks files and line ranges read per session; blocks `edit_file` / `write_file` on unread existing files while letting small single-file edits on already-read files pass through a zero-friction fast track (`MCP_FAST_TRACK_MAX_LINES=15`).
+  - **Automatic `PLAN -> EXECUTE` State Machine (`work_gate`)**: Non-trivial edits require submitting a structured plan (`goal`, `current_state`, `alternatives`, `sibling_scan`, `planned_files`, `verify_plan`). Mechanical checks verify all existing planned files were read and `search_files` was run, then optional free high-thinking AI Studio Web red-team review (`MCP_REDTEAM_ENABLED=1`, `MCP_REDTEAM_TIMEOUT=30s`, graceful degradation on quota/timeout) challenges the plan. Clean plans auto-unlock `EXECUTE` with zero manual click; only genuine blockers or oversized file counts (`MCP_ORCHESTRATOR_MAX_AUTO_FILES=8`) pause in `BLOCKED_NEED_USER`.
+- **In-Flight Guardrails (`hooks_engine.py`, `orchestrator/sibling_radar.py`, `orchestrator/guard.py`)**:
+  - **Pre-Write Hard Syntax Gate (`MCP_SYNTAX_GATE=1`)**: Validates `.py` (`compile`), `.json` (`json.loads`), `.js`/`.mjs` (`node --check`), and optional `MCP_AUTO_VERIFY_CMD` (`shell=False`) before touching disk; invalid writes are rejected cleanly without corrupting files.
+  - **Sibling Callsite Radar & Pitfall Memory (`MCP_SIBLING_RADAR=1`)**: Appends up to 5 cross-file `git grep` callers and matching `.web-ai-memory` pitfall titles on `read_file(symbol=...)` and symbol-changing `edit_file` operations.
+  - **Anti-Thrash Auto-Revert (`MCP_ANTI_THRASH_LIMIT=2`)**: Automatically reverts the session back to read-only `PLAN` mode after consecutive rework edits on the same file or consecutive test failures, blocking blind patching.
+- **Closing Guardrails (`hooks_engine.py`, `orchestrator/guard.py`, `server.py`)**:
+  - **Action-Scoped Rule Reminders**: Injects concise, deduplicated rules only when triggered by matching actions (e.g., visual verification after UI/Swift edits, explicit file staging on `git add`/`commit`).
+  - **Anti-Forgetfulness Heartbeat**: Appends a compact single-line `[Gate: ...]` status bar only when uncommitted code edits exist (0 bytes when idle).
+  - **Hard `git commit` Gate (`MCP_COMMIT_GATE=1`)**: Blocks `git commit` (including chained shell segments) until automated tests pass and `work_gate(action='mark_review', passed=True)` is recorded, with audited one-time emergency bypass (`action='bypass_commit'`).
+- **Modular Codebase Organization (`orchestrator/`, `mcp_server/`)**:
+  - Extracted reusable file/SHA-256 atomic utilities (`mcp_server/file_utils.py`), Environment Doctor (`mcp_server/doctor.py`, now including v2.3.0 Orchestrator status), and `work_gate` handler (`mcp_server/work_gate_tool.py`) out of `server.py` while keeping 100% backward compatibility.
+  - Renamed the public MCP tool `swarm_board` to `swarm` (retaining a Python-level `swarm_board` alias for internal backward compatibility).
+
 ## [v2.2.5] - 2026-12-12
 
 ### Fixed — AI Studio Web reliability, thinking-level verification, Gemini Web dispatch

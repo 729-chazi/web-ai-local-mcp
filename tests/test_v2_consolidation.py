@@ -48,7 +48,8 @@ class TestV2ToolMatrix(unittest.TestCase):
             "save_project_memory",
             "write_handoff",
             "worktree_manage",
-            "swarm_board",
+            "swarm",
+            "work_gate",
         }
         if server.ALLOW_GUI_SUDO:
             expected_rw.add("run_admin_command")
@@ -57,7 +58,7 @@ class TestV2ToolMatrix(unittest.TestCase):
             expected_rw.add("report_task_done")
 
         self.assertEqual(names, expected_ro | expected_rw)
-        self.assertEqual(server.SERVER_VERSION, "2.2.5")
+        self.assertEqual(server.SERVER_VERSION, "2.3.0")
 
         for t in tools:
             ann = t.annotations
@@ -173,6 +174,7 @@ class TestV2FileAndSearchTools(unittest.TestCase):
         self.assertIn("compute_value", b_out)
 
     def test_edit_file_batch_default_path_verify_rollback_and_permissions(self):
+        _run(server.read_file(files=[str(self.txt_file), str(self.py_file)]))
         # Batch edits inheriting top-level default path
         res = _run(
             server.edit_file(
@@ -202,16 +204,17 @@ class TestV2FileAndSearchTools(unittest.TestCase):
 
         # Edit + failing verify_command with rollback_on_verify_fail=True
         before = self.py_file.read_text(encoding="utf-8")
-        res_rb = _run(
-            server.edit_file(
-                path=str(self.py_file),
-                old_text="return x + 2",
-                new_text="return x + (broken",
-                verify_command=f"{sys.executable} -m py_compile {self.py_file}",
-                verify_cwd=str(self.root),
-                rollback_on_verify_fail=True,
+        with mock.patch.dict(os.environ, {"MCP_SYNTAX_GATE": "0"}):
+            res_rb = _run(
+                server.edit_file(
+                    path=str(self.py_file),
+                    old_text="return x + 2",
+                    new_text="return x + (broken",
+                    verify_command=f"{sys.executable} -m py_compile {self.py_file}",
+                    verify_cwd=str(self.root),
+                    rollback_on_verify_fail=True,
+                )
             )
-        )
         self.assertIn("回滚", res_rb)
         self.assertEqual(self.py_file.read_text(encoding="utf-8"), before)
 

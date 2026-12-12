@@ -50,6 +50,10 @@ Built on standard **MCP Streamable HTTP** (with a 32-character random path secre
 
 ## Key Features
 
+- **v2.3.0 Auto-Orchestrator Guardrails (`orchestrator/` + `work_gate`)**: Built-in automated state machine for web models:
+  - **Pre-Action**: Read-before-edit enforcement, zero-friction fast track for small single-file edits (<= 15 lines), automatic mechanical checks + free high-thinking AI Studio Web red-team plan challenge (auto-unlocks `EXECUTE` when clean; pauses only on blockers or oversized scope, degrading gracefully on timeout/quota);
+  - **In-Flight**: Pre-write hard syntax checks (`.py` / `.json` / `.js` / `.mjs` + optional `MCP_AUTO_VERIFY_CMD`), cross-file `git grep` sibling radar + `.web-ai-memory` pitfall hints, and anti-thrash auto-revert to `PLAN` on repeated rework or consecutive test failures;
+  - **Closing**: Action-scoped one-shot rule reminders, compact uncommitted-code heartbeat status bar, and hard `git commit` gate requiring passing tests and independent review (with audited emergency bypass). All gates are configurable via `.env` (`MCP_ORCHESTRATOR_MODE=auto|warn|off`).
 - **Zero-Domain 10-Second Launch (Forced HTTP/2)**: Uses `cloudflared` Quick Tunnel with `--protocol http2` by default (preventing QUIC/UDP `530` drops behind proxies/VPNs), generating a temporary `https://...trycloudflare.com/mcp/<32-char-secret>` URL. Close the terminal window to disconnect immediately.
 - **Cross-Drive & External SSD Friendly**: Set `LOCAL_MCP_WORKSPACE` to an external volume (e.g. `/Volumes/MySSD/Projects`) with automatic mount checks on startup, while still allowing cross-drive reads (such as `~/Library/Developer/Xcode/`).
 - **Async Commands & Long-Running Background Jobs**:
@@ -176,7 +180,7 @@ Open `http://127.0.0.1:8765/activity` → **Settings** → **Mobile Read-Only Li
 | `read_handoff` | RO | Read cross-window/cross-account handoff snapshots (`action="load"\|"list"\|"recent"`) |
 | `write_handoff` | RW | Save or clear a structured session handoff snapshot (`action="save"\|"clear"`) |
 | `worktree_manage` | RW | Manage isolated Git worktrees (`list`, `diff`, `create`, `merge`, `remove`) |
-| `swarm_board` | RW | Shared multi-agent task/message board rendered live in `/activity` |
+| `swarm` | RW | Shared multi-agent task/message board rendered live in `/activity` |
 | `run_admin_command` *(opt-in)* | RW | Only exposed when `MCP_ALLOW_GUI_SUDO=1`; runs macOS admin commands via native confirmation + password/Touch ID dialog |
 
 ## Universal Use Cases (Not Just Coding!)

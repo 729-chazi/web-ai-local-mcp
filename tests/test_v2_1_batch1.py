@@ -56,6 +56,7 @@ class TestBatch1Sha256CasAndContinuation(unittest.TestCase):
         self.assertIn(f"sha256:{empty_sha16}", empty_out)
 
     def test_edit_file_single_and_batch_cas(self):
+        _run(server.read_file(path=str(self.sample)))
         # Single edit with matching sha256:<16hex>
         ok_res = _run(
             server.edit_file(
@@ -261,6 +262,7 @@ class TestBatch1SecretsAndRedactedWriteGuard(unittest.TestCase):
         # Editing a file that ALREADY contains a placeholder without increasing count is allowed
         doc = self.root / "guard_doc.txt"
         doc.write_text(f"pattern={REDACT_TOKEN}:KEY]\nversion=1\nSECRET=real999\n", encoding="utf-8")
+        _run(server.read_file(path=str(doc)))
         e_ok = _run(server.edit_file(path=str(doc), old_text="version=1", new_text="version=2"))
         self.assertIn("已修改文件", e_ok)
         self.assertIn("version=2", doc.read_text(encoding="utf-8"))
@@ -329,6 +331,19 @@ class TestBatch1OutlineAndDiffSymbolSummary(unittest.TestCase):
             "",
         ]
         py_f.write_text("\n".join(old_lines), encoding="utf-8")
+        _run(server.read_file(path=str(py_f)))
+        with mock.patch.dict(os.environ, {"MCP_REDTEAM_ENABLED": "0"}):
+            _run(
+                server.work_gate(
+                    action="submit_plan",
+                    goal="unit test large diff",
+                    current_state="read demo.py",
+                    alternatives="single edit",
+                    sibling_scan="N/A: isolated unit test",
+                    planned_files=[str(py_f)],
+                    verify_plan="unittest",
+                )
+            )
 
         # Small 1-line edit -> NO [SYMBOL SUMMARY]
         small_res = _run(
