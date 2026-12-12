@@ -2,6 +2,11 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v2.4.6] - 2026-12-12
+
+### Fixed
+- When every AI Studio account answers "permission denied" (seen as a whole batch of HTTP 403 after minutes of generation), the CLI now falls back to the free Gemini Web tier instead of stopping. An account counts as unusable when its last attempt was out of quota, blocked by unacknowledged media terms, or refused with "permission denied"; busy, timeout and "no time left" still never trigger the fallback.
+
 ## [v2.4.5] - 2026-12-12
 
 ### Improved
