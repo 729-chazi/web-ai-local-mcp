@@ -2,6 +2,11 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v2.4.3] - 2026-12-12
+
+### Fixed
+- A job with images no longer stops with "needs human" when the only AI Studio accounts left with quota have not acknowledged the media-upload terms: such accounts count as unusable today, like accounts out of quota, so the CLI falls back to the free Gemini Web tier. Each account is judged by its last attempt; busy, timeout and "no time left" never trigger the fallback.
+
 ## [v2.4.2] - 2026-12-12
 
 ### Added
