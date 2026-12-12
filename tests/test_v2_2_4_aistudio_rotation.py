@@ -66,7 +66,7 @@ class TestAiStudioMultiAccountRotation(unittest.TestCase):
     def test_quota_failover_and_in_memory_skip_same_pt_day(self):
         calls: list[str] = []
 
-        def _fake_single(*, acct, clean_prompt, attachments, model, thinking, timeout_seconds):
+        def _fake_single(*, acct, clean_prompt, attachments, model, thinking, timeout_seconds, keep_session=False):
             calls.append(acct)
             if acct == "acct-3":
                 return {"ok": False, "reason": "quota_exceeded", "error": "quota limit", "account_id": acct}
@@ -124,7 +124,7 @@ class TestAiStudioMultiAccountRotation(unittest.TestCase):
                 self.assertEqual(m_single.call_count, 0)
 
     def test_auth_and_run_not_started_failover_preserves_needs_human(self):
-        def _fake_fail(*, acct, clean_prompt, attachments, model, thinking, timeout_seconds):
+        def _fake_fail(*, acct, clean_prompt, attachments, model, thinking, timeout_seconds, keep_session=False):
             if acct == "acct-3":
                 return {"ok": False, "needs_human": True, "reason": "auth_required", "error": "not logged in", "account_id": acct}
             return {"ok": False, "reason": "run_not_started", "error": "did not start", "account_id": acct}
@@ -157,7 +157,7 @@ class TestAiStudioMultiAccountRotation(unittest.TestCase):
         # permission_denied rotates from acct-3 -> acct-1
         seen: list[tuple[str, float]] = []
 
-        def _fake_perm(*, acct, clean_prompt, attachments, model, thinking, timeout_seconds):
+        def _fake_perm(*, acct, clean_prompt, attachments, model, thinking, timeout_seconds, keep_session=False):
             seen.append((acct, timeout_seconds))
             if acct == "acct-3":
                 return {"ok": False, "reason": "permission_denied", "error": "permission denied", "account_id": acct}

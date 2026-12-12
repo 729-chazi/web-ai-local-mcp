@@ -64,7 +64,7 @@
   - 内置**一键环境体检（Doctor）**（零 Shell 检查 Python/虚拟环境、工作区读写与磁盘空间、`.mcp_secret`/`.env` 权限、工具链、Seatbelt 沙箱、并发态与无头守护）与**免重启热切默认工作区**（无活跃后台任务与写入冲突时直接切换当前运行态及热重启期间的 `LOCAL_MCP_WORKSPACE`，无需重启服务、不更换隧道网址，也不改写 `.env`）；
   - 自动从文件路径或命令工作目录识别所属项目/仓库名（支持 Git 根目录与 worktree），自动持久化数据面板显示设置，支持**单次改动一键回滚**、检查点与 **Swarm 协作板**。
 - **零额度阻塞委派模式 & 原生 CDP `--attach` 视觉验收（`v2.2.0`，通过 `MCP_ENABLE_DELEGATE=1` 按需开启）**：
-  - 让 Claude Code / Antigravity / Cursor 写完代码后，用一条 `scripts/delegate-to-gemini.py` 命令把测试验证、独立代码审查或本地截图/PDF 视觉验收（`--attach` 原生注入 Gemini 网页版）交给 Gemini 网页版执行，主 Agent 挂起等待 **0 token 消耗**，完工后仅收回 `<= 3 KiB` 结构化 JSON 报告（附 `examples/CLAUDE_DELEGATE_RULE.md` 规则模板）。
+  - 让 Claude Code / Antigravity / Cursor 写完代码后，用一条 `scripts/delegate-to-gemini.py` 命令把测试验证、独立代码审查或本地截图/PDF 视觉验收（`--attach` 原生注入 Gemini 网页版）交给 Gemini 网页版执行，主 Agent 挂起等待 **0 token 消耗**，完工后仅收回结构化 JSON 报告（走 AI Studio 时不超过 8 KiB，降到 Gemini 网页版时不超过 3 KiB）；多个号可同时复审，复审方还能分几轮自己读文件、搜代码再下结论（附 `examples/CLAUDE_DELEGATE_RULE.md` 规则模板）。
 - **多账号无头后台自动续接（油猴脚本 `v1.5.0` + 无头守护）**：
   - 彻底解决 Gemini 网页版切后台标签页停顿、自动唤醒回合丢 MCP 工具的问题，全程不抢占桌面焦点；
   - 油猴脚本 `v1.5.0` 自动识别每个 Chrome 个人资料右上角登录的 Google 邮箱，将多账号并行会话精准路由到对应无头配置（`acct-1`、`acct-2` 等）；

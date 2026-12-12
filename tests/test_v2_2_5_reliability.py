@@ -64,6 +64,15 @@ class TestV225Reliability(unittest.TestCase):
         self.assertIn("ensureGeminiThinkingHigh", src)
         self.assertIn("Input.dispatchKeyEvent", src)
 
+    def test_aistudio_navigation_timeout_rotates_to_next_account(self):
+        # 打开页面超时要报成可换号的 ui_not_ready，不能抛出成整次失败
+        src = (REPO_ROOT / "scripts" / "headless-resume-worker.mjs").read_text(encoding="utf-8")
+        nav = src.index("url: 'https://aistudio.google.com/prompts/new_chat' }, 20000")
+        window = src[nav - 200 : nav + 400]
+        self.assertIn("try {", window)
+        self.assertIn("reason: 'ui_not_ready'", window)
+        self.assertIn("ui_not_ready", headless_resume._AISTUDIO_ROTATABLE_FAILURES)
+
 
 if __name__ == "__main__":
     unittest.main()
