@@ -58,7 +58,7 @@ class TestV2ToolMatrix(unittest.TestCase):
             expected_rw.add("report_task_done")
 
         self.assertEqual(names, expected_ro | expected_rw)
-        self.assertEqual(server.SERVER_VERSION, "2.4.4")
+        self.assertEqual(server.SERVER_VERSION, "2.4.5")
 
         for t in tools:
             ann = t.annotations
@@ -339,6 +339,149 @@ class TestV2CommandAndBackgroundJobs(unittest.TestCase):
             self.assertIn("GOT:ping_v2", wait_out)
 
         _run(_lifecycle())
+
+    def test_sample_proc_cpu_tree_aggregation(self):
+        """v2.4.5 回归：_sample_proc_cpu_sync 汇总目标进程及所有后代子进程 CPU，并安全处理无效 PID。"""
+        from types import SimpleNamespace
+        from unittest import mock
+
+        self.assertEqual(server._sample_proc_cpu_sync(0), "")
+        self.assertEqual(server._sample_proc_cpu_sync(-5), "")
+        self.assertEqual(server._sample_proc_cpu_sync(99999999), "")
+
+        fake_ps = SimpleNamespace(
+            returncode=0,
+            stdout="100 1 0.5\n101 100 42.3\n102 101 17.2\n200 1 88.0\n",
+        )
+        with mock.patch.object(server.subprocess, "run", return_value=fake_ps):
+            self.assertEqual(server._sample_proc_cpu_sync(100), "60.0")
+            self.assertEqual(server._sample_proc_cpu_sync(999), "")
+
+    def test_wait_background_job_incremental_and_activity_collapse(self):
+        """v2.4.5 回归：长任务轮询返回增量日志、引导 75s、折叠连续空轮询活动日志并在第 3 次附带进程树活跃度。"""
+        import time
+        from unittest import mock
+
+        async def _scenario():
+            log_file = self.root / "bg_poll_test.log"
+            log_file.write_text("line-1 initial output\n", encoding="utf-8")
+            jid = "bg-v245test"
+            now_wall = time.time()
+            now_mono = time.monotonic()
+            done_ev = asyncio.Event()
+            server._BG_JOBS[jid] = {
+                "job_id": jid,
+                "session_id": "default",
+                "command": "xcodebuild test",
+                "cwd": str(self.root),
+                "pid": os.getpid(),
+                "proc": None,
+                "log_path": str(log_file),
+                "interactive": False,
+                "started_at": now_wall - 10,
+                "started_mono": now_mono - 10,
+                "last_output_size": 0,
+                "last_output_mono": now_mono,
+                "last_stall_warn_mono": 0.0,
+                "notified_finished": False,
+                "finished_at": None,
+                "finished_mono": 0.0,
+                "returncode": None,
+                "done_event": done_ev,
+                "profile": "build",
+                "profile_label": "编译/测试长任务",
+                "stall_seconds": 600,
+                "recommended_wait": 45,
+            }
+            recorded: list[tuple[str, str]] = []
+
+            def _fake_record(action, target, summary, **kwargs):
+                recorded.append((action, summary))
+
+            async def _instant_wait(tasks, timeout=None, return_when=None):
+                return set(), set(tasks)
+
+            try:
+                with (
+                    mock.patch.object(server, "record_activity", side_effect=_fake_record),
+                    mock.patch.object(asyncio, "wait", side_effect=_instant_wait),
+                    mock.patch.object(server, "_sample_proc_cpu_sync", return_value="12.5") as cpu_mock,
+                ):
+                    # 第 1 次轮询：返回初始日志 + 引导 timeout_seconds=75 + 记录活动日志
+                    out1 = await server.wait_background_job(job_id=jid, timeout_seconds=35)
+                    self.assertIn("line-1 initial output", out1)
+                    self.assertIn("timeout_seconds=75", out1)
+                    self.assertEqual(len(recorded), 1)
+                    self.assertIn("第 1 次轮询", recorded[0][1])
+
+                    # 第 2 次轮询（无新日志）：不重复吐旧日志 + 折叠活动日志
+                    out2 = await server.wait_background_job(job_id=jid, timeout_seconds=35)
+                    self.assertIn("无新增日志输出", out2)
+                    self.assertNotIn("line-1 initial output", out2)
+                    self.assertIn("第 2 次轮询", out2)
+                    self.assertEqual(len(recorded), 1)
+
+                    # 第 3 次轮询（追加新日志）：仅吐新增增量 + 附带进程树 CPU 活跃度 + 仍折叠活动日志
+                    with log_file.open("a", encoding="utf-8") as fp:
+                        fp.write("line-2 fresh delta\n")
+                    out3 = await server.wait_background_job(job_id=jid, timeout_seconds=35)
+                    self.assertIn("本轮新增日志", out3)
+                    self.assertIn("line-2 fresh delta", out3)
+                    self.assertNotIn("line-1 initial output", out3)
+                    self.assertIn("进程树 CPU 12.5%", out3)
+                    self.assertEqual(len(recorded), 1)
+
+                    # 瞬时快照（timeout_seconds=0）：返回完整尾部，状态行显示瞬时快照且不误报轮询次数，也不推进增量偏移
+                    cpu_calls_before_snap = cpu_mock.call_count
+                    offset_before_snap = server._BG_JOBS[jid]["last_reported_offset"]
+                    with log_file.open("a", encoding="utf-8") as fp:
+                        fp.write("line-3 after snap\n")
+                    snap = await server.wait_background_job(job_id=jid, timeout_seconds=0)
+                    self.assertIn("line-1 initial output", snap)
+                    self.assertIn("line-3 after snap", snap)
+                    self.assertIn("瞬时快照", snap)
+                    self.assertNotIn("第 3 次轮询", snap)
+                    self.assertEqual(cpu_mock.call_count, cpu_calls_before_snap)
+                    self.assertEqual(server._BG_JOBS[jid]["last_reported_offset"], offset_before_snap)
+                    self.assertEqual(len(recorded), 2)
+
+                    # 第 4 次轮询（仍可看到 line-3 增量并折叠活动日志）
+                    out4 = await server.wait_background_job(job_id=jid, timeout_seconds=35)
+                    self.assertIn("line-3 after snap", out4)
+                    self.assertEqual(len(recorded), 2)
+
+                    # 第 5 次轮询（追加纯空白增量 + 触发每 5 次汇总活动日志）
+                    with log_file.open("a", encoding="utf-8") as fp:
+                        fp.write("   \n\n")
+                    out5 = await server.wait_background_job(job_id=jid, timeout_seconds=35)
+                    self.assertIn("空白输出", out5)
+                    self.assertEqual(len(recorded), 3)
+                    self.assertIn("第 5 次轮询", recorded[-1][1])
+
+                    # 日志截断回绕（size < prev_offset）安全回退读取新内容
+                    log_file.write_text("reset\n", encoding="utf-8")
+                    out6 = await server.wait_background_job(job_id=jid, timeout_seconds=35)
+                    self.assertIn("reset", out6)
+
+                    # 卡顿告警分支也附带进程树 CPU 活跃度
+                    server._BG_JOBS[jid]["last_output_mono"] = time.monotonic() - 700
+                    stall_out = await server.wait_background_job(job_id=jid, timeout_seconds=35)
+                    self.assertIn("⚠️ 警告", stall_out)
+                    self.assertIn("进程树 CPU 12.5%", stall_out)
+
+                    # 完成后正常记完成事件并清零 poll_count
+                    server._BG_JOBS[jid]["finished_at"] = time.time()
+                    server._BG_JOBS[jid]["returncode"] = 0
+                    done_ev.set()
+                    fin_out = await server.wait_background_job(job_id=jid, timeout_seconds=35)
+                    self.assertIn("退出码：0", fin_out)
+                    self.assertEqual(server._BG_JOBS[jid]["poll_count"], 0)
+                    self.assertEqual(len(recorded), 4)
+                    self.assertIn("完成 1/1", recorded[-1][1])
+            finally:
+                server._BG_JOBS.pop(jid, None)
+
+        _run(_scenario())
 
 
 class TestV2ContextAndPrivacyHooks(unittest.TestCase):

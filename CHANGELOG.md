@@ -2,6 +2,14 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v2.4.5] - 2026-12-12
+
+### Improved
+- **Smarter long-poll background waiting (`server.py`)**:
+  - **75s long-task guidance**: Running `wait_background_job` responses now guide models to pass `timeout_seconds=75` on follow-up polls for long builds/tests (cutting poll round-trips roughly in half) and remind them they can interleave independent read-only work.
+  - **Incremental log delta output**: Subsequent running polls track `last_reported_offset` and return only newly appended log bytes (or a single compact no-new-output line when idle), preventing repeated tail logs from bloating model context while keeping `timeout_seconds=0` instant snapshots full-tail.
+  - **Activity log collapse & process-tree liveness probe**: Consecutive incomplete polls no longer spam `activity.log` on every cycle (logging poll #1, every 5th poll, snapshots, and completion), and starting from poll #3 (as well as in stall warnings), responses include aggregated process-tree CPU usage (`ps -eo pid=,ppid=,%cpu=`) plus new-byte delta so models can immediately distinguish active compilation from a hung process.
+
 ## [v2.4.4] - 2026-12-12
 
 ### Fixed

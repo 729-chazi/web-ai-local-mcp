@@ -511,7 +511,7 @@ def _build_server_icons() -> list[Icon]:
     return icons
 
 
-SERVER_VERSION = "2.4.4"
+SERVER_VERSION = "2.4.5"
 
 mcp = MCPServer(
     name="web-ai-local-mcp",
@@ -8701,6 +8701,51 @@ async def get_background_job(
 _MAX_WAIT_BG_JOBS = 6
 
 
+def _sample_proc_cpu_sync(pid: int) -> str:
+    """Return aggregated CPU percentage string for a running PID and its descendant tree, or '' on error."""
+    if pid <= 0:
+        return ""
+    try:
+        res = subprocess.run(
+            ["ps", "-eo", "pid=,ppid=,%cpu="],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if res.returncode != 0:
+            return ""
+        children: dict[int, list[int]] = {}
+        cpu_map: dict[int, float] = {}
+        for line in (res.stdout or "").splitlines():
+            parts = line.split()
+            if len(parts) != 3:
+                continue
+            try:
+                p = int(parts[0])
+                pp = int(parts[1])
+                cpu = float(parts[2])
+            except ValueError:
+                continue
+            cpu_map[p] = cpu
+            children.setdefault(pp, []).append(p)
+        if pid not in cpu_map:
+            return ""
+        total_cpu = 0.0
+        stack = [pid]
+        visited: set[int] = set()
+        while stack:
+            cur = stack.pop()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            total_cpu += cpu_map.get(cur, 0.0)
+            stack.extend(children.get(cur, ()))
+        return f"{total_cpu:.1f}"
+    except Exception:
+        return ""
+
+
 def _read_bg_job_output_sync(
     job: dict[str, Any],
     *,
@@ -8708,36 +8753,87 @@ def _read_bg_job_output_sync(
     eff_tail: int,
     output_mode: str,
     max_chars: int,
-) -> tuple[str, float]:
-    """Read background job log safely (tail for running jobs; digest/bounded view for finished jobs) and compute idle seconds off the event loop."""
+    incremental: bool = False,
+) -> tuple[str, float, int]:
+    """Read background job log safely (tail or incremental delta for running jobs; digest/bounded view for finished jobs).
+
+    Returns ``(body, idle_secs, delta_bytes)`` off the event loop without mutating shared
+    temporary fields; ``last_reported_offset`` is only advanced when ``incremental=True``
+    on a running job so instant snapshots (``timeout_seconds=0``) never drop unseen delta.
+    """
     idle_secs = 0.0 if is_finished else _refresh_bg_job_output_activity(job, time.monotonic())
     log_path = Path(job["log_path"])
     was_seeked = False
+    prev_offset = int(job.get("last_reported_offset") or 0) if (incremental and not is_finished) else 0
+    size = 0
+    actual_end = 0
     try:
         max_seek_bytes = 512 * 1024 if is_finished else 256 * 1024
         with log_path.open("rb") as lf:
             lf.seek(0, 2)
             size = lf.tell()
+            if not is_finished and incremental and prev_offset > 0:
+                if size < prev_offset:
+                    prev_offset = 0
+                elif size == prev_offset:
+                    return f"(自上次轮询以来无新增日志输出，累计日志 {size} 字节)", idle_secs, 0
+                else:
+                    delta_truncated = False
+                    if size - prev_offset > max_seek_bytes:
+                        delta_truncated = True
+                        lf.seek(size - max_seek_bytes)
+                        lf.readline()
+                        start_pos = lf.tell()
+                    else:
+                        lf.seek(prev_offset)
+                        start_pos = prev_offset
+                    raw_delta = lf.read(max(0, size - start_pos)).decode("utf-8", errors="replace")
+                    actual_end = lf.tell()
+                    delta_bytes = max(0, actual_end - prev_offset)
+                    job["last_reported_offset"] = actual_end
+                    redacted_delta = redact_secrets(raw_delta)
+                    if not redacted_delta.strip():
+                        return f"(本轮新增 {delta_bytes} 字节空白输出，累计日志 {actual_end} 字节)", idle_secs, delta_bytes
+                    delta_lines = redacted_delta.splitlines()
+                    if len(delta_lines) > eff_tail:
+                        delta_truncated = True
+                    delta_tail = "\n".join(delta_lines[-eff_tail:])
+                    if len(delta_tail) > max_chars:
+                        delta_truncated = True
+                        delta_tail = delta_tail[-max_chars:]
+                    header = (
+                        f"[本轮新增日志 +{delta_bytes} 字节，仅展示尾部]"
+                        if delta_truncated
+                        else f"[本轮新增日志 +{delta_bytes} 字节]"
+                    )
+                    return f"{header}\n{delta_tail}", idle_secs, delta_bytes
+
             if size > max_seek_bytes:
                 was_seeked = True
                 lf.seek(size - max_seek_bytes)
                 lf.readline()
+                start_pos = lf.tell()
             else:
                 lf.seek(0)
-            raw = lf.read().decode("utf-8", errors="replace")
+                start_pos = 0
+            raw = lf.read(max(0, size - start_pos)).decode("utf-8", errors="replace")
+            actual_end = lf.tell()
     except OSError:
-        return "(暂无日志输出)", idle_secs
+        return "(暂无日志输出)", idle_secs, 0
 
+    delta_bytes = actual_end if (incremental and not is_finished) else 0
+    if incremental and not is_finished:
+        job["last_reported_offset"] = actual_end
     redacted = redact_secrets(raw)
     if not redacted.strip():
-        return "(暂无输出)", idle_secs
+        return "(暂无输出)", idle_secs, delta_bytes
 
     if not is_finished:
         lines = redacted.splitlines()
         tail = "\n".join(lines[-eff_tail:])
         if len(tail) > max_chars:
             tail = tail[-max_chars:]
-        return tail, idle_secs
+        return tail, idle_secs, delta_bytes
 
     raw_total_len = len(redacted)
     raw_total_lines = redacted.count("\n") + (1 if not redacted.endswith("\n") else 0)
@@ -8761,13 +8857,14 @@ def _read_bg_job_output_sync(
                     line_numbers_match_spill=False,
                 ),
                 idle_secs,
+                0,
             )
         suffix = (
             f"\n\n[{slice_label}共 {raw_total_lines} 行 / {raw_total_len} 字符，完整文件位于 {log_path}]"
             if (was_seeked or (raw_total_len > 16000 and len(digested) < raw_total_len))
             else ""
         )
-        return digested + suffix, idle_secs
+        return digested + suffix, idle_secs, 0
 
     if raw_total_len > max_chars:
         return (
@@ -8782,10 +8879,11 @@ def _read_bg_job_output_sync(
                 line_numbers_match_spill=not was_seeked,
             ),
             idle_secs,
+            0,
         )
     if was_seeked:
-        return redacted + f"\n\n[仅展示尾部 512KB 日志片段，完整文件位于 {log_path}]", idle_secs
-    return redacted, idle_secs
+        return redacted + f"\n\n[仅展示尾部 512KB 日志片段，完整文件位于 {log_path}]", idle_secs, 0
+    return redacted, idle_secs, 0
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
@@ -8874,14 +8972,19 @@ async def wait_background_job(
         if is_fin:
             finished_count += 1
             job["notified_finished"] = True
+            job["poll_count"] = 0
+        elif eff_timeout > 0:
+            job["poll_count"] = int(job.get("poll_count") or 0) + 1
 
-        body, idle_secs = await asyncio.to_thread(
+        poll_count = int(job.get("poll_count") or 0)
+        body, idle_secs, delta_bytes = await asyncio.to_thread(
             _read_bg_job_output_sync,
             job,
             is_finished=is_fin,
             eff_tail=eff_tail if is_fin else min(eff_tail, 40),
             output_mode=out_mode,
             max_chars=per_job_chars,
+            incremental=(eff_timeout > 0),
         )
         profile_label = str(job.get("profile_label") or "常规后台任务")
         stall_limit = int(job.get("stall_seconds") or _BG_STALL_SECONDS)
@@ -8891,16 +8994,33 @@ async def wait_background_job(
         ]
         if is_fin:
             lines.append(f"退出码：{job['returncode']}")
-        elif idle_secs >= stall_limit:
-            job["last_stall_warn_mono"] = time.monotonic()
-            lines.append(
-                f"⚠️ 警告：已连续 {int(idle_secs)} 秒无新日志输出（阈值 {stall_limit} 秒），可能卡住或等待输入；"
-                f"可用 control_background_job(job_id=\"{jid}\", action=\"input\"|\"stop\") 干预。"
-            )
         else:
-            lines.append(
-                f"运行中（距上次输出约 {int(idle_secs)} 秒；继续等待可再次调用 wait_background_job）。"
+            need_cpu_probe = (idle_secs >= stall_limit) or (eff_timeout > 0 and poll_count >= 3)
+            cpu_str = (
+                await asyncio.to_thread(_sample_proc_cpu_sync, int(job.get("pid") or 0))
+                if need_cpu_probe
+                else ""
             )
+            cpu_part = f"，进程树 CPU {cpu_str}%" if cpu_str else ""
+            if idle_secs >= stall_limit:
+                job["last_stall_warn_mono"] = time.monotonic()
+                lines.append(
+                    f"⚠️ 警告：已连续 {int(idle_secs)} 秒无新日志输出（阈值 {stall_limit} 秒{cpu_part}），可能卡住或等待输入；"
+                    f"可用 control_background_job(job_id=\"{jid}\", action=\"input\"|\"stop\") 干预。"
+                )
+            elif eff_timeout == 0:
+                lines.append(
+                    f"运行中（瞬时快照，距上次输出约 {int(idle_secs)} 秒；长耗时任务等待建议传 timeout_seconds=75）。"
+                )
+            elif poll_count >= 2:
+                lines.append(
+                    f"运行中（第 {poll_count} 次轮询，距上次输出约 {int(idle_secs)} 秒，本轮新增日志 {delta_bytes} 字节{cpu_part}；"
+                    f"建议传 timeout_seconds=75 减少轮询，期间可穿插独立只读工作，若确认卡死可用 control_background_job(job_id=\"{jid}\", action=\"stop\") 终止）。"
+                )
+            else:
+                lines.append(
+                    f"运行中（距上次输出约 {int(idle_secs)} 秒；长耗时任务下次建议直接传 timeout_seconds=75 减少轮询，期间可穿插处理其他独立只读工作）。"
+                )
         lines.append("")
         lines.append(body)
         sections.append("\n".join(lines))
@@ -8908,18 +9028,26 @@ async def wait_background_job(
     summary_head = (
         f"后台等待返回（监听 {len(jobs)} 个任务，已完成 {finished_count}/{len(jobs)}，本次等待 {waited_s}s，模式：{wait_mode}）"
     )
-    await asyncio.to_thread(
-        record_activity,
-        "wait_background_job",
-        ", ".join(unique_ids)[:100],
-        f"完成 {finished_count}/{len(jobs)}（等待 {waited_s}s）",
-        category="read",
-        print_to_terminal=False,
-        session_id=sid,
-        client_name=cname,
-        project_hint=jobs[0]["cwd"],
-        duration_ms=int(waited_s * 1000),
-    )
+    max_poll = max((int(j.get("poll_count") or 0) for j in jobs), default=0)
+    should_log_activity = (finished_count > 0) or (eff_timeout == 0) or (max_poll <= 1) or (max_poll % 5 == 0)
+    if should_log_activity:
+        act_summary = (
+            f"完成 {finished_count}/{len(jobs)}（等待 {waited_s}s）"
+            if (finished_count > 0 or eff_timeout == 0)
+            else f"进行中 0/{len(jobs)}（第 {max_poll} 次轮询，等待 {waited_s}s）"
+        )
+        await asyncio.to_thread(
+            record_activity,
+            "wait_background_job",
+            ", ".join(unique_ids)[:100],
+            act_summary,
+            category="read",
+            print_to_terminal=False,
+            session_id=sid,
+            client_name=cname,
+            project_hint=jobs[0]["cwd"],
+            duration_ms=int(waited_s * 1000),
+        )
 
     extra = _collect_bg_job_notifications(sid, exclude_job_ids=seen)
     return summary_head + "\n\n" + "\n\n".join(sections) + extra
