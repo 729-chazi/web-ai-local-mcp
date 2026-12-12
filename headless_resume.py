@@ -1354,7 +1354,7 @@ def run_aistudio_web_task(
         return {"ok": False, "reason": "empty_prompt", "error": "提示词不能为空"}
 
     clean_attachments = [str(p) for p in (attachments or []) if str(p or "").strip()]
-    clamped_timeout = max(30.0, min(float(timeout_seconds or 180.0), 1200.0))
+    clamped_timeout = max(15.0, min(float(timeout_seconds or 180.0), 1200.0))
     total_deadline = time.monotonic() + clamped_timeout
 
     attempts: list[dict[str, str]] = []

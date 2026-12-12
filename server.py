@@ -117,7 +117,39 @@ from headless_resume import (
     toggle_watcher,
     trigger_headless_resume,
 )
-from hooks_engine import run_post_edit_hooks
+from hooks_engine import (
+    match_action_rules,
+    run_post_edit_hooks,
+    run_pre_write_syntax_gate,
+)
+from mcp_server import (
+    _MAX_SHA256_READ_BYTES,
+    _SHA256_HEX_RE,
+    _atomic_write_bytes,
+    _atomic_write_text,
+    _compute_file_sha256_prefix,
+    _find_symlink_in_path,
+    _human_size,
+    _is_binary_bytes,
+    _normalize_expected_sha256,
+    _verify_expected_sha256,
+    execute_work_gate,
+    run_environment_doctor,
+)
+from orchestrator import (
+    build_sibling_radar_hint,
+    check_before_command,
+    check_before_write,
+    consume_commit_bypass,
+    extract_changed_symbols_from_diff,
+    format_heartbeat,
+    record_command_result,
+    record_file_mutated,
+    record_file_read,
+    record_search,
+    restore_mutation_state,
+    snapshot_mutation_state,
+)
 from sandbox_mac import (
     get_sandbox_status,
     set_sandbox_enabled,
@@ -265,20 +297,6 @@ def _resolve_path(raw_path: str) -> Path:
     return Path(os.path.abspath(str(p)))
 
 
-def _is_binary_bytes(sample: bytes) -> bool:
-    if sample.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return False
-    return b"\x00" in sample
-
-
-def _human_size(size: int) -> str:
-    if size < 1024:
-        return f"{size} B"
-    if size < 1024 * 1024:
-        return f"{size / 1024:.1f} KB"
-    return f"{size / (1024 * 1024):.1f} MB"
-
-
 def _should_skip_dir(dir_path: Path, explicit_root: Path) -> bool:
     name = dir_path.name
     if name.startswith("._"):
@@ -402,8 +420,9 @@ SERVER_INSTRUCTIONS = (
     "4) Edit up to 8 places atomically via `edit_file(edits=[...])` (top-level `path` applies as default path); pass `verify_command='...'` (+ optional `rollback_on_verify_fail=True`) to edit and verify in 1 round-trip. "
     "5) Run up to 6 independent commands in parallel via `run_command(commands=[...])`; for >30s builds/tests (`xcodebuild`, `swift test`), ALWAYS use `run_command(command=..., background=True)` then continue other work or call `wait_background_job(job_ids=[...])` (empty args lists all jobs; `control_background_job` for stop/input). "
     "6) Check guides/skills on demand with `skills(query=...)` / `skills(name=...)`, memories with `read_project_memory(project_path, query=...)` and `save_project_memory(...)`, handoffs with `read_handoff` / `write_handoff`. "
-    "7) Complex multi-module tasks: load `skills(name='swarm-mode')`, coordinate on `swarm_board`, isolate branches with `worktree_manage`. "
+    "7) Complex multi-module tasks: load `skills(name='swarm-mode')`, coordinate on `swarm`, isolate branches with `worktree_manage`. "
     "8) For code review & text subagents, ALWAYS prefer Gemini Web's built-in `invoke_subagent`; use `ask_local_ai` for local multimodal file/screenshot inspection. "
+    "9) Auto-Orchestrator guardrails (v2.3.0): always read existing files before editing; small single-file edits fast-track automatically, while multi-file or larger changes use `work_gate(action='submit_plan', ...)` for automatic check + red-team review; after independent read-only review passes, record `work_gate(action='mark_review', passed=True)` before `git commit`. "
     "If an automated subagent wakeup (`<Automated subagent execution update>`) arrives without local MCP tools, summarize findings and end with `[NEED_MCP_RESUME]` on its own line. "
     "v1->v2 mapping for legacy guides: batch_read_files/get_file_outline/get_file_info->read_file; batch_search_files/search_and_read->search_files; batch_edit_files/batch_edit_and_verify->edit_file; batch_run_commands/start_background_command->run_command; get_background_job/list_background_jobs->wait_background_job; stop_background_job/send_job_input->control_background_job; list_skills/read_skill->skills; list_project_memory->read_project_memory; get_recent_handoff/session_handoff->read_handoff/write_handoff."
     + (
@@ -481,7 +500,7 @@ def _build_server_icons() -> list[Icon]:
     return icons
 
 
-SERVER_VERSION = "2.2.5"
+SERVER_VERSION = "2.3.0"
 
 mcp = MCPServer(
     name="web-ai-local-mcp",
@@ -570,40 +589,6 @@ def _get_repo_lock(repo_root: Path) -> _TrackedFileLock:
             lock = threading.Lock()
             _REPO_LOCKS[key] = lock
         return _TrackedFileLock(lock)
-
-
-def _atomic_write_text(target: Path, content: str, *, exclusive: bool = False) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if exclusive:
-        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(content)
-        return
-    tmp_path = ""
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=str(target.parent),
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as tf:
-            tf.write(content)
-            tmp_path = tf.name
-        if target.exists() and sys.platform != "win32":
-            try:
-                os.chmod(tmp_path, target.stat().st_mode & 0o777)
-            except OSError:
-                pass
-        os.replace(tmp_path, target)
-    except Exception:
-        if tmp_path:
-            try:
-                Path(tmp_path).unlink(missing_ok=True)
-            except OSError:
-                pass
-        raise
 
 
 def _find_project_root_for_rules(target: Path) -> Path | None:
@@ -1306,42 +1291,7 @@ async def activity_stop_bg_job(request: Request) -> JSONResponse:
     return JSONResponse({"ok": ok, "message": msg}, status_code=200 if ok else 400)
 
 
-def _atomic_write_bytes(target: Path, data: bytes) -> None:
-    """Atomically write exact raw bytes to target without newline or encoding normalization."""
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.parent / f".{target.name}.tmp.{secrets.token_hex(4)}"
-    try:
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        if target.exists() and sys.platform != "win32":
-            try:
-                os.chmod(tmp_path, target.stat().st_mode & 0o777)
-            except OSError:
-                pass
-        os.replace(tmp_path, target)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-
-
-def _find_symlink_in_path(path: Path) -> Path | None:
-    """检查目标路径及全部祖先目录是否存在符号链接（忽略 macOS 系统顶层别名 /tmp、/var、/etc）。"""
-    if path.is_symlink():
-        return path
-    for parent in path.parents:
-        if parent == Path("/"):
-            break
-        if parent.is_symlink():
-            if sys.platform == "darwin" and parent in (Path("/tmp"), Path("/var"), Path("/etc")):
-                continue
-            return parent
-    return None
+# _atomic_write_bytes & _find_symlink_in_path 已迁至 mcp_server/file_utils.py
 
 
 def _perform_rollback_sync(event_id: int, force: bool = False) -> tuple[int, dict[str, Any]]:
@@ -1732,185 +1682,20 @@ async def activity_restart_server(request: Request) -> JSONResponse:
 
 def _run_environment_doctor() -> dict[str, Any]:
     """Run fast, zero-shell deterministic environment health checks for /activity Doctor."""
-    t0 = time.monotonic()
-    checks: list[dict[str, str]] = []
-
-    def _add(check_id: str, name: str, status: str, summary: str, detail: str = "") -> None:
-        checks.append(
-            {
-                "id": check_id,
-                "name": name,
-                "status": status,
-                "summary": redact_secrets(summary),
-                "detail": redact_secrets(detail),
-            }
-        )
-
-    # 1. Python runtime & venv
-    py_ver = ".".join(str(x) for x in sys.version_info[:3])
-    in_venv = sys.prefix != sys.base_prefix
-    py_status = "ok" if sys.version_info >= (3, 10) else "warn"
-    _add(
-        "python_runtime",
-        "Python 运行环境",
-        py_status,
-        f"Python {py_ver}" + ("（虚拟环境）" if in_venv else "（系统环境）"),
-        f"解释器：{sys.executable}",
+    return run_environment_doctor(
+        base_dir=BASE_DIR,
+        server_version=SERVER_VERSION,
+        bind_host=_SERVER_BIND_HOST,
+        bind_port=_SERVER_BIND_PORT,
+        restart_pending=_RESTART_PENDING,
+        get_default_workspace_fn=get_default_workspace,
+        get_sandbox_status_fn=get_sandbox_status,
+        get_running_bg_jobs_fn=_get_running_bg_jobs_summary,
+        get_pending_approvals_fn=_get_pending_approvals_summary,
+        get_active_write_ops_fn=_get_active_write_ops_count,
+        get_permission_mode_fn=get_permission_mode,
+        get_watcher_snapshot_fn=get_watcher_snapshot,
     )
-
-    # 2. Default workspace accessibility & disk space
-    ws = get_default_workspace()
-    if not ws.exists() or not ws.is_dir():
-        _add(
-            "workspace",
-            "默认工作区",
-            "error",
-            "工作区目录不存在或不可访问",
-            f"当前配置路径：{ws}",
-        )
-    else:
-        can_rw = os.access(ws, os.R_OK | os.W_OK | os.X_OK)
-        disk_note = ""
-        disk_status = "ok" if can_rw else "error"
-        try:
-            usage = shutil.disk_usage(ws)
-            free_gb = usage.free / (1024 ** 3)
-            total_gb = usage.total / (1024 ** 3)
-            disk_note = f"可用空间 {free_gb:.1f} GB / 共 {total_gb:.1f} GB"
-            if can_rw:
-                if usage.free < 500 * 1024 * 1024:
-                    disk_status = "error"
-                elif usage.free < 2 * 1024 * 1024 * 1024:
-                    disk_status = "warn"
-        except OSError:
-            disk_note = "无法读取磁盘空间"
-        _add(
-            "workspace",
-            "默认工作区",
-            disk_status,
-            ("读写正常" if can_rw else "缺少读写权限") + (f" · {disk_note}" if disk_note else ""),
-            f"路径：{ws}",
-        )
-
-    # 3. .mcp_secret & .env security permissions (never read/expose values)
-    secret_path = BASE_DIR / ".mcp_secret"
-    env_path = BASE_DIR / ".env"
-    env_secrets_path = BASE_DIR / ".env.secrets"
-    if secret_path.is_file():
-        try:
-            mode = stat.S_IMODE(secret_path.stat().st_mode)
-            mode_oct = f"{mode:04o}"
-            if sys.platform != "win32" and (mode & 0o077):
-                sec_status = "warn"
-                sec_summary = f".mcp_secret 权限偏宽（{mode_oct}），建议 chmod 600"
-            else:
-                sec_status = "ok"
-                sec_summary = f".mcp_secret 就绪（权限 {mode_oct}）"
-        except OSError as exc:
-            sec_status = "warn"
-            sec_summary = f"无法检查 .mcp_secret 权限：{exc}"
-    else:
-        sec_status = "warn"
-        sec_summary = "未检测到运行目录 .mcp_secret 文件（可能使用环境变量 MCP_SECRET）"
-    env_flags = [
-        f".env: {'有' if env_path.is_file() else '无'}",
-        f".env.secrets: {'有' if env_secrets_path.is_file() else '无'}",
-    ]
-    _add("mcp_secret", "密钥与配置文件", sec_status, sec_summary, " · ".join(env_flags))
-
-    # 4. Core CLI toolchain availability (zero-shell shutil.which)
-    required_bins = ("git",)
-    optional_bins = ("rg", "node", "cloudflared", "gh")
-    found_bins: list[str] = []
-    missing_req: list[str] = []
-    missing_opt: list[str] = []
-    for name in required_bins:
-        if shutil.which(name):
-            found_bins.append(name)
-        else:
-            missing_req.append(name)
-    for name in optional_bins:
-        if shutil.which(name):
-            found_bins.append(name)
-        else:
-            missing_opt.append(name)
-    if missing_req:
-        tc_status = "error"
-        tc_summary = f"缺少核心工具：{', '.join(missing_req)}"
-    elif missing_opt:
-        tc_status = "warn"
-        tc_summary = f"核心就绪（已检测到 {len(found_bins)} 项），可选缺失：{', '.join(missing_opt)}"
-    else:
-        tc_status = "ok"
-        tc_summary = f"全部工具就绪（{', '.join(found_bins)}）"
-    _add(
-        "toolchain",
-        "本机工具链",
-        tc_status,
-        tc_summary,
-        f"已检测到：{', '.join(found_bins) or '无'}",
-    )
-
-    # 5. macOS Seatbelt sandbox status
-    sb = get_sandbox_status()
-    sb_supported = bool(sb.get("supported"))
-    sb_enabled = bool(sb.get("enabled"))
-    if sb_supported and sb_enabled:
-        _add("sandbox", "进程沙箱（Seatbelt）", "ok", "已开启内核级敏感目录写保护", "sandbox-exec 可用且生效中")
-    elif sb_supported:
-        _add("sandbox", "进程沙箱（Seatbelt）", "warn", "支持 sandbox-exec 但当前未开启", "可在「设置」面板一键开启")
-    else:
-        _add("sandbox", "进程沙箱（Seatbelt）", "ok", "当前平台不支持 macOS Seatbelt", f"平台：{sys.platform}")
-
-    # 6. Runtime concurrency & control-plane state
-    running_jobs = _get_running_bg_jobs_summary()
-    pending_approvals = _get_pending_approvals_summary()
-    active_writes = _get_active_write_ops_count()
-    perm_mode = get_permission_mode()
-    can_hot_switch = (len(running_jobs) == 0) and (active_writes == 0) and (not _RESTART_PENDING)
-    rt_status = "ok" if can_hot_switch else "warn"
-    rt_summary = (
-        f"权限={perm_mode} · 后台任务 {len(running_jobs)} · 进行中写入 {active_writes} · 待审批 {len(pending_approvals)}"
-    )
-    rt_detail = (
-        f"版本 v{SERVER_VERSION} · 监听 {_SERVER_BIND_HOST}:{_SERVER_BIND_PORT} · "
-        + ("当前空闲，可安全免重启切换工作区" if can_hot_switch else "存在活跃任务或写入，工作区热切换将自动拦截保护")
-    )
-    _add("runtime_state", "运行态与并发安全", rt_status, rt_summary, rt_detail)
-
-    # 7. Headless watcher health
-    watcher = get_watcher_snapshot()
-    w_enabled = bool(watcher.get("enabled"))
-    w_err = str(watcher.get("last_error") or "").strip()
-    if w_err:
-        safe_err = redact_secrets(w_err)
-        _add("headless_watcher", "无头后台续接", "warn", f"最近存在异常：{safe_err[:80]}", safe_err)
-    elif w_enabled:
-        sess_cnt = len(watcher.get("sessions") or [])
-        _add("headless_watcher", "无头后台续接", "ok", f"已开启 · 监听 {sess_cnt} 个会话", "后台巡检正常")
-    else:
-        _add("headless_watcher", "无头后台续接", "ok", "未开启（按需在设置中启用）", "零后台资源占用")
-
-    ok_cnt = sum(1 for c in checks if c["status"] == "ok")
-    warn_cnt = sum(1 for c in checks if c["status"] == "warn")
-    err_cnt = sum(1 for c in checks if c["status"] == "error")
-    overall = "error" if err_cnt > 0 else ("warn" if warn_cnt > 0 else "ok")
-    elapsed_ms = max(0, int((time.monotonic() - t0) * 1000))
-    return {
-        "ok": True,
-        "checked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "elapsed_ms": elapsed_ms,
-        "workspace": str(ws),
-        "can_hot_switch": can_hot_switch,
-        "summary": {
-            "ok": ok_cnt,
-            "warn": warn_cnt,
-            "error": err_cnt,
-            "total": len(checks),
-            "status": overall,
-        },
-        "checks": checks,
-    }
 
 
 @mcp.custom_route("/activity/doctor", methods=["GET"])
@@ -2752,6 +2537,10 @@ def _read_file_sync(
         status = _classify_result_status(res)
         if status != "ok":
             detail = res[:500]
+        else:
+            record_file_read(sid, target, start_line if start_line > 0 else 1, end_line or 0)
+            if sym_clean:
+                res += build_sibling_radar_hint(target, [sym_clean])
         return res
     finally:
         record_activity(
@@ -2768,68 +2557,7 @@ def _read_file_sync(
         )
 
 
-_MAX_SHA256_READ_BYTES = 32 * 1024 * 1024
-_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{16,64}$")
-
-
-def _compute_file_sha256_prefix(target: Path, max_bytes: int = _MAX_SHA256_READ_BYTES) -> str | None:
-    """Stream-hash raw file bytes and return the first 16 hex chars, or None if oversized/unreadable."""
-    try:
-        if target.stat().st_size > max_bytes:
-            return None
-        h = hashlib.sha256()
-        total_read = 0
-        with target.open("rb") as fb:
-            while True:
-                chunk = fb.read(65536)
-                if not chunk:
-                    break
-                total_read += len(chunk)
-                if total_read > max_bytes:
-                    return None
-                h.update(chunk)
-        return h.hexdigest()[:16]
-    except OSError:
-        return None
-
-
-def _normalize_expected_sha256(raw: Any, item_prefix: str = "") -> tuple[str | None, str]:
-    """Validate optional expected_sha256 (accepts `sha256:<hex>` or bare 16..64 hex chars)."""
-    if raw is None or raw == "":
-        return None, ""
-    if not isinstance(raw, str):
-        return None, f"错误：{item_prefix}expected_sha256 必须是字符串（如 sha256:<16hex>）。"
-    cleaned = raw.strip().lower()
-    if not cleaned:
-        return None, ""
-    if cleaned.startswith("sha256:"):
-        cleaned = cleaned[len("sha256:") :].strip()
-    if not _SHA256_HEX_RE.match(cleaned):
-        return (
-            None,
-            f"错误：{item_prefix}expected_sha256 格式无效（需 16-64 位十六进制，可选 sha256: 前缀）：{raw}",
-        )
-    return cleaned, ""
-
-
-def _verify_expected_sha256(
-    raw_bytes: bytes,
-    expected_hex: str | None,
-    target: Path,
-    item_prefix: str = "",
-) -> str:
-    """Compare raw_bytes SHA-256 against expected_hex using constant-time prefix match."""
-    if not expected_hex:
-        return ""
-    actual_full = hashlib.sha256(raw_bytes).hexdigest()
-    cmp_len = len(expected_hex)
-    if not hmac.compare_digest(actual_full[:cmp_len], expected_hex):
-        return (
-            f"错误：{item_prefix}文件 {target} 已被外部修改（乐观锁 CAS 校验失败："
-            f"期望 sha256:{expected_hex}，当前 sha256:{actual_full[:cmp_len]}）。"
-            "请先重新 read_file 后再编辑。"
-        )
-    return ""
+# SHA-256 乐观锁辅助函数已迁至 mcp_server/file_utils.py
 
 
 def _read_file_body(
@@ -4298,6 +4026,11 @@ async def search_files(
             context_lines,
             m,
         )
+        if not res.startswith(("错误：", "安全拦截：", "权限拒绝：")):
+            for q_item in queries[:8]:
+                q_str = q_item.get("query", "") if isinstance(q_item, dict) else str(q_item or "")
+                if q_str:
+                    record_search(sid, q_str)
         return res + _collect_bg_job_notifications(sid)
 
     if not str(query or "").strip():
@@ -4342,6 +4075,8 @@ async def search_files(
         res = await asyncio.to_thread(
             _search_files_sync, query, path, is_regex, case_sensitive, file_glob, eff_max, sid, cname, context_lines
         )
+    if not res.startswith(("错误：", "安全拦截：", "权限拒绝：")):
+        record_search(sid, query)
     return res + _collect_bg_job_notifications(sid)
 
 
@@ -5397,8 +5132,13 @@ def _batch_read_files_sync(
                         body = sym_err
                     else:
                         body = _read_file_body(target, s_lo or 1, s_hi, slot_budget)
+                        if _classify_result_status(body) == "ok":
+                            record_file_read(sid, target, s_lo or 1, s_hi or 0)
+                            body += build_sibling_radar_hint(target, [spec["symbol"]])
                 else:
                     body = _read_file_body(target, sl, el, slot_budget)
+                    if _classify_result_status(body) == "ok":
+                        record_file_read(sid, target, sl if sl > 0 else 1, el or 0)
         except Exception as exc:
             body = f"错误：读取文件异常：{exc}"
         mode_tag = f" [{spec['mode']}]" if spec["mode"] != "content" else ""
@@ -5437,6 +5177,31 @@ async def batch_read_files(
     return res + _collect_bg_job_notifications(sid)
 
 
+_HUNK_LINE_RE = re.compile(r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@")
+
+
+def _extract_diff_line_span(diff_lines: list[str]) -> tuple[int | None, int | None]:
+    """从 unified diff hunk 头提取原始文件中受影响的起止行号区间。"""
+    min_start: int | None = None
+    max_end: int | None = None
+    for ln in diff_lines:
+        m = _HUNK_LINE_RE.match(ln)
+        if not m:
+            continue
+        s = max(1, int(m.group(1)))
+        cnt = int(m.group(2)) if m.group(2) is not None else 1
+        e = s + max(1, cnt) - 1
+        min_start = s if min_start is None else min(min_start, s)
+        max_end = e if max_end is None else max(max_end, e)
+    return min_start, max_end
+
+
+def _needs_external_syntax_subprocess(target: Path) -> bool:
+    if target.suffix.lower() in {".js", ".mjs", ".cjs"}:
+        return True
+    return bool(str(os.environ.get("MCP_AUTO_VERIFY_CMD", "") or "").strip())
+
+
 def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: str) -> str:
     t0 = time.monotonic()
     target = _resolve_path(path)
@@ -5449,6 +5214,13 @@ def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: 
         return f"安全拦截：禁止修改或覆盖隔离密钥文件：{target}"
     if target.exists() and target.is_dir():
         return f"错误：目标是一个目录，无法写入文件：{target}"
+    if target.is_file() and not overwrite:
+        return f"错误：文件已存在且 overwrite=False：{target}"
+
+    # 外部语法校验（node --check / MCP_AUTO_VERIFY_CMD）在获取文件锁前执行，避免持锁阻塞并发读写
+    syn_ok, syn_err = run_pre_write_syntax_gate(target, content)
+    if not syn_ok:
+        return syn_err
 
     can_snapshot = False
     old_content = ""
@@ -5477,16 +5249,6 @@ def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: 
         if has_new_redacted_placeholder(content, old_content if existed else ""):
             return REDACTED_WRITE_ERROR
 
-        try:
-            _atomic_write_text(target, content, exclusive=not overwrite)
-        except FileExistsError:
-            return f"错误：文件已存在且 overwrite=False：{target}"
-        except OSError as exc:
-            return f"错误：写入文件失败 {target}：{exc}"
-
-        line_count = len(content.splitlines())
-        content_bytes = content.encode("utf-8")
-        byte_count = len(content_bytes)
         if existed:
             diff_lines = list(
                 difflib.unified_diff(
@@ -5499,6 +5261,38 @@ def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: 
                 )
             )
             added_cnt, removed_cnt = count_unified_diff_lines(diff_lines)
+            est_changed = max(added_cnt, removed_cnt)
+            e_start, e_end = _extract_diff_line_span(diff_lines)
+        else:
+            diff_lines = []
+            added_cnt, removed_cnt = len(content.splitlines()), 0
+            est_changed = added_cnt
+            e_start, e_end = None, None
+
+        gate_ok, gate_msg = check_before_write(
+            sid,
+            [{
+                "path": target,
+                "existed": existed,
+                "changed_lines": est_changed,
+                "edit_start_line": e_start,
+                "edit_end_line": e_end,
+            }],
+        )
+        if not gate_ok:
+            return gate_msg
+
+        try:
+            _atomic_write_text(target, content, exclusive=not overwrite)
+        except FileExistsError:
+            return f"错误：文件已存在且 overwrite=False：{target}"
+        except OSError as exc:
+            return f"错误：写入文件失败 {target}：{exc}"
+
+        line_count = len(content.splitlines())
+        content_bytes = content.encode("utf-8")
+        byte_count = len(content_bytes)
+        if existed:
             detail = "\n".join(diff_lines[:200])
             if len(diff_lines) > 200:
                 detail += "\n... (diff 已截断)"
@@ -5508,7 +5302,6 @@ def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: 
             detail = "\n".join(f"+{ln}" for ln in preview_lines)
             if line_count > 120:
                 detail += "\n... (新文件内容预览已截断)"
-            added_cnt, removed_cnt = line_count, 0
             summary = f"新建文件，共 {line_count} 行"
 
         try:
@@ -5551,7 +5344,8 @@ def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: 
             rollback_snapshot=rollback_snap,
         )
     hook_msg = run_post_edit_hooks(target, content, sid)
-    return f"已写入文件：{target}（{line_count} 行，{_human_size(byte_count)}，sha256:{after_sha[:16]}）{hook_msg}"
+    thrash_msg = record_file_mutated(sid, [target], mark_as_read=True)
+    return f"已写入文件：{target}（{line_count} 行，{_human_size(byte_count)}，sha256:{after_sha[:16]}）{gate_msg}{hook_msg}{thrash_msg}"
 
 
 @mcp.tool(annotations=EDIT_ANNOTATIONS)
@@ -5750,11 +5544,6 @@ def _edit_file_sync(
         if has_new_redacted_placeholder(new_text, old_text) or has_new_redacted_placeholder(updated, original):
             return REDACTED_WRITE_ERROR
 
-        try:
-            _atomic_write_text(target, updated, exclusive=False)
-        except OSError as exc:
-            return f"错误：保存修改失败 {target}：{exc}"
-
         diff_lines = list(
             difflib.unified_diff(
                 original.splitlines(),
@@ -5765,6 +5554,49 @@ def _edit_file_sync(
                 n=3,
             )
         )
+        added_cnt, removed_cnt = count_unified_diff_lines(diff_lines)
+        est_changed = max(added_cnt, removed_cnt)
+        e_start, e_end = _extract_diff_line_span(diff_lines)
+        gate_ok, gate_msg = check_before_write(
+            sid,
+            [{
+                "path": target,
+                "existed": True,
+                "changed_lines": est_changed,
+                "edit_start_line": e_start,
+                "edit_end_line": e_end,
+            }],
+        )
+        if not gate_ok:
+            return gate_msg
+
+        need_ext_syn = _needs_external_syntax_subprocess(target)
+        if not need_ext_syn:
+            syn_ok, syn_err = run_pre_write_syntax_gate(target, updated)
+            if not syn_ok:
+                return syn_err
+
+        pre_write_sha = hashlib.sha256(raw_b).hexdigest()
+
+    if need_ext_syn:
+        syn_ok, syn_err = run_pre_write_syntax_gate(target, updated)
+        if not syn_ok:
+            return syn_err
+
+    with _get_file_lock(target):
+        if need_ext_syn:
+            try:
+                cur_b = target.read_bytes()
+            except OSError as exc:
+                return f"错误：重新校验文件失败 {target}：{exc}"
+            if hashlib.sha256(cur_b).hexdigest() != pre_write_sha:
+                return f"错误：并发冲突，文件 {target} 在语法校验期间已被外部修改，请重新读取后重试。"
+
+        try:
+            _atomic_write_text(target, updated, exclusive=False)
+        except OSError as exc:
+            return f"错误：保存修改失败 {target}：{exc}"
+
         diff_text = "\n".join(diff_lines[:80])
         if len(diff_lines) > 80:
             diff_text += "\n... (diff 已截断)"
@@ -5772,7 +5604,6 @@ def _edit_file_sync(
             sym_summary = summarize_diff_symbols(target, original, updated, diff_lines)
         except Exception:
             sym_summary = ""
-        added_cnt, removed_cnt = count_unified_diff_lines(diff_lines)
         full_diff = "\n".join(diff_lines[:200])
         if len(diff_lines) > 200:
             full_diff += "\n... (diff 已截断)"
@@ -5817,10 +5648,12 @@ def _edit_file_sync(
             rollback_snapshot=rollback_snap,
         )
     hook_msg = run_post_edit_hooks(target, updated, sid)
+    thrash_msg = record_file_mutated(sid, [target])
+    radar_msg = build_sibling_radar_hint(target, extract_changed_symbols_from_diff(diff_lines))
     summary_block = f"\n{redact_secrets(sym_summary)}" if sym_summary else ""
     return (
         f"已修改文件：{target}（替换 {replaced_count} 处，sha256:{after_sha[:16]}）"
-        f"{summary_block}\n```diff\n{redact_secrets(diff_text)}\n```{hook_msg}"
+        f"{summary_block}\n```diff\n{redact_secrets(diff_text)}\n```{gate_msg}{hook_msg}{radar_msg}{thrash_msg}"
     )
 
 
@@ -6114,11 +5947,74 @@ def _batch_edit_files_sync(
         for key in modified_keys:
             if has_new_redacted_placeholder(cur_text_map[key], orig_text_map[key]):
                 return f"{REDACTED_WRITE_ERROR}（文件：{unique_targets[key][0]}，已取消整批修改）"
+
+        batch_gate_msg = ""
+        diff_lines_map: dict[str, list[str]] = {}
+        ext_syn_keys: list[str] = []
+        if modified_keys:
+            gate_targets = []
+            for key in modified_keys:
+                target = unique_targets[key][0]
+                d_lines = list(
+                    difflib.unified_diff(
+                        orig_text_map[key].splitlines(),
+                        cur_text_map[key].splitlines(),
+                        fromfile=f"a/{target.name}",
+                        tofile=f"b/{target.name}",
+                        lineterm="",
+                        n=3,
+                    )
+                )
+                diff_lines_map[key] = d_lines
+                a_cnt, r_cnt = count_unified_diff_lines(d_lines)
+                e_start, e_end = _extract_diff_line_span(d_lines)
+                gate_targets.append(
+                    {
+                        "path": target,
+                        "existed": True,
+                        "changed_lines": max(a_cnt, r_cnt),
+                        "edit_start_line": e_start,
+                        "edit_end_line": e_end,
+                    }
+                )
+            gate_ok, batch_gate_msg = check_before_write(sid, gate_targets)
+            if not gate_ok:
+                return f"{batch_gate_msg}（已取消整批修改，未写入任何文件）"
+
+            for key in modified_keys:
+                target = unique_targets[key][0]
+                if _needs_external_syntax_subprocess(target):
+                    ext_syn_keys.append(key)
+                else:
+                    syn_ok, syn_err = run_pre_write_syntax_gate(target, cur_text_map[key])
+                    if not syn_ok:
+                        return f"{syn_err}（已取消整批修改，未写入任何文件）"
+
         for key in modified_keys:
             try:
                 encoded_map[key] = cur_text_map[key].encode("utf-8")
             except UnicodeEncodeError as exc:
                 return f"错误：编码文件 {unique_targets[key][0]} 失败，已取消整批修改：{exc}"
+
+    if ext_syn_keys:
+        for key in ext_syn_keys:
+            syn_ok, syn_err = run_pre_write_syntax_gate(unique_targets[key][0], cur_text_map[key])
+            if not syn_ok:
+                return f"{syn_err}（已取消整批修改，未写入任何文件）"
+
+    with ExitStack() as stack:
+        for key in sorted_keys:
+            stack.enter_context(_get_file_lock(unique_targets[key][1]))
+
+        if ext_syn_keys:
+            for key in modified_keys:
+                raw_target = unique_targets[key][0]
+                try:
+                    cur_b = raw_target.read_bytes()
+                except OSError as exc:
+                    return f"错误：重新校验文件失败 {raw_target}，已取消整批修改：{exc}"
+                if cur_b != orig_bytes_map[key]:
+                    return f"错误：并发冲突，文件 {raw_target} 在语法校验期间已被外部修改，已取消整批修改。"
 
         # Phase 2: Write pre-encoded bytes with full rollback on any write exception
         written: list[tuple[Path, bytes]] = []
@@ -6217,14 +6113,26 @@ def _batch_edit_files_sync(
                 f"\n### {target}（替换 {replace_counts[key]} 处，+{added_cnt} / -{removed_cnt}，sha256:{after_sha[:16]}）"
                 f"{summary_block}\n"
                 f"```diff\n{redact_secrets(short_diff)}\n```"
-                + run_post_edit_hooks(target, updated, sid)
             )
 
     if state_out is not None:
         state_out["ok"] = True
         state_out["written"] = list(written)
 
-    return "\n".join(out_parts)
+    post_hook_msgs: list[str] = []
+    radar_msgs: list[str] = []
+    for key in modified_keys:
+        target = unique_targets[key][0]
+        h_msg = run_post_edit_hooks(target, cur_text_map[key], sid)
+        if h_msg:
+            post_hook_msgs.append(h_msg)
+        d_lines = diff_lines_map.get(key) or []
+        r_msg = build_sibling_radar_hint(target, extract_changed_symbols_from_diff(d_lines))
+        if r_msg:
+            radar_msgs.append(r_msg)
+
+    thrash_msg = record_file_mutated(sid, [unique_targets[k][0] for k in modified_keys]) if modified_keys else ""
+    return "\n".join(out_parts) + batch_gate_msg + "".join(post_hook_msgs) + "".join(radar_msgs[:2]) + thrash_msg
 
 
 def _rollback_written_snapshots_sync(
@@ -6342,6 +6250,14 @@ async def batch_edit_and_verify(
     if blocked_reason:
         return blocked_reason
 
+    cmd_gate_ok, cmd_gate_msg = check_before_command(
+        sid,
+        cmd_clean,
+        planned_edit_paths=[_resolve_path(item["path"]) for item in edits],
+    )
+    if not cmd_gate_ok:
+        return cmd_gate_msg + _collect_bg_job_notifications(sid)
+
     approval_err = await _wait_high_risk_approval_if_needed(
         "batch_edit_and_verify", cmd_clean, verify_workdir, sid, cname
     )
@@ -6349,12 +6265,14 @@ async def batch_edit_and_verify(
         return approval_err
 
     # Phase 1: Apply atomic edits
+    pre_edit_snap = snapshot_mutation_state(sid)
     edit_state: dict[str, Any] = {"ok": False, "written": []}
     edit_res = await asyncio.to_thread(_batch_edit_files_sync, edits, sid, cname, edit_state)
     if not edit_state.get("ok"):
         return edit_res + _collect_bg_job_notifications(sid)
 
     # Phase 2: Execute verification command (capped at 80s for Cloudflare Tunnel safety)
+    consume_commit_bypass(sid, cmd_clean)
     eff_timeout = max(1, min(_safe_int(verify_timeout_seconds, 60), _MAX_BATCH_CMD_TIMEOUT_SECONDS))
     v_res = await _execute_command_structured(
         command=cmd_clean,
@@ -6368,9 +6286,16 @@ async def batch_edit_and_verify(
     rollback_note = ""
     if (not v_ok) and rollback_on_verify_fail:
         written_snaps = edit_state.get("written") or []
-        rollback_note = "\n\n### 自动回滚\n" + await asyncio.to_thread(
+        rb_res = await asyncio.to_thread(
             _rollback_written_snapshots_sync, written_snaps, sid, cname
         )
+        rollback_note = "\n\n### 自动回滚\n" + rb_res
+        if "部分回滚失败" not in rb_res and "回滚失败" not in rb_res:
+            restore_mutation_state(sid, pre_edit_snap)
+
+    eff_rc = 124 if v_res["timed_out"] else int(v_res["returncode"])
+    cmd_post_notice = "" if v_res["spawn_error"] else record_command_result(sid, cmd_clean, eff_rc)
+    cmd_action_rule = match_action_rules("command", cmd_clean, sid)
 
     await asyncio.to_thread(
         record_activity,
@@ -6399,7 +6324,7 @@ async def batch_edit_and_verify(
         f"## 2. 验证命令结果（{status_banner}，耗时 {v_res['duration_ms']}ms）\n"
         f"工作目录：{verify_workdir}\n"
         f"{v_res['output']}"
-        f"{rollback_note}"
+        f"{rollback_note}{cmd_gate_msg}{cmd_post_notice}{cmd_action_rule}"
         + _collect_bg_job_notifications(sid)
     )
 
@@ -6757,7 +6682,7 @@ async def worktree_manage(
 
 def _format_swarm_snapshot(snap: dict[str, Any]) -> str:
     if not snap.get("active"):
-        return "Swarm 协作板当前未激活。可调用 swarm_board(action='init', goal='...', tasks=[...]) 初始化。"
+        return "Swarm 协作板当前未激活。可调用 swarm(action='init', goal='...', tasks=[...]) 初始化。"
     tasks = snap.get("tasks") or []
     posts = snap.get("posts") or []
     done_cnt = sum(1 for t in tasks if t.get("status") == "done")
@@ -6805,7 +6730,7 @@ def _swarm_board_sync(
         snap = get_swarm_snapshot()
         dur_ms = max(0, int((time.monotonic() - t0) * 1000))
         record_activity(
-            "swarm_board",
+            "swarm",
             "status",
             "查看协作板状态",
             category="read",
@@ -6816,7 +6741,7 @@ def _swarm_board_sync(
         )
         return _format_swarm_snapshot(snap)
 
-    perm_err = _check_permission("swarm_board", act, required="edit", sid=sid, cname=cname)
+    perm_err = _check_permission("swarm", act, required="edit", sid=sid, cname=cname)
     if perm_err:
         return perm_err
 
@@ -6826,7 +6751,7 @@ def _swarm_board_sync(
         snap = init_swarm_board(goal, tasks)
         dur_ms = max(0, int((time.monotonic() - t0) * 1000))
         record_activity(
-            "swarm_board",
+            "swarm",
             snap["goal"],
             f"初始化 Swarm（{len(snap['tasks'])} 项任务）",
             category="mutation",
@@ -6843,7 +6768,7 @@ def _swarm_board_sync(
         if not ok or snap is None:
             return msg
         record_activity(
-            "swarm_board",
+            "swarm",
             f"task:{task_id}",
             msg,
             category="mutation",
@@ -6860,7 +6785,7 @@ def _swarm_board_sync(
         if not ok or snap is None:
             return msg
         record_activity(
-            "swarm_board",
+            "swarm",
             f"@{str(author or 'coordinator').strip().lstrip('@')}",
             msg,
             category="mutation",
@@ -6875,7 +6800,7 @@ def _swarm_board_sync(
     clear_swarm_board()
     dur_ms = max(0, int((time.monotonic() - t0) * 1000))
     record_activity(
-        "swarm_board",
+        "swarm",
         "clear",
         "已清空 Swarm 协作板",
         category="mutation",
@@ -6887,7 +6812,7 @@ def _swarm_board_sync(
 
 
 @mcp.tool(annotations=EDIT_ANNOTATIONS)
-async def swarm_board(
+async def swarm(
     action: str,
     goal: str = "",
     tasks: list[dict[str, Any]] | None = None,
@@ -6920,6 +6845,10 @@ async def swarm_board(
         cname,
     )
     return res + _collect_bg_job_notifications(sid)
+
+
+# Backward-compatible Python alias (not registered as a duplicate MCP tool)
+swarm_board = swarm
 
 
 _HEREDOC_START_RE = re.compile(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?")
@@ -7369,6 +7298,7 @@ async def _watch_promoted_bg_job(
         await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
         rc = await proc.wait()
         job["returncode"] = rc
+        record_command_result(str(job.get("session_id") or "default"), str(job.get("command") or ""), int(rc if rc is not None else -1))
     finally:
         try:
             log_fp.close()
@@ -7446,6 +7376,10 @@ async def run_command(
     if blocked_reason:
         return blocked_reason
 
+    cmd_gate_ok, cmd_gate_msg = check_before_command(sid, command)
+    if not cmd_gate_ok:
+        return cmd_gate_msg + _collect_bg_job_notifications(sid)
+
     mode_clean = single_mode
     if mode_clean not in {"raw", "digest"}:
         return f"错误：不支持的 output_mode='{output_mode}'，仅支持 'auto'、'raw' 或 'digest'。"
@@ -7469,6 +7403,7 @@ async def run_command(
         )
     except OSError as exc:
         return f"错误：执行命令失败：{exc}"
+    consume_commit_bypass(sid, command)
 
     out_sink = _BoundedStreamSink()
     err_sink = _BoundedStreamSink()
@@ -7605,10 +7540,11 @@ async def run_command(
             project_hint=str(workdir),
             duration_ms=dur_ms,
         )
+        timeout_notice = record_command_result(sid, command, 124)
         return (
             f"命令超时（超过 {timeout_seconds} 秒被终止）。\n"
             f"工作目录：{workdir}\n"
-            f"最后输出：\n{partial_out}"
+            f"最后输出：\n{partial_out}{cmd_gate_msg}{timeout_notice}"
         )
 
     stdout_bytes = out_sink.snapshot_bytes()
@@ -7674,10 +7610,13 @@ async def run_command(
         project_hint=str(workdir),
         duration_ms=dur_ms,
     )
+    cmd_post_notice = record_command_result(sid, command, int(proc.returncode or 0))
+    cmd_action_rule = match_action_rules("command", command, sid)
     return (
         f"退出码：{proc.returncode}\n"
         f"工作目录：{workdir}\n"
         f"{combined.strip() if combined.strip() else '(无输出)'}"
+        f"{cmd_gate_msg}{cmd_post_notice}{cmd_action_rule}"
         + _collect_bg_job_notifications(sid)
     )
 
@@ -7920,10 +7859,19 @@ async def batch_run_commands(
     if perm_err:
         return perm_err
 
+    batch_gate_msgs: list[str] = []
+    bypass_claimed = False
     for s in specs:
         blocked = validate_command(s["command"], s["workdir"])
         if blocked:
             return f"第 {s['idx']} 项（{s['label']}）{blocked}"
+        g_ok, g_msg = check_before_command(sid, s["command"], ignore_bypass=bypass_claimed)
+        if not g_ok:
+            return f"第 {s['idx']} 项（{s['label']}）{g_msg}" + _collect_bg_job_notifications(sid)
+        if g_msg:
+            batch_gate_msgs.append(g_msg)
+            if "[提交门禁 · 应急放行]" in g_msg:
+                bypass_claimed = True
 
     for s in specs:
         approval_err = await _wait_high_risk_approval_if_needed(
@@ -7951,6 +7899,7 @@ async def batch_run_commands(
                     "output": f"批次总超时（>{int(_BATCH_CMD_OVERALL_DEADLINE)}s），未启动该命令。",
                 }
             eff_item_timeout = max(1, min(spec["timeout_seconds"], int(remaining)))
+            consume_commit_bypass(sid, spec["command"])
             try:
                 res = await _execute_command_structured(
                     command=spec["command"],
@@ -7993,6 +7942,7 @@ async def batch_run_commands(
     sections: list[str] = [
         f"批量并行命令完成：共 {len(results)} 条，成功 {ok_count} / 失败 {fail_count}（并发度 {min(eff_conc, len(results))}，总耗时 {total_ms}ms）"
     ]
+    post_notices: list[str] = []
     for r in results:
         if r["returncode"] == 0 and not r["timed_out"] and not r["spawn_error"]:
             status_tag = "退出码 0"
@@ -8007,6 +7957,14 @@ async def batch_run_commands(
             f"工作目录：{r['workdir']}\n"
             f"{r['output']}"
         )
+        if not r.get("batch_deadline_exceeded") and not r.get("spawn_error"):
+            eff_rc = 124 if r["timed_out"] else int(r["returncode"])
+            n_msg = record_command_result(sid, r["command"], eff_rc)
+            if n_msg:
+                post_notices.append(n_msg)
+            a_msg = match_action_rules("command", r["command"], sid)
+            if a_msg:
+                post_notices.append(a_msg)
 
     await asyncio.to_thread(
         record_activity,
@@ -8021,7 +7979,7 @@ async def batch_run_commands(
         project_hint=str(specs[0]["workdir"]),
         duration_ms=total_ms,
     )
-    return "\n".join(sections) + _collect_bg_job_notifications(sid)
+    return "\n".join(sections) + "".join(batch_gate_msgs) + "".join(post_notices) + _collect_bg_job_notifications(sid)
 
 
 _BG_JOBS: dict[str, dict[str, Any]] = {}
@@ -8093,10 +8051,11 @@ def _collect_bg_job_notifications(
     exclude_job_id: str = "",
     exclude_job_ids: set[str] | None = None,
 ) -> str:
-    """Build piggyback completion/stall notices for background jobs + unread mid-turn steering notes."""
+    """Build piggyback completion/stall notices for background jobs + unread mid-turn steering notes + gate heartbeat."""
     steering_notice = consume_steering_notes(session_id)
+    heartbeat = format_heartbeat(session_id)
     if not _BG_JOBS:
-        return steering_notice
+        return steering_notice + heartbeat
     excluded = set(exclude_job_ids) if exclude_job_ids else set()
     if exclude_job_id:
         excluded.add(exclude_job_id)
@@ -8134,7 +8093,7 @@ def _collect_bg_job_notifications(
                     f"建议调用 wait_background_job(job_id=\"{jid}\", timeout_seconds=0) 检查状态或 control_background_job(job_id=\"{jid}\", action=\"stop\") 终止。"
                 )
     bg_part = ("\n\n" + "\n".join(notices)) if notices else ""
-    return bg_part + steering_notice
+    return bg_part + steering_notice + heartbeat
 
 
 def _cleanup_bg_jobs_on_exit() -> None:
@@ -8313,6 +8272,11 @@ async def _watch_bg_job(job_id: str) -> None:
     try:
         rc = await proc.wait()
         job["returncode"] = rc
+        record_command_result(
+            str(job.get("session_id") or "default"),
+            str(job.get("command") or ""),
+            int(rc if rc is not None else -1),
+        )
     finally:
         job["finished_at"] = time.time()
         job["finished_mono"] = time.monotonic()
@@ -8345,6 +8309,10 @@ async def start_background_command(
     blocked_reason = validate_command(command, workdir)
     if blocked_reason:
         return blocked_reason
+
+    cmd_gate_ok, cmd_gate_msg = check_before_command(sid, command)
+    if not cmd_gate_ok:
+        return cmd_gate_msg + _collect_bg_job_notifications(sid)
 
     approval_err = await _wait_high_risk_approval_if_needed("start_background_command", command, workdir, sid, cname)
     if approval_err:
@@ -8379,6 +8347,7 @@ async def start_background_command(
                 stderr=asyncio.subprocess.STDOUT,
                 **_subprocess_group_kwargs(),
             )
+            consume_commit_bypass(sid, command)
         except OSError as exc:
             if log_fp is not None:
                 try:
@@ -8441,12 +8410,15 @@ async def start_background_command(
     )
     rec_wait = job_profile["recommended_wait"]
     interactive_hint = f"\n交互输入已开启，可随时调用 control_background_job(job_id=\"{job_id}\", action=\"input\", text=\"...\") 发送标准输入。" if interactive else ""
+    cmd_action_rule = match_action_rules("command", command, sid)
     return (
         f"已启动后台任务：{job_id}（PID {proc.pid}，类型：{job_profile['profile_label']}）\n"
         f"工作目录：{workdir}\n"
         f"可先并行处理其他独立读写任务，无需原地空等；任务结束或连续无新日志输出卡住时，后续任意工具返回末尾会自动附带通知。"
         f"需要主动等待或查看日志时调用 wait_background_job(job_id=\"{job_id}\", timeout_seconds={rec_wait})。"
         + interactive_hint
+        + cmd_gate_msg
+        + cmd_action_rule
     )
 
 
@@ -9116,6 +9088,10 @@ if ALLOW_GUI_SUDO:
         if blocked_reason:
             return blocked_reason
 
+        cmd_gate_ok, cmd_gate_msg = check_before_command(sid, cleaned_cmd)
+        if not cmd_gate_ok:
+            return cmd_gate_msg + _collect_bg_job_notifications(sid)
+
         timeout_seconds = max(10, min(timeout_seconds, 300))
         sid, cname = _extract_session_info(ctx)
         short_cmd = _summarize_command(cleaned_cmd, 100)
@@ -9220,6 +9196,7 @@ if ALLOW_GUI_SUDO:
                 stderr=asyncio.subprocess.PIPE,
                 start_new_session=True,
             )
+            consume_commit_bypass(sid, cleaned_cmd)
             try:
                 stdout_bytes, stderr_bytes = await asyncio.wait_for(
                     admin_proc.communicate(),
@@ -9248,7 +9225,11 @@ if ALLOW_GUI_SUDO:
                     client_name=cname,
                     project_hint=str(workdir),
                 )
-                return f"管理员命令超时（超过 {timeout_seconds} 秒，已终止授权包装进程，但已提权的底层命令可能仍在后台运行，请手动核查）。"
+                timeout_notice = record_command_result(sid, cleaned_cmd, 124)
+                return (
+                    f"管理员命令超时（超过 {timeout_seconds} 秒，已终止授权包装进程，但已提权的底层命令可能仍在后台运行，请手动核查）。"
+                    f"{cmd_gate_msg}{timeout_notice}"
+                )
         except OSError as exc:
             return f"错误：调用系统授权弹窗失败：{exc}"
         finally:
@@ -9283,10 +9264,13 @@ if ALLOW_GUI_SUDO:
             client_name=cname,
             project_hint=str(workdir),
         )
+        cmd_post_notice = record_command_result(sid, cleaned_cmd, int(admin_proc.returncode or 0))
+        cmd_action_rule = match_action_rules("command", cleaned_cmd, sid)
         return (
             f"管理员命令退出码：{admin_proc.returncode}\n"
             f"工作目录：{workdir}\n"
             f"{combined.strip() if combined.strip() else '(无输出)'}"
+            f"{cmd_gate_msg}{cmd_post_notice}{cmd_action_rule}"
         )
 
 
@@ -9794,6 +9778,50 @@ async def save_project_memory(
     if perm_err:
         return perm_err
     res = await asyncio.to_thread(_save_project_memory_sync, title, content, project_path, category, tags, memory_id, sid, cname)
+    return res + _collect_bg_job_notifications(sid)
+
+
+@mcp.tool(annotations=EDIT_ANNOTATIONS)
+async def work_gate(
+    action: str = "status",
+    goal: str = "",
+    current_state: str = "",
+    alternatives: str = "",
+    sibling_scan: str = "",
+    planned_files: list[str] | None = None,
+    verify_plan: str = "",
+    passed: bool = True,
+    summary: str = "",
+    reason: str = "",
+    ctx: Context | None = None,
+) -> str:
+    """Auto-Orchestrator guardrails & plan gate (v2.3.0):
+    - `action='status'`: view current phase (PLAN / EXECUTE / BLOCKED_NEED_USER), read/modified counts, test & review status.
+    - `action='submit_plan'`: submit structured plan (`goal`, `current_state`, `alternatives`, `sibling_scan`, `planned_files`, `verify_plan`) for automatic mechanical check + free high-thinking red-team review -> auto-unlocks EXECUTE when safe.
+    - `action='approve_plan'`: unlock BLOCKED_NEED_USER after explicit user confirmation.
+    - `action='mark_review'`: record independent read-only review outcome (`passed=True/False`, `summary=...`) for git commit gate.
+    - `action='bypass_commit'`: one-time emergency bypass for git commit gate (`reason=...`, logged to activity audit).
+    - `action='reset'`: reset current session gate state back to PLAN.
+    """
+    sid, cname = _extract_session_info(ctx)
+    res = await asyncio.to_thread(
+        execute_work_gate,
+        action=action,
+        sid=sid,
+        cname=cname,
+        goal=goal,
+        current_state=current_state,
+        alternatives=alternatives,
+        sibling_scan=sibling_scan,
+        planned_files=planned_files,
+        verify_plan=verify_plan,
+        passed=passed,
+        summary=summary,
+        reason=reason,
+        resolve_path_fn=_resolve_path,
+        record_activity_fn=record_activity,
+        check_permission_fn=_check_permission,
+    )
     return res + _collect_bg_job_notifications(sid)
 
 

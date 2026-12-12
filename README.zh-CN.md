@@ -50,6 +50,10 @@
 
 ## 核心特性
 
+- **v2.3.0 全自动监工护栏系统（Auto-Orchestrator，`orchestrator/` + `work_gate`）**：专治网页版模型爱抢跑、漏同源、不反思、长对话忘规矩：
+  - **动手前**：先读后改门禁（未读已有文件禁止直接修改）、单文件小改快车道（≤15 行零摩擦）、非平凡改动自动双检 + 免费 AI Studio 高思考红队质询（无硬伤自动解锁 `EXECUTE`，仅硬伤或超文件阈值暂停交用户拍板，超时/配额耗尽平滑降级）；
+  - **干活中**：落盘前毫秒级语法硬校验（`.py` / `.json` / `.js` / `.mjs` + 可选 `MCP_AUTO_VERIFY_CMD`，错即拒写不损坏原文件）、同源调用雷达（`git grep` 最多 5 条跨文件调用点 + `.web-ai-memory` 踩坑匹配）、防死磕自动退回 `PLAN` 态；
+  - **收尾时**：按动作即时注入规则提醒、防遗忘极短状态心跳条、`git commit` 硬卡口（要求单测通过且完成独立审查，保留审计应急放行口）。所有开关均可在 `.env` 按需调整或一键降级为 `warn` / `off`。
 - **零域名一键启动（强制 HTTP/2）**：内置 `cloudflared` 临时加密隧道（默认强制 `--protocol http2`，避免代理环境下 QUIC 断流导致 `530` 报错），10 秒生成带 32 位随机密钥的 `https://...trycloudflare.com/mcp/<密钥>`，用完关窗即断。
 - **跨盘与外接硬盘友好**：支持将默认工作区指向外接 SSD（如 `/Volumes/MySSD/Projects`），启动前自动检测外接硬盘是否挂载，同时支持跨盘读取 `~/Library/Developer/Xcode/` 等系统开发日志。
 - **异步命令执行 & 后台长任务管理**：
@@ -188,7 +192,7 @@ chmod +x start.sh
 | `read_handoff` | 只读 | 读取跨窗口/跨账号任务交接快照（`action="load"\|"list"\|"recent"`） |
 | `write_handoff` | 写入 | 保存或清理结构化会话交接快照（`action="save"\|"clear"`） |
 | `worktree_manage` | 写入 | 管理隔离 Git worktree（`list`、`diff`、`create`、`merge`、`remove`） |
-| `swarm_board` | 写入 | 实时渲染到 `/activity` 的多代理共享任务协作板 |
+| `swarm` | 写入 | 实时渲染到 `/activity` 的多代理共享任务协作板 |
 | `run_admin_command` *(可选)* | 写入 | 仅在开启 `MCP_ALLOW_GUI_SUDO=1` 时暴露，通过 macOS 原生确认框与密码/指纹框授权执行 |
 
 ## 通用玩法（不止写代码！）

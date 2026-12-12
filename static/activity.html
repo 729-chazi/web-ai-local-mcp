@@ -3395,7 +3395,7 @@
       if (!isActive) {
         const empty = document.createElement('span');
         empty.className = 'session-bar-label';
-        empty.textContent = '当前暂无进行中的 Swarm 任务。在复杂多模块改动时，AI 可通过 swarm_board 工具创建协作任务板与共享消息流。';
+        empty.textContent = '当前暂无进行中的 Swarm 任务。在复杂多模块改动时，AI 可通过 swarm 工具创建协作任务板与共享消息流。';
         panel.appendChild(empty);
         return;
       }
@@ -4227,7 +4227,7 @@
       if (ev.status !== 'ok') return 'badge err';
       if (ev.action === 'edit_file' || ev.action === 'batch_edit_files') return 'badge edit';
       if (ev.action === 'write_file') return 'badge write';
-      if (ev.action === 'rollback_file' || ev.action === 'permission_change' || ev.action === 'swarm_board' || ev.action === 'high_risk_approval' || ev.action === 'workspace_switch') return 'badge rollback';
+      if (ev.action === 'rollback_file' || ev.action === 'permission_change' || ev.action === 'swarm' || ev.action === 'swarm_board' || ev.action === 'high_risk_approval' || ev.action === 'workspace_switch') return 'badge rollback';
       if (ev.action === 'run_command' || ev.action === 'start_background_command' || ev.action === 'stop_background_job' || ev.action === 'send_job_input' || ev.action === 'run_admin_command' || ev.action === 'worktree_manage') return 'badge cmd';
       return 'badge';
     }
