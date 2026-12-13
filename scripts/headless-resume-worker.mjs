@@ -627,9 +627,9 @@ async function extractGoogleCookiesFromProfile(accountId) {
 }
 
 /**
- * 要不要从外部工具（外部工具 external-tool）的浏览器配置目录拷登录 Cookie 过来。默认不拷：
+ * 要不要从外部工具的浏览器配置目录拷登录 Cookie 过来。默认不拷：
  * 拷过来后同一个 Google 登录会话同时活在两个浏览器里，常用的一边一直在轮换 __Secure-1PSIDTS，
- * 少用的一边停在旧值上换不动，过一两天就被 Google 判成「已退出账号」（2026-12-13 在外部工具的号上实测到）。
+ * 少用的一边停在旧值上换不动，过一两天可能被 Google 判成「已退出账号」。
  * 各自登录各自的；确需拷贝时设 MCP_SYNC_EXTERNAL_COOKIES=1。
  */
 function syncExternalCookiesEnabled() {

@@ -6,7 +6,7 @@ All notable changes to `web-ai-local-mcp` are documented in this file.
 
 ### Fixed
 - **Headless Chrome is closed gracefully.** Closing a pooled browser (idle reaper, account close, permission-denied restart, worker shutdown) and the short-lived browser that reads an external profile's cookies now send `Browser.close` and wait for Chrome to exit on its own (one shared deadline for sending the command and waiting: 5 s, 2 s on worker shutdown) before killing the process group. Before, the group was SIGTERMed right after `Browser.close`, or with no `Browser.close` at all when reading cookies failed, so the profile was recorded as crashed (Chrome then offers to restore pages) and freshly rotated sign-in cookies could be lost.
-- **No more cookie cloning from external-tool profiles by default** (`MCP_SYNC_EXTERNAL_COOKIES`, default `0`). Copying the Google session into a second browser left two jars sharing one session: the busy jar keeps rotating `__Secure-1PSIDTS`, the idle one stays on the old value and is signed out by Google a day or two later. Measured on 2026-12-13: in the external-tool profiles of the two cloned accounts `__Secure-1PSIDTS` had not changed since 2026-12-11 although the profiles were used daily, while the delegation profiles rotated it every few hours.
+- **No more cookie cloning from external profiles by default** (`MCP_SYNC_EXTERNAL_COOKIES`, default `0`). Copying a Google session into a second browser leaves two jars sharing one session: the busy jar keeps rotating `__Secure-1PSIDTS`, while the less active jar stays on the old value and can be signed out by Google after a day or two. Each tool should maintain its own signed-in profile; set `MCP_SYNC_EXTERNAL_COOKIES=1` only if you explicitly want to copy cookies from `LOCAL_MCP_EXTERNAL_ACCOUNTS_DIR`.
 
 ## [v2.4.9] - 2026-12-13
 
@@ -20,8 +20,8 @@ All notable changes to `web-ai-local-mcp` are documented in this file.
 - On `permission_denied` the worker now closes that account's pooled headless Chrome and retries once on the **same** account, only when at least 2 minutes of the run budget remain and the account has no kept follow-up session (otherwise it rotates at once); if the retry merely times out, the original `permission_denied` is reported; the relaunch passes through accounts.google.com and renews the session without re-injecting cookies. Only if the retry fails does the server rotate to the next account. A successful retry carries `retried_after: "permission_denied"`.
 - A generic `Failed to generate content` banner is no longer reported as permission denied: it is `permission_denied` only when the text says so or this turn's network log has a 401/403; otherwise the new `generation_failed` reason carries the page text verbatim. `generation_failed` rotates accounts and counts as unusable for the Gemini Web fallback.
 - When the AI Studio page keeps spinning and no composer appears within 25 s (seen together with the same 401), the worker reopens the page once and waits again before reporting `ui_not_ready`.
-- Note for self-hosted setups: since the open-source generalization the CLI sends the literal default model id `gemini-2.5-pro`; if your AI Studio page does not list that name every account fails with `model_not_set`. Set `AI_STUDIO_MODEL` in your `.env` to a name your page shows (the maintainer's setup uses `Pro`).
-- The grounding-off and Pro model checks from v2.4.7 stay: they are still the right settings, just not the cause.
+- Note for self-hosted setups: the CLI sends the literal default model id `gemini-2.5-pro`; if your AI Studio page lists a different model name, every account will fail with `model_not_set`. Set `AI_STUDIO_MODEL` in your `.env` to match a model name shown on your page.
+- The tool-switch and model verification checks from v2.4.7 stay: they are still useful safeguards, just not the cause of the 401 errors.
 
 ## [v2.4.7] - 2026-12-12
 

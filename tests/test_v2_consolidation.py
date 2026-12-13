@@ -591,7 +591,7 @@ class TestV2ContextAndPrivacyHooks(unittest.TestCase):
 
 
 class TestHeadlessChromeLifecycle(unittest.TestCase):
-    """v2.4.10：无头浏览器正常关闭、默认不从外部工具拷登录 Cookie。按源码形状检查，先剥掉注释。"""
+    """v2.4.10：无头浏览器正常关闭、默认不从外部配置目录拷登录 Cookie。按源码形状检查，先剥掉注释。"""
 
     def setUp(self):
         import re as _re
