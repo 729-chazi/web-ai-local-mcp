@@ -1982,7 +1982,7 @@ function envSwitch(name, fallback) {
  */
 async function applyAistudioToolToggles(cdp) {
   const wanted = [
-    { key: 'grounding', re: 'grounding with google search|google\\s*搜索', on: envSwitch('MCP_AISTUDIO_GROUNDING', false) },
+    { key: 'grounding', re: 'grounding with google search|google\\s*搜索', on: envSwitch('MCP_AISTUDIO_GROUNDING', true) },
     { key: 'code_execution', re: 'code execution|代码执行', on: envSwitch('MCP_AISTUDIO_CODE_EXECUTION', true) },
     { key: 'url_context', re: 'url context|url\\s*上下文|网址上下文', on: envSwitch('MCP_AISTUDIO_URL_CONTEXT', false) },
   ];
@@ -2055,7 +2055,7 @@ async function applyAistudioToolToggles(cdp) {
   const check = await pass('check');
   // 核对那一遍读不到时按拨之前看到的算，宁可拦下也不带着搜索开关发出去
   const grounding = check.out.find((r) => r.key === 'grounding') || first.out.find((r) => r.key === 'grounding');
-  // 只有要求关掉搜索却还开着时才拦（MCP_AISTUDIO_GROUNDING=1 时本来就该开着）
+  // 只有要求关掉搜索（MCP_AISTUDIO_GROUNDING=0）却还开着时才拦；默认开着搜索，拨不开也照常发送
   return { result: check.out, groundingStillOn: Boolean(!wanted[0].on && grounding && grounding.on) };
 }
 

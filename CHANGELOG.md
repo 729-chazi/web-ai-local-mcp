@@ -2,6 +2,11 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v2.4.9] - 2026-12-13
+
+### Changed
+- **Google Search grounding is now ON by default** (`MCP_AISTUDIO_GROUNDING` defaults to `1`): reviewers can look up current docs and API changes, which makes findings more reliable. Free accounts can use it; v2.4.8 showed the v2.4.7 "grounding causes permission denied" claim was wrong. Set `MCP_AISTUDIO_GROUNDING=0` to turn it off; only then does a switch that stays on block sending with `tools_not_set`.
+
 ## [v2.4.8] - 2026-12-13
 
 ### Fixed
