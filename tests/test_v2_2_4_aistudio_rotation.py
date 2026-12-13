@@ -153,6 +153,19 @@ class TestAiStudioMultiAccountRotation(unittest.TestCase):
         self.assertEqual(out["succeeded"], 1)
         self.assertEqual(out["results"][0]["account_id"], "acct-3")
 
+    def test_generation_failed_rotates_to_next_account(self):
+        def _fake(*, acct, clean_prompt, attachments, model, thinking, timeout_seconds, keep_session=False):
+            if acct == "acct-3":
+                return {"ok": False, "reason": "generation_failed", "error": "Failed to generate content", "account_id": acct}
+            return {"ok": True, "text": "acct-1 ok", "account_id": acct}
+
+        with mock.patch.dict(os.environ, {"MCP_AISTUDIO_ACCOUNTS": "acct-3,acct-1"}, clear=False), mock.patch.object(
+            headless_resume, "_run_aistudio_web_single", side_effect=_fake
+        ):
+            res = headless_resume.run_aistudio_web_task(prompt_text="review", timeout_seconds=120.0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["account_id"], "acct-1")
+
     def test_permission_denied_and_timeout_rotation_and_budget_exhausted(self):
         # permission_denied rotates from acct-3 -> acct-1
         seen: list[tuple[str, float]] = []
