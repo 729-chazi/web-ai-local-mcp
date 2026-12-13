@@ -2,6 +2,13 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [Unreleased]
+
+### Known issue — corrects the v2.4.7 note below
+- The v2.4.7 "root cause" (Google Search grounding on the free tier) was **wrong**: free AI Studio accounts can use grounding, and earlier runs had it on without failing. The evidence captured with the failure says otherwise: the page banner was `Failed to generate content: permission denied. Please try again.` and the network log showed **HTTP 401 on `MakerSuiteService/GenerateAccessToken`** — the tab could not mint a fresh access token. That fits long-lived pooled tabs whose short-lived auth went stale (all three accounts' tabs aged together, and the v2.4.7 server restart opened fresh tabs, which is why the failures stopped).
+- Also: `permRe` in the worker matches any `failed to generate content` banner, so generic generation errors are reported as `permission_denied`. Report the banner text as-is and only call it permission denied when the text or a 401/403 says so.
+- To do: on a 401 from `GenerateAccessToken`, reload the AI Studio tab (fresh chat) and retry once on the same account before rotating; reload pooled tabs older than ~30 min before sending. The grounding-off / Pro checks from v2.4.7 stay (they are still correct settings, just not the cause).
+
 ## [v2.4.7] - 2026-12-12
 
 ### Fixed
