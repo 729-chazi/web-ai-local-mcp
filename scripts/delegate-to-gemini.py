@@ -31,6 +31,7 @@ import json
 import math
 import os
 import re
+import secrets
 import signal
 import stat
 import subprocess
@@ -227,6 +228,310 @@ EXIT_PASSED = 0
 EXIT_FAILED = 1
 EXIT_ERROR = 2
 EXIT_NEEDS_HUMAN = 4
+
+_RUN_ID_RE = re.compile(r"^run-\d{8}-\d{6}-[0-9a-f]{6}\Z")
+_MAX_KEPT_RUNS = 40
+
+
+def _resolve_runs_dir(override: str = "") -> Path:
+    raw = str(override or os.environ.get("DELEGATE_RUNS_DIR") or "").strip()
+    base = Path(os.path.expanduser(raw)) if raw else (Path.home() / ".gemini-local-mcp" / "delegate-runs")
+    base.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(base, 0o700)
+    except OSError:
+        pass
+    return base
+
+
+def _atomic_write_ledger(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _read_ledger(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+_WORKER_STARTUP_GRACE_SECONDS = 15.0
+
+
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _pid_alive(pid: Any) -> bool:
+    if not _is_strict_int(pid) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _iter_run_ledgers_by_mtime(runs_dir: Path) -> list[Path]:
+    entries: list[tuple[float, Path]] = []
+    try:
+        candidates = list(runs_dir.glob("run-*.json"))
+    except OSError:
+        return []
+    for p in candidates:
+        if p.name.endswith(".req.json") or not _RUN_ID_RE.match(p.stem):
+            continue
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            continue
+        entries.append((mtime, p))
+    entries.sort(key=lambda item: item[0], reverse=True)
+    return [p for _, p in entries]
+
+
+def _prune_old_runs(runs_dir: Path, keep: int = _MAX_KEPT_RUNS) -> None:
+    ledgers = _iter_run_ledgers_by_mtime(runs_dir)
+    for old in ledgers[keep:]:
+        rec = _read_ledger(old)
+        if rec and str(rec.get("state") or "") == "running" and _pid_alive(rec.get("pid")):
+            continue
+        stem = old.stem
+        for suffix in (".json", ".req.json", ".stderr.log"):
+            try:
+                (runs_dir / f"{stem}{suffix}").unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _resolve_run_id(runs_dir: Path, raw: str, cwd: str = "") -> str:
+    raw_str = str(raw or "")
+    target = raw_str.strip()
+    if target == "latest":
+        candidates = _iter_run_ledgers_by_mtime(runs_dir)
+        norm_cwd = os.path.realpath(os.path.abspath(cwd)) if cwd else ""
+        for p in candidates:
+            rec = _read_ledger(p)
+            if not rec:
+                continue
+            rec_cwd = str(rec.get("cwd") or "")
+            if norm_cwd and (not rec_cwd or os.path.realpath(os.path.abspath(rec_cwd)) != norm_cwd):
+                continue
+            rid = str(rec.get("run_id") or p.stem)
+            if _RUN_ID_RE.match(rid):
+                return rid
+        return ""
+    if _RUN_ID_RE.match(raw_str):
+        return raw_str
+    return ""
+
+
+def _read_stderr_tail(runs_dir: Path, run_id: str, max_chars: int = 2000) -> str:
+    log_path = runs_dir / f"{run_id}.stderr.log"
+    try:
+        raw = log_path.read_text(encoding="utf-8", errors="replace")
+        return raw[-max_chars:].strip()
+    except OSError:
+        return ""
+
+
+def _list_runs_summary(runs_dir: Path, limit: int = 10) -> list[dict[str, Any]]:
+    now = time.time()
+    out: list[dict[str, Any]] = []
+    ledgers = _iter_run_ledgers_by_mtime(runs_dir)
+    for p in ledgers[:limit]:
+        rec = _read_ledger(p)
+        if not rec:
+            continue
+        pid = rec.get("pid")
+        created = float(rec.get("created_at") or now)
+        updated = float(rec.get("updated_at") or created)
+        state = str(rec.get("state") or "unknown")
+        alive = _pid_alive(pid) if state == "running" else False
+        out.append(
+            {
+                "run_id": rec.get("run_id") or p.stem,
+                "state": state,
+                "alive": alive,
+                "pid": pid,
+                "mode": rec.get("mode", ""),
+                "cwd": rec.get("cwd", ""),
+                "exit_code": rec.get("exit_code"),
+                "elapsed_seconds": round(max(0.0, (now if state == "running" else updated) - created), 1),
+            }
+        )
+    return out
+
+
+def _emit_finished_ledger(rec: dict[str, Any], run_id: str, output_format: str) -> int:
+    out_obj = rec.get("output")
+    if not isinstance(out_obj, dict):
+        out_obj = {
+            "ok": False,
+            "error": "empty_worker_output",
+            "message": "Detached worker exited without output.",
+        }
+    if "run_id" not in out_obj:
+        out_obj = {**out_obj, "run_id": run_id}
+    _emit_output(out_obj, output_format)
+    code = rec.get("exit_code")
+    return int(code) if _is_strict_int(code) else EXIT_ERROR
+
+
+def _reap_child_bounded(child_proc: subprocess.Popen[Any] | None, timeout: float = 2.0) -> None:
+    if child_proc is None or child_proc.returncode is not None:
+        return
+    try:
+        child_proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _mark_worker_died(
+    runs_dir: Path,
+    ledger_path: Path,
+    rec: dict[str, Any] | None,
+    run_id: str,
+    output_format: str,
+) -> int:
+    try:
+        (runs_dir / f"{run_id}.req.json").unlink(missing_ok=True)
+    except OSError:
+        pass
+    stderr_tail = _read_stderr_tail(runs_dir, run_id)
+    err_out = {
+        "ok": False,
+        "run_id": run_id,
+        "error": "worker_died",
+        "message": "Detached delegate worker exited unexpectedly before writing a final report.",
+        "stderr_tail": stderr_tail,
+    }
+    now = time.time()
+    updated_rec = dict(rec) if isinstance(rec, dict) else {"run_id": run_id, "created_at": now}
+    updated_rec["state"] = "error"
+    updated_rec["exit_code"] = EXIT_ERROR
+    updated_rec["output"] = err_out
+    updated_rec["updated_at"] = now
+    try:
+        _atomic_write_ledger(ledger_path, updated_rec)
+    except OSError:
+        pass
+    _emit_output(err_out, output_format)
+    return EXIT_ERROR
+
+
+def _wait_for_detached_run(
+    runs_dir: Path,
+    run_id: str,
+    output_format: str,
+    *,
+    child_proc: subprocess.Popen[Any] | None = None,
+) -> int:
+    ledger_path = runs_dir / f"{run_id}.json"
+    if not ledger_path.exists():
+        _emit_output(
+            {"ok": False, "error": "run_not_found", "run_id": run_id, "message": f"No delegate run found: {run_id}"},
+            output_format,
+        )
+        return EXIT_ERROR
+
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+    def _on_term(_signum: int, _frame: Any) -> None:
+        raise KeyboardInterrupt()
+
+    try:
+        signal.signal(signal.SIGTERM, _on_term)
+    except (ValueError, OSError):
+        pass
+
+    dead_checks = 0
+    missing_checks = 0
+    try:
+        while True:
+            child_exited = child_proc is not None and child_proc.poll() is not None
+            rec = _read_ledger(ledger_path)
+            if rec and str(rec.get("state") or "") in ("done", "error"):
+                _reap_child_bounded(child_proc)
+                return _emit_finished_ledger(rec, run_id, output_format)
+
+            if child_exited:
+                # Child has been reaped; re-read ledger once in case it finished right before exit.
+                rec = _read_ledger(ledger_path)
+                if rec and str(rec.get("state") or "") in ("done", "error"):
+                    return _emit_finished_ledger(rec, run_id, output_format)
+                return _mark_worker_died(runs_dir, ledger_path, rec, run_id, output_format)
+
+            if child_proc is None:
+                if not ledger_path.exists():
+                    missing_checks += 1
+                    if missing_checks >= 2:
+                        _emit_output(
+                            {
+                                "ok": False,
+                                "error": "run_not_found",
+                                "run_id": run_id,
+                                "message": f"Delegate run ledger disappeared: {run_id}",
+                            },
+                            output_format,
+                        )
+                        return EXIT_ERROR
+                else:
+                    missing_checks = 0
+                if rec:
+                    pid = rec.get("pid")
+                    if _is_strict_int(pid) and pid > 0:
+                        if not _pid_alive(pid):
+                            dead_checks += 1
+                            if dead_checks >= 2:
+                                fresh = _read_ledger(ledger_path)
+                                if fresh and str(fresh.get("state") or "") in ("done", "error"):
+                                    return _emit_finished_ledger(fresh, run_id, output_format)
+                                return _mark_worker_died(runs_dir, ledger_path, fresh or rec, run_id, output_format)
+                        else:
+                            dead_checks = 0
+                    else:
+                        created_at = rec.get("created_at")
+                        created_ts = float(created_at) if isinstance(created_at, (int, float)) and not isinstance(created_at, bool) else 0.0
+                        if created_ts > 0.0 and (time.time() - created_ts) >= _WORKER_STARTUP_GRACE_SECONDS:
+                            fresh = _read_ledger(ledger_path)
+                            if fresh and str(fresh.get("state") or "") in ("done", "error"):
+                                return _emit_finished_ledger(fresh, run_id, output_format)
+                            fresh_pid = fresh.get("pid") if fresh else None
+                            if not (_is_strict_int(fresh_pid) and fresh_pid > 0 and _pid_alive(fresh_pid)):
+                                return _mark_worker_died(runs_dir, ledger_path, fresh or rec, run_id, output_format)
+            time.sleep(0.4)
+    except KeyboardInterrupt:
+        print(
+            f"[delegate] foreground interrupted; background run continues. Resume with: --resume {run_id}",
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
+    finally:
+        try:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+        except (ValueError, OSError):
+            pass
 
 _BINARY_MIME_MAP = {
     ".png": "image/png",
@@ -632,6 +937,14 @@ def _emit_output(data: dict[str, Any], fmt: str) -> None:
         state = data.get("state") or data.get("status") or ("ok" if data.get("ok") else "error")
         summary = data.get("summary") or data.get("message") or ""
         header = f"[{state}]"
+        if data.get("run_id"):
+            header += f" run_id={data['run_id']}"
+        if data.get("alive") is not None:
+            header += f" alive={str(bool(data['alive'])).lower()}"
+        if data.get("elapsed_seconds") is not None:
+            header += f" elapsed={data['elapsed_seconds']}s"
+        if data.get("exit_code") is not None:
+            header += f" exit_code={data['exit_code']}"
         if data.get("backend"):
             header += f" backend={data['backend']}"
         if data.get("model"):
@@ -641,6 +954,19 @@ def _emit_output(data: dict[str, Any], fmt: str) -> None:
         if data.get("tests_passed") is not None:
             header += f" tests_passed={data['tests_passed']}"
         print(header)
+        runs = data.get("runs")
+        if isinstance(runs, list):
+            if not runs:
+                print("No detached runs found.")
+            else:
+                for r in runs:
+                    if isinstance(r, dict):
+                        print(
+                            f"  - {r.get('run_id', '')} state={r.get('state', '')} "
+                            f"alive={str(bool(r.get('alive'))).lower()} "
+                            f"mode={r.get('mode', '')} exit_code={r.get('exit_code')} "
+                            f"elapsed={r.get('elapsed_seconds', 0)}s"
+                        )
         if data.get("fallback_reason"):
             print(f"fallback_reason={data['fallback_reason']}")
         if data.get("sim_screenshot"):
@@ -2796,7 +3122,275 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="Optional local MCP secret (defaults to MCP_SECRET env var or ../.mcp_secret)",
     )
+    parser.add_argument(
+        "--resume",
+        default="",
+        help="Resume waiting for or fetch the final report of a detached run (<run_id> or 'latest')",
+    )
+    parser.add_argument(
+        "--status",
+        default="",
+        help="Non-blocking status snapshot of a detached run (<run_id> or 'latest')",
+    )
+    parser.add_argument(
+        "--list-runs",
+        action="store_true",
+        help="List recent detached delegate runs from the local ledger",
+    )
+    parser.add_argument(
+        "--no-detach",
+        action="store_true",
+        help="Run synchronously in-process instead of spawning a detached background worker",
+    )
+    parser.add_argument(
+        "--detach",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--runs-dir",
+        default="",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--_detached-worker",
+        dest="detached_worker",
+        default="",
+        help=argparse.SUPPRESS,
+    )
     return parser
+
+
+def _strip_control_flags(raw_argv: list[str], parser: argparse.ArgumentParser) -> list[str]:
+    """Strip foreground-only control flags while preserving values of other options and tokens after `--`."""
+    clean_argv: list[str] = []
+    actions = getattr(parser, "_option_string_actions", {})
+    flag_only_strip = {"--detach", "--no-detach"}
+    value_strip = {"--runs-dir", "--_detached-worker"}
+    i = 0
+    n = len(raw_argv)
+    while i < n:
+        tok = raw_argv[i]
+        if tok == "--":
+            clean_argv.extend(raw_argv[i:])
+            break
+        if tok in flag_only_strip:
+            i += 1
+            continue
+        if tok in value_strip:
+            i += 2
+            continue
+        if tok.startswith("--runs-dir=") or tok.startswith("--_detached-worker="):
+            i += 1
+            continue
+        if "=" not in tok and tok in actions:
+            action = actions[tok]
+            nargs = action.nargs
+            consume = 1 if nargs is None else (nargs if isinstance(nargs, int) and nargs > 0 else 0)
+            clean_argv.append(tok)
+            i += 1
+            for _ in range(consume):
+                if i < n:
+                    clean_argv.append(raw_argv[i])
+                    i += 1
+            continue
+        clean_argv.append(tok)
+        i += 1
+    return clean_argv
+
+
+def _run_detached_parent(
+    raw_argv: list[str],
+    args: argparse.Namespace,
+    runs_dir: Path,
+    parser: argparse.ArgumentParser,
+) -> int:
+    run_id = f"run-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
+    launch_cwd = os.getcwd()
+    target_cwd = os.path.abspath(args.cwd) if args.cwd else launch_cwd
+    stdin_prompt: str | None = None
+    if str(args.task_file or "").strip() == "-":
+        stdin_prompt = sys.stdin.read()
+
+    clean_argv = _strip_control_flags(raw_argv, parser)
+
+    req_path = runs_dir / f"{run_id}.req.json"
+    ledger_path = runs_dir / f"{run_id}.json"
+    stderr_path = runs_dir / f"{run_id}.stderr.log"
+
+    now = time.time()
+    _atomic_write_ledger(
+        req_path,
+        {
+            "run_id": run_id,
+            "argv": clean_argv,
+            "stdin_prompt": stdin_prompt,
+            "cwd": target_cwd,
+        },
+    )
+    _atomic_write_ledger(
+        ledger_path,
+        {
+            "run_id": run_id,
+            "state": "running",
+            "pid": None,
+            "created_at": now,
+            "updated_at": now,
+            "cwd": target_cwd,
+            "mode": str(args.mode or ""),
+            "exit_code": None,
+            "output": None,
+        },
+    )
+
+    stderr_fd: int | None = None
+    try:
+        stderr_fd = os.open(str(stderr_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        cmd = [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "--_detached-worker",
+            run_id,
+            "--runs-dir",
+            str(runs_dir),
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            cwd=launch_cwd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr_fd,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        for p in (req_path, ledger_path, stderr_path):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        _emit_output(
+            {
+                "ok": False,
+                "run_id": run_id,
+                "error": "detach_spawn_failed",
+                "message": f"Failed to start detached delegate worker: {exc}",
+            },
+            args.format,
+        )
+        return EXIT_ERROR
+    finally:
+        if stderr_fd is not None:
+            os.close(stderr_fd)
+
+    print(f"[delegate] run_id={run_id} (detached; resume with: --resume {run_id})", file=sys.stderr)
+    return _wait_for_detached_run(runs_dir, run_id, args.format, child_proc=proc)
+
+
+def _run_detached_worker(runs_dir: Path, run_id: str) -> int:
+    if not _RUN_ID_RE.match(run_id):
+        return EXIT_ERROR
+    req_path = runs_dir / f"{run_id}.req.json"
+    ledger_path = runs_dir / f"{run_id}.json"
+    req = _read_ledger(req_path)
+    if not req:
+        existing = _read_ledger(ledger_path)
+        if existing is not None:
+            now = time.time()
+            existing["state"] = "error"
+            existing["exit_code"] = EXIT_ERROR
+            existing["output"] = {
+                "ok": False,
+                "run_id": run_id,
+                "error": "missing_request_payload",
+                "message": "Detached delegate worker could not read request payload.",
+            }
+            existing["updated_at"] = now
+            try:
+                _atomic_write_ledger(ledger_path, existing)
+            except OSError:
+                pass
+        try:
+            req_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return EXIT_ERROR
+    try:
+        req_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+    rec = _read_ledger(ledger_path) or {
+        "run_id": run_id,
+        "state": "running",
+        "created_at": time.time(),
+        "cwd": req.get("cwd", ""),
+        "mode": "",
+    }
+    rec["pid"] = os.getpid()
+    rec["updated_at"] = time.time()
+    _atomic_write_ledger(ledger_path, rec)
+
+    captured: dict[str, Any] = {"output": None}
+
+    def _capture_emit(out_obj: dict[str, Any], _fmt: str) -> None:
+        captured["output"] = out_obj
+
+    try:
+        req_argv = list(req.get("argv") or [])
+        stdin_prompt = req.get("stdin_prompt")
+        parser = build_parser()
+        req_args = parser.parse_args(req_argv)
+        if stdin_prompt is not None and str(req_args.task_file or "").strip() == "-":
+            req_args.task_file = ""
+            combined_parts = [p for p in (str(req_args.prompt or "").strip(), str(stdin_prompt).strip()) if p]
+            req_args.prompt = "\n\n".join(combined_parts)
+        code = _execute_in_process(
+            req_args,
+            opener=None,
+            external_opener=None,
+            emit_fn=_capture_emit,
+        )
+        out_obj = captured["output"]
+        if isinstance(out_obj, dict) and "run_id" not in out_obj:
+            out_obj = {**out_obj, "run_id": run_id}
+        rec["state"] = "done"
+        rec["exit_code"] = int(code)
+        rec["output"] = out_obj
+        rec["updated_at"] = time.time()
+        _atomic_write_ledger(ledger_path, rec)
+        return int(code)
+    except SystemExit as exc:
+        raw_code = exc.code
+        exit_code = int(raw_code) if (_is_strict_int(raw_code) and int(raw_code) != 0) else EXIT_ERROR
+        rec["state"] = "error"
+        rec["exit_code"] = exit_code
+        rec["output"] = {
+            "ok": False,
+            "run_id": run_id,
+            "error": "detached_worker_system_exit",
+            "message": f"Detached worker exited with status {raw_code!r}.",
+        }
+        rec["updated_at"] = time.time()
+        _atomic_write_ledger(ledger_path, rec)
+        return exit_code
+    except Exception as exc:
+        rec["state"] = "error"
+        rec["exit_code"] = EXIT_ERROR
+        rec["output"] = {
+            "ok": False,
+            "run_id": run_id,
+            "error": "detached_worker_error",
+            "message": str(exc),
+        }
+        rec["updated_at"] = time.time()
+        _atomic_write_ledger(ledger_path, rec)
+        return EXIT_ERROR
+    finally:
+        try:
+            req_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        _prune_old_runs(runs_dir)
 
 
 def main(
@@ -2805,9 +3399,64 @@ def main(
     opener: urllib.request.OpenerDirector | None = None,
     external_opener: urllib.request.OpenerDirector | None = None,
 ) -> int:
+    raw_argv = list(sys.argv[1:]) if argv is None else list(argv)
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
 
+    if str(args.detached_worker or "").strip():
+        runs_dir = _resolve_runs_dir(args.runs_dir)
+        return _run_detached_worker(runs_dir, str(args.detached_worker))
+
+    if args.list_runs:
+        runs_dir = _resolve_runs_dir(args.runs_dir)
+        _emit_output({"ok": True, "runs_dir": str(runs_dir), "runs": _list_runs_summary(runs_dir)}, args.format)
+        return EXIT_PASSED
+
+    if str(args.status or "").strip():
+        runs_dir = _resolve_runs_dir(args.runs_dir)
+        rid = _resolve_run_id(runs_dir, args.status, args.cwd)
+        if not rid:
+            _emit_output(
+                {"ok": False, "error": "run_not_found", "message": f"No matching run for: {args.status}"},
+                args.format,
+            )
+            return EXIT_ERROR
+        rec = _read_ledger(runs_dir / f"{rid}.json")
+        if not rec:
+            _emit_output({"ok": False, "error": "run_not_found", "run_id": rid}, args.format)
+            return EXIT_ERROR
+        now = time.time()
+        state = str(rec.get("state") or "unknown")
+        created = float(rec.get("created_at") or now)
+        updated = float(rec.get("updated_at") or created)
+        snap: dict[str, Any] = {
+            "ok": True,
+            "run_id": rid,
+            "state": state,
+            "alive": _pid_alive(rec.get("pid")) if state == "running" else False,
+            "pid": rec.get("pid"),
+            "mode": rec.get("mode", ""),
+            "cwd": rec.get("cwd", ""),
+            "exit_code": rec.get("exit_code"),
+            "elapsed_seconds": round(max(0.0, (now if state == "running" else updated) - created), 1),
+        }
+        if state in ("done", "error") and rec.get("output") is not None:
+            snap["output"] = rec["output"]
+        _emit_output(snap, args.format)
+        return EXIT_PASSED
+
+    if str(args.resume or "").strip():
+        runs_dir = _resolve_runs_dir(args.runs_dir)
+        rid = _resolve_run_id(runs_dir, args.resume, args.cwd)
+        if not rid:
+            _emit_output(
+                {"ok": False, "error": "run_not_found", "message": f"No matching run for: {args.resume}"},
+                args.format,
+            )
+            return EXIT_ERROR
+        return _wait_for_detached_run(runs_dir, rid, args.format)
+
+    # Fast local validation before optionally detaching so invalid invocations fail immediately.
     host = str(args.host or "127.0.0.1").strip().lower()
     if host not in LOOPBACK_HOSTS:
         _emit_output(
@@ -2820,16 +3469,49 @@ def main(
         )
         return EXIT_ERROR
 
+    should_detach = (
+        (argv is None or bool(args.detach))
+        and opener is None
+        and external_opener is None
+        and not args.no_detach
+        and os.environ.get("DELEGATE_NO_DETACH") != "1"
+    )
+    if should_detach:
+        runs_dir = _resolve_runs_dir(args.runs_dir)
+        return _run_detached_parent(raw_argv, args, runs_dir, parser)
+
+    return _execute_in_process(args, opener=opener, external_opener=external_opener, emit_fn=_emit_output)
+
+
+def _execute_in_process(
+    args: argparse.Namespace,
+    *,
+    opener: urllib.request.OpenerDirector | None = None,
+    external_opener: urllib.request.OpenerDirector | None = None,
+    emit_fn: Any = _emit_output,
+) -> int:
+    host = str(args.host or "127.0.0.1").strip().lower()
+    if host not in LOOPBACK_HOSTS:
+        emit_fn(
+            {
+                "ok": False,
+                "error": "non_loopback_host",
+                "message": f"For security, --host must be loopback (127.0.0.1 / localhost / ::1), got: {host}",
+            },
+            args.format,
+        )
+        return EXIT_ERROR
+
     try:
         prompt_text = _resolve_prompt(args)
     except OSError as exc:
-        _emit_output({"ok": False, "error": "task_file_error", "message": str(exc)}, args.format)
+        emit_fn({"ok": False, "error": "task_file_error", "message": str(exc)}, args.format)
         return EXIT_ERROR
 
     if str(args.test_output_file or "").strip():
         # 已经跑过的测试：读它的日志当结果，不再重跑一遍（iOS 整套测试动辄几分钟）
         if args.test_exit_code is None:
-            _emit_output({"ok": False, "error": "invalid_argument",
+            emit_fn({"ok": False, "error": "invalid_argument",
                           "message": "--test-output-file needs --test-exit-code"}, args.format)
             return EXIT_ERROR
         try:
@@ -2844,7 +3526,7 @@ def main(
                 fh.seek(max(0, st.st_size - MAX_TEST_FULL_OUTPUT_CHARS))
                 full_log = fh.read(MAX_TEST_FULL_OUTPUT_CHARS).decode("utf-8", errors="replace")
         except OSError as exc:
-            _emit_output({"ok": False, "error": "test_output_file_error", "message": str(exc)}, args.format)
+            emit_fn({"ok": False, "error": "test_output_file_error", "message": str(exc)}, args.format)
             return EXIT_ERROR
         _remember_test_output(full_log)
         tail = full_log if len(full_log) <= MAX_TEST_OUTPUT_CHARS else (
@@ -2860,7 +3542,7 @@ def main(
     raw_context_files = [str(p).strip() for p in (args.context_file or []) if str(p).strip()]
 
     if int(args.max_auto_context) < 0:
-        _emit_output(
+        emit_fn(
             {
                 "ok": False,
                 "error": "invalid_argument",
@@ -2874,13 +3556,13 @@ def main(
         validated_attachments = _validate_attachments_local(raw_attachments, cwd_path)
         validated_context_files = _validate_context_files(raw_context_files, cwd_path)
     except ValueError as exc:
-        _emit_output({"ok": False, "error": "invalid_attachment", "message": str(exc)}, args.format)
+        emit_fn({"ok": False, "error": "invalid_attachment", "message": str(exc)}, args.format)
         return EXIT_ERROR
 
     sim_shots = [str(x) for x in (args.sim_shot or []) if str(x).strip()]
     sim_enabled = not sim_shots and bool(args.sim_capture or (args.sim_bundle_id and str(args.sim_bundle_id).strip()))
     if sim_shots and len(validated_attachments) + len(sim_shots) > 6:
-        _emit_output(
+        emit_fn(
             {
                 "ok": False,
                 "error": "invalid_attachment",
@@ -2890,7 +3572,7 @@ def main(
         )
         return EXIT_ERROR
     if sim_enabled and len(validated_attachments) >= 6:
-        _emit_output(
+        emit_fn(
             {
                 "ok": False,
                 "error": "invalid_attachment",
@@ -2937,7 +3619,7 @@ def main(
                     + "."
                 )
             except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
-                _emit_output({"ok": False, "error": "sim_capture_failed", "message": str(exc)}, args.format)
+                emit_fn({"ok": False, "error": "sim_capture_failed", "message": str(exc)}, args.format)
                 return EXIT_ERROR
         if sim_enabled:
             try:
@@ -2951,7 +3633,7 @@ def main(
                 )
                 validated_attachments = _validate_attachments_local([*validated_attachments, sim_png_path], cwd_path)
             except (ValueError, RuntimeError) as exc:
-                _emit_output({"ok": False, "error": "sim_capture_failed", "message": str(exc)}, args.format)
+                emit_fn({"ok": False, "error": "sim_capture_failed", "message": str(exc)}, args.format)
                 return EXIT_ERROR
 
         http_opener = opener or _build_opener()
@@ -3003,7 +3685,7 @@ def main(
                         secret=secret,
                         extra_secrets=extra_secrets,
                     )
-                _emit_output(_finalize_output(out), args.format)
+                emit_fn(_finalize_output(out), args.format)
                 return code
             except AiStudioFallbackError as exc:
                 # 只有 AI Studio 各号今天都用不上（额度用完、要传图而号还没确认传图条款、或整批权限遭拒）才降到 Gemini 网页；别的失败如实报错，
@@ -3022,7 +3704,7 @@ def main(
                     if exc.needs_human:
                         err_out["state"] = "needs_human"
                         err_out["needs_human"] = True
-                    _emit_output(_finalize_output(err_out), args.format)
+                    emit_fn(_finalize_output(err_out), args.format)
                     return EXIT_NEEDS_HUMAN if exc.needs_human else EXIT_ERROR
                 fallback_reason = exc.reason
                 # 降级前把网页端的失败原因打到 stderr，便于排查（stdout 仍只有一份 JSON 报告）
@@ -3030,7 +3712,7 @@ def main(
 
         if backend == "ai-studio":
             if not api_key:
-                _emit_output(
+                emit_fn(
                     _finalize_output(
                         {
                             "ok": False,
@@ -3054,10 +3736,10 @@ def main(
                     opener=ext_opener,
                     extra_secrets=extra_secrets,
                 )
-                _emit_output(_finalize_output(out), args.format)
+                emit_fn(_finalize_output(out), args.format)
                 return code
             except (AiStudioFatalError, AiStudioFallbackError) as exc:
-                _emit_output(
+                emit_fn(
                     _finalize_output(
                         {
                             "ok": False,
@@ -3080,7 +3762,7 @@ def main(
             secret=secret,
             fallback_reason=fallback_reason,
         )
-        _emit_output(_finalize_output(out), args.format)
+        emit_fn(_finalize_output(out), args.format)
         return code
     finally:
         for tmp_png in ([sim_png_path] if sim_is_temp and sim_png_path else []) + shot_temps:
