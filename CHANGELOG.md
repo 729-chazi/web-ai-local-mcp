@@ -2,6 +2,12 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v2.4.10] - 2026-12-13
+
+### Fixed
+- **Headless Chrome is closed gracefully.** Closing a pooled browser (idle reaper, account close, permission-denied restart, worker shutdown) and the short-lived browser that reads an external profile's cookies now send `Browser.close` and wait for Chrome to exit on its own (one shared deadline for sending the command and waiting: 5 s, 2 s on worker shutdown) before killing the process group. Before, the group was SIGTERMed right after `Browser.close`, or with no `Browser.close` at all when reading cookies failed, so the profile was recorded as crashed (Chrome then offers to restore pages) and freshly rotated sign-in cookies could be lost.
+- **No more cookie cloning from external-tool profiles by default** (`MCP_SYNC_EXTERNAL_COOKIES`, default `0`). Copying the Google session into a second browser left two jars sharing one session: the busy jar keeps rotating `__Secure-1PSIDTS`, the idle one stays on the old value and is signed out by Google a day or two later. Measured on 2026-12-13: in the external-tool profiles of the two cloned accounts `__Secure-1PSIDTS` had not changed since 2026-12-11 although the profiles were used daily, while the delegation profiles rotated it every few hours.
+
 ## [v2.4.9] - 2026-12-13
 
 ### Changed
