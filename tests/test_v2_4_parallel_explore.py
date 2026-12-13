@@ -899,6 +899,8 @@ class TestExploreUpgrades(unittest.TestCase):
         self.assertTrue(self.cli._is_quota_exhausted(exc(no_model, "aistudio_web_model_not_set")))
         no_tools = [{"account_id": f"acct-{i}", "status": "failed", "reason": "tools_not_set"} for i in (1, 2, 3)]
         self.assertTrue(self.cli._is_quota_exhausted(exc(no_tools, "aistudio_web_tools_not_set")))
+        gen_failed = [{"account_id": f"acct-{i}", "status": "failed", "reason": "generation_failed"} for i in (1, 2, 3)]
+        self.assertTrue(self.cli._is_quota_exhausted(exc(gen_failed, "aistudio_web_generation_failed")))
 
     def test_test_command_timeout_follows_timeout_flag(self):
         with mock.patch.object(self.cli.subprocess, "run") as run:

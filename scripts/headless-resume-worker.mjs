@@ -594,6 +594,23 @@ async function extractGoogleCookiesFromProfile(accountId) {
 
 // Per-account warm headless Chrome pool
 const browserPool = new Map(); // accountId -> { proc, port, lastUsedAt, cookiesSynced }
+// 留着可以追问的 AI Studio 对话页：sessionId -> { cdp, accountId, inspectExpr, ... }，空闲超过 SESSION_IDLE_MS 自动关
+const aistudioSessions = new Map();
+
+/**
+ * 关掉一个号的常驻无头浏览器，下次用时重开。这个号上还留着追问的对话时不动（关了会打断委派方的追问
+ * 和上层的占号记录），返回 false 让调用方直接换号。
+ */
+async function restartAccountBrowser(accountId) {
+  for (const sess of aistudioSessions.values()) {
+    if (sess.accountId === accountId) return false;
+  }
+  const stale = browserPool.get(accountId);
+  if (!stale) return true;
+  browserPool.delete(accountId);
+  await killProcessGroupAndWait(stale.proc, 1500);
+  return true;
+}
 // 本进程拉起、还活着的每一个无头 Chrome（含还没进 browserPool 的）：退出时逐个关掉，不留没人管的 Chrome
 const liveChromes = new Set();
 
@@ -2269,7 +2286,7 @@ async function runAiStudioWebInHeadless({
         }
       });
       await cdp.send('Network.enable').catch(() => {});
-      const navStartedAt = Date.now();
+      let navStartedAt = Date.now();
       try {
         await cdp.send('Page.navigate', { url: 'https://aistudio.google.com/prompts/new_chat' }, 20000);
       } catch (navErr) {
@@ -2306,12 +2323,42 @@ async function runAiStudioWebInHeadless({
         }
         if (state.composerFound) break;
       }
+      // 页面偶尔一直转圈（取访问令牌失败时整页起不来）：重新打开一次再等，还不行才报 ui_not_ready 换号
+      let reopened = false;
+      if ((!state || !state.composerFound) && !state?.isLogin && Date.now() + 30000 < totalDeadline) {
+        reopened = true;
+        try {
+          navStartedAt = Date.now();
+          await cdp.send('Page.navigate', { url: 'https://aistudio.google.com/prompts/new_chat' }, 20000);
+          const retryDeadline = Math.min(totalDeadline, Date.now() + 25000);
+          while (Date.now() < retryDeadline) {
+            await sleep(700);
+            try {
+              state = await cdp.evalJs(inspectExpr);
+            } catch {
+              continue;
+            }
+            if (state?.quotaHit) {
+              return { ok: false, reason: 'quota_exceeded', error: `AI Studio 网页端配额受限：${state.quotaHit}` };
+            }
+            if (state?.composerFound) break;
+          }
+        } catch {}
+        if (state?.isLogin && !state.composerFound) {
+          return {
+            ok: false,
+            needs_human: true,
+            reason: 'auth_required',
+            error: `账号 ${accountId} 在 aistudio.google.com 未登录或登录态已失效`,
+          };
+        }
+      }
       if (isTimedOut()) {
         return { ok: false, reason: 'timeout', error: '等待 AI Studio 网页端就绪超时' };
       }
       if (!state || !state.composerFound) {
         const evidence = await captureAistudioEvidence(cdp, accountId, netFailures);
-        return { ok: false, reason: 'ui_not_ready', error: `未在 aistudio.google.com 找到输入框${evidence}` };
+        return { ok: false, reason: 'ui_not_ready', error: `未在 aistudio.google.com 找到输入框${reopened ? '（已重开一次页面）' : ''}${evidence}` };
       }
 
       // 0. 输入框出现不等于页面就绪：模型列表、运行设置还在加载时就发送，AI Studio 会回「权限遭拒」。
@@ -2609,6 +2656,23 @@ async function runAiStudioWebInHeadless({
   };
 
   const first = await runAttempt(false);
+  // 「权限遭拒」实测伴随取访问令牌 GenerateAccessToken 返回 401：常驻的无头浏览器开太久，登录凭证没续上。
+  // 关掉这个号的无头浏览器重开一次（重开时会经 accounts.google.com 被动续登，不重注入 Cookie），
+  // 在同一个号上重试一次，还不行再交给上层换号
+  // 剩余时间不够重开浏览器（最多约 45 秒）再跑一轮时不重试，原样报权限遭拒让上层换号
+  if (!first.ok && first.reason === 'permission_denied' && totalDeadline - Date.now() > 120000) {
+    if (await restartAccountBrowser(accountId)) {
+      let retry;
+      try {
+        retry = await runAttempt(false);
+      } catch {
+        return first;   // 重开浏览器或重发时出错：报回权限遭拒，上层照常换号
+      }
+      if (retry.ok) return { ...retry, retried_after: 'permission_denied' };
+      // 重试撞上超时之类的过渡失败时，报回第一次的权限遭拒，上层才会算这个号用不上
+      return retry.reason === 'timeout' ? first : retry;
+    }
+  }
   // 只有真没登录才重新注入 Cookie；「权限遭拒」与 Cookie 无关，重注入反而会盖掉无头目录里正常的登录会话
   if (!first.ok && first.reason === 'auth_required' && !isTimedOut()) {
     try {
@@ -2642,6 +2706,8 @@ async function sendAistudioTurn({
   attachedCount = 0,
 }) {
   const isTimedOut = () => Date.now() >= totalDeadline;
+  // 只看这一轮里新出的失败请求：留着追问的对话里，前几轮的 401/403 不算这一轮的
+  const netStart = netFailures.length;
   // 4. Focus composer and insert prompt via native CDP Input.insertText (triggers Angular change detection)
   const preCount = (await cdp.evalJs(inspectExpr).catch(() => ({ modelTurnCount: 0 })))?.modelTurnCount || 0;
   const focusedComposer = await cdp
@@ -2839,10 +2905,17 @@ async function sendAistudioTurn({
     }
     if (cur.permHit) {
       const evidence = await captureAistudioEvidence(cdp, accountId, netFailures);
+      // 页面上的「Failed to generate content」不一定是权限问题：只有原文写明 permission denied
+      // 或网络记录里有 401/403 才叫权限遭拒，其余如实报「生成失败」加页面原文
+      const denied =
+        /permission\s*denied|权限遭拒/i.test(cur.permHit) ||
+        netFailures.slice(netStart).some((f) => f.status === 401 || f.status === 403);
       return {
         ok: false,
-        reason: 'permission_denied',
-        error: `AI Studio 账号 ${accountId} 权限遭拒：${cur.permHit}${evidence}`,
+        reason: denied ? 'permission_denied' : 'generation_failed',
+        error: denied
+          ? `AI Studio 账号 ${accountId} 权限遭拒：${cur.permHit}${evidence}`
+          : `AI Studio 账号 ${accountId} 生成失败（页面原文）：${cur.permHit}${evidence}`,
       };
     }
     if (cur.generating || cur.modelTurnCount > preCount) {
@@ -3095,8 +3168,6 @@ async function waitAllAccountQueues() {
   await Promise.all(Array.from(accountQueues.values()));
 }
 
-// 留着可以追问的 AI Studio 对话页：sessionId -> { cdp, accountId, inspectExpr, ... }，空闲超过 SESSION_IDLE_MS 自动关
-const aistudioSessions = new Map();
 // 这个号上是否有留着追问的 AI Studio 对话：有就不能被续接、投递抢走同一个浏览器，也不能被空闲回收
 const accountHasKeptSession = (acctId) => Array.from(aistudioSessions.values()).some((x) => x.accountId === acctId);
 const SESSION_IDLE_MS = 10 * 60 * 1000;

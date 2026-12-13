@@ -2,12 +2,15 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
-## [Unreleased]
+## [v2.4.8] - 2026-12-13
 
-### Known issue — corrects the v2.4.7 note below
-- The v2.4.7 "root cause" (Google Search grounding on the free tier) was **wrong**: free AI Studio accounts can use grounding, and earlier runs had it on without failing. The evidence captured with the failure says otherwise: the page banner was `Failed to generate content: permission denied. Please try again.` and the network log showed **HTTP 401 on `MakerSuiteService/GenerateAccessToken`** — the tab could not mint a fresh access token. That fits long-lived pooled tabs whose short-lived auth went stale (all three accounts' tabs aged together, and the v2.4.7 server restart opened fresh tabs, which is why the failures stopped).
-- Also: `permRe` in the worker matches any `failed to generate content` banner, so generic generation errors are reported as `permission_denied`. Report the banner text as-is and only call it permission denied when the text or a 401/403 says so.
-- To do: on a 401 from `GenerateAccessToken`, reload the AI Studio tab (fresh chat) and retry once on the same account before rotating; reload pooled tabs older than ~30 min before sending. The grounding-off / Neon checks from v2.4.7 stay (they are still correct settings, just not the cause).
+### Fixed
+- **Corrects the v2.4.7 root cause.** The v2.4.7 note blamed Google Search grounding on the free tier; that was wrong (free accounts can use grounding, and earlier runs had it on without failing). The evidence captured with the failure shows the page banner `Failed to generate content: permission denied. Please try again.` together with **HTTP 401 on `MakerSuiteService/GenerateAccessToken`**: the long-running pooled headless Chrome for that account could no longer mint an access token. The v2.4.7 server restart relaunched the browsers, which is why the failures stopped.
+- On `permission_denied` the worker now closes that account's pooled headless Chrome and retries once on the **same** account, only when at least 2 minutes of the run budget remain and the account has no kept follow-up session (otherwise it rotates at once); if the retry merely times out, the original `permission_denied` is reported; the relaunch passes through accounts.google.com and renews the session without re-injecting cookies. Only if the retry fails does the server rotate to the next account. A successful retry carries `retried_after: "permission_denied"`.
+- A generic `Failed to generate content` banner is no longer reported as permission denied: it is `permission_denied` only when the text says so or this turn's network log has a 401/403; otherwise the new `generation_failed` reason carries the page text verbatim. `generation_failed` rotates accounts and counts as unusable for the Gemini Web fallback.
+- When the AI Studio page keeps spinning and no composer appears within 25 s (seen together with the same 401), the worker reopens the page once and waits again before reporting `ui_not_ready`.
+- Note for self-hosted setups: since the open-source generalization the CLI sends the literal default model id `gemini-2.5-pro`; if your AI Studio page does not list that name every account fails with `model_not_set`. Set `AI_STUDIO_MODEL` in your `.env` to a name your page shows (the maintainer's setup uses `Neon`).
+- The grounding-off and Neon model checks from v2.4.7 stay: they are still the right settings, just not the cause.
 
 ## [v2.4.7] - 2026-12-12
 

@@ -62,6 +62,7 @@ _AISTUDIO_ROTATABLE_FAILURES = frozenset(
     {
         "quota_exceeded",
         "permission_denied",
+        "generation_failed",
         "auth_required",
         "login_in_progress",
         "run_not_started",
