@@ -58,7 +58,7 @@ class TestV2ToolMatrix(unittest.TestCase):
             expected_rw.add("report_task_done")
 
         self.assertEqual(names, expected_ro | expected_rw)
-        self.assertEqual(server.SERVER_VERSION, "2.4.9")
+        self.assertEqual(server.SERVER_VERSION, "2.4.10")
 
         for t in tools:
             ann = t.annotations
@@ -588,6 +588,34 @@ class TestV2ContextAndPrivacyHooks(unittest.TestCase):
             "run_local_subagents",
         ):
             self.assertIn(tool, activity_monitor._ACTION_CLEAN_LABELS, f"Missing label for {tool}")
+
+
+class TestHeadlessChromeLifecycle(unittest.TestCase):
+    """v2.4.10：无头浏览器正常关闭、默认不从生图工具拷登录 Cookie。按源码形状检查，先剥掉注释。"""
+
+    def setUp(self):
+        import re as _re
+        src = (Path(__file__).resolve().parents[1] / "scripts" / "headless-resume-worker.mjs").read_text(encoding="utf-8")
+        src = _re.sub(r"/\*.*?\*/", "", src, flags=_re.S)
+        self.src = _re.sub(r"(?m)^\s*//.*$|\s//[^'\"`\n]*$", "", src)
+
+    def test_external_cookie_sync_defaults_off_and_gates_every_path(self):
+        self.assertIn("envSwitch('MCP_SYNC_EXTERNAL_COOKIES', false)", self.src)
+        self.assertEqual(self.src.count("&& syncExternalCookiesEnabled()"), 5)
+        self.assertEqual(self.src.count("first.reason === 'auth_required' && syncExternalCookiesEnabled()"), 3)
+
+    def test_cookie_reader_closes_only_through_graceful_close(self):
+        start = self.src.index("async function extractGoogleCookiesFromProfile")
+        end = self.src.index("async function injectCookiesIntoBrowser")
+        body = self.src[start:end]
+        self.assertNotIn("Browser.close", body)
+        self.assertIn("closeChromeGracefully(proc, freePort)", body)
+
+    def test_pool_closers_use_graceful_close(self):
+        for name in ("async function restartAccountBrowser", "async function closeWatcherAccount", "async function killAllChromes"):
+            start = self.src.index(name)
+            body = self.src[start:start + 1500]
+            self.assertIn("closeChromeGracefully(", body, name)
 
 
 if __name__ == "__main__":

@@ -317,8 +317,42 @@ function killProcessGroup(proc, forceImmediate = false) {
   }, 2000).unref();
 }
 
+/**
+ * 先让 Chrome 自己正常退出（Browser.close 后等它把登录 Cookie 写回磁盘、自己退掉），等不到才强杀整组进程。
+ * 直接对整组发 SIGTERM 会把网络进程和浏览器一起打断：配置目录被记成「意外退出」，下次打开会问要不要恢复页面，
+ * 刚轮换的登录 Cookie 也可能没写盘。
+ */
+const procAlive = (proc) => Boolean(proc) && proc.exitCode === null && proc.signalCode === null;
+
+async function closeChromeGracefully(proc, port, waitMs = 5000, killWaitMs = 1800) {
+  if (!procAlive(proc)) return;
+  if (port) {
+    // 整个「请 Chrome 自己退出」的过程共用一个时限（发命令 + 等退出），免得这一步拖过上层的等待时限
+    const deadline = Date.now() + waitMs;
+    const left = (cap) => Math.max(100, Math.min(cap, deadline - Date.now()));
+    let cdp = null;
+    let closeSent = false;
+    try {
+      const version = await fetchJson(`http://127.0.0.1:${port}/json/version`, left(800));
+      if (version?.webSocketDebuggerUrl) {
+        cdp = new CdpClient(version.webSocketDebuggerUrl);
+        await cdp.connect(left(800));
+        closeSent = true;
+        await cdp.send('Browser.close', {}, left(800)).catch(() => {});
+      }
+    } catch {
+    } finally {
+      try {
+        cdp?.close();
+      } catch {}
+    }
+    if (closeSent) while (procAlive(proc) && Date.now() < deadline) await sleep(100);
+  }
+  await killProcessGroupAndWait(proc, killWaitMs);
+}
+
 async function killProcessGroupAndWait(proc, waitMs = 1800) {
-  if (!proc || proc.exitCode !== null) return;
+  if (!procAlive(proc)) return;
   try {
     process.kill(-proc.pid, 'SIGTERM');
   } catch {
@@ -327,10 +361,10 @@ async function killProcessGroupAndWait(proc, waitMs = 1800) {
     } catch {}
   }
   const deadline = Date.now() + waitMs;
-  while (proc.exitCode === null && Date.now() < deadline) {
+  while (procAlive(proc) && Date.now() < deadline) {
     await sleep(100);
   }
-  if (proc.exitCode === null) {
+  if (procAlive(proc)) {
     killProcessGroup(proc, true);
     await sleep(100);
   }
@@ -375,10 +409,10 @@ class CdpClient {
     this.eventHandlers.push(handler);
   }
 
-  async connect() {
+  async connect(timeoutMs = 10000) {
     this.ws = new WebSocket(this.wsUrl);
     await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('CDP WebSocket 连接超时')), 10000);
+      const timer = setTimeout(() => reject(new Error('CDP WebSocket 连接超时')), timeoutMs);
       this.ws.addEventListener(
         'open',
         () => {
@@ -582,14 +616,24 @@ async function extractGoogleCookiesFromProfile(accountId) {
       if (!googleCookies.some((c) => c.name === '__Secure-1PSID' && c.value)) {
         throw new Error(`账号 ${accountId} 未登录或登录已过期，请在设置面板点击「登录无头账号」完成登录`);
       }
-      await cdp.send('Browser.close', {}, 2000).catch(() => {});
+      // 关浏览器交给 finally 里的 closeChromeGracefully：它发 Browser.close 后会等 Chrome 自己退出
       return googleCookies;
     } finally {
       cdp.close();
     }
   } finally {
-    await killProcessGroupAndWait(proc, 1800);
+    await closeChromeGracefully(proc, freePort);
   }
+}
+
+/**
+ * 要不要从外部工具（生图工具 img-gen）的浏览器配置目录拷登录 Cookie 过来。默认不拷：
+ * 拷过来后同一个 Google 登录会话同时活在两个浏览器里，常用的一边一直在轮换 __Secure-1PSIDTS，
+ * 少用的一边停在旧值上换不动，过一两天就被 Google 判成「已退出账号」（2026-12-13 在生图工具的号上实测到）。
+ * 各自登录各自的；确需拷贝时设 MCP_SYNC_EXTERNAL_COOKIES=1。
+ */
+function syncExternalCookiesEnabled() {
+  return envSwitch('MCP_SYNC_EXTERNAL_COOKIES', false);
 }
 
 // Per-account warm headless Chrome pool
@@ -608,7 +652,7 @@ async function restartAccountBrowser(accountId) {
   const stale = browserPool.get(accountId);
   if (!stale) return true;
   browserPool.delete(accountId);
-  await killProcessGroupAndWait(stale.proc, 1500);
+  await closeChromeGracefully(stale.proc, stale.port);
   return true;
 }
 // 本进程拉起、还活着的每一个无头 Chrome（含还没进 browserPool 的）：退出时逐个关掉，不留没人管的 Chrome
@@ -620,7 +664,7 @@ async function ensureWatcherBrowser(accountId, forceSyncCookies = false) {
     try {
       await fetchJson(`http://127.0.0.1:${entry.port}/json/version`, 2000);
       entry.lastUsedAt = Date.now();
-      if (forceSyncCookies) {
+      if (forceSyncCookies && syncExternalCookiesEnabled()) {
         await injectCookiesIntoBrowser(entry.port, accountId);
         entry.cookiesSynced = true;
       }
@@ -663,7 +707,7 @@ async function ensureWatcherBrowser(accountId, forceSyncCookies = false) {
 
     // 仅在首次初始化（尚无本地 Cookies DB）或强制重同步时从外部账号目录复制 Cookie，
     // 避免覆盖用户直接在 watcher-profiles 中登录的原生 DBSC 持久会话。
-    if (forceSyncCookies || !hasExistingCookies) {
+    if ((forceSyncCookies || !hasExistingCookies) && syncExternalCookiesEnabled()) {
       try {
         await injectCookiesIntoBrowser(port, accountId);
         entry.cookiesSynced = true;
@@ -1331,7 +1375,7 @@ async function performResumeInHeadless({ url, accountId, lastFingerprint = '', p
   };
 
   const first = await runAttempt(false);
-  if (!first.ok && first.reason === 'auth_required') {
+  if (!first.ok && first.reason === 'auth_required' && syncExternalCookiesEnabled()) {
     try {
       return await runAttempt(true);
     } catch (syncErr) {
@@ -1809,7 +1853,7 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
   };
 
   const first = await runAttempt(false);
-  if (!first.ok && first.reason === 'auth_required' && !isTimedOut()) {
+  if (!first.ok && first.reason === 'auth_required' && syncExternalCookiesEnabled() && !isTimedOut()) {
     try {
       return await runAttempt(true);
     } catch (syncErr) {
@@ -2674,7 +2718,7 @@ async function runAiStudioWebInHeadless({
     }
   }
   // 只有真没登录才重新注入 Cookie；「权限遭拒」与 Cookie 无关，重注入反而会盖掉无头目录里正常的登录会话
-  if (!first.ok && first.reason === 'auth_required' && !isTimedOut()) {
+  if (!first.ok && first.reason === 'auth_required' && syncExternalCookiesEnabled() && !isTimedOut()) {
     try {
       return await runAttempt(true);
     } catch (syncErr) {
@@ -3135,18 +3179,7 @@ async function closeWatcherAccount(accountId) {
   const entry = browserPool.get(accountId);
   if (!entry) return { ok: true, closed: false };
   browserPool.delete(accountId);
-  try {
-    const target = await waitForTarget(entry.port, 1500);
-    const cdp = new CdpClient(target.webSocketDebuggerUrl);
-    await cdp.connect();
-    await applyHumanUserAgent(cdp);
-    try {
-      await cdp.send('Browser.close', {}, 1500).catch(() => {});
-    } finally {
-      cdp.close();
-    }
-  } catch {}
-  await killProcessGroupAndWait(entry.proc, 1800);
+  await closeChromeGracefully(entry.proc, entry.port);
   return { ok: true, closed: true };
 }
 
@@ -3274,10 +3307,15 @@ setInterval(() => {
 
 // 一次并行关掉本进程拉起的所有 Chrome（池里的和还没进池的），控制在 Python 侧的等待时限内
 async function killAllChromes() {
-  const procs = new Set(Array.from(browserPool.values()).map((e) => e.proc).filter(Boolean));
-  for (const p of liveChromes) procs.add(p);
+  const pooled = Array.from(browserPool.values()).filter((e) => e.proc);
+  const procs = new Set(liveChromes);
+  for (const e of pooled) procs.delete(e.proc);
   browserPool.clear();
-  await Promise.all(Array.from(procs).map((p) => killProcessGroupAndWait(p, 1500))).catch(() => {});
+  // 池里的先正常关（发命令加等退出共 2 秒，再强杀 0.9 秒），其余的直接收掉；加上排队清空最多 6 秒，约 9 秒，仍在 Python 侧 10 秒等待内
+  await Promise.all([
+    ...pooled.map((e) => closeChromeGracefully(e.proc, e.port, 2000, 800)),
+    ...Array.from(procs).map((p) => killProcessGroupAndWait(p, 1500)),
+  ]).catch(() => {});
 }
 
 let exiting = false;
