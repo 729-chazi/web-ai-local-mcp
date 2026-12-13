@@ -2314,7 +2314,7 @@ def _is_quota_exhausted(exc: "AiStudioFallbackError") -> bool:
     """True when every AI Studio account is unusable for this job: out of free quota, (for a job with images)
     still waiting for its media-upload terms, refused by AI Studio with "permission denied", failing with a generic "Failed to generate content"
     (generation_failed), without the
-    target model today, or with a tool switch (Google Search grounding) that could not be turned off.
+    target model today, or with Google Search grounding still on after MCP_AISTUDIO_GROUNDING=0 asked to turn it off.
     Then the free Gemini Web tier takes over."""
     m = re.search(r"attempts=(\[.*\])", exc.message or "")
     attempts = None
