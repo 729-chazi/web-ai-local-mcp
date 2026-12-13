@@ -2,6 +2,13 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v2.4.11] - 2026-12-13
+
+### Added
+- **Hybrid detached background worker and `0600` persistent run ledger in `scripts/delegate-to-gemini.py`.** CLI runs now detach the actual execution into an independent session (`start_new_session=True`) while the foreground command silently waits with zero extra model tokens, so interrupting or disconnecting the foreground client (`Ctrl+C`, `SIGTERM`, or terminal timeout) no longer kills an in-flight review or delegation.
+- **Run inspection and recovery flags:** `--status <run_id|latest>` prints live state/PID/elapsed time (and final output once complete), `--resume <run_id|latest>` re-attaches to a running or finished run, `--list-runs` lists recent runs, `--runs-dir <path>` overrides the ledger directory (default `~/.gemini-local-mcp/delegate-runs`, mode `0700`), and `--no-detach` (or `DELEGATE_NO_DETACH=1`) runs in-process.
+- **Lifecycle hardening and regression tests:** atomic `0600` ledger writes, immediate `.req.json` cleanup after read or on worker failure, bounded child reaping on normal exit and crash detection (`worker_died`), startup-grace and missing-ledger exit guards on `--resume`, `SystemExit` capture in the detached worker, option-aware control-flag stripping, `realpath` directory matching for `latest`, and live-run protection during automatic pruning (keeps newest 40 runs).
+
 ## [v2.4.10] - 2026-12-13
 
 ### Fixed

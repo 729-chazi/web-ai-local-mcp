@@ -58,7 +58,7 @@ class TestV2ToolMatrix(unittest.TestCase):
             expected_rw.add("report_task_done")
 
         self.assertEqual(names, expected_ro | expected_rw)
-        self.assertEqual(server.SERVER_VERSION, "2.4.10")
+        self.assertEqual(server.SERVER_VERSION, "2.4.11")
 
         for t in tools:
             ann = t.annotations
@@ -616,6 +616,546 @@ class TestHeadlessChromeLifecycle(unittest.TestCase):
             start = self.src.index(name)
             body = self.src[start:start + 1500]
             self.assertIn("closeChromeGracefully(", body, name)
+
+
+class TestDetachedDelegateLedger(unittest.TestCase):
+    """二合一委派机制：前台 0-token 静默等待 + 后台独立进程与 0600 持久化账本。"""
+
+    def _script_path(self) -> Path:
+        return Path(__file__).resolve().parents[1] / "scripts" / "delegate-to-gemini.py"
+
+    def test_detached_run_creates_0600_ledger_and_supports_status_resume_list(self):
+        import json
+        import subprocess
+        import sys
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            runs_dir = Path(td) / "runs"
+            env = {k: v for k, v in os.environ.items() if k not in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "AI_STUDIO_API_KEY_FILE", "DELEGATE_NO_DETACH")}
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(self._script_path()),
+                    "--backend",
+                    "ai-studio",
+                    "--mode",
+                    "review",
+                    "--prompt",
+                    "test detached ledger",
+                    "--runs-dir",
+                    str(runs_dir),
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 2)
+            out = json.loads(proc.stdout)
+            self.assertEqual(out.get("error"), "missing_api_key")
+            run_id = out.get("run_id", "")
+            self.assertRegex(run_id, r"^run-\d{8}-\d{6}-[0-9a-f]{6}$")
+            self.assertIn(f"--resume {run_id}", proc.stderr)
+
+            ledger_path = runs_dir / f"{run_id}.json"
+            req_path = runs_dir / f"{run_id}.req.json"
+            stderr_path = runs_dir / f"{run_id}.stderr.log"
+            self.assertEqual(runs_dir.stat().st_mode & 0o777, 0o700)
+            self.assertTrue(ledger_path.exists())
+            self.assertFalse(req_path.exists(), "request file should be cleaned up after worker exits")
+            self.assertEqual(ledger_path.stat().st_mode & 0o777, 0o600)
+            self.assertTrue(stderr_path.exists())
+            self.assertEqual(stderr_path.stat().st_mode & 0o777, 0o600)
+
+            st = subprocess.run(
+                [sys.executable, str(self._script_path()), "--status", run_id, "--runs-dir", str(runs_dir)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(st.returncode, 0)
+            snap = json.loads(st.stdout)
+            self.assertEqual(snap["state"], "done")
+            self.assertEqual(snap["exit_code"], 2)
+            self.assertEqual(snap["output"]["error"], "missing_api_key")
+
+            res = subprocess.run(
+                [sys.executable, str(self._script_path()), "--resume", "latest", "--runs-dir", str(runs_dir)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res.returncode, 2)
+            res_out = json.loads(res.stdout)
+            self.assertEqual(res_out["run_id"], run_id)
+            self.assertEqual(res_out["error"], "missing_api_key")
+
+            ls = subprocess.run(
+                [sys.executable, str(self._script_path()), "--list-runs", "--runs-dir", str(runs_dir)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(ls.returncode, 0)
+            runs = json.loads(ls.stdout)["runs"]
+            self.assertEqual(len(runs), 1)
+            self.assertEqual(runs[0]["run_id"], run_id)
+
+    def test_foreground_interrupt_does_not_kill_running_ledger_and_resume_recovers(self):
+        import importlib.util
+        import json
+        import signal
+        import subprocess
+        import sys
+        import tempfile
+        import time
+
+        spec = importlib.util.spec_from_file_location("delegate_mod_int", str(self._script_path()))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            runs_dir = Path(td) / "runs"
+            runs_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            run_id = "run-20261213-164500-abcdef"
+            ledger_path = runs_dir / f"{run_id}.json"
+            ready_flag = Path(td) / "waiter_ready"
+
+            worker_code = (
+                "import json, os, tempfile, time\n"
+                f"p = {str(ledger_path)!r}\n"
+                "time.sleep(2.0)\n"
+                "rec = json.load(open(p))\n"
+                "rec['state'] = 'done'\n"
+                "rec['exit_code'] = 0\n"
+                "rec['output'] = {'ok': True, 'status': 'passed', 'summary': 'recovered after interrupt'}\n"
+                "rec['updated_at'] = time.time()\n"
+                "tmp = p + '.tmp'\n"
+                "open(tmp, 'w').write(json.dumps(rec))\n"
+                "os.replace(tmp, p)\n"
+            )
+            worker = subprocess.Popen(
+                [sys.executable, "-c", worker_code],
+                start_new_session=True,
+            )
+            # Wrapper ensures SIGTERM handler is installed before signalling readiness.
+            waiter_code = (
+                "import importlib.util, pathlib, signal, sys\n"
+                f"spec = importlib.util.spec_from_file_location('d', {str(self._script_path())!r})\n"
+                "mod = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(mod)\n"
+                "orig_sig = signal.signal\n"
+                "def _sig(num, handler):\n"
+                "    res = orig_sig(num, handler)\n"
+                "    if num == signal.SIGTERM and callable(handler):\n"
+                f"        pathlib.Path({str(ready_flag)!r}).write_text('ready')\n"
+                "    return res\n"
+                "signal.signal = _sig\n"
+                f"raise SystemExit(mod.main(['--resume', {run_id!r}, '--runs-dir', {str(runs_dir)!r}]))\n"
+            )
+            try:
+                mod._atomic_write_ledger(
+                    ledger_path,
+                    {
+                        "run_id": run_id,
+                        "state": "running",
+                        "pid": worker.pid,
+                        "created_at": time.time(),
+                        "updated_at": time.time(),
+                        "cwd": td,
+                        "mode": "review",
+                        "exit_code": None,
+                        "output": None,
+                    },
+                )
+                waiter = subprocess.Popen(
+                    [sys.executable, "-c", waiter_code],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                deadline = time.time() + 10.0
+                while not ready_flag.exists() and time.time() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(ready_flag.exists(), "waiter did not install SIGTERM handler in time")
+                waiter.send_signal(signal.SIGTERM)
+                _, w_err = waiter.communicate(timeout=10)
+                self.assertEqual(waiter.returncode, 2)
+                self.assertIn(f"--resume {run_id}", w_err)
+
+                res = subprocess.run(
+                    [sys.executable, str(self._script_path()), "--resume", run_id, "--runs-dir", str(runs_dir)],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(res.returncode, 0)
+                out = json.loads(res.stdout)
+                self.assertEqual(out["status"], "passed")
+                self.assertEqual(out["summary"], "recovered after interrupt")
+            finally:
+                worker.wait(timeout=10)
+
+    def test_parent_reaps_crashed_child_and_reports_worker_died(self):
+        import importlib.util
+        import io
+        import json
+        import subprocess
+        import sys
+        import tempfile
+        import time
+        from contextlib import redirect_stdout
+
+        spec = importlib.util.spec_from_file_location("delegate_mod_crash", str(self._script_path()))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            runs_dir = Path(td) / "runs"
+            runs_dir.mkdir(mode=0o700)
+            run_id = "run-20261213-170000-dead01"
+            ledger_path = runs_dir / f"{run_id}.json"
+            proc = subprocess.Popen(
+                [sys.executable, "-c", "import os, time; time.sleep(0.2); os._exit(9)"],
+                start_new_session=True,
+            )
+            mod._atomic_write_ledger(
+                ledger_path,
+                {
+                    "run_id": run_id,
+                    "state": "running",
+                    "pid": proc.pid,
+                    "created_at": time.time(),
+                    "updated_at": time.time(),
+                    "cwd": td,
+                    "mode": "review",
+                    "exit_code": None,
+                    "output": None,
+                },
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = mod._wait_for_detached_run(runs_dir, run_id, "json", child_proc=proc)
+            self.assertEqual(rc, mod.EXIT_ERROR)
+            out = json.loads(buf.getvalue())
+            self.assertEqual(out["error"], "worker_died")
+            self.assertEqual(out["run_id"], run_id)
+            self.assertEqual(proc.returncode, 9)
+
+    def test_run_id_validation_rejects_traversal_and_trailing_newline(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("delegate_mod_rid", str(self._script_path()))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            runs_dir = Path(td) / "runs"
+            runs_dir.mkdir(mode=0o700)
+            for bad in ("../escape", "/etc/passwd", "run-20261213-170000-abcdef\n", "run-20261213-170000-ABCDEF"):
+                self.assertEqual(mod._resolve_run_id(runs_dir, bad), "")
+                self.assertEqual(mod._run_detached_worker(runs_dir, bad), mod.EXIT_ERROR)
+            good = "run-20261213-170000-abcdef"
+            self.assertEqual(mod._resolve_run_id(runs_dir, good), good)
+
+    def test_prune_old_runs_keeps_newest_and_protects_live_running(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("delegate_mod_prune", str(self._script_path()))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            runs_dir = Path(td) / "runs"
+            runs_dir.mkdir(mode=0o700)
+            live_id = "run-20261213-170000-000001"
+            old_done_id = "run-20261213-170000-000002"
+            new_done_id = "run-20261213-170000-000003"
+            for idx, (rid, state, pid) in enumerate(
+                [
+                    (live_id, "running", os.getpid()),
+                    (old_done_id, "done", None),
+                    (new_done_id, "done", None),
+                ]
+            ):
+                p = runs_dir / f"{rid}.json"
+                mod._atomic_write_ledger(
+                    p,
+                    {"run_id": rid, "state": state, "pid": pid, "created_at": 100.0 + idx, "updated_at": 100.0 + idx},
+                )
+                os.utime(p, (1000 + idx * 10, 1000 + idx * 10))
+            mod._prune_old_runs(runs_dir, keep=1)
+            self.assertTrue((runs_dir / f"{live_id}.json").exists())
+            self.assertFalse((runs_dir / f"{old_done_id}.json").exists())
+            self.assertTrue((runs_dir / f"{new_done_id}.json").exists())
+
+    def test_strip_control_flags_preserves_option_values_and_double_dash(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("delegate_mod_strip", str(self._script_path()))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        parser = mod.build_parser()
+        argv = [
+            "--detach",
+            "--no-detach",
+            "--runs-dir",
+            "/tmp/x",
+            "--runs-dir=/tmp/y",
+            "--_detached-worker=run-20261213-170000-abcdef",
+            "--prompt",
+            "--detach",
+            "--attach",
+            "--no-detach",
+            "--",
+            "--detach",
+        ]
+        cleaned = mod._strip_control_flags(argv, parser)
+        self.assertEqual(cleaned, ["--prompt", "--detach", "--attach", "--no-detach", "--", "--detach"])
+
+    def test_detached_relative_cwd_and_prompt_with_stdin_and_text_format(self):
+        import importlib.util
+        import io
+        import json
+        import subprocess
+        import sys
+        import tempfile
+        import time
+        from contextlib import redirect_stdout
+
+        spec = importlib.util.spec_from_file_location("delegate_mod_rel", str(self._script_path()))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            subproj = Path(td) / "subproj"
+            subproj.mkdir()
+            runs_dir = Path(td) / "runs"
+            env = {k: v for k, v in os.environ.items() if k not in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "AI_STUDIO_API_KEY_FILE", "DELEGATE_NO_DETACH")}
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(self._script_path()),
+                    "--detach",
+                    "--backend",
+                    "ai-studio",
+                    "--runs-dir",
+                    str(runs_dir),
+                    "--cwd",
+                    "subproj",
+                    "--prompt",
+                    "header prompt",
+                    "--task-file",
+                    "-",
+                ],
+                cwd=td,
+                env=env,
+                input="stdin body",
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(res.returncode, 2)
+            out = json.loads(res.stdout)
+            run_id = out["run_id"]
+            rec = json.loads((runs_dir / f"{run_id}.json").read_text(encoding="utf-8"))
+            self.assertEqual(os.path.realpath(rec["cwd"]), os.path.realpath(str(subproj)))
+            list_res = subprocess.run(
+                [
+                    sys.executable,
+                    str(self._script_path()),
+                    "--list-runs",
+                    "--runs-dir",
+                    str(runs_dir),
+                    "--format",
+                    "text",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(list_res.returncode, 0)
+            self.assertIn(run_id, list_res.stdout)
+            status_res = subprocess.run(
+                [
+                    sys.executable,
+                    str(self._script_path()),
+                    "--status",
+                    run_id,
+                    "--runs-dir",
+                    str(runs_dir),
+                    "--format",
+                    "text",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(status_res.returncode, 0)
+            self.assertIn(f"run_id={run_id}", status_res.stdout)
+            self.assertIn("elapsed=", status_res.stdout)
+
+            captured_prompts: list[str] = []
+
+            def _fake_exec(req_args, **_kwargs):
+                captured_prompts.append(mod._resolve_prompt(req_args))
+                return 0
+
+            rid2 = "run-20261213-170001-abc123"
+            mod._atomic_write_ledger(
+                runs_dir / f"{rid2}.req.json",
+                {
+                    "run_id": rid2,
+                    "argv": ["--prompt", "first part", "--task-file", "-"],
+                    "stdin_prompt": "second part",
+                    "cwd": str(subproj),
+                },
+            )
+            mod._atomic_write_ledger(
+                runs_dir / f"{rid2}.json",
+                {"run_id": rid2, "state": "running", "pid": None, "created_at": time.time(), "updated_at": time.time()},
+            )
+            orig_exec = mod._execute_in_process
+            mod._execute_in_process = _fake_exec
+            try:
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc2 = mod._run_detached_worker(runs_dir, rid2)
+            finally:
+                mod._execute_in_process = orig_exec
+            self.assertEqual(rc2, 0)
+            self.assertEqual(captured_prompts, ["first part\n\nsecond part"])
+            self.assertFalse((runs_dir / f"{rid2}.req.json").exists())
+
+    def test_round2_lifecycle_guards_grace_missing_reap_bool_systemexit_realpath(self):
+        import importlib.util
+        import io
+        import json
+        import subprocess
+        import sys
+        import tempfile
+        import threading
+        import time
+        from contextlib import redirect_stdout
+
+        spec = importlib.util.spec_from_file_location("delegate_mod_r2", str(self._script_path()))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # 1. bool is rejected as pid / exit_code
+        self.assertFalse(mod._pid_alive(True))
+        self.assertFalse(mod._pid_alive(False))
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc_bool = mod._emit_finished_ledger({"exit_code": True, "output": {"ok": True}}, "run-20261213-170000-aaaaaa", "json")
+        self.assertEqual(rc_bool, mod.EXIT_ERROR)
+
+        with tempfile.TemporaryDirectory() as td:
+            runs_dir = Path(td) / "runs"
+            runs_dir.mkdir(mode=0o700)
+
+            # 2. pid=None past startup grace window terminates with worker_died and unlinks req_path
+            rid_grace = "run-20261213-170000-111111"
+            req_grace = runs_dir / f"{rid_grace}.req.json"
+            mod._atomic_write_ledger(req_grace, {"run_id": rid_grace, "argv": ["--prompt", "secret"]})
+            mod._atomic_write_ledger(
+                runs_dir / f"{rid_grace}.json",
+                {
+                    "run_id": rid_grace,
+                    "state": "running",
+                    "pid": None,
+                    "created_at": time.time() - 60.0,
+                    "updated_at": time.time() - 60.0,
+                },
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_g = mod._wait_for_detached_run(runs_dir, rid_grace, "json")
+            self.assertEqual(rc_g, mod.EXIT_ERROR)
+            self.assertEqual(json.loads(buf.getvalue())["error"], "worker_died")
+            self.assertFalse(req_grace.exists(), "worker_died must unlink leftover .req.json")
+
+            # 3. Missing ledger mid-wait exits cleanly with run_not_found
+            rid_del = "run-20261213-170000-222222"
+            del_ledger = runs_dir / f"{rid_del}.json"
+            mod._atomic_write_ledger(
+                del_ledger,
+                {"run_id": rid_del, "state": "running", "pid": os.getpid(), "created_at": time.time(), "updated_at": time.time()},
+            )
+
+            def _remove_soon():
+                time.sleep(0.2)
+                del_ledger.unlink(missing_ok=True)
+
+            t = threading.Thread(target=_remove_soon, daemon=True)
+            t.start()
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_del = mod._wait_for_detached_run(runs_dir, rid_del, "json")
+            t.join(timeout=2)
+            self.assertEqual(rc_del, mod.EXIT_ERROR)
+            self.assertEqual(json.loads(buf.getvalue())["error"], "run_not_found")
+
+            # 4. Normal completion reaps child_proc via bounded wait
+            rid_reap = "run-20261213-170000-333333"
+            mod._atomic_write_ledger(
+                runs_dir / f"{rid_reap}.json",
+                {
+                    "run_id": rid_reap,
+                    "state": "done",
+                    "pid": os.getpid(),
+                    "exit_code": 0,
+                    "output": {"ok": True, "status": "passed"},
+                    "created_at": time.time(),
+                    "updated_at": time.time(),
+                },
+            )
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.15)"], start_new_session=True)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_reap = mod._wait_for_detached_run(runs_dir, rid_reap, "json", child_proc=child)
+            self.assertEqual(rc_reap, 0)
+            self.assertEqual(child.returncode, 0)
+
+            # 5. Missing req_path and SystemExit in _run_detached_worker both mark ledger state='error'
+            rid_noreq = "run-20261213-170000-444444"
+            mod._atomic_write_ledger(
+                runs_dir / f"{rid_noreq}.json",
+                {"run_id": rid_noreq, "state": "running", "pid": None, "created_at": time.time(), "updated_at": time.time()},
+            )
+            self.assertEqual(mod._run_detached_worker(runs_dir, rid_noreq), mod.EXIT_ERROR)
+            rec_noreq = mod._read_ledger(runs_dir / f"{rid_noreq}.json")
+            self.assertEqual(rec_noreq["state"], "error")
+            self.assertEqual(rec_noreq["output"]["error"], "missing_request_payload")
+
+            rid_sysexit = "run-20261213-170000-555555"
+            mod._atomic_write_ledger(
+                runs_dir / f"{rid_sysexit}.req.json",
+                {"run_id": rid_sysexit, "argv": ["--definitely-unknown-flag"], "stdin_prompt": None, "cwd": td},
+            )
+            mod._atomic_write_ledger(
+                runs_dir / f"{rid_sysexit}.json",
+                {"run_id": rid_sysexit, "state": "running", "pid": None, "created_at": time.time(), "updated_at": time.time()},
+            )
+            rc_se = mod._run_detached_worker(runs_dir, rid_sysexit)
+            self.assertNotEqual(rc_se, 0)
+            rec_se = mod._read_ledger(runs_dir / f"{rid_sysexit}.json")
+            self.assertEqual(rec_se["state"], "error")
+            self.assertEqual(rec_se["output"]["error"], "detached_worker_system_exit")
+
+            # 6. Symlinked cwd matches via realpath in _resolve_run_id('latest', ...)
+            real_proj = Path(td) / "real_proj"
+            real_proj.mkdir()
+            sym_proj = Path(td) / "sym_proj"
+            sym_proj.symlink_to(real_proj)
+            rid_sym = "run-20261213-170000-666666"
+            mod._atomic_write_ledger(
+                runs_dir / f"{rid_sym}.json",
+                {"run_id": rid_sym, "state": "done", "cwd": str(real_proj), "created_at": time.time(), "updated_at": time.time()},
+            )
+            self.assertEqual(mod._resolve_run_id(runs_dir, "latest", str(sym_proj)), rid_sym)
 
 
 if __name__ == "__main__":
