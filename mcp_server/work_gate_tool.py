@@ -7,9 +7,11 @@ from typing import Any, Callable
 
 from orchestrator.guard import (
     approve_plan,
+    base_session_id,
     bypass_commit,
     get_status_report,
     mark_review,
+    parse_project_scope,
     reset_session,
     submit_plan,
 )
@@ -42,6 +44,7 @@ def execute_work_gate(
     action: str,
     sid: str,
     cname: str,
+    base_sid: str = "",
     goal: str = "",
     current_state: str = "",
     alternatives: str = "",
@@ -54,9 +57,17 @@ def execute_work_gate(
     resolve_path_fn: Callable[[str], Path],
     record_activity_fn: Callable[..., Any],
     check_permission_fn: Callable[..., str] | None = None,
+    state_out: dict[str, Any] | None = None,
 ) -> str:
     """分发 work_gate 工具的 6 种动作：status / submit_plan / approve_plan / mark_review / bypass_commit / reset。"""
+    def _mark_mutated(flag: bool) -> None:
+        if state_out is not None:
+            state_out["mutated"] = bool(flag)
+
     act = str(action or "status").strip().lower()
+    eff_base_sid = base_sid or base_session_id(sid)
+    scope_path = parse_project_scope(sid)
+    scope_tag = f"（项目：{Path(scope_path).name or scope_path}）" if scope_path else ""
 
     if act == "status":
         return get_status_report(sid)
@@ -72,7 +83,7 @@ def execute_work_gate(
             "work_gate",
             act,
             required="edit",
-            sid=sid,
+            sid=eff_base_sid,
             cname=cname,
         )
         if perm_err:
@@ -90,57 +101,63 @@ def execute_work_gate(
             resolve_path_fn=resolve_path_fn,
         )
         phase = res.get("phase", "PLAN")
+        _mark_mutated(bool(res.get("ok")) or res.get("reason") == "needs_user_approval")
         record_activity_fn(
             "work_gate",
             f"submit_plan -> {phase}",
             res.get("message", "")[:120],
             category="read" if res.get("ok") else "error",
-            session_id=sid,
+            session_id=eff_base_sid,
             client_name=cname,
         )
         rt_block = _format_redteam_section(res.get("redteam") or {})
-        return f"{res.get('message', '')}{rt_block}"
+        return f"{res.get('message', '')}{scope_tag}{rt_block}"
 
     if act == "approve_plan":
         res = approve_plan(sid, note=reason or summary)
+        _mark_mutated(bool(res.get("ok")))
         record_activity_fn(
             "work_gate",
             "approve_plan -> EXECUTE" if res.get("ok") else f"approve_plan 拒绝 ({res.get('phase', 'PLAN')})",
             res.get("message", ""),
             category="mutation" if res.get("ok") else "error",
-            session_id=sid,
+            session_id=eff_base_sid,
             client_name=cname,
         )
-        return res["message"]
+        return f"{res['message']}{scope_tag}"
 
     if act == "mark_review":
         res = mark_review(sid, passed=bool(passed), summary=summary)
+        _mark_mutated(True)
         record_activity_fn(
             "work_gate",
             f"mark_review ({res['review_status']})",
             res.get("summary") or res.get("message", ""),
             category="read",
-            session_id=sid,
+            session_id=eff_base_sid,
             client_name=cname,
         )
-        return res["message"] + (f"（摘要：{res['summary']}）" if res.get("summary") else "")
+        return res["message"] + scope_tag + (f"（摘要：{res['summary']}）" if res.get("summary") else "")
 
     if act == "bypass_commit":
         res = bypass_commit(sid, reason=reason)
         if not res.get("ok"):
+            _mark_mutated(False)
             return f"错误：{res.get('message', '应急放行失败')}"
+        _mark_mutated(True)
         record_activity_fn(
             "work_gate",
             "bypass_commit",
             f"单次应急放行：{res['reason']}",
             category="mutation",
-            session_id=sid,
+            session_id=eff_base_sid,
             client_name=cname,
         )
-        return res["message"]
+        return f"{res['message']}{scope_tag}"
 
     # act == "reset"
     res = reset_session(sid, preserve_dirty_gate=True)
+    _mark_mutated(True)
     preserved = bool(res.get("preserved_dirty"))
     msg = (
         "已重置本会话监工阶段（回到 PLAN 态）；因存在未提交代码改动，提交门禁记录已保留（如需紧急放行请调用 bypass_commit）。"
@@ -152,7 +169,7 @@ def execute_work_gate(
         "reset",
         msg,
         category="mutation",
-        session_id=sid,
+        session_id=eff_base_sid,
         client_name=cname,
     )
-    return msg
+    return f"{msg}{scope_tag}"

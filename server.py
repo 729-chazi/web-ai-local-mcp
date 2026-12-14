@@ -6,7 +6,7 @@ import argparse
 import asyncio
 import atexit
 import base64
-from collections import deque
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import datetime
@@ -144,7 +144,9 @@ from orchestrator import (
     check_before_write,
     consume_commit_bypass,
     extract_changed_symbols_from_diff,
+    extract_command_scope_targets,
     format_heartbeat,
+    make_project_session_id,
     record_command_result,
     record_file_mutated,
     record_file_read,
@@ -478,6 +480,153 @@ def _extract_session_info(ctx: Context | None) -> tuple[str, str]:
     return sid, client_name
 
 
+_PROJECT_VCS_MARKERS = (".git", ".hg", ".svn")
+_PROJECT_BUILD_MARKERS = (
+    "pyproject.toml",
+    "package.json",
+    "Cargo.toml",
+    "go.mod",
+    "Package.swift",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "CMakeLists.txt",
+)
+_LAST_GATE_SCOPE_BY_SID: OrderedDict[str, str] = OrderedDict()
+_LAST_GATE_SCOPE_LOCK = threading.Lock()
+_MAX_GATE_SCOPE_CACHE = 100
+
+
+def _resolve_project_scope(path_or_cwd: str | Path) -> Path:
+    """Resolve deterministic project root for isolating orchestrator gate state across parallel windows."""
+    p = path_or_cwd if isinstance(path_or_cwd, Path) else _resolve_path(str(path_or_cwd or ""))
+    try:
+        resolved = p.resolve()
+    except OSError:
+        resolved = p
+    start_dir = resolved if resolved.is_dir() else resolved.parent
+
+    try:
+        home_dir = Path.home().resolve()
+    except OSError:
+        home_dir = Path.home()
+    try:
+        default_ws = get_default_workspace().resolve()
+    except OSError:
+        default_ws = get_default_workspace()
+
+    stop_dirs = {Path("/"), Path("/Volumes"), home_dir}
+    vcs_root: Path | None = None
+    build_root: Path | None = None
+
+    cur = start_dir
+    for _ in range(64):
+        if cur in stop_dirs or cur == cur.parent:
+            break
+        try:
+            if any((cur / m).exists() for m in _PROJECT_VCS_MARKERS):
+                vcs_root = cur
+                break
+            if build_root is None and any((cur / m).is_file() for m in _PROJECT_BUILD_MARKERS):
+                build_root = cur
+        except OSError:
+            pass
+        cur = cur.parent
+
+    if vcs_root is not None:
+        return vcs_root
+    if build_root is not None:
+        return build_root
+    if default_ws not in stop_dirs:
+        try:
+            start_dir.relative_to(default_ws)
+            return default_ws
+        except ValueError:
+            pass
+    return start_dir
+
+
+def _remember_gate_scope(base_sid: str, gate_sid: str) -> None:
+    key = (base_sid or "default").strip() or "default"
+    with _LAST_GATE_SCOPE_LOCK:
+        _LAST_GATE_SCOPE_BY_SID[key] = gate_sid
+        _LAST_GATE_SCOPE_BY_SID.move_to_end(key)
+        while len(_LAST_GATE_SCOPE_BY_SID) > _MAX_GATE_SCOPE_CACHE:
+            _LAST_GATE_SCOPE_BY_SID.popitem(last=False)
+
+
+def _scope_sid_for_path(base_sid: str, path_or_cwd: str | Path, *, remember: bool = True) -> str:
+    scope_root = _resolve_project_scope(path_or_cwd)
+    gate_sid = make_project_session_id(base_sid, scope_root)
+    if remember:
+        _remember_gate_scope(base_sid, gate_sid)
+    return gate_sid
+
+
+def _command_gate_scopes(
+    base_sid: str,
+    workdir: Path,
+    command: str,
+) -> dict[str, Any]:
+    """按命令分段归属返回 {commit_sids, test_sids, focus_sids, focus_sid}（不提前写入 _LAST_GATE_SCOPE_BY_SID）。"""
+    targets = extract_command_scope_targets(command, workdir)
+
+    def _dirs_to_sids(dirs: list[Path]) -> list[str]:
+        out: list[str] = []
+        seen: set[str] = set()
+        for d in dirs:
+            gsid = _scope_sid_for_path(base_sid, d, remember=False)
+            if gsid not in seen:
+                seen.add(gsid)
+                out.append(gsid)
+        return out
+
+    commit_sids = _dirs_to_sids(targets["commit_dirs"])
+    test_sids = _dirs_to_sids(targets["test_dirs"])
+    focus_sids = _dirs_to_sids(targets["focus_dirs"]) or [_scope_sid_for_path(base_sid, workdir, remember=False)]
+    return {
+        "commit_sids": commit_sids,
+        "test_sids": test_sids,
+        "focus_sids": focus_sids,
+        "focus_sid": focus_sids[-1],
+    }
+
+
+def _record_scoped_command_result(
+    command: str,
+    returncode: int,
+    *,
+    commit_sids: list[str] | None = None,
+    test_sids: list[str] | None = None,
+) -> str:
+    """按分段归属分别更新 test 作用域与 commit 作用域，避免跨项目伪造测试通过或误清脏态。"""
+    c_set = set(commit_sids or [])
+    t_set = set(test_sids or [])
+    ordered = list(dict.fromkeys([*(test_sids or []), *(commit_sids or [])]))
+    notices: list[str] = []
+    for gsid in ordered:
+        n_msg = record_command_result(
+            gsid,
+            command,
+            returncode,
+            apply_test=(gsid in t_set),
+            apply_commit=(gsid in c_set),
+        )
+        if n_msg:
+            notices.append(n_msg)
+    return "".join(notices)
+
+
+def _is_tool_error_result(res: str) -> bool:
+    return str(res or "").startswith(("错误：", "安全拦截：", "权限拒绝："))
+
+
+def _get_last_gate_sid(base_sid: str) -> str:
+    key = (base_sid or "default").strip() or "default"
+    with _LAST_GATE_SCOPE_LOCK:
+        return _LAST_GATE_SCOPE_BY_SID.get(key) or key
+
+
 _ICON_FILE = Path(__file__).resolve().parent / "assets" / "icon.png"
 _ICON_PUBLIC_URL = "https://raw.githubusercontent.com/729-chazi/web-ai-local-mcp/main/assets/icon.png"
 _MAX_SERVER_ICON_BYTES = 64 * 1024
@@ -511,7 +660,7 @@ def _build_server_icons() -> list[Icon]:
     return icons
 
 
-SERVER_VERSION = "2.4.11"
+SERVER_VERSION = "2.4.12"
 
 mcp = MCPServer(
     name="web-ai-local-mcp",
@@ -2458,7 +2607,9 @@ async def list_files(
     """List files and folders. Defaults to the configured workspace (LOCAL_MCP_WORKSPACE); supports cross-drive paths."""
     sid, cname = _extract_session_info(ctx)
     res = await asyncio.to_thread(_list_files_sync, path, recursive, max_depth, include_hidden, max_entries, sid, cname)
-    return res + _collect_bg_job_notifications(sid)
+    is_err = _is_tool_error_result(res)
+    gate_sid = _scope_sid_for_path(sid, path, remember=False) if (not is_err and str(path or "").strip()) else ""
+    return res + _collect_bg_job_notifications(sid, gate_sid=gate_sid, include_heartbeat=not is_err)
 
 
 def _classify_result_status(result_text: str) -> str:
@@ -2629,7 +2780,8 @@ def _read_file_sync(
         if status != "ok":
             detail = res[:500]
         else:
-            record_file_read(sid, target, start_line if start_line > 0 else 1, end_line or 0)
+            gate_sid = _scope_sid_for_path(sid, target)
+            record_file_read(gate_sid, target, start_line if start_line > 0 else 1, end_line or 0)
             if sym_clean:
                 res += build_sibling_radar_hint(target, [sym_clean])
         return res
@@ -2913,19 +3065,33 @@ async def read_file(
     sid, cname = _extract_session_info(ctx)
     m = str(mode or "content").strip().lower()
     if m not in {"content", "outline", "info"}:
-        return f"错误：不支持的 mode='{mode}'，仅支持 'content'、'outline' 或 'info'。" + _collect_bg_job_notifications(sid)
+        return f"错误：不支持的 mode='{mode}'，仅支持 'content'、'outline' 或 'info'。" + _collect_bg_job_notifications(sid, include_heartbeat=False)
     if files is not None:
         res = await asyncio.to_thread(_batch_read_files_sync, files, max_bytes, sid, cname, m)
-        return res + _collect_bg_job_notifications(sid)
+        if _is_tool_error_result(res):
+            return res + _collect_bg_job_notifications(sid, include_heartbeat=False)
+        first_p = ""
+        for item in files:
+            if isinstance(item, str) and item.strip():
+                first_p = item.strip()
+                break
+            if isinstance(item, dict) and str(item.get("path") or "").strip():
+                first_p = str(item.get("path") or "").strip()
+                break
+        gate_sid = _scope_sid_for_path(sid, first_p) if first_p else ""
+        return res + _collect_bg_job_notifications(sid, gate_sid=gate_sid)
     if not str(path or "").strip():
-        return "错误：请提供 `path`（单文件）或 `files`（批量最多 6 个文件）。" + _collect_bg_job_notifications(sid)
+        return "错误：请提供 `path`（单文件）或 `files`（批量最多 6 个文件）。" + _collect_bg_job_notifications(sid, include_heartbeat=False)
     if m == "outline":
         res = await asyncio.to_thread(_get_file_outline_sync, path, 120, sid, cname)
     elif m == "info":
         res = await asyncio.to_thread(_get_file_info_sync, path, sid, cname)
     else:
         res = await asyncio.to_thread(_read_file_sync, path, start_line, end_line, max_bytes, sid, cname, symbol)
-    return res + _collect_bg_job_notifications(sid)
+    if _is_tool_error_result(res):
+        return res + _collect_bg_job_notifications(sid, include_heartbeat=False)
+    gate_sid = _scope_sid_for_path(sid, path)
+    return res + _collect_bg_job_notifications(sid, gate_sid=gate_sid)
 
 
 _MAX_INFO_SCAN_BYTES = 16 * 1024 * 1024
@@ -3186,7 +3352,9 @@ async def get_file_info(path: str, ctx: Context | None = None) -> str:
     """Internal compatibility helper (merged into read_file(mode='info') in v2.0.0)."""
     sid, cname = _extract_session_info(ctx)
     res = await asyncio.to_thread(_get_file_info_sync, path, sid, cname)
-    return res + _collect_bg_job_notifications(sid)
+    is_err = _is_tool_error_result(res)
+    gate_sid = _scope_sid_for_path(sid, path, remember=False) if (not is_err and str(path or "").strip()) else ""
+    return res + _collect_bg_job_notifications(sid, gate_sid=gate_sid, include_heartbeat=not is_err)
 
 
 def _get_file_outline_sync(path: str, max_symbols: int = 120, sid: str = "", cname: str = "") -> str:
@@ -3267,7 +3435,9 @@ async def get_file_outline(
     """Internal compatibility helper (merged into read_file(mode='outline') in v2.0.0)."""
     sid, cname = _extract_session_info(ctx)
     res = await asyncio.to_thread(_get_file_outline_sync, path, max_symbols, sid, cname)
-    return res + _collect_bg_job_notifications(sid)
+    is_err = _is_tool_error_result(res)
+    gate_sid = _scope_sid_for_path(sid, path, remember=False) if (not is_err and str(path or "").strip()) else ""
+    return res + _collect_bg_job_notifications(sid, gate_sid=gate_sid, include_heartbeat=not is_err)
 
 
 _IMAGE_MIME_BY_SUFFIX = {
@@ -3595,7 +3765,9 @@ async def read_image(
     """Read a local image (PNG/JPG/WebP/GIF) and return standard MCP ImageContent. When LOCAL_MCP_VISION_CMD is configured, also runs the local vision bridge with optional `question` and embeds the visual inspection report in TextContent so web clients that strip ImageContent (such as Gemini Web) can still inspect screenshots."""
     sid, cname = _extract_session_info(ctx)
     items = await asyncio.to_thread(_read_image_sync, path, max_dimension, question, sid, cname)
-    extra = _collect_bg_job_notifications(sid)
+    is_err = bool(items and isinstance(items[0], TextContent) and _is_tool_error_result(items[0].text))
+    gate_sid = _scope_sid_for_path(sid, path, remember=False) if (not is_err and str(path or "").strip()) else ""
+    extra = _collect_bg_job_notifications(sid, gate_sid=gate_sid, include_heartbeat=not is_err)
     if extra and items and isinstance(items[0], TextContent):
         items[0] = TextContent(type="text", text=items[0].text + extra)
     return items
@@ -3720,7 +3892,8 @@ async def capture_simulator(
     """Capture a screenshot of the booted macOS iOS Simulator (via xcrun simctl) and immediately run visual inspection (ImageContent + optional LOCAL_MCP_VISION_CMD report) in a single call."""
     sid, cname = _extract_session_info(ctx)
     items = await asyncio.to_thread(_capture_simulator_sync, question, device, max_dimension, sid, cname)
-    extra = _collect_bg_job_notifications(sid)
+    is_err = bool(items and isinstance(items[0], TextContent) and _is_tool_error_result(items[0].text))
+    extra = _collect_bg_job_notifications(sid, include_heartbeat=not is_err)
     if extra and items and isinstance(items[0], TextContent):
         items[0] = TextContent(type="text", text=items[0].text + extra)
     return items
@@ -3740,7 +3913,6 @@ async def capture_web_page(
     sid, cname = _extract_session_info(ctx)
     res = await asyncio.to_thread(capture_web_page_sync, url, width, height, wait_ms, full_page)
     dur_ms = max(0, int((time.monotonic() - t0) * 1000))
-    extra = _collect_bg_job_notifications(sid)
     if not res.get("ok"):
         err_msg = f"网页截图失败：{res.get('error', '未知错误')}"
         record_activity(
@@ -3754,7 +3926,9 @@ async def capture_web_page(
             client_name=cname,
             duration_ms=dur_ms,
         )
-        return [TextContent(type="text", text=err_msg + extra)]
+        return [TextContent(type="text", text=err_msg + _collect_bg_job_notifications(sid, include_heartbeat=False))]
+
+    extra = _collect_bg_job_notifications(sid)
 
     c_errs = res.get("console_errors") or []
     n_errs = res.get("network_errors") or []
@@ -4100,7 +4274,7 @@ async def search_files(
     sid, cname = _extract_session_info(ctx)
     m = str(mode or "matches").strip().lower()
     if m not in {"matches", "files", "symbols"}:
-        return f"错误：不支持的 mode='{mode}'，仅支持 'matches'、'files' 或 'symbols'。" + _collect_bg_job_notifications(sid)
+        return f"错误：不支持的 mode='{mode}'，仅支持 'matches'、'files' 或 'symbols'。" + _collect_bg_job_notifications(sid, include_heartbeat=False)
 
     if queries is not None:
         eff_max = max_results if max_results is not None else (4 if m == "symbols" else 20)
@@ -4117,15 +4291,21 @@ async def search_files(
             context_lines,
             m,
         )
-        if not res.startswith(("错误：", "安全拦截：", "权限拒绝：")):
-            for q_item in queries[:8]:
-                q_str = q_item.get("query", "") if isinstance(q_item, dict) else str(q_item or "")
-                if q_str:
-                    record_search(sid, q_str)
-        return res + _collect_bg_job_notifications(sid)
+        if _is_tool_error_result(res):
+            return res + _collect_bg_job_notifications(sid, include_heartbeat=False)
+        last_q_gate_sid = ""
+        for q_item in queries[:8]:
+            q_str = q_item.get("query", "") if isinstance(q_item, dict) else str(q_item or "")
+            q_path = q_item.get("path", path) if isinstance(q_item, dict) else path
+            if q_str:
+                q_gate_sid = _scope_sid_for_path(sid, q_path or path)
+                record_search(q_gate_sid, q_str)
+                last_q_gate_sid = q_gate_sid
+        gate_sid = _scope_sid_for_path(sid, path) if str(path or "").strip() else last_q_gate_sid
+        return res + _collect_bg_job_notifications(sid, gate_sid=gate_sid)
 
     if not str(query or "").strip():
-        return "错误：请提供 `query`（单条搜索）或 `queries`（批量最多 8 组并发搜索）。" + _collect_bg_job_notifications(sid)
+        return "错误：请提供 `query`（单条搜索）或 `queries`（批量最多 8 组并发搜索）。" + _collect_bg_job_notifications(sid, include_heartbeat=False)
 
     if m == "symbols":
         eff_syms = max_results if max_results is not None else 5
@@ -4166,9 +4346,11 @@ async def search_files(
         res = await asyncio.to_thread(
             _search_files_sync, query, path, is_regex, case_sensitive, file_glob, eff_max, sid, cname, context_lines
         )
-    if not res.startswith(("错误：", "安全拦截：", "权限拒绝：")):
-        record_search(sid, query)
-    return res + _collect_bg_job_notifications(sid)
+    if _is_tool_error_result(res):
+        return res + _collect_bg_job_notifications(sid, include_heartbeat=False)
+    gate_sid = _scope_sid_for_path(sid, path)
+    record_search(gate_sid, query)
+    return res + _collect_bg_job_notifications(sid, gate_sid=gate_sid)
 
 
 _MAX_BATCH_SEARCH_QUERIES = 8
@@ -4535,7 +4717,9 @@ async def inspect_project(
     """One-shot project orientation returning tech stack markers, Git status/recent commits, compact directory tree, discovered rule guides (AGENTS.md/CLAUDE.md), and recent project memory titles in a single call."""
     sid, cname = _extract_session_info(ctx)
     res = await asyncio.to_thread(_inspect_project_sync, path, max_depth, max_entries, sid, cname)
-    return res + _collect_bg_job_notifications(sid)
+    is_err = _is_tool_error_result(res)
+    gate_sid = _scope_sid_for_path(sid, path, remember=False) if (not is_err and str(path or "").strip()) else ""
+    return res + _collect_bg_job_notifications(sid, gate_sid=gate_sid, include_heartbeat=not is_err)
 
 
 def _batch_search_files_sync(
@@ -4700,7 +4884,9 @@ async def batch_search_files(
         cname,
         context_lines,
     )
-    return res + _collect_bg_job_notifications(sid)
+    is_err = _is_tool_error_result(res)
+    gate_sid = _scope_sid_for_path(sid, path, remember=False) if (not is_err and str(path or "").strip()) else ""
+    return res + _collect_bg_job_notifications(sid, gate_sid=gate_sid, include_heartbeat=not is_err)
 
 
 _MAX_SEARCH_AND_READ_SYMBOLS = 10
@@ -5108,7 +5294,9 @@ async def search_and_read(
         sid,
         cname,
     )
-    return res + _collect_bg_job_notifications(sid)
+    is_err = _is_tool_error_result(res)
+    gate_sid = _scope_sid_for_path(sid, path, remember=False) if (not is_err and str(path or "").strip()) else ""
+    return res + _collect_bg_job_notifications(sid, gate_sid=gate_sid, include_heartbeat=not is_err)
 
 
 def _allocate_water_filling_budgets(estimates: list[int], total_budget: int, min_slot: int = 1024) -> list[int]:
@@ -5224,12 +5412,12 @@ def _batch_read_files_sync(
                     else:
                         body = _read_file_body(target, s_lo or 1, s_hi, slot_budget)
                         if _classify_result_status(body) == "ok":
-                            record_file_read(sid, target, s_lo or 1, s_hi or 0)
+                            record_file_read(_scope_sid_for_path(sid, target), target, s_lo or 1, s_hi or 0)
                             body += build_sibling_radar_hint(target, [spec["symbol"]])
                 else:
                     body = _read_file_body(target, sl, el, slot_budget)
                     if _classify_result_status(body) == "ok":
-                        record_file_read(sid, target, sl if sl > 0 else 1, el or 0)
+                        record_file_read(_scope_sid_for_path(sid, target), target, sl if sl > 0 else 1, el or 0)
         except Exception as exc:
             body = f"错误：读取文件异常：{exc}"
         mode_tag = f" [{spec['mode']}]" if spec["mode"] != "content" else ""
@@ -5265,7 +5453,16 @@ async def batch_read_files(
     """Internal compatibility helper (merged into read_file(files=...) in v2.0.0)."""
     sid, cname = _extract_session_info(ctx)
     res = await asyncio.to_thread(_batch_read_files_sync, files, total_max_bytes, sid, cname)
-    return res + _collect_bg_job_notifications(sid)
+    is_err = _is_tool_error_result(res)
+    first_p = ""
+    if not is_err and isinstance(files, list):
+        for item in files:
+            p = item.strip() if isinstance(item, str) else (str(item.get("path") or "").strip() if isinstance(item, dict) else "")
+            if p:
+                first_p = p
+                break
+    gate_sid = _scope_sid_for_path(sid, first_p, remember=False) if first_p else ""
+    return res + _collect_bg_job_notifications(sid, gate_sid=gate_sid, include_heartbeat=not is_err)
 
 
 _HUNK_LINE_RE = re.compile(r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@")
@@ -5360,8 +5557,9 @@ def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: 
             est_changed = added_cnt
             e_start, e_end = None, None
 
+        gate_sid = _scope_sid_for_path(sid, target, remember=False)
         gate_ok, gate_msg = check_before_write(
-            sid,
+            gate_sid,
             [{
                 "path": target,
                 "existed": existed,
@@ -5435,7 +5633,8 @@ def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: 
             rollback_snapshot=rollback_snap,
         )
     hook_msg = run_post_edit_hooks(target, content, sid)
-    thrash_msg = record_file_mutated(sid, [target], mark_as_read=True)
+    thrash_msg = record_file_mutated(gate_sid, [target], mark_as_read=True)
+    _remember_gate_scope(sid, gate_sid)
     return f"已写入文件：{target}（{line_count} 行，{_human_size(byte_count)}，sha256:{after_sha[:16]}）{gate_msg}{hook_msg}{thrash_msg}"
 
 
@@ -5444,7 +5643,10 @@ async def write_file(path: str, content: str, overwrite: bool = True, ctx: Conte
     """Create or overwrite a text file. Automatically creates parent directories."""
     sid, cname = _extract_session_info(ctx)
     res = await asyncio.to_thread(_write_file_sync, path, content, overwrite, sid, cname)
-    return res + _collect_bg_job_notifications(sid)
+    if _is_tool_error_result(res):
+        return res + _collect_bg_job_notifications(sid, include_heartbeat=False)
+    gate_sid = _scope_sid_for_path(sid, path, remember=False) if str(path or "").strip() else ""
+    return res + _collect_bg_job_notifications(sid, gate_sid=gate_sid)
 
 
 def _find_closest_match_hint(content: str, old_text: str) -> str:
@@ -5648,8 +5850,9 @@ def _edit_file_sync(
         added_cnt, removed_cnt = count_unified_diff_lines(diff_lines)
         est_changed = max(added_cnt, removed_cnt)
         e_start, e_end = _extract_diff_line_span(diff_lines)
+        gate_sid = _scope_sid_for_path(sid, target, remember=False)
         gate_ok, gate_msg = check_before_write(
-            sid,
+            gate_sid,
             [{
                 "path": target,
                 "existed": True,
@@ -5739,7 +5942,8 @@ def _edit_file_sync(
             rollback_snapshot=rollback_snap,
         )
     hook_msg = run_post_edit_hooks(target, updated, sid)
-    thrash_msg = record_file_mutated(sid, [target])
+    thrash_msg = record_file_mutated(gate_sid, [target])
+    _remember_gate_scope(sid, gate_sid)
     radar_msg = build_sibling_radar_hint(target, extract_changed_symbols_from_diff(diff_lines))
     summary_block = f"\n{redact_secrets(sym_summary)}" if sym_summary else ""
     return (
@@ -5780,7 +5984,7 @@ async def edit_file(
     normalized_edits: list[dict[str, Any]] | None = None
     if has_edits:
         if not isinstance(edits, list) or not edits:
-            return "错误：edits 必须是非空数组，每项包含 old_text、new_text（及 path，或由顶层 path 提供默认路径）。" + _collect_bg_job_notifications(sid)
+            return "错误：edits 必须是非空数组，每项包含 old_text、new_text（及 path，或由顶层 path 提供默认路径）。" + _collect_bg_job_notifications(sid, include_heartbeat=False)
         default_p = str(path or "").strip()
         normalized_edits = []
         distinct_paths: set[str] = set()
@@ -5802,14 +6006,14 @@ async def edit_file(
             if len(distinct_paths) > 1:
                 return (
                     "错误：批量修改涉及多个文件时，请在各自 edit 项中指定 expected_sha256，而非顶层 expected_sha256 参数。"
-                    + _collect_bg_job_notifications(sid)
+                    + _collect_bg_job_notifications(sid, include_heartbeat=False)
                 )
             for item in normalized_edits:
                 if isinstance(item, dict) and item.get("expected_sha256") in (None, ""):
                     item["expected_sha256"] = top_exp_sha_raw
     elif cmd_clean:
         if not str(path or "").strip() or not old_text:
-            return "错误：使用 verify_command 时必须提供 `edits` 或单文件 `path` + `old_text`。" + _collect_bg_job_notifications(sid)
+            return "错误：使用 verify_command 时必须提供 `edits` 或单文件 `path` + `old_text`。" + _collect_bg_job_notifications(sid, include_heartbeat=False)
         single_item: dict[str, Any] = {
             "path": path,
             "old_text": old_text,
@@ -5847,10 +6051,18 @@ async def edit_file(
 
     if normalized_edits is not None:
         res = await asyncio.to_thread(_batch_edit_files_sync, normalized_edits, sid, cname)
-        return res + _collect_bg_job_notifications(sid)
+        if _is_tool_error_result(res):
+            return res + _collect_bg_job_notifications(sid, include_heartbeat=False)
+        first_p = ""
+        for item in normalized_edits:
+            if isinstance(item, dict) and str(item.get("path") or "").strip():
+                first_p = str(item.get("path") or "").strip()
+                break
+        gate_sid = _scope_sid_for_path(sid, first_p, remember=False) if first_p else ""
+        return res + _collect_bg_job_notifications(sid, gate_sid=gate_sid)
 
     if not str(path or "").strip():
-        return "错误：请提供 `path` + `old_text` + `new_text`（单处修改）或 `edits`（批量最多 8 处修改）。" + _collect_bg_job_notifications(sid)
+        return "错误：请提供 `path` + `old_text` + `new_text`（单处修改）或 `edits`（批量最多 8 处修改）。" + _collect_bg_job_notifications(sid, include_heartbeat=False)
 
     res = await asyncio.to_thread(
         _edit_file_sync,
@@ -5865,7 +6077,9 @@ async def edit_file(
         end_line,
         expected_sha256,
     )
-    return res + _collect_bg_job_notifications(sid)
+    if _is_tool_error_result(res):
+        return res + _collect_bg_job_notifications(sid, include_heartbeat=False)
+    return res + _collect_bg_job_notifications(sid, gate_sid=_scope_sid_for_path(sid, path, remember=False))
 
 
 _MAX_BATCH_EDITS = 8
@@ -6068,9 +6282,18 @@ def _batch_edit_files_sync(
                         "edit_end_line": e_end,
                     }
                 )
-            gate_ok, batch_gate_msg = check_before_write(sid, gate_targets)
-            if not gate_ok:
-                return f"{batch_gate_msg}（已取消整批修改，未写入任何文件）"
+            grouped_gate_targets: dict[str, list[dict[str, Any]]] = {}
+            for gt in gate_targets:
+                gsid = _scope_sid_for_path(sid, gt["path"], remember=False)
+                grouped_gate_targets.setdefault(gsid, []).append(gt)
+            batch_gate_msgs: list[str] = []
+            for gsid, g_list in grouped_gate_targets.items():
+                gate_ok, g_msg = check_before_write(gsid, g_list)
+                if not gate_ok:
+                    return f"{g_msg}（已取消整批修改，未写入任何文件）"
+                if g_msg:
+                    batch_gate_msgs.append(g_msg)
+            batch_gate_msg = "".join(batch_gate_msgs)
 
             for key in modified_keys:
                 target = unique_targets[key][0]
@@ -6222,7 +6445,17 @@ def _batch_edit_files_sync(
         if r_msg:
             radar_msgs.append(r_msg)
 
-    thrash_msg = record_file_mutated(sid, [unique_targets[k][0] for k in modified_keys]) if modified_keys else ""
+    thrash_msgs: list[str] = []
+    if modified_keys:
+        grouped_mod_paths: dict[str, list[Path]] = {}
+        for k in modified_keys:
+            mp = unique_targets[k][0]
+            grouped_mod_paths.setdefault(_scope_sid_for_path(sid, mp), []).append(mp)
+        for gsid, m_paths in grouped_mod_paths.items():
+            t_msg = record_file_mutated(gsid, m_paths)
+            if t_msg:
+                thrash_msgs.append(t_msg)
+    thrash_msg = "".join(thrash_msgs)
     return "\n".join(out_parts) + batch_gate_msg + "".join(post_hook_msgs) + "".join(radar_msgs[:2]) + thrash_msg
 
 
@@ -6286,7 +6519,15 @@ async def batch_edit_files(
     """Internal compatibility helper (merged into edit_file(edits=...) in v2.0.0)."""
     sid, cname = _extract_session_info(ctx)
     res = await asyncio.to_thread(_batch_edit_files_sync, edits, sid, cname)
-    return res + _collect_bg_job_notifications(sid)
+    is_err = _is_tool_error_result(res)
+    first_p = ""
+    if not is_err and isinstance(edits, list):
+        for item in edits:
+            if isinstance(item, dict) and str(item.get("path") or "").strip():
+                first_p = str(item.get("path") or "").strip()
+                break
+    gate_sid = _scope_sid_for_path(sid, first_p, remember=False) if first_p else ""
+    return res + _collect_bg_job_notifications(sid, gate_sid=gate_sid, include_heartbeat=not is_err)
 
 
 async def batch_edit_and_verify(
@@ -6341,13 +6582,23 @@ async def batch_edit_and_verify(
     if blocked_reason:
         return blocked_reason
 
-    cmd_gate_ok, cmd_gate_msg = check_before_command(
-        sid,
-        cmd_clean,
-        planned_edit_paths=[_resolve_path(item["path"]) for item in edits],
-    )
-    if not cmd_gate_ok:
-        return cmd_gate_msg + _collect_bg_job_notifications(sid)
+    planned_paths = [_resolve_path(item["path"]) for item in edits]
+    verify_scopes = _command_gate_scopes(sid, verify_workdir, cmd_clean)
+    verify_commit_sids = verify_scopes["commit_sids"]
+    verify_test_sids = verify_scopes["test_sids"]
+    verify_gate_sid = verify_scopes["focus_sid"]
+    cmd_gate_msgs: list[str] = []
+    for v_gsid in verify_commit_sids:
+        cmd_gate_ok, v_msg = check_before_command(
+            v_gsid,
+            cmd_clean,
+            planned_edit_paths=planned_paths,
+        )
+        if not cmd_gate_ok:
+            return v_msg + _collect_bg_job_notifications(sid, gate_sid=v_gsid)
+        if v_msg:
+            cmd_gate_msgs.append(v_msg)
+    cmd_gate_msg = "".join(cmd_gate_msgs)
 
     approval_err = await _wait_high_risk_approval_if_needed(
         "batch_edit_and_verify", cmd_clean, verify_workdir, sid, cname
@@ -6355,15 +6606,35 @@ async def batch_edit_and_verify(
     if approval_err:
         return approval_err
 
-    # Phase 1: Apply atomic edits
-    pre_edit_snap = snapshot_mutation_state(sid)
+    # Phase 1: Apply atomic edits (snapshot all affected project scopes so cross-project rollback never leaks dirty state)
+    affected_sids = list(
+        dict.fromkeys(
+            [
+                *verify_scopes["focus_sids"],
+                *(_scope_sid_for_path(sid, p, remember=False) for p in planned_paths),
+            ]
+        )
+    )
+    pre_edit_snaps = {gsid: snapshot_mutation_state(gsid) for gsid in affected_sids}
     edit_state: dict[str, Any] = {"ok": False, "written": []}
     edit_res = await asyncio.to_thread(_batch_edit_files_sync, edits, sid, cname, edit_state)
     if not edit_state.get("ok"):
-        return edit_res + _collect_bg_job_notifications(sid)
+        is_edit_err = _is_tool_error_result(edit_res)
+        first_edit_sid = (
+            _scope_sid_for_path(sid, planned_paths[0], remember=False)
+            if (not is_edit_err and planned_paths)
+            else ""
+        )
+        return edit_res + _collect_bg_job_notifications(
+            sid,
+            gate_sid=first_edit_sid,
+            include_heartbeat=not is_edit_err,
+        )
 
     # Phase 2: Execute verification command (capped at 80s for Cloudflare Tunnel safety)
-    consume_commit_bypass(sid, cmd_clean)
+    _remember_gate_scope(sid, verify_gate_sid)
+    for v_gsid in verify_commit_sids:
+        consume_commit_bypass(v_gsid, cmd_clean)
     eff_timeout = max(1, min(_safe_int(verify_timeout_seconds, 60), _MAX_BATCH_CMD_TIMEOUT_SECONDS))
     v_res = await _execute_command_structured(
         command=cmd_clean,
@@ -6382,10 +6653,18 @@ async def batch_edit_and_verify(
         )
         rollback_note = "\n\n### 自动回滚\n" + rb_res
         if "部分回滚失败" not in rb_res and "回滚失败" not in rb_res:
-            restore_mutation_state(sid, pre_edit_snap)
+            for gsid, snap in pre_edit_snaps.items():
+                restore_mutation_state(gsid, snap)
 
     eff_rc = 124 if v_res["timed_out"] else int(v_res["returncode"])
-    cmd_post_notice = "" if v_res["spawn_error"] else record_command_result(sid, cmd_clean, eff_rc)
+    cmd_post_notice = ""
+    if not v_res["spawn_error"]:
+        cmd_post_notice = _record_scoped_command_result(
+            cmd_clean,
+            eff_rc,
+            commit_sids=verify_commit_sids,
+            test_sids=verify_test_sids,
+        )
     cmd_action_rule = match_action_rules("command", cmd_clean, sid)
 
     await asyncio.to_thread(
@@ -6416,7 +6695,7 @@ async def batch_edit_and_verify(
         f"工作目录：{verify_workdir}\n"
         f"{v_res['output']}"
         f"{rollback_note}{cmd_gate_msg}{cmd_post_notice}{cmd_action_rule}"
-        + _collect_bg_job_notifications(sid)
+        + _collect_bg_job_notifications(sid, gate_sid=verify_gate_sid)
     )
 
 
@@ -6768,7 +7047,9 @@ async def worktree_manage(
     """Manage isolated Git worktrees for Swarm parallel work (`list` and `diff` are read-only; `create`, `merge`, `remove` require edit permission; `remove` refuses dirty worktrees or unmerged branches unless `force=True`). Strictly scoped to `<repo_parent>/.web-ai-worktrees/<repo>-<name>` and `swarm/<name>` branches."""
     sid, cname = _extract_session_info(ctx)
     res = await asyncio.to_thread(_worktree_manage_sync, action, repo_path, name, base_ref, force, sid, cname)
-    return res + _collect_bg_job_notifications(sid)
+    is_err = _is_tool_error_result(res)
+    gate_sid = _scope_sid_for_path(sid, repo_path, remember=False) if (not is_err and str(repo_path or "").strip()) else ""
+    return res + _collect_bg_job_notifications(sid, gate_sid=gate_sid, include_heartbeat=not is_err)
 
 
 def _format_swarm_snapshot(snap: dict[str, Any]) -> str:
@@ -6935,7 +7216,7 @@ async def swarm(
         sid,
         cname,
     )
-    return res + _collect_bg_job_notifications(sid)
+    return res + _collect_bg_job_notifications(sid, include_heartbeat=not _is_tool_error_result(res))
 
 
 # Backward-compatible Python alias (not registered as a duplicate MCP tool)
@@ -7389,7 +7670,21 @@ async def _watch_promoted_bg_job(
         await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
         rc = await proc.wait()
         job["returncode"] = rc
-        record_command_result(str(job.get("session_id") or "default"), str(job.get("command") or ""), int(rc if rc is not None else -1))
+        cmd_str = str(job.get("command") or "")
+        rc_int = int(rc if rc is not None else -1)
+        if "commit_gate_sids" in job or "test_gate_sids" in job:
+            _record_scoped_command_result(
+                cmd_str,
+                rc_int,
+                commit_sids=list(job.get("commit_gate_sids") or []),
+                test_sids=list(job.get("test_gate_sids") or []),
+            )
+        else:
+            fallback_sids = list(job.get("gate_session_ids") or []) or [
+                str(job.get("gate_session_id") or job.get("session_id") or "default")
+            ]
+            for gsid in fallback_sids:
+                record_command_result(gsid, cmd_str, rc_int)
     finally:
         try:
             log_fp.close()
@@ -7467,9 +7762,18 @@ async def run_command(
     if blocked_reason:
         return blocked_reason
 
-    cmd_gate_ok, cmd_gate_msg = check_before_command(sid, command)
-    if not cmd_gate_ok:
-        return cmd_gate_msg + _collect_bg_job_notifications(sid)
+    cmd_scopes = _command_gate_scopes(sid, workdir, command)
+    commit_sids = cmd_scopes["commit_sids"]
+    test_sids = cmd_scopes["test_sids"]
+    gate_sid = cmd_scopes["focus_sid"]
+    cmd_gate_msgs: list[str] = []
+    for gsid in commit_sids:
+        cmd_gate_ok, g_msg = check_before_command(gsid, command)
+        if not cmd_gate_ok:
+            return g_msg + _collect_bg_job_notifications(sid, gate_sid=gsid)
+        if g_msg:
+            cmd_gate_msgs.append(g_msg)
+    cmd_gate_msg = "".join(cmd_gate_msgs)
 
     mode_clean = single_mode
     if mode_clean not in {"raw", "digest"}:
@@ -7494,7 +7798,9 @@ async def run_command(
         )
     except OSError as exc:
         return f"错误：执行命令失败：{exc}"
-    consume_commit_bypass(sid, command)
+    _remember_gate_scope(sid, gate_sid)
+    for gsid in commit_sids:
+        consume_commit_bypass(gsid, command)
 
     out_sink = _BoundedStreamSink()
     err_sink = _BoundedStreamSink()
@@ -7550,6 +7856,9 @@ async def run_command(
                     _BG_JOBS[promoted_job_id] = {
                         "job_id": promoted_job_id,
                         "session_id": sid,
+                        "gate_session_id": gate_sid,
+                        "commit_gate_sids": list(commit_sids),
+                        "test_gate_sids": list(test_sids),
                         "command": command,
                         "cwd": str(workdir),
                         "pid": proc.pid,
@@ -7594,7 +7903,7 @@ async def run_command(
                     f"命令运行超过 {timeout_seconds} 秒，已无缝转为后台任务：{promoted_job_id}（PID {proc.pid}，未终止进程）。\n"
                     f"工作目录：{workdir}\n"
                     f"可先处理其他独立工作，或调用 wait_background_job(job_id=\"{promoted_job_id}\") 查看实时日志与结果。"
-                    + _collect_bg_job_notifications(sid)
+                    + _collect_bg_job_notifications(sid, gate_sid=gate_sid)
                 )
 
         await asyncio.to_thread(_kill_process_tree, proc.pid, proc, force=True)
@@ -7631,11 +7940,17 @@ async def run_command(
             project_hint=str(workdir),
             duration_ms=dur_ms,
         )
-        timeout_notice = record_command_result(sid, command, 124)
+        timeout_notice = _record_scoped_command_result(
+            command,
+            124,
+            commit_sids=commit_sids,
+            test_sids=test_sids,
+        )
         return (
             f"命令超时（超过 {timeout_seconds} 秒被终止）。\n"
             f"工作目录：{workdir}\n"
             f"最后输出：\n{partial_out}{cmd_gate_msg}{timeout_notice}"
+            + _collect_bg_job_notifications(sid, gate_sid=gate_sid)
         )
 
     stdout_bytes = out_sink.snapshot_bytes()
@@ -7701,14 +8016,19 @@ async def run_command(
         project_hint=str(workdir),
         duration_ms=dur_ms,
     )
-    cmd_post_notice = record_command_result(sid, command, int(proc.returncode or 0))
+    cmd_post_notice = _record_scoped_command_result(
+        command,
+        int(proc.returncode or 0),
+        commit_sids=commit_sids,
+        test_sids=test_sids,
+    )
     cmd_action_rule = match_action_rules("command", command, sid)
     return (
         f"退出码：{proc.returncode}\n"
         f"工作目录：{workdir}\n"
         f"{combined.strip() if combined.strip() else '(无输出)'}"
         f"{cmd_gate_msg}{cmd_post_notice}{cmd_action_rule}"
-        + _collect_bg_job_notifications(sid)
+        + _collect_bg_job_notifications(sid, gate_sid=gate_sid)
     )
 
 
@@ -7951,18 +8271,27 @@ async def batch_run_commands(
         return perm_err
 
     batch_gate_msgs: list[str] = []
-    bypass_claimed = False
+    bypass_claimed_sids: set[str] = set()
     for s in specs:
         blocked = validate_command(s["command"], s["workdir"])
         if blocked:
             return f"第 {s['idx']} 项（{s['label']}）{blocked}"
-        g_ok, g_msg = check_before_command(sid, s["command"], ignore_bypass=bypass_claimed)
-        if not g_ok:
-            return f"第 {s['idx']} 项（{s['label']}）{g_msg}" + _collect_bg_job_notifications(sid)
-        if g_msg:
-            batch_gate_msgs.append(g_msg)
-            if "[提交门禁 · 应急放行]" in g_msg:
-                bypass_claimed = True
+        s_scopes = _command_gate_scopes(sid, s["workdir"], s["command"])
+        s["commit_sids"] = s_scopes["commit_sids"]
+        s["test_sids"] = s_scopes["test_sids"]
+        s["gate_sid"] = s_scopes["focus_sid"]
+        for s_gsid in s["commit_sids"]:
+            g_ok, g_msg = check_before_command(
+                s_gsid,
+                s["command"],
+                ignore_bypass=(s_gsid in bypass_claimed_sids),
+            )
+            if not g_ok:
+                return f"第 {s['idx']} 项（{s['label']}）{g_msg}" + _collect_bg_job_notifications(sid, gate_sid=s_gsid)
+            if g_msg:
+                batch_gate_msgs.append(g_msg)
+                if "[提交门禁 · 应急放行]" in g_msg:
+                    bypass_claimed_sids.add(s_gsid)
 
     for s in specs:
         approval_err = await _wait_high_risk_approval_if_needed(
@@ -7970,6 +8299,9 @@ async def batch_run_commands(
         )
         if approval_err:
             return f"第 {s['idx']} 项（{s['label']}）{approval_err}"
+
+    if specs:
+        _remember_gate_scope(sid, specs[-1]["gate_sid"])
 
     per_cmd_budget = max(3000, min(MAX_COMMAND_OUTPUT_CHARS, _MAX_BATCH_CMD_OUTPUT_CHARS // len(specs)))
     sem = asyncio.Semaphore(eff_conc)
@@ -7990,7 +8322,8 @@ async def batch_run_commands(
                     "output": f"批次总超时（>{int(_BATCH_CMD_OVERALL_DEADLINE)}s），未启动该命令。",
                 }
             eff_item_timeout = max(1, min(spec["timeout_seconds"], int(remaining)))
-            consume_commit_bypass(sid, spec["command"])
+            for gsid in spec.get("commit_sids") or []:
+                consume_commit_bypass(gsid, spec["command"])
             try:
                 res = await _execute_command_structured(
                     command=spec["command"],
@@ -8050,7 +8383,12 @@ async def batch_run_commands(
         )
         if not r.get("batch_deadline_exceeded") and not r.get("spawn_error"):
             eff_rc = 124 if r["timed_out"] else int(r["returncode"])
-            n_msg = record_command_result(sid, r["command"], eff_rc)
+            n_msg = _record_scoped_command_result(
+                r["command"],
+                eff_rc,
+                commit_sids=r.get("commit_sids") or [],
+                test_sids=r.get("test_sids") or [],
+            )
             if n_msg:
                 post_notices.append(n_msg)
             a_msg = match_action_rules("command", r["command"], sid)
@@ -8070,7 +8408,10 @@ async def batch_run_commands(
         project_hint=str(specs[0]["workdir"]),
         duration_ms=total_ms,
     )
-    return "\n".join(sections) + "".join(batch_gate_msgs) + "".join(post_notices) + _collect_bg_job_notifications(sid)
+    return "\n".join(sections) + "".join(batch_gate_msgs) + "".join(post_notices) + _collect_bg_job_notifications(
+        sid,
+        gate_sid=specs[-1]["gate_sid"] if specs else "",
+    )
 
 
 _BG_JOBS: dict[str, dict[str, Any]] = {}
@@ -8141,10 +8482,12 @@ def _collect_bg_job_notifications(
     session_id: str = "",
     exclude_job_id: str = "",
     exclude_job_ids: set[str] | None = None,
+    gate_sid: str = "",
+    include_heartbeat: bool = True,
 ) -> str:
     """Build piggyback completion/stall notices for background jobs + unread mid-turn steering notes + gate heartbeat."""
     steering_notice = consume_steering_notes(session_id)
-    heartbeat = format_heartbeat(session_id)
+    heartbeat = format_heartbeat(gate_sid or _get_last_gate_sid(session_id)) if include_heartbeat else ""
     if not _BG_JOBS:
         return steering_notice + heartbeat
     excluded = set(exclude_job_ids) if exclude_job_ids else set()
@@ -8363,11 +8706,21 @@ async def _watch_bg_job(job_id: str) -> None:
     try:
         rc = await proc.wait()
         job["returncode"] = rc
-        record_command_result(
-            str(job.get("session_id") or "default"),
-            str(job.get("command") or ""),
-            int(rc if rc is not None else -1),
-        )
+        cmd_str = str(job.get("command") or "")
+        rc_int = int(rc if rc is not None else -1)
+        if "commit_gate_sids" in job or "test_gate_sids" in job:
+            _record_scoped_command_result(
+                cmd_str,
+                rc_int,
+                commit_sids=list(job.get("commit_gate_sids") or []),
+                test_sids=list(job.get("test_gate_sids") or []),
+            )
+        else:
+            fallback_sids = list(job.get("gate_session_ids") or []) or [
+                str(job.get("gate_session_id") or job.get("session_id") or "default")
+            ]
+            for gsid in fallback_sids:
+                record_command_result(gsid, cmd_str, rc_int)
     finally:
         job["finished_at"] = time.time()
         job["finished_mono"] = time.monotonic()
@@ -8401,9 +8754,18 @@ async def start_background_command(
     if blocked_reason:
         return blocked_reason
 
-    cmd_gate_ok, cmd_gate_msg = check_before_command(sid, command)
-    if not cmd_gate_ok:
-        return cmd_gate_msg + _collect_bg_job_notifications(sid)
+    cmd_scopes = _command_gate_scopes(sid, workdir, command)
+    commit_sids = cmd_scopes["commit_sids"]
+    test_sids = cmd_scopes["test_sids"]
+    gate_sid = cmd_scopes["focus_sid"]
+    cmd_gate_msgs: list[str] = []
+    for gsid in commit_sids:
+        cmd_gate_ok, _msg = check_before_command(gsid, command)
+        if not cmd_gate_ok:
+            return _msg + _collect_bg_job_notifications(sid, gate_sid=gsid)
+        if _msg:
+            cmd_gate_msgs.append(_msg)
+    cmd_gate_msg = "".join(cmd_gate_msgs)
 
     approval_err = await _wait_high_risk_approval_if_needed("start_background_command", command, workdir, sid, cname)
     if approval_err:
@@ -8438,7 +8800,9 @@ async def start_background_command(
                 stderr=asyncio.subprocess.STDOUT,
                 **_subprocess_group_kwargs(),
             )
-            consume_commit_bypass(sid, command)
+            _remember_gate_scope(sid, gate_sid)
+            for gsid in commit_sids:
+                consume_commit_bypass(gsid, command)
         except OSError as exc:
             if log_fp is not None:
                 try:
@@ -8465,6 +8829,9 @@ async def start_background_command(
         _BG_JOBS[job_id] = {
             "job_id": job_id,
             "session_id": sid,
+            "gate_session_id": gate_sid,
+            "commit_gate_sids": list(commit_sids),
+            "test_gate_sids": list(test_sids),
             "command": command,
             "cwd": str(workdir),
             "pid": proc.pid,
@@ -8510,6 +8877,7 @@ async def start_background_command(
         + interactive_hint
         + cmd_gate_msg
         + cmd_action_rule
+        + _collect_bg_job_notifications(sid, gate_sid=gate_sid)
     )
 
 
@@ -8601,7 +8969,7 @@ async def send_job_input(
         client_name=cname,
         project_hint=str(job.get("cwd") or ""),
     )
-    return f"已向后台任务 {key} 发送输入（{len(normalized_payload.encode('utf-8'))} bytes）。可调用 wait_background_job(job_id=\"{key}\", timeout_seconds=5) 查看最新输出。" + _collect_bg_job_notifications(sid, exclude_job_id=key)
+    return f"已向后台任务 {key} 发送输入（{len(normalized_payload.encode('utf-8'))} bytes）。可调用 wait_background_job(job_id=\"{key}\", timeout_seconds=5) 查看最新输出。" + _collect_bg_job_notifications(sid, exclude_job_id=key, gate_sid=str(job.get("gate_session_id") or ""))
 
 
 async def get_background_job(
@@ -8695,7 +9063,7 @@ async def get_background_job(
                 f"可先做其他独立工作或再次调用 wait_background_job(job_id=\"{key}\", timeout_seconds={rec_wait})。"
             )
 
-    extra = _collect_bg_job_notifications(sid, exclude_job_id=key)
+    extra = _collect_bg_job_notifications(sid, exclude_job_id=key, gate_sid=str(job.get("gate_session_id") or ""))
     return "\n".join(header) + "\n\n" + (log_tail.strip() if log_tail.strip() else "(暂无输出)") + extra
 
 
@@ -9050,7 +9418,11 @@ async def wait_background_job(
             duration_ms=int(waited_s * 1000),
         )
 
-    extra = _collect_bg_job_notifications(sid, exclude_job_ids=seen)
+    extra = _collect_bg_job_notifications(
+        sid,
+        exclude_job_ids=seen,
+        gate_sid=str(jobs[0].get("gate_session_id") or ""),
+    )
     return summary_head + "\n\n" + "\n\n".join(sections) + extra
 
 
@@ -9165,7 +9537,7 @@ async def control_background_job(
         return await stop_background_job(job_id=job_id, ctx=ctx)
     if act == "input":
         return await send_job_input(job_id=job_id, text=text, append_newline=append_newline, ctx=ctx)
-    return f"错误：不支持的 action='{action}'，仅支持 'stop' 或 'input'。" + _collect_bg_job_notifications(sid)
+    return f"错误：不支持的 action='{action}'，仅支持 'stop' 或 'input'。" + _collect_bg_job_notifications(sid, include_heartbeat=False)
 
 
 def _get_pending_task_impl(task_id: str = "", ctx: Context | None = None) -> str:
@@ -9173,7 +9545,7 @@ def _get_pending_task_impl(task_id: str = "", ctx: Context | None = None) -> str
     try:
         task = bus_claim_pending_task(task_id=task_id)
     except ValueError as exc:
-        return f"无法领取委派任务：{exc}" + _collect_bg_job_notifications(sid)
+        return f"无法领取委派任务：{exc}" + _collect_bg_job_notifications(sid, include_heartbeat=False)
     if task is None:
         if task_id.strip():
             return f"未找到委派任务 `{task_id.strip()}`。" + _collect_bg_job_notifications(sid)
@@ -9216,7 +9588,7 @@ def _report_task_done_impl(
             artifacts=artifacts,
         )
     except (KeyError, ValueError) as exc:
-        return f"回传委派报告失败：{exc}" + _collect_bg_job_notifications(sid)
+        return f"回传委派报告失败：{exc}" + _collect_bg_job_notifications(sid, include_heartbeat=False)
     record_activity(
         "report_task_done",
         task["task_id"],
@@ -9307,12 +9679,20 @@ if ALLOW_GUI_SUDO:
         if blocked_reason:
             return blocked_reason
 
-        cmd_gate_ok, cmd_gate_msg = check_before_command(sid, cleaned_cmd)
-        if not cmd_gate_ok:
-            return cmd_gate_msg + _collect_bg_job_notifications(sid)
+        cmd_scopes = _command_gate_scopes(sid, workdir, cleaned_cmd)
+        commit_sids = cmd_scopes["commit_sids"]
+        test_sids = cmd_scopes["test_sids"]
+        gate_sid = cmd_scopes["focus_sid"]
+        cmd_gate_msgs: list[str] = []
+        for gsid in commit_sids:
+            cmd_gate_ok, _msg = check_before_command(gsid, cleaned_cmd)
+            if not cmd_gate_ok:
+                return _msg + _collect_bg_job_notifications(sid, gate_sid=gsid)
+            if _msg:
+                cmd_gate_msgs.append(_msg)
+        cmd_gate_msg = "".join(cmd_gate_msgs)
 
         timeout_seconds = max(10, min(timeout_seconds, 300))
-        sid, cname = _extract_session_info(ctx)
         short_cmd = _summarize_command(cleaned_cmd, 100)
 
         # Step 1: Show native macOS confirmation dialog displaying the FULL command (never truncate)
@@ -9415,7 +9795,9 @@ if ALLOW_GUI_SUDO:
                 stderr=asyncio.subprocess.PIPE,
                 start_new_session=True,
             )
-            consume_commit_bypass(sid, cleaned_cmd)
+            _remember_gate_scope(sid, gate_sid)
+            for gsid in commit_sids:
+                consume_commit_bypass(gsid, cleaned_cmd)
             try:
                 stdout_bytes, stderr_bytes = await asyncio.wait_for(
                     admin_proc.communicate(),
@@ -9444,10 +9826,16 @@ if ALLOW_GUI_SUDO:
                     client_name=cname,
                     project_hint=str(workdir),
                 )
-                timeout_notice = record_command_result(sid, cleaned_cmd, 124)
+                timeout_notice = _record_scoped_command_result(
+                    cleaned_cmd,
+                    124,
+                    commit_sids=commit_sids,
+                    test_sids=test_sids,
+                )
                 return (
                     f"管理员命令超时（超过 {timeout_seconds} 秒，已终止授权包装进程，但已提权的底层命令可能仍在后台运行，请手动核查）。"
                     f"{cmd_gate_msg}{timeout_notice}"
+                    + _collect_bg_job_notifications(sid, gate_sid=gate_sid)
                 )
         except OSError as exc:
             return f"错误：调用系统授权弹窗失败：{exc}"
@@ -9483,13 +9871,19 @@ if ALLOW_GUI_SUDO:
             client_name=cname,
             project_hint=str(workdir),
         )
-        cmd_post_notice = record_command_result(sid, cleaned_cmd, int(admin_proc.returncode or 0))
+        cmd_post_notice = _record_scoped_command_result(
+            cleaned_cmd,
+            int(admin_proc.returncode or 0),
+            commit_sids=commit_sids,
+            test_sids=test_sids,
+        )
         cmd_action_rule = match_action_rules("command", cleaned_cmd, sid)
         return (
             f"管理员命令退出码：{admin_proc.returncode}\n"
             f"工作目录：{workdir}\n"
             f"{combined.strip() if combined.strip() else '(无输出)'}"
             f"{cmd_gate_msg}{cmd_post_notice}{cmd_action_rule}"
+            + _collect_bg_job_notifications(sid, gate_sid=gate_sid)
         )
 
 
@@ -9658,7 +10052,9 @@ async def skills(
         res = await asyncio.to_thread(_read_skill_sync, name, include_supporting_files, project_path)
     else:
         res = await asyncio.to_thread(_list_skills_sync, query, project_path, include_builtin, limit)
-    return res + _collect_bg_job_notifications(sid)
+    is_err = _is_tool_error_result(res)
+    gate_sid = _scope_sid_for_path(sid, project_path, remember=False) if (not is_err and str(project_path or "").strip()) else ""
+    return res + _collect_bg_job_notifications(sid, gate_sid=gate_sid, include_heartbeat=not is_err)
 
 
 def _get_recent_handoff_sync(project_path: str = "", include_antigravity: bool = False) -> str:
@@ -9836,7 +10232,9 @@ async def list_project_memory(
     """Internal compatibility helper (merged into read_project_memory() in v2.0.0)."""
     sid, cname = _extract_session_info(ctx)
     res = await asyncio.to_thread(_list_project_memory_sync, project_path, query, tag, limit, include_antigravity, sid, cname)
-    return res + _collect_bg_job_notifications(sid)
+    is_err = _is_tool_error_result(res)
+    gate_sid = _scope_sid_for_path(sid, project_path, remember=False) if (not is_err and str(project_path or "").strip()) else ""
+    return res + _collect_bg_job_notifications(sid, gate_sid=gate_sid, include_heartbeat=not is_err)
 
 
 def _read_project_memory_sync(memory_id: str, project_path: str = "", sid: str = "", cname: str = "") -> str:
@@ -9923,7 +10321,9 @@ async def read_project_memory(
         res = await asyncio.to_thread(_read_project_memory_sync, memory_id, project_path, sid, cname)
     else:
         res = await asyncio.to_thread(_list_project_memory_sync, project_path, query, tag, limit, include_antigravity, sid, cname)
-    return res + _collect_bg_job_notifications(sid)
+    is_err = _is_tool_error_result(res)
+    gate_sid = _scope_sid_for_path(sid, project_path, remember=False) if (not is_err and str(project_path or "").strip()) else ""
+    return res + _collect_bg_job_notifications(sid, gate_sid=gate_sid, include_heartbeat=not is_err)
 
 
 def _save_project_memory_sync(
@@ -9997,7 +10397,27 @@ async def save_project_memory(
     if perm_err:
         return perm_err
     res = await asyncio.to_thread(_save_project_memory_sync, title, content, project_path, category, tags, memory_id, sid, cname)
-    return res + _collect_bg_job_notifications(sid)
+    is_err = _is_tool_error_result(res)
+    gate_sid = "" if is_err else _scope_sid_for_path(sid, project_path)
+    return res + _collect_bg_job_notifications(sid, gate_sid=gate_sid, include_heartbeat=not is_err)
+
+
+def _resolve_work_gate_sid(
+    base_sid: str,
+    action: str,
+    cwd: str,
+    planned_files: list[str] | None,
+) -> str:
+    act = str(action or "status").strip().lower()
+    cwd_clean = str(cwd or "").strip()
+    if cwd_clean:
+        return _scope_sid_for_path(base_sid, cwd_clean, remember=False)
+    if act == "submit_plan" and planned_files:
+        for item in planned_files:
+            p_str = str(item or "").strip()
+            if p_str:
+                return _scope_sid_for_path(base_sid, p_str, remember=False)
+    return _get_last_gate_sid(base_sid)
 
 
 @mcp.tool(annotations=EDIT_ANNOTATIONS)
@@ -10012,27 +10432,74 @@ async def work_gate(
     passed: bool = True,
     summary: str = "",
     reason: str = "",
+    cwd: str = "",
     ctx: Context | None = None,
 ) -> str:
     """Auto-Orchestrator guardrails & plan gate (v2.3.0):
+    All actions support optional `cwd` to target a specific project directory (defaults to the session's most recently accessed project).
     - `action='status'`: view current phase (PLAN / EXECUTE / BLOCKED_NEED_USER), read/modified counts, test & review status.
     - `action='submit_plan'`: submit structured plan (`goal`, `current_state`, `alternatives`, `sibling_scan`, `planned_files`, `verify_plan`) for automatic mechanical check + free high-thinking red-team review -> auto-unlocks EXECUTE when safe.
     - `action='approve_plan'`: unlock BLOCKED_NEED_USER after explicit user confirmation.
     - `action='mark_review'`: record independent read-only review outcome (`passed=True/False`, `summary=...`) for git commit gate.
     - `action='bypass_commit'`: one-time emergency bypass for git commit gate (`reason=...`, logged to activity audit).
-    - `action='reset'`: reset current session gate state back to PLAN.
+    - `action='reset'`: reset targeted project scope gate state back to PLAN.
     """
     sid, cname = _extract_session_info(ctx)
+    act = str(action or "status").strip().lower()
+    cwd_clean = str(cwd or "").strip()
+    effective_planned_files = planned_files
+
+    if act == "submit_plan" and planned_files:
+        base_dir = _resolve_path(cwd_clean) if cwd_clean else None
+        resolved_files: list[str] = []
+        plan_scopes: list[str] = []
+        seen_scope_keys: set[str] = set()
+        if base_dir is not None:
+            cwd_scope = str(_resolve_project_scope(base_dir))
+            if cwd_scope:
+                key = os.path.normcase(cwd_scope)
+                seen_scope_keys.add(key)
+                plan_scopes.append(cwd_scope)
+        for item in planned_files:
+            p_str = str(item or "").strip()
+            if not p_str:
+                continue
+            p_obj = Path(p_str).expanduser()
+            if base_dir is not None and not p_obj.is_absolute():
+                resolved_p = (base_dir / p_obj).resolve(strict=False)
+                resolved_files.append(str(resolved_p))
+            else:
+                resolved_p = _resolve_path(p_str)
+                resolved_files.append(p_str)
+            p_scope = str(_resolve_project_scope(resolved_p))
+            if p_scope:
+                key = os.path.normcase(p_scope)
+                if key not in seen_scope_keys:
+                    seen_scope_keys.add(key)
+                    plan_scopes.append(p_scope)
+        if len(plan_scopes) > 1:
+            scope_list = "、".join(plan_scopes)
+            return (
+                f"错误：submit_plan 的 planned_files 跨多个项目目录（{scope_list}），"
+                "请按项目分别提交计划（并传入对应的 cwd）。"
+                + _collect_bg_job_notifications(sid, include_heartbeat=False)
+            )
+        if base_dir is not None:
+            effective_planned_files = resolved_files
+
+    gate_sid = _resolve_work_gate_sid(sid, action, cwd, effective_planned_files)
+    gate_state_out: dict[str, Any] = {}
     res = await asyncio.to_thread(
         execute_work_gate,
         action=action,
-        sid=sid,
+        sid=gate_sid,
         cname=cname,
+        base_sid=sid,
         goal=goal,
         current_state=current_state,
         alternatives=alternatives,
         sibling_scan=sibling_scan,
-        planned_files=planned_files,
+        planned_files=effective_planned_files,
         verify_plan=verify_plan,
         passed=passed,
         summary=summary,
@@ -10040,8 +10507,16 @@ async def work_gate(
         resolve_path_fn=_resolve_path,
         record_activity_fn=record_activity,
         check_permission_fn=_check_permission,
+        state_out=gate_state_out,
     )
-    return res + _collect_bg_job_notifications(sid)
+    is_err = _is_tool_error_result(res)
+    if act != "status" and not is_err and gate_state_out.get("mutated"):
+        _remember_gate_scope(sid, gate_sid)
+    return res + _collect_bg_job_notifications(
+        sid,
+        gate_sid="" if is_err else gate_sid,
+        include_heartbeat=not is_err,
+    )
 
 
 def _format_guide_or_skill_file(main_file: Path, include_supporting_files: bool) -> str:
@@ -10198,7 +10673,7 @@ async def ask_local_ai(
     has_tasks = isinstance(tasks, list) and len(tasks) > 0
     has_prompt = bool(str(prompt or "").strip())
     if has_tasks and has_prompt:
-        return "错误：不能同时传入 `prompt` 和 `tasks`，请二选一。" + _collect_bg_job_notifications(sid)
+        return "错误：不能同时传入 `prompt` 和 `tasks`，请二选一。" + _collect_bg_job_notifications(sid, include_heartbeat=False)
 
     def _normalize_task_files(raw_files: Any) -> list[str]:
         if raw_files is None:
@@ -10236,7 +10711,7 @@ async def ask_local_ai(
             }
         ]
     else:
-        return "错误：必须提供 `prompt` 或非空 `tasks` 列表。" + _collect_bg_job_notifications(sid)
+        return "错误：必须提供 `prompt` 或非空 `tasks` 列表。" + _collect_bg_job_notifications(sid, include_heartbeat=False)
 
     task_count = len(effective_tasks)
     backend_label = str(backend or DEFAULT_SUBAGENT_BACKEND).strip()
@@ -10293,7 +10768,7 @@ async def ask_local_ai(
             client_name=cname,
             duration_ms=dur_ms,
         )
-        return f"错误：{err_text}" + _collect_bg_job_notifications(sid)
+        return f"错误：{err_text}" + _collect_bg_job_notifications(sid, include_heartbeat=False)
 
     dur_ms = max(0, int((time.monotonic() - t0) * 1000))
     status_str = "ok" if report["failed"] == 0 else ("error" if report["succeeded"] == 0 else "ok")
@@ -10340,6 +10815,7 @@ async def session_handoff(
     act = str(action or "load").strip().lower()
     proj_str = str(project or "").strip()
     proj_path_str = str(project_path or "").strip()
+    handoff_gate_sid = _scope_sid_for_path(sid, proj_path_str, remember=False) if proj_path_str else ""
     t0 = time.monotonic()
 
     if act == "load":
@@ -10355,7 +10831,11 @@ async def session_handoff(
             client_name=cname,
             duration_ms=dur_ms,
         )
-        return md + _collect_bg_job_notifications(sid)
+        entry_path = str((entry or {}).get("project_path") or "").strip()
+        load_gate_sid = handoff_gate_sid or (
+            _scope_sid_for_path(sid, entry_path, remember=False) if entry_path else ""
+        )
+        return md + _collect_bg_job_notifications(sid, gate_sid=load_gate_sid)
 
     if act == "list":
         items = await asyncio.to_thread(list_session_handoffs)
@@ -10371,13 +10851,13 @@ async def session_handoff(
             duration_ms=dur_ms,
         )
         if not items:
-            return "当前没有已保存的跨账号接力快照。" + _collect_bg_job_notifications(sid)
+            return "当前没有已保存的跨账号接力快照。" + _collect_bg_job_notifications(sid, gate_sid=handoff_gate_sid)
         lines = ["## 已保存的跨账号接力快照"]
         for it in items:
             lines.append(
                 f"- `{it['project']}`（{it['updated_at_iso']}）| 目标：{it['goal'] or '无'} | 下一步：{it['next_step'] or '无'}"
             )
-        return "\n".join(lines) + _collect_bg_job_notifications(sid)
+        return "\n".join(lines) + _collect_bg_job_notifications(sid, gate_sid=handoff_gate_sid)
 
     if act == "save":
         perm_err = _check_permission(
@@ -10388,7 +10868,7 @@ async def session_handoff(
             cname=cname,
         )
         if perm_err:
-            return perm_err + _collect_bg_job_notifications(sid)
+            return perm_err + _collect_bg_job_notifications(sid, include_heartbeat=False)
         effective_project_path = proj_path_str
         if write_markdown:
             resolved_dir = _resolve_path(proj_path_str)
@@ -10400,7 +10880,7 @@ async def session_handoff(
             ):
                 return (
                     f"安全拦截：禁止在受保护或符号链接路径 `{md_target}` 写入 ACTIVE_SESSIONS.md。"
-                    + _collect_bg_job_notifications(sid)
+                    + _collect_bg_job_notifications(sid, include_heartbeat=False)
                 )
             effective_project_path = str(resolved_dir)
         swarm_snap = get_swarm_snapshot()
@@ -10420,7 +10900,7 @@ async def session_handoff(
                 write_markdown=write_markdown,
             )
         except (OSError, ValueError) as exc:
-            return f"错误：保存跨账号接力快照失败：{exc}" + _collect_bg_job_notifications(sid)
+            return f"错误：保存跨账号接力快照失败：{exc}" + _collect_bg_job_notifications(sid, include_heartbeat=False)
         dur_ms = max(0, int((time.monotonic() - t0) * 1000))
         record_activity(
             "session_handoff",
@@ -10433,10 +10913,13 @@ async def session_handoff(
             duration_ms=dur_ms,
         )
         extra = f"\n- 已同步导出：`{md_path}`" if md_path else ""
+        save_gate_sid = handoff_gate_sid or (
+            _scope_sid_for_path(sid, effective_project_path, remember=False) if effective_project_path else ""
+        )
         return (
             f"已保存项目 `{entry['project']}` 的跨账号接力快照（{entry['updated_at_iso']}）。"
             f"{extra}\n切换新账号或新会话后，直接调用 `read_handoff(action='load', project='{entry['project']}')` 即可无缝接棒。"
-            + _collect_bg_job_notifications(sid)
+            + _collect_bg_job_notifications(sid, gate_sid=save_gate_sid)
         )
 
     if act == "clear":
@@ -10448,7 +10931,7 @@ async def session_handoff(
             cname=cname,
         )
         if perm_err:
-            return perm_err + _collect_bg_job_notifications(sid)
+            return perm_err + _collect_bg_job_notifications(sid, include_heartbeat=False)
         msg = await asyncio.to_thread(clear_session_handoff, proj_str)
         dur_ms = max(0, int((time.monotonic() - t0) * 1000))
         record_activity(
@@ -10461,9 +10944,9 @@ async def session_handoff(
             client_name=cname,
             duration_ms=dur_ms,
         )
-        return msg + _collect_bg_job_notifications(sid)
+        return msg + _collect_bg_job_notifications(sid, gate_sid=handoff_gate_sid)
 
-    return "错误：action 必须是 `load`、`save`、`list` 或 `clear` 之一。" + _collect_bg_job_notifications(sid)
+    return "错误：action 必须是 `load`、`save`、`list` 或 `clear` 之一。" + _collect_bg_job_notifications(sid, include_heartbeat=False)
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
@@ -10483,7 +10966,9 @@ async def read_handoff(
     if act == "recent":
         sid, _ = _extract_session_info(ctx)
         res = await asyncio.to_thread(_get_recent_handoff_sync, project_path, include_antigravity)
-        return res + _collect_bg_job_notifications(sid)
+        is_err = _is_tool_error_result(res)
+        gate_sid = _scope_sid_for_path(sid, project_path, remember=False) if (not is_err and str(project_path or "").strip()) else ""
+        return res + _collect_bg_job_notifications(sid, gate_sid=gate_sid, include_heartbeat=not is_err)
     if act in {"load", "list"}:
         return await session_handoff(action=act, project=project, project_path=project_path, ctx=ctx)
     return "错误：action 必须是 `load`、`list` 或 `recent` 之一。"

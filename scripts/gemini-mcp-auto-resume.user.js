@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Web MCP 自动续接 (Web AI Local MCP Auto-Resume)
 // @namespace    https://github.com/729-chazi/web-ai-local-mcp
-// @version      1.7.0
+// @version      1.7.1
 // @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号自动续接，支持发送前自动附带 @Web AI Local MCP 蓝标、模型锁定（默认锁定 Pro，可按需修改目标模型）、自动点击 MCP 工具调用权限确认（优先「始终允许」，回退「允许一次」/「允许」），并支持后台标签页交由本机无头 Chrome 守护自动续接。
 // @author       web-ai-local-mcp
 // @match        https://gemini.google.com/*
@@ -426,7 +426,77 @@
     return null;
   }
 
+  const BLOCK_LINE_TAGS = new Set([
+    'DIV',
+    'P',
+    'LI',
+    'H1',
+    'H2',
+    'H3',
+    'H4',
+    'H5',
+    'H6',
+    'SECTION',
+    'ARTICLE',
+    'HEADER',
+    'FOOTER',
+  ]);
+
+  function getCleanMenuLines(root) {
+    if (!root) return [];
+    const chunks = [];
+    const walk = (node) => {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        chunks.push(node.nodeValue || '');
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      const el = node;
+      const tag = (el.tagName || '').toUpperCase();
+      if (tag === 'BR') {
+        chunks.push('\n');
+        return;
+      }
+      const cls = typeof el.className === 'string' ? el.className : '';
+      if (
+        el.hidden ||
+        el.getAttribute('aria-hidden') === 'true' ||
+        el.getAttribute('role') === 'img' ||
+        tag === 'MAT-ICON' ||
+        tag === 'SVG' ||
+        tag === 'STYLE' ||
+        tag === 'SCRIPT' ||
+        (cls && ICON_CLASS_RE.test(cls))
+      ) {
+        return;
+      }
+      let isBlock = BLOCK_LINE_TAGS.has(tag);
+      if (typeof getComputedStyle === 'function') {
+        try {
+          const st = getComputedStyle(el);
+          if (st && (st.display === 'none' || st.visibility === 'hidden')) return;
+          const disp = String((st && st.display) || '').toLowerCase();
+          if (/^(?:block|flex|grid|list-item|table|table-row|flow-root)$/.test(disp)) {
+            isBlock = true;
+          }
+        } catch (_) {}
+      }
+      if (isBlock) chunks.push('\n');
+      for (const child of el.childNodes || []) walk(child);
+      if (isBlock) chunks.push('\n');
+    };
+    walk(root);
+    return chunks
+      .join('')
+      .split(/\r?\n/)
+      .map((ln) => ln.replace(/\s+/g, ' ').trim())
+      .filter((ln) => ln.length > 0);
+  }
+
   function findModelMenuOption(target) {
+    const cleanTarget = String(target || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    if (!cleanTarget) return null;
     const selectors = [
       '.cdk-overlay-container [role="menuitemradio"]',
       '.cdk-overlay-container [role="menuitem"]',
@@ -445,16 +515,29 @@
         seen.add(item);
         if (!isVisible(item)) continue;
         if (item.disabled || item.getAttribute('aria-disabled') === 'true') continue;
-        const txt = getCleanButtonText(item);
+        const lines = getCleanMenuLines(item);
+        const firstLine = lines[0] || '';
+        const txt = lines.length > 0 ? lines.join(' ') : getCleanButtonText(item);
         const aria = String(item.getAttribute('aria-label') || '').trim();
         const combined = `${txt} ${aria}`.trim();
-        if (!combined || !matchesModelName(combined, target)) continue;
-        if (MODEL_UPGRADE_RE.test(combined)) continue;
-        matches.push({ item, len: combined.length });
+        if (!combined || MODEL_UPGRADE_RE.test(combined)) continue;
+
+        let tier = 99;
+        if (firstLine && firstLine.toLowerCase() === cleanTarget) {
+          tier = 1;
+        } else if (firstLine && matchesModelName(firstLine, target)) {
+          tier = 2;
+        } else if (!firstLine && matchesModelName(combined, target)) {
+          // 仅当菜单项无可见标题文本（如纯 aria-label 项）时才回退到 combined，绝不因副标题包含关键词误切错模型
+          tier = 3;
+        } else {
+          continue;
+        }
+        matches.push({ item, tier, titleLen: firstLine.length || combined.length, len: combined.length });
       }
     }
     if (matches.length === 0) return null;
-    matches.sort((a, b) => a.len - b.len);
+    matches.sort((a, b) => a.tier - b.tier || a.titleLen - b.titleLen || a.len - b.len);
     return matches[0].item;
   }
 
@@ -554,6 +637,14 @@
         }
         closeOpenOverlaysEscape();
         await sleep(100);
+        if (!force) {
+          if (passiveNotFoundKey === notFoundKey) {
+            passiveNotFoundCount += 1;
+          } else {
+            passiveNotFoundKey = notFoundKey;
+            passiveNotFoundCount = 1;
+          }
+        }
         return { ok: false, status: 'verify_failed' };
       } catch (err) {
         console.error('[web-ai-local-mcp model-lock]', err);

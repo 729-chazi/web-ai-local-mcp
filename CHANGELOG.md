@@ -2,6 +2,13 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v2.4.12] - 2026-12-14
+
+### Fixed
+- **Per-project `work_gate` and background-job isolation across concurrent windows (`orchestrator/guard.py`, `mcp_server/work_gate_tool.py`, `server.py`).** Multiple browser tabs or sessions working on different projects no longer share a single mutable gate state, modified-file counter, test/review status, or background-job heartbeat. Gate scopes are now resolved per project root across file tools, `run_command`, `work_gate`, `session_handoff` / `read_handoff`, and background-job tools (`wait_background_job`, `get_background_job`, `send_job_input`).
+- **Hardened shell command analysis for `git commit` gating and test detection (`orchestrator/guard.py`).** Accurately parses nested subshells, command substitutions, here-docs, `cd` / `git -C` / `env` / `sudo` / `xargs` / `find -exec` wrappers, POSIX function definitions, and shell `-c` payloads with trailing or inline options across `sh`, `bash`, `dash`, `zsh`, and `ksh` (including `zsh`/`ksh` inline `-o<optname>` and `-co<optname>` forms).
+- **Tampermonkey auto-resume model preservation (`scripts/gemini-mcp-auto-resume.user.js` v1.7.1).** Prevents the auto-resume userscript from accidentally switching the active web model mid-session.
+
 ## [v2.4.11] - 2026-12-13
 
 ### Added
