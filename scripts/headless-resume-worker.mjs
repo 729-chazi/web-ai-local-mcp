@@ -1262,9 +1262,9 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
       return { matched: matchesTarget(label), label };
     })()`)
     .catch(() => ({ matched: false, label: '' }));
-  if (verifyRes && verifyRes.matched === false) {
+  if (!verifyRes || verifyRes.matched !== true) {
     await dismissMenu();
-    return { ok: false, status: 'verify_failed', target, label: verifyRes.label || '' };
+    return { ok: false, status: 'verify_failed', target, label: (verifyRes && verifyRes.label) || '' };
   }
   return { ok: true, status: 'switched', target };
 }
@@ -1393,6 +1393,16 @@ async function performResumeInHeadless({ url, accountId, lastFingerprint = '', p
         ok: false,
         status: 'error',
       }));
+      if (!modelLock.ok) {
+        return {
+          ok: false,
+          reason: 'model_lock_blocked',
+          status: modelLock.status || 'failed',
+          modelLock,
+          fingerprint: fp,
+          error: `无法切回锁定模型「${modelLock.target || lockModel || process.env.MCP_HEADLESS_LOCK_MODEL || ''}」，已拦截自动续接（${modelLock.status || 'failed'}）`,
+        };
+      }
 
       // 聚焦主输入框并用真 CDP Input.insertText 输入 @Web AI Local MCP
       const focused = await cdp.evalJs(`(() => {
@@ -1669,6 +1679,15 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
         ok: false,
         status: 'error',
       }));
+      if (!modelLock.ok) {
+        return {
+          ok: false,
+          reason: 'model_lock_blocked',
+          status: modelLock.status || 'failed',
+          modelLock,
+          error: `无法切回锁定模型「${modelLock.target || lockModel || process.env.MCP_HEADLESS_LOCK_MODEL || ''}」，已拦截派发（${modelLock.status || 'failed'}）`,
+        };
+      }
       // 思考等级必须是「高」；选不上或核对不了就不发，免得用低思考出一份半成品
       const thinking = await ensureGeminiThinkingHigh(cdp).catch((err) => ({ ok: false, error: String(err && err.message) }));
       if (!thinking.ok) {
