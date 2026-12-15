@@ -660,7 +660,7 @@ def _build_server_icons() -> list[Icon]:
     return icons
 
 
-SERVER_VERSION = "2.4.13"
+SERVER_VERSION = "2.4.14"
 
 mcp = MCPServer(
     name="web-ai-local-mcp",

@@ -1512,6 +1512,93 @@ console.log('USERSCRIPT_MODEL_MATCH_OK');
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
         self.assertIn("USERSCRIPT_MODEL_MATCH_OK", proc.stdout)
 
+    def test_strict_fail_closed_model_lock_blocks_send_on_downgrade(self):
+        """10j-2. 严格 fail-closed 锁模型：无法切回目标模型时，手动发送、自动续接与无头派发均必须拦截发送。"""
+        import shutil
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node not available in PATH")
+
+        root_dir = Path(__file__).resolve().parent.parent
+        js_path = root_dir / "scripts" / "gemini-mcp-auto-resume.user.js"
+        worker_path = root_dir / "scripts" / "headless-resume-worker.mjs"
+        worker_src = worker_path.read_text(encoding="utf-8")
+        self.assertGreaterEqual(worker_src.count("reason: 'model_lock_blocked'"), 2)
+        self.assertIn("if (!verifyRes || verifyRes.matched !== true)", worker_src)
+
+        js_src = js_path.read_text(encoding="utf-8")
+        self.assertGreaterEqual(js_src.count("const needsModelLock = modelLockEnabled && !isCurrentModelLocked();"), 2)
+        self.assertGreaterEqual(js_src.count("if (isAutoMentionSending || isTriggering) {"), 2)
+        self.assertIn("if (modelLockEnabled && blockedModelLockKey === lockBlockKey) return;", js_src)
+        self.assertIn("const canSend = hasText || Boolean(findSendButton());", js_src)
+
+        harness = r"""
+const fs = require('fs');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+function extractFn(name) {
+  const idx = src.indexOf(`async function ${name}(`);
+  if (idx < 0) throw new Error(`missing ${name}`);
+  const bodyStart = src.indexOf(') {', idx);
+  if (bodyStart < 0) throw new Error(`missing body for ${name}`);
+  let depth = 0, started = false, end = idx;
+  for (let i = bodyStart + 2; i < src.length; i++) {
+    if (src[i] === '{') { depth++; started = true; }
+    else if (src[i] === '}') { depth--; if (started && depth === 0) { end = i + 1; break; } }
+  }
+  return src.slice(idx, end);
+}
+
+let modelLockEnabled = true;
+let isAutoMentionSending = false;
+let isTriggering = false;
+let sentCount = 0;
+let clearedCount = 0;
+let warnedReasons = [];
+const CONFIG = { appMentionName: 'Web AI Local MCP', resumeSuffix: '继续' };
+const document = { hidden: false };
+const sleep = async () => {};
+const findComposer = () => ({ tagName: 'DIV', focus() {}, dispatchEvent() { sentCount++; } });
+const getComposerText = () => '';
+const clearComposer = () => { clearedCount++; };
+const moveCaretToEnd = () => {};
+const insertTextIntoComposer = () => {};
+const findMentionOption = () => null;
+const findSendButton = () => ({ click() { sentCount++; } });
+const updateAutoMentionBtn = () => {};
+const reportCurrentSession = () => {};
+const showModelLockBlockedWarning = (st) => { warnedReasons.push(st); };
+const ensureLockedModel = async () => ({ ok: false, status: 'option_not_found' });
+
+eval(extractFn('triggerAutoResume'));
+eval(extractFn('autoAttachMentionAndSend'));
+
+(async () => {
+  await autoAttachMentionAndSend(findComposer(), { attachMention: false });
+  if (sentCount !== 0) throw new Error('manual send was not blocked when model lock failed');
+  if (warnedReasons.length !== 1 || warnedReasons[0] !== 'option_not_found') {
+    throw new Error('missing warning on manual send block');
+  }
+  const resumeOut = await triggerAutoResume();
+  if (!resumeOut || resumeOut.ok !== false || resumeOut.reason !== 'model_lock_blocked') {
+    throw new Error('auto-resume was not blocked when model lock failed: ' + JSON.stringify(resumeOut));
+  }
+  if (sentCount !== 0 || clearedCount !== 0) {
+    throw new Error('auto-resume mutated composer or sent despite model lock block');
+  }
+  console.log('STRICT_MODEL_LOCK_BLOCK_OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", harness, str(js_path)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn("STRICT_MODEL_LOCK_BLOCK_OK", proc.stdout)
+
     def test_round14_prefix_posix_func_heredoc_and_server_heartbeat(self):
         """10k. Round 14 回归：前缀修饰 POSIX 函数定义、$(...) 内 function/f() case、空引号/单引号续行 here-doc、跨行空 case 及 server 错误响应心跳隔离。"""
         import asyncio

@@ -2,6 +2,11 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v2.4.14] - 2026-12-15
+
+### Improved
+- **Strict fail-closed model lock enforcement (`scripts/gemini-mcp-auto-resume.user.js` v1.7.3, `scripts/headless-resume-worker.mjs`).** Model locking now hard-blocks sending across all send paths (manual Enter / Send click even when auto-mention is off or the mention chip is already attached, foreground auto-resume, headless background auto-resume, and headless delegate dispatch) whenever the target model cannot be restored (e.g. after Gemini Web auto-downgrades due to high usage), displaying a red pill warning and floating toast instead of silently sending on a downgraded model. Shift+Click on the model-lock pill now also hints the active page model name for quick target configuration.
+
 ## [v2.4.13] - 2026-12-15
 
 ### Fixed

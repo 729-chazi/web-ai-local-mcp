@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Web MCP 自动续接 (Web AI Local MCP Auto-Resume)
 // @namespace    https://github.com/729-chazi/web-ai-local-mcp
-// @version      1.7.2
+// @version      1.7.3
 // @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号自动续接，支持发送前自动附带 @Web AI Local MCP 蓝标、模型锁定（默认锁定 Pro，可按需修改目标模型）、自动点击 MCP 工具调用权限确认（优先「始终允许」，回退「允许一次」/「允许」），并支持后台标签页交由本机无头 Chrome 守护自动续接。
 // @author       web-ai-local-mcp
 // @match        https://gemini.google.com/*
@@ -54,12 +54,14 @@
   let inFlightModelLockPromise = null;
   let passiveNotFoundKey = '';
   let passiveNotFoundCount = 0;
+  let blockedModelLockKey = '';
   let wasGenerating = false;
   let mutationTimer = null;
   let approveMutationTimer = null;
   let approveCooldownTimer = null;
   let autoApproveFeedbackTimer = null;
   let modelLockFeedbackTimer = null;
+  let modelLockToastTimer = null;
   let autoMentionInterceptorsInstalled = false;
   const clickedApproveButtons = new WeakMap();
 
@@ -374,6 +376,7 @@
   function resetPassiveNotFoundBackoff() {
     passiveNotFoundKey = '';
     passiveNotFoundCount = 0;
+    blockedModelLockKey = '';
   }
 
   function unwrapPickerButton(el) {
@@ -627,6 +630,72 @@
     }
   }
 
+  function getCurrentModelPickerLabel() {
+    const picker = findModelPickerButton();
+    if (!picker) return '';
+    return `${getCleanButtonText(picker)} ${picker.getAttribute('aria-label') || ''}`.trim();
+  }
+
+  function isCurrentModelLocked() {
+    if (!modelLockEnabled || !modelLockTarget) return true;
+    const label = getCurrentModelPickerLabel();
+    return Boolean(label && matchesModelName(label, modelLockTarget));
+  }
+
+  function showModelLockBlockedWarning(status = '') {
+    const picker = findModelPickerButton();
+    const curText = picker ? getCleanButtonText(picker) : '';
+    updateModelLockBtn(`锁模型：已拦截（非${modelLockTarget}）`, true);
+    if (modelLockFeedbackTimer !== null) clearTimeout(modelLockFeedbackTimer);
+    modelLockFeedbackTimer = setTimeout(() => {
+      modelLockFeedbackTimer = null;
+      updateModelLockBtn();
+    }, 4500);
+
+    if (!document.body) return;
+    const toastId = 'web-ai-local-mcp-model-lock-toast';
+    let toast = document.getElementById(toastId);
+    if (!toast) {
+      toast = document.createElement('div');
+      toast.id = toastId;
+      toast.style.cssText = [
+        'position:fixed',
+        'right:18px',
+        'bottom:58px',
+        'z-index:2147483641',
+        'max-width:380px',
+        'padding:10px 14px',
+        'border-radius:12px',
+        'border:1px solid rgba(248,113,113,0.9)',
+        'background:rgba(127,29,29,0.94)',
+        'color:#fef2f2',
+        'font-size:12px',
+        'line-height:1.5',
+        'cursor:pointer',
+        'box-shadow:0 8px 24px rgba(0,0,0,0.36)',
+        'backdrop-filter:blur(8px)',
+        'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif',
+      ].join(';');
+      toast.addEventListener('click', () => {
+        if (modelLockToastTimer !== null) {
+          clearTimeout(modelLockToastTimer);
+          modelLockToastTimer = null;
+        }
+        toast.remove();
+      });
+      document.body.appendChild(toast);
+    }
+    const curDesc = curText ? `「${curText}」` : '未知模型';
+    const reasonTag = status ? `（${status}）` : '';
+    toast.textContent = `已拦截发送：当前模型为${curDesc}，无法切回锁定的「${modelLockTarget}」${reasonTag}。如需放行请关闭「锁模型」或 Shift+点击修改目标模型。`;
+    if (modelLockToastTimer !== null) clearTimeout(modelLockToastTimer);
+    modelLockToastTimer = setTimeout(() => {
+      modelLockToastTimer = null;
+      const el = document.getElementById(toastId);
+      if (el) el.remove();
+    }, 6500);
+  }
+
   async function ensureLockedModel(opts = {}) {
     const force = Boolean(opts && opts.force);
     if (!modelLockEnabled || !modelLockTarget) return { ok: true, status: 'disabled' };
@@ -738,7 +807,11 @@
       return { ok: false, reason: 'draft_present' };
     }
 
-    await ensureLockedModel({ force: true });
+    const lockRes = await ensureLockedModel({ force: true });
+    if (modelLockEnabled && lockRes && !lockRes.ok) {
+      showModelLockBlockedWarning(lockRes.status);
+      return { ok: false, reason: 'model_lock_blocked', status: lockRes.status };
+    }
     clearComposer(composer);
     await sleep(120);
 
@@ -831,30 +904,41 @@
     sel.addRange(range);
   }
 
-  async function autoAttachMentionAndSend(composer) {
+  async function autoAttachMentionAndSend(composer, opts = {}) {
+    const shouldAttachMention = !opts || opts.attachMention !== false;
     if (!composer || isAutoMentionSending || isTriggering) return;
     isAutoMentionSending = true;
-    updateAutoMentionBtn('自动@：挂载中...');
+    if (shouldAttachMention) {
+      updateAutoMentionBtn('自动@：挂载中...');
+    }
     try {
-      await ensureLockedModel({ force: true });
-      moveCaretToEnd(composer);
-      const curText = getComposerText(composer);
-      const prefix = curText && !/\s$/.test(curText) ? ' ' : '';
-      insertTextIntoComposer(composer, `${prefix}@${CONFIG.appMentionName}`);
-
-      let pickedMention = false;
-      const deadline = Date.now() + (document.hidden ? 4500 : 1800);
-      while (Date.now() < deadline) {
-        const option = findMentionOption(CONFIG.appMentionName);
-        if (option) {
-          option.click();
-          pickedMention = true;
-          break;
+      if (modelLockEnabled) {
+        const lockRes = await ensureLockedModel({ force: true });
+        if (lockRes && !lockRes.ok) {
+          showModelLockBlockedWarning(lockRes.status);
+          return;
         }
-        await sleep(100);
       }
+      if (shouldAttachMention) {
+        moveCaretToEnd(composer);
+        const curText = getComposerText(composer);
+        const prefix = curText && !/\s$/.test(curText) ? ' ' : '';
+        insertTextIntoComposer(composer, `${prefix}@${CONFIG.appMentionName}`);
 
-      await sleep(pickedMention ? 220 : 140);
+        let pickedMention = false;
+        const deadline = Date.now() + (document.hidden ? 4500 : 1800);
+        while (Date.now() < deadline) {
+          const option = findMentionOption(CONFIG.appMentionName);
+          if (option) {
+            option.click();
+            pickedMention = true;
+            break;
+          }
+          await sleep(100);
+        }
+
+        await sleep(pickedMention ? 220 : 140);
+      }
 
       const sendDeadline = Date.now() + 1200;
       let sent = false;
@@ -889,22 +973,30 @@
     document.addEventListener(
       'keydown',
       (ev) => {
-        if (isAutoMentionSending || isTriggering) return;
         if (!ev.isTrusted) return;
         if (ev.key !== 'Enter' || ev.shiftKey || ev.ctrlKey || ev.metaKey || ev.altKey) return;
         if (ev.isComposing || ev.keyCode === 229) return;
         const composer = findComposer();
         if (!composer || !composer.contains(ev.target)) return;
+        if (isAutoMentionSending || isTriggering) {
+          ev.preventDefault();
+          ev.stopImmediatePropagation();
+          return;
+        }
         if (isMentionMenuOpen() || isGenerating()) return;
-        if (getComposerText(composer).length === 0) return;
-        if (!autoMentionEnabled || hasMentionChip(composer, CONFIG.appMentionName)) {
+        const hasText = getComposerText(composer).length > 0;
+        const canSend = hasText || Boolean(findSendButton());
+        if (!canSend) return;
+        const needsMention = hasText && autoMentionEnabled && !hasMentionChip(composer, CONFIG.appMentionName);
+        const needsModelLock = modelLockEnabled && !isCurrentModelLocked();
+        if (!needsMention && !needsModelLock) {
           reportCurrentSession({ resetBackoff: true });
           return;
         }
 
         ev.preventDefault();
         ev.stopImmediatePropagation();
-        autoAttachMentionAndSend(composer);
+        autoAttachMentionAndSend(composer, { attachMention: needsMention });
       },
       true
     );
@@ -912,7 +1004,6 @@
     document.addEventListener(
       'click',
       (ev) => {
-        if (isAutoMentionSending || isTriggering) return;
         if (!ev.isTrusted) return;
         const btn =
           ev.target && ev.target.closest
@@ -923,15 +1014,22 @@
         if (!btn || !isVisible(btn) || btn.disabled || btn.getAttribute('aria-disabled') === 'true') return;
         const composer = findComposer();
         if (!composer || isGenerating()) return;
-        if (getComposerText(composer).length === 0) return;
-        if (!autoMentionEnabled || hasMentionChip(composer, CONFIG.appMentionName)) {
+        if (isAutoMentionSending || isTriggering) {
+          ev.preventDefault();
+          ev.stopImmediatePropagation();
+          return;
+        }
+        const hasText = getComposerText(composer).length > 0;
+        const needsMention = hasText && autoMentionEnabled && !hasMentionChip(composer, CONFIG.appMentionName);
+        const needsModelLock = modelLockEnabled && !isCurrentModelLocked();
+        if (!needsMention && !needsModelLock) {
           reportCurrentSession({ resetBackoff: true });
           return;
         }
 
         ev.preventDefault();
         ev.stopImmediatePropagation();
-        autoAttachMentionAndSend(composer);
+        autoAttachMentionAndSend(composer, { attachMention: needsMention });
       },
       true
     );
@@ -1268,7 +1366,10 @@
     });
     modelLockBtn.addEventListener('click', (ev) => {
       if (ev.shiftKey) {
-        const nextName = window.prompt('请输入要锁定的 Gemini 模型名称（如 Pro / Thinking / Flash）：', modelLockTarget);
+        const curPicker = findModelPickerButton();
+        const curName = curPicker ? getCleanButtonText(curPicker) : '';
+        const hint = curName ? `（当前页面模型：${curName}）` : '';
+        const nextName = window.prompt(`请输入要锁定的 Gemini 模型名称${hint}：`, modelLockTarget);
         if (nextName !== null && nextName.trim()) {
           modelLockTarget = nextName.trim().slice(0, 32);
           localStorage.setItem(CONFIG.modelLockTargetStorageKey, modelLockTarget);
@@ -1302,13 +1403,13 @@
     updatePill();
   }
 
-  function updateModelLockBtn(extra = '') {
+  function updateModelLockBtn(extra = '', isWarning = false) {
     const btn = document.getElementById('web-ai-local-mcp-model-lock-btn');
     if (!btn) return;
     if (extra) {
       btn.textContent = extra;
-      btn.style.opacity = '0.96';
-      btn.style.borderColor = 'rgba(167,139,250,0.88)';
+      btn.style.opacity = '0.98';
+      btn.style.borderColor = isWarning ? 'rgba(248,113,113,0.92)' : 'rgba(167,139,250,0.88)';
       return;
     }
     if (modelLockEnabled) {
@@ -1392,6 +1493,7 @@
       consecutiveCount = 0;
       pendingStableFingerprint = '';
       pendingStableTicks = 0;
+      blockedModelLockKey = '';
       const switchedResp = getLatestModelResponse();
       if (switchedResp && switchedResp.text) {
         awaitingPostSwitchSnapshot = false;
@@ -1453,6 +1555,8 @@
     const tail = latest.text.slice(-260);
     const fingerprint = `${location.pathname}::${latest.count}::${tail}`;
     if (fingerprint === lastHandledFingerprint) return;
+    const lockBlockKey = `${fingerprint}::${modelLockTarget.toLowerCase()}`;
+    if (modelLockEnabled && blockedModelLockKey === lockBlockKey) return;
 
     // 连续两次检查均未在生成中且末尾指纹一致，避免流式间隙提前触发
     if (fingerprint !== pendingStableFingerprint) {
@@ -1489,6 +1593,13 @@
           updatePill(`无头已续接 (${consecutiveCount})`);
           return;
         }
+        if (remote && remote.reason === 'model_lock_blocked') {
+          blockedModelLockKey = lockBlockKey;
+          showModelLockBlockedWarning(remote.status || 'headless_blocked');
+          lastTriggerAt = Date.now();
+          updatePill(`已拦截·非${modelLockTarget}`);
+          return;
+        }
         if (remote && (remote.reason === 'in_progress' || remote.reason === 'timeout' || remote.reason === 'cooldown')) {
           // 无头端已在处理或冷却中，避免回退到页面内造成双重发送
           updatePill(remote.reason === 'timeout' ? '无头处理超时' : '无头处理中...');
@@ -1503,6 +1614,10 @@
         consecutiveCount += 1;
         lastTriggerAt = Date.now();
         updatePill(`已续接 (${consecutiveCount})`);
+      } else if (outcome.reason === 'model_lock_blocked') {
+        blockedModelLockKey = lockBlockKey;
+        lastTriggerAt = Date.now();
+        updatePill(`已拦截·非${modelLockTarget}`);
       } else if (outcome.reason === 'draft_present') {
         // 前台输入框已有用户草稿时，不覆盖草稿，改为移交无头 Chrome 独立配置代发续接
         updatePill('保留草稿 · 移交无头续接...');
@@ -1522,6 +1637,11 @@
           consecutiveCount += 1;
           lastTriggerAt = Date.now();
           updatePill(`无头已续接 · 草稿已保留 (${consecutiveCount})`);
+        } else if (remote && remote.reason === 'model_lock_blocked') {
+          blockedModelLockKey = lockBlockKey;
+          showModelLockBlockedWarning(remote.status || 'headless_blocked');
+          lastTriggerAt = Date.now();
+          updatePill(`已拦截·非${modelLockTarget}`);
         } else if (remote && (remote.reason === 'in_progress' || remote.reason === 'cooldown')) {
           updatePill('无头处理中 · 草稿已保留');
         } else {
