@@ -1456,6 +1456,50 @@ const picked = findModelMenuOption('Pro');
 if (!picked || picked.getAttribute('id') !== 'pro') {
   throw new Error('failed to pick real Pro option');
 }
+
+// 场景 4：半屏 <gem-menu-item>（首行分类描述 + .sublabel 短模型名 + upsell 项）
+const gemAlpha = mkEl('gem-menu-item', { id: 'gem-alpha', 'data-test-id': 'bard-mode-option-alpha' }, [
+  mkEl('span', { _display: 'inline' }, [mkText('日常帮助')]),
+  mkEl('div', { className: 'sublabel', _display: 'block' }, [mkText('4 Alpha')]),
+]);
+const gemBeta = mkEl('gem-menu-item', { id: 'gem-beta', 'data-test-id': 'bard-mode-option-beta' }, [
+  mkEl('span', { _display: 'inline' }, [mkText('更深入的分析')]),
+  mkEl('div', { className: 'sublabel', _display: 'block' }, [mkText('4 Beta')]),
+]);
+const gemUpsell = mkEl('gem-menu-item', { id: 'gem-upsell', 'data-test-id': 'bard-mode-option-upsell_MODE_CATEGORY_ULTRA' }, [
+  mkEl('span', { _display: 'inline' }, [mkText('代码和复杂工作')]),
+  mkEl('div', { className: 'sublabel', _display: 'block' }, [mkText('4 Gamma')]),
+]);
+items = [gemAlpha, gemBeta, gemUpsell];
+if (findModelMenuOption('Pro') !== null) {
+  throw new Error('gem-menu falsely matched Pro when absent');
+}
+const pickedBeta = findModelMenuOption('Beta');
+if (!pickedBeta || pickedBeta.getAttribute('id') !== 'gem-beta') {
+  throw new Error('gem-menu failed to match short sublabel Beta');
+}
+if (findModelMenuOption('Gamma') !== null) {
+  throw new Error('gem-menu failed to skip upsell item');
+}
+
+// 场景 5：带小数点版本号的短 sublabel（如 3.1 Pro）应能正常命中，中文模式首行（如「快速」）副标题含 Pro 不得误命中
+const gemVersioned = mkEl('gem-menu-item', { id: 'gem-ver', 'data-test-id': 'bard-mode-option-ver' }, [
+  mkEl('span', { _display: 'inline' }, [mkText('更深入的分析')]),
+  mkEl('div', { className: 'sublabel', _display: 'block' }, [mkText('3.1 Pro')]),
+]);
+const zhFastWithProSub = mkEl('button', { id: 'zh-fast' }, [
+  mkEl('div', {}, [mkText('快速')]),
+  mkEl('div', {}, [mkText('比 Pro 更轻量')]),
+]);
+items = [zhFastWithProSub];
+if (findModelMenuOption('Pro') !== null) {
+  throw new Error('zh fast subtitle falsely matched Pro');
+}
+items = [zhFastWithProSub, gemVersioned];
+const pickedVer = findModelMenuOption('Pro');
+if (!pickedVer || pickedVer.getAttribute('id') !== 'gem-ver') {
+  throw new Error('versioned decimal sublabel 3.1 Pro failed to match');
+}
 console.log('USERSCRIPT_MODEL_MATCH_OK');
 """
         proc = subprocess.run(
