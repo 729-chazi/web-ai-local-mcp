@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Web MCP 自动续接 (Web AI Local MCP Auto-Resume)
 // @namespace    https://github.com/729-chazi/web-ai-local-mcp
-// @version      1.7.1
+// @version      1.7.2
 // @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号自动续接，支持发送前自动附带 @Web AI Local MCP 蓝标、模型锁定（默认锁定 Pro，可按需修改目标模型）、自动点击 MCP 工具调用权限确认（优先「始终允许」，回退「允许一次」/「允许」），并支持后台标签页交由本机无头 Chrome 守护自动续接。
 // @author       web-ai-local-mcp
 // @match        https://gemini.google.com/*
@@ -348,6 +348,7 @@
 
   function hasVisibleOverlay() {
     const selectors = [
+      'gem-menu',
       '.cdk-overlay-pane',
       '[role="menu"]',
       '[role="dialog"]',
@@ -375,6 +376,19 @@
     passiveNotFoundCount = 0;
   }
 
+  function unwrapPickerButton(el) {
+    if (!el) return null;
+    if ((el.tagName || '').toUpperCase() === 'BUTTON') return el;
+    const inner = el.querySelector && el.querySelector('button');
+    if (inner) {
+      if (isVisible(inner) && !inner.disabled && inner.getAttribute('aria-disabled') !== 'true') {
+        return inner;
+      }
+      return null;
+    }
+    return el;
+  }
+
   function findModelPickerButton() {
     const controlBar = document.getElementById('web-ai-local-mcp-control-bar');
     const explicitSelectors = [
@@ -389,7 +403,8 @@
         if (!btn || (controlBar && controlBar.contains(btn))) continue;
         if (!isVisible(btn) || btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
         if (btn.closest('model-response, user-query, nav, aside, mat-dialog-container, [role="dialog"]')) continue;
-        return btn;
+        const resolved = unwrapPickerButton(btn);
+        if (resolved) return resolved;
       }
     }
 
@@ -497,7 +512,12 @@
   function findModelMenuOption(target) {
     const cleanTarget = String(target || '').replace(/\s+/g, ' ').trim().toLowerCase();
     if (!cleanTarget) return null;
+    const descFirstLineRe =
+      /(?:^|[^a-z0-9])(?:fast|thinking|pro|flash|ultra|2\.5|3\.0|3\.1|4\.0)(?:$|[^a-z0-9])|(?:快速|思考|推理)/i;
     const selectors = [
+      'gem-menu gem-menu-item',
+      'gem-menu [role="menuitemradio"]',
+      'gem-menu [role="menuitem"]',
       '.cdk-overlay-container [role="menuitemradio"]',
       '.cdk-overlay-container [role="menuitem"]',
       '.cdk-overlay-container [role="option"]',
@@ -515,25 +535,46 @@
         seen.add(item);
         if (!isVisible(item)) continue;
         if (item.disabled || item.getAttribute('aria-disabled') === 'true') continue;
+        const dtid = String(item.getAttribute('data-test-id') || '').toLowerCase();
+        const modeId = String(item.getAttribute('data-mode-id') || '').toLowerCase();
+        if (dtid.includes('upsell') || modeId.includes('upsell')) continue;
         const lines = getCleanMenuLines(item);
         const firstLine = lines[0] || '';
+        const sublabelEl = item.querySelector && item.querySelector('.sublabel');
+        const subLine = sublabelEl ? getCleanMenuLines(sublabelEl).join(' ').trim() : lines[1] || '';
         const txt = lines.length > 0 ? lines.join(' ') : getCleanButtonText(item);
         const aria = String(item.getAttribute('aria-label') || '').trim();
         const combined = `${txt} ${aria}`.trim();
         if (!combined || MODEL_UPGRADE_RE.test(combined)) continue;
 
+        const isShortModelSublabel =
+          Boolean(subLine) &&
+          subLine.length <= 28 &&
+          !/[。！？!?]|\.(?:\s|$)/.test(subLine) &&
+          !descFirstLineRe.test(firstLine);
+
         let tier = 99;
+        let matchLen = firstLine.length || combined.length;
         if (firstLine && firstLine.toLowerCase() === cleanTarget) {
           tier = 1;
+          matchLen = firstLine.length;
         } else if (firstLine && matchesModelName(firstLine, target)) {
           tier = 2;
-        } else if (!firstLine && matchesModelName(combined, target)) {
-          // 仅当菜单项无可见标题文本（如纯 aria-label 项）时才回退到 combined，绝不因副标题包含关键词误切错模型
+          matchLen = firstLine.length;
+        } else if (isShortModelSublabel && subLine.toLowerCase() === cleanTarget) {
           tier = 3;
+          matchLen = subLine.length;
+        } else if (isShortModelSublabel && matchesModelName(subLine, target)) {
+          tier = 4;
+          matchLen = subLine.length;
+        } else if (!firstLine && matchesModelName(combined, target)) {
+          // 仅当菜单项无可见标题文本（如纯 aria-label 项）时才回退到 combined，绝不因长描述副标题包含关键词误切错模型
+          tier = 5;
+          matchLen = combined.length;
         } else {
           continue;
         }
-        matches.push({ item, tier, titleLen: firstLine.length || combined.length, len: combined.length });
+        matches.push({ item, tier, titleLen: matchLen, len: combined.length });
       }
     }
     if (matches.length === 0) return null;
@@ -541,23 +582,47 @@
     return matches[0].item;
   }
 
-  function closeOpenOverlaysEscape() {
-    const targetEl =
+  async function closeOpenOverlaysEscape(picker = null) {
+    const targets = [];
+    for (const sel of ['gem-menu', '[role="menu"]', '.cdk-overlay-pane']) {
+      for (const el of document.querySelectorAll(sel)) {
+        if (isVisible(el)) targets.push(el);
+      }
+    }
+    const active =
       document.activeElement && document.activeElement !== document.body
         ? document.activeElement
         : document.body || document;
-    for (const type of ['keydown', 'keyup']) {
+    targets.push(active);
+    for (const targetEl of targets) {
+      for (const type of ['keydown', 'keyup']) {
+        try {
+          targetEl.dispatchEvent(
+            new KeyboardEvent(type, {
+              key: 'Escape',
+              code: 'Escape',
+              keyCode: 27,
+              which: 27,
+              bubbles: true,
+              cancelable: true,
+            })
+          );
+        } catch (_) {}
+      }
+    }
+    // 半屏 <gem-menu> 不响应合成 Escape，点击可见遮罩层并等待退场动画后再判断是否仍需收起按钮，避免二次点开
+    for (const bd of document.querySelectorAll('.cdk-overlay-backdrop')) {
+      if (isVisible(bd)) {
+        try {
+          bd.click();
+        } catch (_) {}
+      }
+    }
+    await sleep(120);
+    const stillOpen = Array.from(document.querySelectorAll('gem-menu, [role="menu"]')).some((el) => isVisible(el));
+    if (stillOpen && picker && isVisible(picker)) {
       try {
-        targetEl.dispatchEvent(
-          new KeyboardEvent(type, {
-            key: 'Escape',
-            code: 'Escape',
-            keyCode: 27,
-            which: 27,
-            bubbles: true,
-            cancelable: true,
-          })
-        );
+        picker.click();
       } catch (_) {}
     }
   }
@@ -607,8 +672,8 @@
           if (picked) break;
         }
         if (!picked) {
-          closeOpenOverlaysEscape();
-          await sleep(120);
+          await closeOpenOverlaysEscape(picker);
+          await sleep(80);
           if (!force) {
             if (passiveNotFoundKey === notFoundKey) {
               passiveNotFoundCount += 1;
@@ -618,6 +683,11 @@
             }
           }
           return { ok: false, status: 'option_not_found' };
+        }
+        if (picked.getAttribute('aria-checked') === 'true' || picked.classList.contains('selected')) {
+          await closeOpenOverlaysEscape(picker);
+          resetPassiveNotFoundBackoff();
+          return { ok: true, status: 'already_locked' };
         }
         clickApproveElement(picked);
         await sleep(260);
@@ -635,8 +705,8 @@
           }, 1800);
           return { ok: true, status: 'switched' };
         }
-        closeOpenOverlaysEscape();
-        await sleep(100);
+        await closeOpenOverlaysEscape(picker);
+        await sleep(80);
         if (!force) {
           if (passiveNotFoundKey === notFoundKey) {
             passiveNotFoundCount += 1;
@@ -648,7 +718,7 @@
         return { ok: false, status: 'verify_failed' };
       } catch (err) {
         console.error('[web-ai-local-mcp model-lock]', err);
-        closeOpenOverlaysEscape();
+        await closeOpenOverlaysEscape(picker);
         return { ok: false, status: 'error' };
       } finally {
         if (inFlightModelLockPromise === run) {

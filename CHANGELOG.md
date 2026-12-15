@@ -2,6 +2,11 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v2.4.13] - 2026-12-15
+
+### Fixed
+- **Half-screen / narrow-viewport top-left model picker locking (`scripts/gemini-mcp-auto-resume.user.js` v1.7.2, `scripts/headless-resume-worker.mjs`).** Unwraps the `<gem-button>` host in narrow layouts to click and read the inner `<button>` (preserving `aria-label`), supports `<gem-menu>` / `<gem-menu-item>` items whose short model label sits in `.sublabel` while still ignoring long descriptive subtitles and `upsell` entries, and dismisses `<gem-menu>` reliably via `.cdk-overlay-backdrop` (since synthetic `Escape` does not close `<gem-menu>`) so an unmatched lock target never leaves the top-left menu open or causes accidental model switches.
+
 ## [v2.4.12] - 2026-12-14
 
 ### Fixed

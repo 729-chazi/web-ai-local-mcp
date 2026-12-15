@@ -914,6 +914,13 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
       } catch {}
       return (el.innerText || el.textContent || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
     };
+    const unwrapPicker = (el) => {
+      if (!el) return null;
+      if ((el.tagName || '').toUpperCase() === 'BUTTON') return el;
+      const inner = el.querySelector && el.querySelector('button');
+      if (inner) return isVis(inner) ? inner : null;
+      return el;
+    };
     const findPicker = () => {
       const explicitSels = [
         '[data-test-id="bard-mode-menu-button"]',
@@ -926,7 +933,8 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
         for (const btn of document.querySelectorAll(sel)) {
           if (!isVis(btn)) continue;
           if (btn.closest('model-response, user-query, nav, aside, mat-dialog-container, [role="dialog"]')) continue;
-          return btn;
+          const resolved = unwrapPicker(btn);
+          if (resolved) return resolved;
         }
       }
       const fallbackSels = [
@@ -972,7 +980,11 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
 
   const pickOptionExpr = `(() => {
     const target = ${JSON.stringify(target)};
+    const cleanTarget = target.replace(/\\s+/g, ' ').trim().toLowerCase();
     const upgradeRe = /(?:upgrade|subscribe|升级|订阅)/i;
+    const descFirstLineRe = /(?:^|[^a-z0-9])(?:fast|thinking|pro|flash|ultra|2\\.5|3\\.0|3\\.1|4\\.0)(?:$|[^a-z0-9])|(?:快速|思考|推理)/i;
+    const iconClassRe = /(?:^|\\s)(?:mat-icon|material-icons|material-symbols|google-symbols|google-material-icons)/;
+    const blockTags = new Set(['DIV', 'P', 'LI', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER']);
     const matchesTarget = (txt) => {
       const clean = String(txt || '').replace(/\\s+/g, ' ').trim();
       if (!clean) return false;
@@ -982,7 +994,57 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
       }
       return clean.toLowerCase().includes(target.toLowerCase());
     };
+    const getLines = (root) => {
+      if (!root) return [];
+      const chunks = [];
+      const walk = (node) => {
+        if (!node) return;
+        if (node.nodeType === 3) {
+          chunks.push(node.nodeValue || '');
+          return;
+        }
+        if (node.nodeType !== 1) return;
+        const tag = (node.tagName || '').toUpperCase();
+        if (tag === 'BR') {
+          chunks.push('\\n');
+          return;
+        }
+        const cls = typeof node.className === 'string' ? node.className : '';
+        if (
+          node.hidden ||
+          node.getAttribute('aria-hidden') === 'true' ||
+          node.getAttribute('role') === 'img' ||
+          tag === 'MAT-ICON' ||
+          tag === 'SVG' ||
+          tag === 'STYLE' ||
+          tag === 'SCRIPT' ||
+          (cls && iconClassRe.test(cls))
+        ) {
+          return;
+        }
+        let isBlock = blockTags.has(tag);
+        try {
+          const st = getComputedStyle(node);
+          if (st && (st.display === 'none' || st.visibility === 'hidden')) return;
+          if (st && /^(?:block|flex|grid|list-item|table|table-row|flow-root)$/.test(String(st.display || '').toLowerCase())) {
+            isBlock = true;
+          }
+        } catch {}
+        if (isBlock) chunks.push('\\n');
+        for (const ch of node.childNodes || []) walk(ch);
+        if (isBlock) chunks.push('\\n');
+      };
+      walk(root);
+      return chunks
+        .join('')
+        .split(/\\r?\\n/)
+        .map((l) => l.replace(/\\s+/g, ' ').trim())
+        .filter(Boolean);
+    };
     const sels = [
+      'gem-menu gem-menu-item',
+      'gem-menu [role="menuitemradio"]',
+      'gem-menu [role="menuitem"]',
       '.cdk-overlay-container [role="menuitemradio"]',
       '.cdk-overlay-container [role="menuitem"]',
       '.cdk-overlay-container [role="option"]',
@@ -1001,24 +1063,51 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
         const r = item.getBoundingClientRect();
         if (r.width <= 0 || r.height <= 0) continue;
         if (item.disabled || item.getAttribute('aria-disabled') === 'true') continue;
-        let cleanTxt = '';
-        try {
-          const clone = item.cloneNode(true);
-          clone.querySelectorAll('mat-icon, svg, [aria-hidden="true"]').forEach((n) => n.remove());
-          cleanTxt = (clone.innerText || clone.textContent || '').replace(/\\s+/g, ' ').trim();
-        } catch {
-          cleanTxt = (item.innerText || item.textContent || '').replace(/\\s+/g, ' ').trim();
+        const dtid = String(item.getAttribute('data-test-id') || '').toLowerCase();
+        const modeId = String(item.getAttribute('data-mode-id') || '').toLowerCase();
+        if (dtid.includes('upsell') || modeId.includes('upsell')) continue;
+        const lines = getLines(item);
+        const firstLine = lines[0] || '';
+        const subEl = item.querySelector && item.querySelector('.sublabel');
+        const subLine = subEl ? getLines(subEl).join(' ').trim() : (lines[1] || '');
+        const txt = (lines.join(' ') + ' ' + (item.getAttribute('aria-label') || '')).replace(/\\s+/g, ' ').trim();
+        if (!txt || upgradeRe.test(txt)) continue;
+        const isShortModelSub =
+          Boolean(subLine) &&
+          subLine.length <= 28 &&
+          !/[。！？!?]|\\.(?:\\s|$)/.test(subLine) &&
+          !descFirstLineRe.test(firstLine);
+        let tier = 99;
+        let titleLen = firstLine.length || txt.length;
+        if (firstLine && firstLine.toLowerCase() === cleanTarget) {
+          tier = 1;
+          titleLen = firstLine.length;
+        } else if (firstLine && matchesTarget(firstLine)) {
+          tier = 2;
+          titleLen = firstLine.length;
+        } else if (isShortModelSub && subLine.toLowerCase() === cleanTarget) {
+          tier = 3;
+          titleLen = subLine.length;
+        } else if (isShortModelSub && matchesTarget(subLine)) {
+          tier = 4;
+          titleLen = subLine.length;
+        } else if (!firstLine && matchesTarget(txt)) {
+          tier = 5;
+          titleLen = txt.length;
+        } else {
+          continue;
         }
-        const txt = (cleanTxt + ' ' + (item.getAttribute('aria-label') || '')).replace(/\\s+/g, ' ').trim();
-        if (!txt || !matchesTarget(txt)) continue;
-        if (upgradeRe.test(txt)) continue;
-        matches.push({ item, len: txt.length });
+        matches.push({ item, tier, titleLen, len: txt.length });
       }
     }
     if (matches.length === 0) return false;
-    matches.sort((a, b) => a.len - b.len);
-    matches[0].item.click();
-    return true;
+    matches.sort((a, b) => a.tier - b.tier || a.titleLen - b.titleLen || a.len - b.len);
+    const chosen = matches[0].item;
+    if (chosen.getAttribute('aria-checked') === 'true' || chosen.classList.contains('selected')) {
+      return 'already';
+    }
+    chosen.click();
+    return 'clicked';
   })()`;
 
   let picked = false;
@@ -1029,15 +1118,55 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
     if (picked) break;
   }
 
-  if (!picked) {
+  const dismissMenu = async () => {
     await cdp
       .send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
       .catch(() => {});
     await cdp
       .send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
       .catch(() => {});
+    await cdp
+      .evalJs(`(() => {
+        const isVis = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+        for (const bd of document.querySelectorAll('.cdk-overlay-backdrop')) {
+          if (isVis(bd)) { try { bd.click(); } catch {} }
+        }
+      })()`)
+      .catch(() => {});
+    await sleep(120);
+    await cdp
+      .evalJs(`(() => {
+        const isVis = (el) => {
+          if (!el) return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0 && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+        };
+        const stillOpen = Array.from(document.querySelectorAll('gem-menu, [role="menu"]')).some((el) => {
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        });
+        if (!stillOpen) return;
+        for (const host of document.querySelectorAll('[data-test-id="bard-mode-menu-button"]')) {
+          if (!isVis(host)) continue;
+          const inner = (host.tagName || '').toUpperCase() === 'BUTTON' ? host : (host.querySelector && host.querySelector('button'));
+          const btn = inner ? (isVis(inner) ? inner : null) : host;
+          if (btn) {
+            try { btn.click(); } catch {}
+            break;
+          }
+        }
+      })()`)
+      .catch(() => {});
+  };
+
+  if (!picked) {
+    await dismissMenu();
     await sleep(120);
     return { ok: false, status: 'option_not_found', target };
+  }
+  if (picked === 'already') {
+    await dismissMenu();
+    return { ok: true, status: 'already_locked', target };
   }
 
   await sleep(300);
@@ -1082,7 +1211,17 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
         for (const btn of document.querySelectorAll(sel)) {
           if (!isVis(btn)) continue;
           if (btn.closest('model-response, user-query, nav, aside, mat-dialog-container, [role="dialog"]')) continue;
-          picker = btn;
+          if ((btn.tagName || '').toUpperCase() !== 'BUTTON') {
+            const inner = btn.querySelector && btn.querySelector('button');
+            if (inner) {
+              if (!isVis(inner)) continue;
+              picker = inner;
+            } else {
+              picker = btn;
+            }
+          } else {
+            picker = btn;
+          }
           break;
         }
         if (picker) break;
@@ -1124,12 +1263,7 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
     })()`)
     .catch(() => ({ matched: false, label: '' }));
   if (verifyRes && verifyRes.matched === false) {
-    await cdp
-      .send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
-      .catch(() => {});
-    await cdp
-      .send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
-      .catch(() => {});
+    await dismissMenu();
     return { ok: false, status: 'verify_failed', target, label: verifyRes.label || '' };
   }
   return { ok: true, status: 'switched', target };
