@@ -2492,7 +2492,7 @@ async function runAiStudioWebInHeadless({
       }
 
       let state = null;
-      const loadDeadline = Math.min(totalDeadline, Date.now() + 25000);
+      const loadDeadline = Math.min(totalDeadline, Date.now() + 40000);
       // 刚启动的无头浏览器会先经 accounts.google.com 被动续登再跳回，瞬间看到登录页不算未登录：
       // 登录页要连续停留 8 秒（或到加载时限）才判定登录态失效
       let loginSince = 0;
@@ -2527,7 +2527,7 @@ async function runAiStudioWebInHeadless({
         try {
           navStartedAt = Date.now();
           await cdp.send('Page.navigate', { url: 'https://aistudio.google.com/prompts/new_chat' }, 20000);
-          const retryDeadline = Math.min(totalDeadline, Date.now() + 25000);
+          const retryDeadline = Math.min(totalDeadline, Date.now() + 30000);
           while (Date.now() < retryDeadline) {
             await sleep(700);
             try {
