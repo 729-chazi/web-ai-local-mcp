@@ -1703,6 +1703,7 @@ def _run_aistudio_web_rotation(
 
     attempts: list[dict[str, str]] = []
     any_needs_human = False
+    auth_required_accounts: list[str] = []
     all_quota = True
     last_res: dict[str, Any] = {}
     multi_account = len(candidates) > 1
@@ -1789,6 +1790,8 @@ def _run_aistudio_web_rotation(
         all_quota = False
         if res.get("needs_human") or reason in ("auth_required", "login_in_progress"):
             any_needs_human = True
+            if acct not in auth_required_accounts:
+                auth_required_accounts.append(acct)
 
         if not multi_account or reason not in _AISTUDIO_ROTATABLE_FAILURES:
             break
@@ -1813,6 +1816,12 @@ def _run_aistudio_web_rotation(
 
     out = dict(last_res or {"ok": False, "reason": "all_accounts_failed", "error": "所有 AI Studio 账号均执行失败"})
     out["attempts"] = attempts
+    if auth_required_accounts:
+        out["auth_required_accounts"] = auth_required_accounts
+        missing = ", ".join(auth_required_accounts)
+        err_text = str(out.get("error") or "")
+        if missing and missing not in err_text:
+            out["error"] = f"{err_text}（以下账号需重新登录: {missing}）"
     if any_needs_human:
         out["needs_human"] = True
     return out
