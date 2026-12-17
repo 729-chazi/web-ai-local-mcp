@@ -22,7 +22,7 @@ import uuid
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 try:
     from zoneinfo import ZoneInfo
 except Exception:  # pragma: no cover - Python <3.9 fallback
@@ -57,8 +57,53 @@ _WATCHED_SESSIONS: dict[str, dict[str, Any]] = {}
 _RECENT_EVENTS: deque[dict[str, Any]] = deque(maxlen=_MAX_RECENT_EVENTS)
 _LAST_ERROR = ""
 _TOTAL_RESUMED = 0
-_AISTUDIO_QUOTA_EXHAUSTED: dict[str, str] = {}
+_AISTUDIO_QUOTA_EXHAUSTED: dict[str, dict[str, Any]] = {}
 _AISTUDIO_QUOTA_LOADED: bool = False
+_DEFAULT_AISTUDIO_QUOTA_COOLDOWN_SECONDS: float = 3600.0
+_ACTIVITY_HOOK: Callable[..., None] | None = None
+
+
+def set_activity_hook(callback: Callable[..., None] | None) -> None:
+    """Register an optional server activity-monitor callback invoked on AI Studio delegation milestones."""
+    global _ACTIVITY_HOOK
+    _ACTIVITY_HOOK = callback
+
+
+def _emit_activity(
+    action: str,
+    target: str,
+    summary: str,
+    *,
+    status: str = "ok",
+    category: str = "mutation",
+    project_hint: str = "",
+    duration_ms: int | None = None,
+) -> None:
+    hook = _ACTIVITY_HOOK
+    if hook is None:
+        return
+    try:
+        hook(
+            action,
+            target,
+            summary,
+            status=status,
+            category=category,
+            project_hint=project_hint,
+            duration_ms=duration_ms,
+        )
+    except Exception:
+        pass
+
+
+def _aistudio_quota_cooldown_seconds() -> float:
+    raw = str(os.environ.get("MCP_AISTUDIO_QUOTA_COOLDOWN_SECONDS") or "").strip()
+    if raw:
+        try:
+            return max(60.0, min(float(raw), 86400.0))
+        except ValueError:
+            pass
+    return _DEFAULT_AISTUDIO_QUOTA_COOLDOWN_SECONDS
 _AISTUDIO_DISABLED_TIERS = frozenset({"aistudio-web"})
 _AISTUDIO_ROTATABLE_FAILURES = frozenset(
     {
@@ -150,9 +195,21 @@ def _load_persisted_aistudio_quota_locked(today_pt: str) -> None:
         return
     if not isinstance(raw, dict):
         return
-    for acct, day in raw.items():
-        if isinstance(acct, str) and isinstance(day, str) and day == today_pt:
-            _AISTUDIO_QUOTA_EXHAUSTED[acct] = day
+    now_ts = time.time()
+    for acct, entry in raw.items():
+        if not isinstance(acct, str):
+            continue
+        # Legacy string-only entries blocked an account for the whole PT day; ignore so 1h cooldown applies cleanly.
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("pt_day") or "") != today_pt:
+            continue
+        try:
+            expires_at = float(entry.get("expires_at") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if now_ts < expires_at:
+            _AISTUDIO_QUOTA_EXHAUSTED[acct] = {"pt_day": today_pt, "expires_at": expires_at}
 
 
 def _save_persisted_aistudio_quota_locked(today_pt: str) -> None:
@@ -164,7 +221,14 @@ def _save_persisted_aistudio_quota_locked(today_pt: str) -> None:
             os.chmod(_WATCHER_CONFIG_DIR, 0o700)
         except OSError:
             pass
-        prune = {acct: day for acct, day in _AISTUDIO_QUOTA_EXHAUSTED.items() if day == today_pt}
+        now_ts = time.time()
+        prune = {
+            acct: entry
+            for acct, entry in _AISTUDIO_QUOTA_EXHAUSTED.items()
+            if isinstance(entry, dict)
+            and str(entry.get("pt_day") or "") == today_pt
+            and now_ts < float(entry.get("expires_at") or 0.0)
+        }
         quota_path = _aistudio_quota_file()
         tmp_path = quota_path.with_suffix(".tmp")
         tmp_path.write_text(json.dumps(prune, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -179,20 +243,26 @@ def _save_persisted_aistudio_quota_locked(today_pt: str) -> None:
 
 def _is_aistudio_account_exhausted_today(account_id: str) -> bool:
     today_pt = _current_pt_day()
+    now_ts = time.time()
     with _LOCK:
         if not _AISTUDIO_QUOTA_LOADED:
             _load_persisted_aistudio_quota_locked(today_pt)
-        if _AISTUDIO_QUOTA_EXHAUSTED.get(account_id) == today_pt:
-            return True
+        entry = _AISTUDIO_QUOTA_EXHAUSTED.get(account_id)
+        if isinstance(entry, dict):
+            if str(entry.get("pt_day") or "") == today_pt and now_ts < float(entry.get("expires_at") or 0.0):
+                return True
+            _AISTUDIO_QUOTA_EXHAUSTED.pop(account_id, None)
+            _save_persisted_aistudio_quota_locked(today_pt)
     return _is_external_aistudio_quota_exhausted(account_id, today_pt)
 
 
 def _mark_aistudio_account_exhausted_today(account_id: str) -> None:
     today_pt = _current_pt_day()
+    expires_at = time.time() + _aistudio_quota_cooldown_seconds()
     with _LOCK:
         if not _AISTUDIO_QUOTA_LOADED:
             _load_persisted_aistudio_quota_locked(today_pt)
-        _AISTUDIO_QUOTA_EXHAUSTED[account_id] = today_pt
+        _AISTUDIO_QUOTA_EXHAUSTED[account_id] = {"pt_day": today_pt, "expires_at": expires_at}
         _save_persisted_aistudio_quota_locked(today_pt)
 
 
@@ -1741,6 +1811,7 @@ def run_aistudio_web_task(
     thinking: str = "high",
     timeout_seconds: float = 180.0,
     keep_session: bool = False,
+    project_hint: str = "",
 ) -> dict[str, Any]:
     """Execute a prompt on aistudio.google.com Web UI with multi-account rotation.
 
@@ -1756,6 +1827,7 @@ def run_aistudio_web_task(
         thinking=thinking,
         timeout_seconds=timeout_seconds,
         keep_session=keep_session,
+        project_hint=project_hint,
     )
     attempts = res.get("attempts") or []
     # 额度用完的号不算：剩下的号全是浏览器偶发故障时再整轮试一次
@@ -1775,6 +1847,13 @@ def run_aistudio_web_task(
                 "AI Studio 各号都碰到浏览器偶发故障，整轮再试一次",
                 "",
             )
+        _emit_activity(
+            "delegate_aistudio_web",
+            f"{model}/{thinking}",
+            "AI Studio 各号均遇浏览器偶发故障，发起第二轮重试",
+            status="ok",
+            project_hint=project_hint,
+        )
         retry = _run_aistudio_web_rotation(
             prompt_text=prompt_text,
             attachments=attachments,
@@ -1783,6 +1862,7 @@ def run_aistudio_web_task(
             thinking=thinking,
             timeout_seconds=remaining,
             keep_session=keep_session,
+            project_hint=project_hint,
         )
         retry["attempts"] = attempts + list(retry.get("attempts") or [])
         return retry
@@ -1876,6 +1956,7 @@ def _run_aistudio_web_rotation(
     thinking: str = "high",
     timeout_seconds: float = 180.0,
     keep_session: bool = False,
+    project_hint: str = "",
 ) -> dict[str, Any]:
     """One pass over the accounts (idle ones first)."""
     try:
@@ -1910,6 +1991,13 @@ def _run_aistudio_web_rotation(
         if multi_account and _is_aistudio_account_exhausted_today(acct):
             _aistudio_busy_add(acct, -1)
             attempts.append({"account_id": acct, "status": "skipped", "reason": "quota_exhausted_today"})
+            _emit_activity(
+                "delegate_aistudio_web",
+                f"{acct} · {model}/{thinking}",
+                f"AI Studio 账号 {acct} 处于配额冷却中，跳过",
+                status="ok",
+                project_hint=project_hint,
+            )
             continue
 
         remaining = total_deadline - time.monotonic()
@@ -1929,6 +2017,13 @@ def _run_aistudio_web_rotation(
             per_attempt_timeout = min(clamped_timeout, max(15.0, remaining))
         if not reserved:
             _aistudio_busy_add(acct, 1)
+        _emit_activity(
+            "delegate_aistudio_web",
+            f"{acct} · {model}/{thinking}",
+            f"AI Studio 网页端开始尝试账号 {acct}（附件={len(clean_attachments)}，超时={int(per_attempt_timeout)}s）",
+            status="ok",
+            project_hint=project_hint,
+        )
         kept = False
         with _LOCK:
             epoch_before = _LOGIN_EPOCH.get(acct, 0)
@@ -1969,12 +2064,22 @@ def _run_aistudio_web_rotation(
 
         if reason == "quota_exceeded":
             _mark_aistudio_account_exhausted_today(acct)
+            _emit_activity(
+                "delegate_aistudio_web",
+                f"{acct} · {model}/{thinking}",
+                (
+                    f"AI Studio 账号 {acct} 触发配额上限（冷却 {int(_aistudio_quota_cooldown_seconds() // 60)} 分钟），"
+                    + ("自动切换下一账号" if (multi_account and has_next) else "无更多账号可切")
+                ),
+                status="error",
+                project_hint=project_hint,
+            )
             if multi_account and has_next:
                 with _LOCK:
                     _record_event(
                         "quota_rotate",
                         "https://aistudio.google.com/prompts/new_chat",
-                        f"AI Studio 账号 {acct} 今日配额已满，尝试切换下一账号",
+                        f"AI Studio 账号 {acct} 触发配额冷却，尝试切换下一账号",
                         acct,
                     )
             continue
@@ -1989,6 +2094,13 @@ def _run_aistudio_web_rotation(
             break
 
         if has_next:
+            _emit_activity(
+                "delegate_aistudio_web",
+                f"{acct} · {model}/{thinking}",
+                f"AI Studio 账号 {acct} 失败（{reason}），自动切换下一账号",
+                status="error",
+                project_hint=project_hint,
+            )
             with _LOCK:
                 _record_event(
                     "account_rotate",
@@ -2002,7 +2114,7 @@ def _run_aistudio_web_rotation(
             "ok": False,
             "reason": "quota_exceeded",
             "account_id": attempts[-1]["account_id"],
-            "error": f"所有 AI Studio 账号（{', '.join(candidates)}）今日免费额度均已用尽",
+            "error": f"所有 AI Studio 账号（{', '.join(candidates)}）当前均在配额冷却中",
             "attempts": attempts,
         }
 
