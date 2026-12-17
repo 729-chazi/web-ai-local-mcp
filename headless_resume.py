@@ -15,6 +15,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -57,6 +58,7 @@ _RECENT_EVENTS: deque[dict[str, Any]] = deque(maxlen=_MAX_RECENT_EVENTS)
 _LAST_ERROR = ""
 _TOTAL_RESUMED = 0
 _AISTUDIO_QUOTA_EXHAUSTED: dict[str, str] = {}
+_AISTUDIO_QUOTA_LOADED: bool = False
 _AISTUDIO_DISABLED_TIERS = frozenset({"aistudio-web"})
 _AISTUDIO_ROTATABLE_FAILURES = frozenset(
     {
@@ -126,9 +128,60 @@ def _is_external_aistudio_quota_exhausted(account_id: str, today_pt: str) -> boo
     return False
 
 
+def _aistudio_quota_file() -> Path:
+    return _WATCHER_CONFIG_DIR / "aistudio_quota_exhausted.json"
+
+
+def _allow_quota_disk_io() -> bool:
+    return not ("unittest" in sys.modules and _WATCHER_CONFIG_DIR == _DEFAULT_WATCHER_CONFIG_DIR)
+
+
+def _load_persisted_aistudio_quota_locked(today_pt: str) -> None:
+    global _AISTUDIO_QUOTA_LOADED
+    _AISTUDIO_QUOTA_LOADED = True
+    if not _allow_quota_disk_io():
+        return
+    quota_path = _aistudio_quota_file()
+    if not quota_path.is_file():
+        return
+    try:
+        raw = json.loads(quota_path.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    if not isinstance(raw, dict):
+        return
+    for acct, day in raw.items():
+        if isinstance(acct, str) and isinstance(day, str) and day == today_pt:
+            _AISTUDIO_QUOTA_EXHAUSTED[acct] = day
+
+
+def _save_persisted_aistudio_quota_locked(today_pt: str) -> None:
+    if not _allow_quota_disk_io():
+        return
+    try:
+        _WATCHER_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(_WATCHER_CONFIG_DIR, 0o700)
+        except OSError:
+            pass
+        prune = {acct: day for acct, day in _AISTUDIO_QUOTA_EXHAUSTED.items() if day == today_pt}
+        quota_path = _aistudio_quota_file()
+        tmp_path = quota_path.with_suffix(".tmp")
+        tmp_path.write_text(json.dumps(prune, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp_path, quota_path)
+    except Exception:
+        pass
+
+
 def _is_aistudio_account_exhausted_today(account_id: str) -> bool:
     today_pt = _current_pt_day()
     with _LOCK:
+        if not _AISTUDIO_QUOTA_LOADED:
+            _load_persisted_aistudio_quota_locked(today_pt)
         if _AISTUDIO_QUOTA_EXHAUSTED.get(account_id) == today_pt:
             return True
     return _is_external_aistudio_quota_exhausted(account_id, today_pt)
@@ -137,13 +190,23 @@ def _is_aistudio_account_exhausted_today(account_id: str) -> bool:
 def _mark_aistudio_account_exhausted_today(account_id: str) -> None:
     today_pt = _current_pt_day()
     with _LOCK:
+        if not _AISTUDIO_QUOTA_LOADED:
+            _load_persisted_aistudio_quota_locked(today_pt)
         _AISTUDIO_QUOTA_EXHAUSTED[account_id] = today_pt
+        _save_persisted_aistudio_quota_locked(today_pt)
 
 
-def reset_aistudio_quota_state() -> None:
-    """Clear in-memory AI Studio Web daily quota exhaustion marks (primarily for tests/manual reset)."""
+def reset_aistudio_quota_state(clear_disk: bool = False) -> None:
+    """Clear AI Studio Web daily quota exhaustion marks (primarily for tests/manual reset)."""
+    global _AISTUDIO_QUOTA_LOADED
     with _LOCK:
         _AISTUDIO_QUOTA_EXHAUSTED.clear()
+        _AISTUDIO_QUOTA_LOADED = True
+        if clear_disk and _allow_quota_disk_io():
+            try:
+                _aistudio_quota_file().unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _resolve_aistudio_account_order(requested_account: str = "") -> list[str]:
@@ -494,7 +557,8 @@ def _cleanup_on_exit() -> None:
 atexit.register(_cleanup_on_exit)
 
 
-_WATCHER_CONFIG_DIR = Path.home() / ".gemini-local-mcp"
+_DEFAULT_WATCHER_CONFIG_DIR = Path.home() / ".gemini-local-mcp"
+_WATCHER_CONFIG_DIR = _DEFAULT_WATCHER_CONFIG_DIR
 _WATCHER_CONFIG_FILE = _WATCHER_CONFIG_DIR / "headless_watcher_config.json"
 _POLL_INTERVAL_SECONDS = 12.0
 _POLL_SESSION_MAX_AGE_SECONDS = 12 * 3600

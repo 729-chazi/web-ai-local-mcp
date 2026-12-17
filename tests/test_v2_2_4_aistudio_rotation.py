@@ -263,6 +263,23 @@ class TestAiStudioMultiAccountRotation(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(out["account_id"], "acct-3")
 
+    def test_quota_exhausted_persists_across_restarts_and_resets_next_pt_day(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg_dir = Path(td)
+            with mock.patch.object(headless_resume, "_WATCHER_CONFIG_DIR", cfg_dir):
+                headless_resume.reset_aistudio_quota_state(clear_disk=True)
+                headless_resume._AISTUDIO_QUOTA_LOADED = False
+                with mock.patch.object(headless_resume, "_current_pt_day", return_value="2026-12-17"):
+                    headless_resume._mark_aistudio_account_exhausted_today("acct-3")
+                    self.assertTrue((cfg_dir / "aistudio_quota_exhausted.json").is_file())
+                    # Simulate server hot-restart clearing in-memory quota state
+                    headless_resume._AISTUDIO_QUOTA_EXHAUSTED.clear()
+                    headless_resume._AISTUDIO_QUOTA_LOADED = False
+                    self.assertTrue(headless_resume._is_aistudio_account_exhausted_today("acct-3"))
+                # Next PT calendar day no longer considers acct-3 exhausted
+                with mock.patch.object(headless_resume, "_current_pt_day", return_value="2026-12-18"):
+                    self.assertFalse(headless_resume._is_aistudio_account_exhausted_today("acct-3"))
+
     def test_worker_uses_cdp_insert_text_and_run_text_fallback(self):
         src = (REPO_ROOT / "scripts" / "headless-resume-worker.mjs").read_text(encoding="utf-8")
         self.assertIn("textarea[aria-label=\"Enter a prompt\"]", src)

@@ -2281,6 +2281,14 @@ async def activity_delegate_aistudio_web(request: Request) -> JSONResponse:
     except (TypeError, ValueError):
         timeout_seconds = 180.0
 
+    record_activity(
+        "delegate_aistudio_web",
+        f"{model}/{thinking}",
+        f"开始 AI Studio 网页端复审（附件={len(validated_attachments)}）",
+        status="ok",
+        category="read",
+        project_hint=str(cwd_path),
+    )
     t0 = time.monotonic()
     res = await asyncio.to_thread(
         run_aistudio_web_task,
@@ -2297,7 +2305,7 @@ async def activity_delegate_aistudio_web(request: Request) -> JSONResponse:
     record_activity(
         "delegate_aistudio_web",
         f"{model}/{thinking}",
-        f"AI Studio 网页端{'完成' if ok else '失败'}（{res.get('reason') or ('ok' if ok else 'error')}）",
+        f"AI Studio 网页端{'完成' if ok else '失败'}（账号={res.get('account_id') or '-'}，原因={res.get('reason') or ('ok' if ok else 'error')}）",
         status="ok" if ok else "error",
         category="read",
         project_hint=str(cwd_path),
