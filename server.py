@@ -116,6 +116,7 @@ from headless_resume import (
     register_watched_session,
     restore_watcher_config,
     run_aistudio_web_task,
+    set_activity_hook,
     toggle_watcher,
     trigger_headless_resume,
 )
@@ -2286,7 +2287,7 @@ async def activity_delegate_aistudio_web(request: Request) -> JSONResponse:
         f"{model}/{thinking}",
         f"开始 AI Studio 网页端复审（附件={len(validated_attachments)}）",
         status="ok",
-        category="read",
+        category="mutation",
         project_hint=str(cwd_path),
     )
     t0 = time.monotonic()
@@ -2299,15 +2300,27 @@ async def activity_delegate_aistudio_web(request: Request) -> JSONResponse:
         thinking=thinking,
         timeout_seconds=timeout_seconds,
         keep_session=bool(payload.get("keep_session")),
+        project_hint=str(cwd_path),
     )
     dur_ms = max(0, int((time.monotonic() - t0) * 1000))
     ok = bool(res.get("ok"))
+    attempts_list = res.get("attempts") or []
+    attempts_brief = ", ".join(
+        f"{a.get('account_id')}:{a.get('reason') or a.get('status')}"
+        for a in attempts_list
+        if isinstance(a, dict)
+    )
+    summary_text = (
+        f"AI Studio 网页端完成（账号={res.get('account_id') or '-'}，耗时={dur_ms // 1000}s）"
+        if ok
+        else f"AI Studio 网页端失败（原因={res.get('reason') or 'error'}，尝试={attempts_brief or '-'}）"
+    )
     record_activity(
         "delegate_aistudio_web",
         f"{model}/{thinking}",
-        f"AI Studio 网页端{'完成' if ok else '失败'}（账号={res.get('account_id') or '-'}，原因={res.get('reason') or ('ok' if ok else 'error')}）",
+        summary_text,
         status="ok" if ok else "error",
-        category="read",
+        category="mutation",
         project_hint=str(cwd_path),
         duration_ms=dur_ms,
     )
@@ -2366,14 +2379,36 @@ async def activity_delegate_aistudio_followup(request: Request) -> JSONResponse:
             validated = _bus_validate_attachments(raw_attachments, cwd_path)
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": "invalid_attachments", "message": redact_secrets(str(exc))}, status_code=400)
+    sid = str(payload.get("session_id") or "")
+    hint_cwd = str(payload.get("cwd") or "").strip()
+    record_activity(
+        "delegate_aistudio_followup",
+        sid or "aistudio",
+        f"开始 AI Studio 追问（会话={sid or '-'}，附件={len(validated)}）",
+        status="ok",
+        category="mutation",
+        project_hint=hint_cwd,
+    )
+    t0 = time.monotonic()
     res = await asyncio.to_thread(
         aistudio_followup,
-        session_id=str(payload.get("session_id") or ""),
+        session_id=sid,
         prompt_text=prompt_text,
         timeout_seconds=timeout_seconds,
         attachments=validated,
     )
-    return JSONResponse(res, status_code=200 if res.get("ok") else 502, headers={"Cache-Control": "no-store"})
+    dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+    ok_f = bool(res.get("ok"))
+    record_activity(
+        "delegate_aistudio_followup",
+        sid or "aistudio",
+        f"AI Studio 追问{'完成' if ok_f else '失败'}（原因={res.get('reason') or ('ok' if ok_f else 'error')}）",
+        status="ok" if ok_f else "error",
+        category="mutation",
+        project_hint=hint_cwd,
+        duration_ms=dur_ms,
+    )
+    return JSONResponse(res, status_code=200 if ok_f else 502, headers={"Cache-Control": "no-store"})
 
 
 @mcp.custom_route("/activity/delegate/aistudio-web/close", methods=["POST"])
@@ -11241,6 +11276,7 @@ def main() -> None:
     _SERVER_BIND_HOST = str(args.host or "127.0.0.1").strip() or "127.0.0.1"
     _SERVER_BIND_PORT = int(args.port or 8765)
 
+    set_activity_hook(record_activity)
     restore_watcher_config()
 
     mcp_path = f"/mcp/{secret}"
