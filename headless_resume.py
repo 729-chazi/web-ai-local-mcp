@@ -765,7 +765,7 @@ def _register_delegate_watch(
             "delegate_max_nudges": 6,
             "delegate_last_nudge_at": 0.0,
             "delegate_dispatched_at": now,
-            "next_poll_at": now + 22.0,
+            "next_poll_at": now + 6.0,
         }
         _ensure_poller_thread_locked()
 
@@ -1648,6 +1648,7 @@ def dispatch_delegate_task(
         res["error"] = redact_secrets(str(res["error"]))
     if res.get("ok"):
         chat_url = str(res.get("chatUrl") or "https://gemini.google.com/app")
+        concrete = bool(_GEMINI_URL_RE.match(chat_url))
         with _LOCK:
             _record_event(
                 "dispatched",
@@ -1655,6 +1656,16 @@ def dispatch_delegate_task(
                 f"已通过 CDP 投递委派任务 {task_id}（账号 {acct}，附件 {res.get('attachedCount', 0)}）",
                 acct,
             )
+        _emit_activity(
+            "delegate_task",
+            str(task_id or "").strip(),
+            (
+                f"CDP 已投递到 {acct}（会话={chat_url}，已挂接轮询）"
+                if concrete
+                else f"CDP 投递完成但未取得具体会话链接（url={chat_url}，账号={acct}）"
+            ),
+            status="ok" if concrete else "error",
+        )
         _register_delegate_watch(
             chat_url,
             task_id=str(task_id or "").strip(),
