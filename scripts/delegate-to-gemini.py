@@ -2426,6 +2426,7 @@ def _run_aistudio_web(
     low_time = min(150.0, max(30.0, total_budget * 0.2))
     payload = {
         "prompt": full_prompt,
+        "mode": str(getattr(args, "mode", "") or ""),
         "cwd": str(cwd),
         "attachments": validated_attachments,
         "account_id": args.account,
@@ -2530,7 +2531,8 @@ def _run_aistudio_web(
                         raise AiStudioFallbackError("aistudio_web_session_gone", "no session")
                     # 只要结论的一轮很快：剩 15 秒也发，别让整次复审白跑
                     rt = _round_timeout(15.0 if forced else 30.0)
-                    fu_payload = {"session_id": session_id, "prompt": followup, "timeout_seconds": rt,
+                    fu_payload = {"session_id": session_id, "mode": str(getattr(args, "mode", "") or ""),
+                                  "prompt": followup, "timeout_seconds": rt,
                                   "cwd": str(cwd), "attachments": images}
                     try:
                         resp_json = _post_aistudio(
