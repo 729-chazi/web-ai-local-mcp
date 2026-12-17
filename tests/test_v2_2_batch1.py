@@ -295,6 +295,61 @@ class TestV22Batch1DelegateTaskBus(unittest.TestCase):
                 self.assertEqual(resp_cancel.status_code, 200)
                 self.assertEqual(json.loads(resp_cancel.body.decode("utf-8"))["task"]["state"], "cancelled")
 
+    def test_delegate_ephemeral_watch_nudge_and_permission_approval(self) -> None:
+        import headless_resume
+
+        chat_url = "https://gemini.google.com/app/testdel999"
+        orig_enabled = headless_resume._ENABLED
+        orig_sessions = dict(headless_resume._WATCHED_SESSIONS)
+        try:
+            headless_resume._ENABLED = False
+            headless_resume._WATCHED_SESSIONS.clear()
+            with tempfile.TemporaryDirectory() as tmpdir:
+                created = task_bus.create_task(mode="review", prompt="Verify fix", cwd=tmpdir)
+                tid = created["task_id"]
+                with mock.patch.object(headless_resume, "_ensure_poller_thread_locked"):
+                    headless_resume._register_delegate_watch(
+                        chat_url, task_id=tid, account_id="acct-1", lock_model="Pro"
+                    )
+                self.assertIn(chat_url, headless_resume._WATCHED_SESSIONS)
+                sess = headless_resume._WATCHED_SESSIONS[chat_url]
+                self.assertTrue(sess.get("ephemeral_delegate"))
+                self.assertEqual(sess.get("delegate_task_id"), tid)
+
+                # Simulate elapsed dispatch interval so nudge triggers; first return approved_permission
+                sess["delegate_dispatched_at"] = time.time() - 60.0
+                captured_payloads: list[dict] = []
+
+                def fake_rpc(payload, timeout, proc=None, guard_account=None):
+                    captured_payloads.append(payload)
+                    if len(captured_payloads) == 1:
+                        return {"ok": True, "reason": "approved_permission", "label": "始终允许", "fingerprint": "f1"}
+                    return {"ok": True, "reason": "delegate_nudged", "fingerprint": "f2"}
+
+                with mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=object()), \
+                     mock.patch.object(headless_resume, "_worker_rpc", side_effect=fake_rpc), \
+                     mock.patch.object(headless_resume, "_save_watcher_config_locked"):
+                    res1 = headless_resume.trigger_headless_resume(chat_url, source="poll")
+                    self.assertTrue(res1["ok"])
+                    self.assertEqual(res1["reason"], "approved_permission")
+                    self.assertEqual(sess["delegate_nudge_count"], 0)
+                    self.assertEqual(captured_payloads[0].get("delegate_task_id"), tid)
+
+                    res2 = headless_resume.trigger_headless_resume(chat_url, source="poll")
+                    self.assertTrue(res2["ok"])
+                    self.assertEqual(res2["reason"], "delegate_nudged")
+                    self.assertEqual(sess["delegate_nudge_count"], 1)
+
+                # Once task finishes, session evicts cleanly
+                task_bus.cancel_task(tid, "done")
+                res3 = headless_resume.trigger_headless_resume(chat_url, source="poll")
+                self.assertEqual(res3["reason"], "delegate_done")
+                self.assertNotIn(chat_url, headless_resume._WATCHED_SESSIONS)
+        finally:
+            headless_resume._ENABLED = orig_enabled
+            headless_resume._WATCHED_SESSIONS.clear()
+            headless_resume._WATCHED_SESSIONS.update(orig_sessions)
+
 
 if __name__ == "__main__":
     unittest.main()
