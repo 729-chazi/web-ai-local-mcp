@@ -888,7 +888,7 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
 
   const checkAndOpenExpr = `(() => {
     const target = ${JSON.stringify(target)};
-    const knownRe = /(?:^|[^a-z0-9])(?:fast|thinking|pro|flash|ultra|gemini|2\\.5|3\\.0|3\\.1|4\\.0)(?:$|[^a-z0-9])|(?:快速|思考|推理|模型)/i;
+    const knownRe = /(?:^|[^a-z0-9])(?:fast|thinking|neon|carbon|hydrogen|pro|flash|ultra|gemini|2\\.5|3\\.0|3\\.1|4\\.0)(?:$|[^a-z0-9])|(?:快速|思考|推理|模型)/i;
     const forbiddenRe = /(?:send|stop|upload|attach|settings|sign\\s*out|delete|share|new\\s*chat|rename|pin|help|feedback|upgrade|subscribe|account|profile|conversation|more\\s*options|发送|停止|上传|附件|设置|退出|删除|分享|新对话|重命名|帮助|反馈|升级|订阅|账号|账户|更多|选项)/i;
     const matchesTarget = (txt) => {
       const clean = String(txt || '').replace(/\\s+/g, ' ').trim();
@@ -982,7 +982,7 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
     const target = ${JSON.stringify(target)};
     const cleanTarget = target.replace(/\\s+/g, ' ').trim().toLowerCase();
     const upgradeRe = /(?:upgrade|subscribe|升级|订阅)/i;
-    const descFirstLineRe = /(?:^|[^a-z0-9])(?:fast|thinking|pro|flash|ultra|2\\.5|3\\.0|3\\.1|4\\.0)(?:$|[^a-z0-9])|(?:快速|思考|推理)/i;
+    const descFirstLineRe = /(?:^|[^a-z0-9])(?:fast|thinking|neon|carbon|hydrogen|pro|flash|ultra|2\\.5|3\\.0|3\\.1|4\\.0)(?:$|[^a-z0-9])|(?:快速|思考|推理)/i;
     const iconClassRe = /(?:^|\\s)(?:mat-icon|material-icons|material-symbols|google-symbols|google-material-icons)/;
     const blockTags = new Set(['DIV', 'P', 'LI', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER']);
     const matchesTarget = (txt) => {
@@ -1192,7 +1192,7 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
           return (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
         }
       };
-      const knownRe = /(?:^|[^a-z0-9])(?:fast|thinking|pro|flash|ultra|gemini|2\\.5|3\\.0|3\\.1|4\\.0)(?:$|[^a-z0-9])|(?:快速|思考|推理|模型)/i;
+      const knownRe = /(?:^|[^a-z0-9])(?:fast|thinking|neon|carbon|hydrogen|pro|flash|ultra|gemini|2\\.5|3\\.0|3\\.1|4\\.0)(?:$|[^a-z0-9])|(?:快速|思考|推理|模型)/i;
       const forbiddenRe = /(?:send|stop|upload|attach|settings|sign\\s*out|delete|share|new\\s*chat|rename|pin|help|feedback|upgrade|subscribe|account|profile|conversation|more\\s*options|发送|停止|上传|附件|设置|退出|删除|分享|新对话|重命名|帮助|反馈|升级|订阅|账号|账户|更多|选项)/i;
       const isVis = (el) => {
         if (!el) return false;
