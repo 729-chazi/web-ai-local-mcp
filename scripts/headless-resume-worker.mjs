@@ -2167,17 +2167,25 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
         };
       }
 
-      // Let the outbound request and chat URL settle before navigating away in finally
-      const settleDeadline = Math.min(totalDeadline, Date.now() + 2500);
-      while (Date.now() < settleDeadline) {
-        await sleep(350);
+      // Wait up to 25s for Gemini Web to assign a concrete /app/<chat_id> URL (uploads + initial turn take >2.5s),
+      // auto-approving any immediate MCP permission dialog while settling so the turn is never aborted prematurely.
+      const urlDeadline = Math.min(totalDeadline - 2000, Date.now() + 25000);
+      let concreteAt = chatUrl ? Date.now() : 0;
+      let approvedDuringDispatch = 0;
+      while (Date.now() < urlDeadline) {
+        await sleep(450);
+        try {
+          const approved = await tryAutoApproveInHeadless(cdp);
+          if (approved && approved.clicked) approvedDuringDispatch += 1;
+        } catch {}
         try {
           const post = await cdp.evalJs(inspectHomeExpr);
           if (post && isConcreteChatUrl(post.href)) {
             chatUrl = post.href;
-            if (Date.now() >= settleDeadline - 1200) break;
+            if (!concreteAt) concreteAt = Date.now();
           }
         } catch {}
+        if (concreteAt && Date.now() - concreteAt >= 2500) break;
       }
 
       return {
@@ -2187,6 +2195,7 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
         pickedMention: picked,
         ...(picked ? {} : { mentionAsText: true, mentionMenuSeen: lastSeen, mentionShot }),
         attachedCount,
+        approvedDuringDispatch,
         chatUrl,
         modelLock,
       };
