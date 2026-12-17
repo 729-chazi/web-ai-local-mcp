@@ -109,6 +109,7 @@ from code_outline import (
 )
 from headless_resume import (
     dispatch_delegate_task,
+    format_delegate_mode_tag,
     get_watcher_snapshot,
     launch_watcher_login,
     aistudio_close_session,
@@ -2282,10 +2283,12 @@ async def activity_delegate_aistudio_web(request: Request) -> JSONResponse:
     except (TypeError, ValueError):
         timeout_seconds = 180.0
 
+    mode_raw = str(payload.get("mode") or "").strip()
+    mode_tag = format_delegate_mode_tag(mode_raw)
     record_activity(
         "delegate_aistudio_web",
         f"{model}/{thinking}",
-        f"开始 AI Studio 网页端复审（附件={len(validated_attachments)}）",
+        f"{mode_tag}开始 AI Studio 网页端复审（附件={len(validated_attachments)}）",
         status="ok",
         category="mutation",
         project_hint=str(cwd_path),
@@ -2301,6 +2304,7 @@ async def activity_delegate_aistudio_web(request: Request) -> JSONResponse:
         timeout_seconds=timeout_seconds,
         keep_session=bool(payload.get("keep_session")),
         project_hint=str(cwd_path),
+        mode=mode_raw,
     )
     dur_ms = max(0, int((time.monotonic() - t0) * 1000))
     ok = bool(res.get("ok"))
@@ -2311,9 +2315,9 @@ async def activity_delegate_aistudio_web(request: Request) -> JSONResponse:
         if isinstance(a, dict)
     )
     summary_text = (
-        f"AI Studio 网页端完成（账号={res.get('account_id') or '-'}，耗时={dur_ms // 1000}s）"
+        f"{mode_tag}AI Studio 网页端完成（账号={res.get('account_id') or '-'}，耗时={dur_ms // 1000}s）"
         if ok
-        else f"AI Studio 网页端失败（原因={res.get('reason') or 'error'}，尝试={attempts_brief or '-'}）"
+        else f"{mode_tag}AI Studio 网页端失败（原因={res.get('reason') or 'error'}，尝试={attempts_brief or '-'}）"
     )
     record_activity(
         "delegate_aistudio_web",
@@ -2381,10 +2385,11 @@ async def activity_delegate_aistudio_followup(request: Request) -> JSONResponse:
             return JSONResponse({"ok": False, "error": "invalid_attachments", "message": redact_secrets(str(exc))}, status_code=400)
     sid = str(payload.get("session_id") or "")
     hint_cwd = str(payload.get("cwd") or "").strip()
+    mode_tag = format_delegate_mode_tag(str(payload.get("mode") or ""))
     record_activity(
         "delegate_aistudio_followup",
         sid or "aistudio",
-        f"开始 AI Studio 追问（会话={sid or '-'}，附件={len(validated)}）",
+        f"{mode_tag}开始 AI Studio 追问（会话={sid or '-'}，附件={len(validated)}）",
         status="ok",
         category="mutation",
         project_hint=hint_cwd,
@@ -2402,7 +2407,7 @@ async def activity_delegate_aistudio_followup(request: Request) -> JSONResponse:
     record_activity(
         "delegate_aistudio_followup",
         sid or "aistudio",
-        f"AI Studio 追问{'完成' if ok_f else '失败'}（原因={res.get('reason') or ('ok' if ok_f else 'error')}）",
+        f"{mode_tag}AI Studio 追问{'完成' if ok_f else '失败'}（原因={res.get('reason') or ('ok' if ok_f else 'error')}）",
         status="ok" if ok_f else "error",
         category="mutation",
         project_hint=hint_cwd,

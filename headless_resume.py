@@ -69,6 +69,23 @@ def set_activity_hook(callback: Callable[..., None] | None) -> None:
     _ACTIVITY_HOOK = callback
 
 
+_MODE_TAG_LABELS = {
+    "visual-acceptance": "视觉验收",
+    "verify-and-review": "代码审查",
+    "review": "代码审查",
+    "verify": "测试核验",
+}
+
+
+def format_delegate_mode_tag(mode: str = "") -> str:
+    """Return a concise bracketed Chinese tag for monitor summaries when mode is provided."""
+    clean = str(mode or "").strip().lower()
+    if not clean:
+        return ""
+    label = _MODE_TAG_LABELS.get(clean, "复审")
+    return f"[{label}] "
+
+
 def _emit_activity(
     action: str,
     target: str,
@@ -1823,12 +1840,14 @@ def run_aistudio_web_task(
     timeout_seconds: float = 180.0,
     keep_session: bool = False,
     project_hint: str = "",
+    mode: str = "",
 ) -> dict[str, Any]:
     """Execute a prompt on aistudio.google.com Web UI with multi-account rotation.
 
     Browser-level transient failures on every account get one more full rotation while time remains.
     keep_session=True keeps the chat page open and returns session_id for aistudio_followup().
     """
+    mode_tag = format_delegate_mode_tag(mode)
     deadline = time.monotonic() + max(15.0, min(float(timeout_seconds or 180.0), 1200.0))
     res = _run_aistudio_web_rotation(
         prompt_text=prompt_text,
@@ -1839,6 +1858,7 @@ def run_aistudio_web_task(
         timeout_seconds=timeout_seconds,
         keep_session=keep_session,
         project_hint=project_hint,
+        mode=mode,
     )
     attempts = res.get("attempts") or []
     # 额度用完的号不算：剩下的号全是浏览器偶发故障时再整轮试一次
@@ -1861,7 +1881,7 @@ def run_aistudio_web_task(
         _emit_activity(
             "delegate_aistudio_web",
             f"{model}/{thinking}",
-            "AI Studio 各号均遇浏览器偶发故障，发起第二轮重试",
+            f"{mode_tag}AI Studio 各号均遇浏览器偶发故障，发起第二轮重试",
             status="ok",
             project_hint=project_hint,
         )
@@ -1874,6 +1894,7 @@ def run_aistudio_web_task(
             timeout_seconds=remaining,
             keep_session=keep_session,
             project_hint=project_hint,
+            mode=mode,
         )
         retry["attempts"] = attempts + list(retry.get("attempts") or [])
         return retry
@@ -1968,8 +1989,10 @@ def _run_aistudio_web_rotation(
     timeout_seconds: float = 180.0,
     keep_session: bool = False,
     project_hint: str = "",
+    mode: str = "",
 ) -> dict[str, Any]:
     """One pass over the accounts (idle ones first)."""
+    mode_tag = format_delegate_mode_tag(mode)
     try:
         candidates = _resolve_aistudio_account_order(account_id)
     except ValueError as exc:
@@ -2005,7 +2028,7 @@ def _run_aistudio_web_rotation(
             _emit_activity(
                 "delegate_aistudio_web",
                 f"{acct} · {model}/{thinking}",
-                f"AI Studio 账号 {acct} 处于配额冷却中，跳过",
+                f"{mode_tag}AI Studio 账号 {acct} 处于配额冷却中，跳过",
                 status="ok",
                 project_hint=project_hint,
             )
@@ -2031,7 +2054,7 @@ def _run_aistudio_web_rotation(
         _emit_activity(
             "delegate_aistudio_web",
             f"{acct} · {model}/{thinking}",
-            f"AI Studio 网页端开始尝试账号 {acct}（附件={len(clean_attachments)}，超时={int(per_attempt_timeout)}s）",
+            f"{mode_tag}AI Studio 网页端开始尝试账号 {acct}（附件={len(clean_attachments)}，超时={int(per_attempt_timeout)}s）",
             status="ok",
             project_hint=project_hint,
         )
@@ -2079,7 +2102,7 @@ def _run_aistudio_web_rotation(
                 "delegate_aistudio_web",
                 f"{acct} · {model}/{thinking}",
                 (
-                    f"AI Studio 账号 {acct} 触发配额上限（冷却 {int(_aistudio_quota_cooldown_seconds() // 60)} 分钟），"
+                    f"{mode_tag}AI Studio 账号 {acct} 触发配额上限（冷却 {int(_aistudio_quota_cooldown_seconds() // 60)} 分钟），"
                     + ("自动切换下一账号" if (multi_account and has_next) else "无更多账号可切")
                 ),
                 status="error",
@@ -2108,7 +2131,7 @@ def _run_aistudio_web_rotation(
             _emit_activity(
                 "delegate_aistudio_web",
                 f"{acct} · {model}/{thinking}",
-                f"AI Studio 账号 {acct} 失败（{reason}），自动切换下一账号",
+                f"{mode_tag}AI Studio 账号 {acct} 失败（{reason}），自动切换下一账号",
                 status="error",
                 project_hint=project_hint,
             )
