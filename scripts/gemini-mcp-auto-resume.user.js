@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini Web MCP 自动续接 (Web AI Local MCP Auto-Resume)
 // @namespace    https://github.com/729-chazi/web-ai-local-mcp
-// @version      1.7.5
-// @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号自动续接，支持发送前自动附带 @Web AI Local MCP 蓝标、模型锁定（默认锁定 Pro，可按需修改目标模型）、自动点击 MCP 工具调用权限确认（优先「始终允许」，回退「允许一次」/「允许」），并支持后台标签页交由本机无头 Chrome 守护自动续接。
+// @version      1.7.6
+// @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号自动续接，支持发送前自动附带 @Web AI Local MCP 蓝标、模型锁定（默认锁定 Pro 高，可按需修改目标模型）、自动点击 MCP 工具调用权限确认（优先「始终允许」，回退「允许一次」/「允许」），并支持后台标签页交由本机无头 Chrome 守护自动续接。
 // @author       web-ai-local-mcp
 // @match        https://gemini.google.com/*
 // @grant        GM_xmlhttpRequest
@@ -27,8 +27,8 @@
     autoApproveStorageKey: 'web_ai_local_mcp_auto_approve_enabled',
     modelLockStorageKey: 'web_ai_local_mcp_model_lock_enabled',
     modelLockTargetStorageKey: 'web_ai_local_mcp_model_lock_target',
-    modelLockMigratedStorageKey: 'web_ai_local_mcp_model_lock_migrated_v175',
-    defaultModelLockTarget: 'Pro',
+    modelLockMigratedStorageKey: 'web_ai_local_mcp_model_lock_migrated_v176',
+    defaultModelLockTarget: 'Pro 高',
     modelLockCooldownMs: 6000,
     autoApproveCooldownMs: 650,
     autoApproveButtonRetryMs: 4000,
@@ -40,7 +40,8 @@
   let modelLockEnabled = localStorage.getItem(CONFIG.modelLockStorageKey) !== 'false';
   let storedModelLockTarget = (localStorage.getItem(CONFIG.modelLockTargetStorageKey) || '').trim();
   if (!localStorage.getItem(CONFIG.modelLockMigratedStorageKey)) {
-    if (storedModelLockTarget.toLowerCase() === 'pro') {
+    const lowerTarget = storedModelLockTarget.toLowerCase();
+    if (lowerTarget === 'pro' || lowerTarget === 'pro') {
       storedModelLockTarget = CONFIG.defaultModelLockTarget;
       localStorage.setItem(CONFIG.modelLockTargetStorageKey, storedModelLockTarget);
     }
@@ -346,15 +347,56 @@
     /(?:send|stop|upload|attach|settings|sign\s*out|delete|share|new\s*chat|rename|pin|help|feedback|upgrade|subscribe|account|profile|conversation|more\s*options|发送|停止|上传|附件|设置|退出|删除|分享|新对话|重命名|帮助|反馈|升级|订阅|账号|账户|更多|选项)/i;
   const MODEL_UPGRADE_RE = /(?:upgrade|subscribe|升级|订阅)/i;
 
-  function matchesModelName(text, target) {
-    const cleanText = String(text || '').replace(/\s+/g, ' ').trim();
-    const cleanTarget = String(target || '').replace(/\s+/g, ' ').trim();
-    if (!cleanText || !cleanTarget) return false;
-    if (/^[a-z0-9._+-]+$/i.test(cleanTarget)) {
-      const escaped = cleanTarget.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      return new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, 'i').test(cleanText);
+  function parseModelTarget(target) {
+    const clean = String(target || '').replace(/\s+/g, ' ').trim();
+    if (!clean) return { full: '', baseModel: '', thinkingLevel: '', levelAliases: [] };
+    const levelMap = {
+      '高': ['高', 'high'],
+      high: ['高', 'high'],
+      '中': ['中', 'medium'],
+      medium: ['中', 'medium'],
+      '低': ['低', 'low'],
+      low: ['低', 'low'],
+    };
+    const m = clean.match(/^(.*?)\s+(高|中|低|high|medium|low)$/i);
+    if (m && m[1].trim()) {
+      const k = m[2].toLowerCase();
+      const thinkingLevel = k === 'high' || k === '高' ? '高' : k === 'medium' || k === '中' ? '中' : '低';
+      return { full: clean, baseModel: m[1].trim(), thinkingLevel, levelAliases: levelMap[k] || [m[2]] };
     }
-    return cleanText.toLowerCase().includes(cleanTarget.toLowerCase());
+    return { full: clean, baseModel: clean, thinkingLevel: '', levelAliases: [] };
+  }
+
+  function matchesModelName(text, target) {
+    const matchesToken = (txt, tok) => {
+      const cleanText = String(txt || '').replace(/\s+/g, ' ').trim();
+      const cleanToken = String(tok || '').replace(/\s+/g, ' ').trim();
+      if (!cleanText || !cleanToken) return false;
+      if (/^[a-z0-9._+-]+$/i.test(cleanToken)) {
+        const escaped = cleanToken.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, 'i').test(cleanText);
+      }
+      if (/^[\u4e00-\u9fff]+$/.test(cleanToken)) {
+        const escaped = cleanToken.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return new RegExp(`(?:^|[^a-z0-9\\u4e00-\\u9fff])${escaped}(?:$|[^a-z0-9\\u4e00-\\u9fff])`).test(cleanText);
+      }
+      return cleanText.toLowerCase().includes(cleanToken.toLowerCase());
+    };
+    if (Array.isArray(target)) {
+      return target.some((item) => matchesToken(text, item));
+    }
+    const clean = String(target || '').replace(/\s+/g, ' ').trim();
+    if (!clean) return false;
+    const m = clean.match(/^(.*?)\s+(高|中|低|high|medium|low)$/i);
+    if (!m || !m[1].trim()) {
+      return matchesToken(text, clean);
+    }
+    const baseModel = m[1].trim();
+    if (!matchesToken(text, baseModel)) return false;
+    const k = m[2].toLowerCase();
+    if (k === 'high' || k === '高') return ['高', 'high'].some((al) => matchesToken(text, al));
+    if (k === 'medium' || k === '中') return ['中', 'medium'].some((al) => matchesToken(text, al));
+    return !['高', 'high', '中', 'medium'].some((al) => matchesToken(text, al));
   }
 
   function hasVisibleOverlay() {
@@ -522,8 +564,15 @@
   }
 
   function findModelMenuOption(target) {
-    const cleanTarget = String(target || '').replace(/\s+/g, ' ').trim().toLowerCase();
-    if (!cleanTarget) return null;
+    const needles = (Array.isArray(target) ? target : [target])
+      .map((item) => String(item || '').replace(/\s+/g, ' ').trim())
+      .filter(Boolean);
+    if (needles.length === 0) return null;
+    const matchesNeedles = (txt) => needles.some((n) => matchesModelName(txt, n));
+    const exactNeedles = (txt) => {
+      const lo = String(txt || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      return Boolean(lo) && needles.some((n) => lo === n.toLowerCase());
+    };
     const descFirstLineRe =
       /(?:^|[^a-z0-9])(?:fast|thinking|pro|pro|flash|pro|flash|ultra|2\.5|3\.0|3\.1|4\.0)(?:$|[^a-z0-9])|(?:快速|思考|推理)/i;
     const selectors = [
@@ -567,19 +616,19 @@
 
         let tier = 99;
         let matchLen = firstLine.length || combined.length;
-        if (firstLine && firstLine.toLowerCase() === cleanTarget) {
+        if (firstLine && exactNeedles(firstLine)) {
           tier = 1;
           matchLen = firstLine.length;
-        } else if (firstLine && matchesModelName(firstLine, target)) {
+        } else if (firstLine && matchesNeedles(firstLine)) {
           tier = 2;
           matchLen = firstLine.length;
-        } else if (isShortModelSublabel && subLine.toLowerCase() === cleanTarget) {
+        } else if (isShortModelSublabel && exactNeedles(subLine)) {
           tier = 3;
           matchLen = subLine.length;
-        } else if (isShortModelSublabel && matchesModelName(subLine, target)) {
+        } else if (isShortModelSublabel && matchesNeedles(subLine)) {
           tier = 4;
           matchLen = subLine.length;
-        } else if (!firstLine && matchesModelName(combined, target)) {
+        } else if (!firstLine && matchesNeedles(combined)) {
           // 仅当菜单项无可见标题文本（如纯 aria-label 项）时才回退到 combined，绝不因长描述副标题包含关键词误切错模型
           tier = 5;
           matchLen = combined.length;
@@ -738,16 +787,63 @@
       return { ok: true, status: 'already_locked' };
     }
 
+    function findThinkingSubmenuTrigger() {
+      const explicit = document.querySelector('gem-menu-item[value="thinking_level"]');
+      if (isVisible(explicit) && !explicit.disabled && explicit.getAttribute('aria-disabled') !== 'true') {
+        return explicit;
+      }
+      for (const el of document.querySelectorAll('gem-menu gem-menu-item[aria-haspopup="true"], .cdk-overlay-container [role="menuitem"][aria-haspopup="true"]')) {
+        if (!isVisible(el) || el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+        const txt = getCleanMenuLines(el).join(' ') || getCleanButtonText(el) || String(el.getAttribute('aria-label') || '');
+        if (/(?:思考等级|thinking\s*level)/i.test(txt)) return el;
+      }
+      return null;
+    }
+
+    async function waitForMenuOption(needle, timeoutMs = 1500) {
+      let picked = null;
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        await sleep(90);
+        picked = findModelMenuOption(needle);
+        if (picked) break;
+      }
+      return picked;
+    }
+
     lastModelLockAttemptAt = now;
     const run = (async () => {
       try {
+        const parsedTarget = parseModelTarget(modelLockTarget);
         picker.click();
-        let picked = null;
-        const deadline = Date.now() + 1500;
-        while (Date.now() < deadline) {
-          await sleep(90);
-          picked = findModelMenuOption(modelLockTarget);
-          if (picked) break;
+        let picked = await waitForMenuOption(modelLockTarget, parsedTarget.thinkingLevel ? 600 : 1500);
+        if (!picked && parsedTarget.thinkingLevel) {
+          const basePicked = await waitForMenuOption(parsedTarget.baseModel, 1000);
+          if (basePicked) {
+            const baseAlready = basePicked.getAttribute('aria-checked') === 'true' || basePicked.classList.contains('selected');
+            if (!baseAlready) {
+              clickApproveElement(basePicked);
+              await sleep(320);
+              const stillOpen = Array.from(document.querySelectorAll('gem-menu, [role="menu"]')).some((el) => isVisible(el));
+              if (!stillOpen) {
+                const reopenPicker = findModelPickerButton() || picker;
+                reopenPicker.click();
+                await sleep(200);
+              }
+            }
+            let subTrigger = null;
+            const subDeadline = Date.now() + 1200;
+            while (Date.now() < subDeadline) {
+              subTrigger = findThinkingSubmenuTrigger();
+              if (subTrigger) break;
+              await sleep(90);
+            }
+            if (subTrigger) {
+              clickApproveElement(subTrigger);
+              await sleep(160);
+              picked = await waitForMenuOption(parsedTarget.levelAliases, 1500);
+            }
+          }
         }
         if (!picked) {
           await closeOpenOverlaysEscape(picker);
@@ -768,11 +864,12 @@
           return { ok: true, status: 'already_locked' };
         }
         clickApproveElement(picked);
-        await sleep(260);
+        await sleep(280);
         const afterPicker = findModelPickerButton() || picker;
         const afterLabel = `${getCleanButtonText(afterPicker)} ${afterPicker.getAttribute('aria-label') || ''}`.trim();
         const switched = matchesModelName(afterLabel, modelLockTarget);
         if (switched) {
+          await closeOpenOverlaysEscape(afterPicker);
           resetPassiveNotFoundBackoff();
           modelLockSwitchCount += 1;
           updateModelLockBtn(`锁模型：已切回${modelLockTarget}`);
@@ -1483,7 +1580,7 @@
     modelLockBtn.type = 'button';
     modelLockBtn.tabIndex = -1;
     modelLockBtn.style.cssText = baseBtnCss;
-    modelLockBtn.title = '开启后，发送前及空闲时自动锁定目标模型（默认 Pro）；Shift+点击可修改目标模型名';
+    modelLockBtn.title = '开启后，发送前及空闲时自动锁定目标模型（默认 Pro 高）；Shift+点击可修改目标模型名';
     modelLockBtn.addEventListener('mousedown', (ev) => {
       ev.preventDefault();
     });
