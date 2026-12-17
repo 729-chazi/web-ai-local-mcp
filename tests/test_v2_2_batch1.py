@@ -93,7 +93,20 @@ class TestV22Batch1DelegateTaskBus(unittest.TestCase):
             self.assertIn(tid, claimed_text)
             self.assertIn("pytest -q", claimed_text)
             self.assertIn("ui.png", claimed_text)
+            self.assertIn(str(img), claimed_text)
+            self.assertNotIn("独立只读子代理", claimed_text)
             self.assertEqual(task_bus.get_task(tid)["state"], "running")
+
+            # Empty test_cmd in verify-and-review should emit pre-run test guidance
+            prerun_tid = task_bus.create_task(
+                mode="verify-and-review",
+                prompt="Review pre-run test log.",
+                cwd=str(repo),
+                test_cmd="",
+            )["task_id"]
+            prerun_text = server._get_pending_task_impl(task_id=prerun_tid)
+            self.assertIn("本地测试已在派发前执行完毕", prerun_text)
+            self.assertIn("无需重跑全量测试", prerun_text)
 
             done_text = server._report_task_done_impl(
                 task_id=tid,
