@@ -591,8 +591,11 @@ def format_task_for_agent(task: dict[str, Any]) -> str:
     if task.get("test_cmd"):
         lines.append(f"- 测试/验证命令：`{task['test_cmd']}`")
     if task.get("attachments"):
-        names = ", ".join(Path(p).name for p in task["attachments"])
-        lines.append(f"- 已随对话附带视觉/文档附件（{len(task['attachments'])} 个）：{names}")
+        lines.append(
+            f"- 已随对话附带视觉/文档附件（{len(task['attachments'])} 个，若需用本机工具或脚本抽检，请直接读取下方精确路径，无需搜索文件位置）："
+        )
+        for p in task["attachments"]:
+            lines.append(f"  - `{Path(p).name}` -> `{p}`")
     if task.get("prompt"):
         lines.append("")
         lines.append("## 任务说明")
@@ -603,23 +606,27 @@ def format_task_for_agent(task: dict[str, Any]) -> str:
     if mode == "verify":
         lines.append("1. 在项目目录下运行测试/验证命令并核对结果；若失败，精准定位根因。")
     elif mode == "review":
-        lines.append("1. 读取当前 `git diff` / 变更文件，并尽量调用你内置的独立只读子代理进行严格审查，按 Blocker / Medium / Minor 归类问题。")
+        lines.append("1. 读取当前 `git diff` / 变更文件并结合本机工具做严格只读审查，按 Blocker / Medium / Minor 归类问题。")
     elif mode == "verify-and-review":
-        lines.append("1. 在项目目录下运行测试/验证命令确认是否全部通过。")
-        lines.append("2. 获取当前 `git diff` / 变更文件，调用你内置的独立只读子代理做代码审查，汇总 Blocker / Medium / Minor 清单。")
+        if task.get("test_cmd"):
+            lines.append("1. 在项目目录下运行测试/验证命令确认是否全部通过。")
+        else:
+            lines.append("1. 本地测试已在派发前执行完毕（详见任务说明中的退出码与日志路径/尾部），无需重跑全量测试，直接核对测试结果。")
+        lines.append("2. 获取当前 `git diff` / 变更文件并结合本机工具做严格只读代码审查，汇总 Blocker / Medium / Minor 清单。")
     elif mode == "visual-acceptance":
         lines.append("1. 直接审视本轮对话附带的截图/PDF 视觉效果（布局、对比度、截断、报错或交互缺陷），并按需对照源码定位问题。")
     else:
         lines.append("1. 严格按上方任务说明完成检查或操作。")
 
+    next_idx = 3 if mode == "verify-and-review" else 2
     lines.append(
-        f"2. 完成后**必须**调用 `report_task_done(task_id={task['task_id']!r}, status='passed'|'failed'|'needs_human', "
+        f"{next_idx}. 完成后**必须**调用 `report_task_done(task_id={task['task_id']!r}, status='passed'|'failed'|'needs_human', "
         "summary='...', tests_passed=True/False/None, blockers=[...], mediums=[...], minors=[...], next_actions=[...])`。"
     )
     lines.append(
-        f"3. 回调报告 JSON 总字节数上限为 **{MAX_REPORT_BYTES} 字节（≤8 KiB）**，请保持精炼、直指文件路径与行号，不要粘贴大段日志或源码。"
+        f"{next_idx + 1}. 回调报告 JSON 总字节数上限为 **{MAX_REPORT_BYTES} 字节（≤8 KiB）**，请保持精炼、直指文件路径与行号，不要粘贴大段日志或源码。"
     )
     lines.append(
-        "4. 若本轮因对话工具调用次数上限或上下文过长尚未完成全部核查，请**不要**提前调用 `report_task_done` 放行，可在回复末尾单独一行输出 `[NEED_MCP_RESUME]`，本机守护会自动发送下一轮续接直到你核查完毕并回传报告。"
+        f"{next_idx + 2}. 若本轮因对话工具调用次数上限或上下文过长尚未完成全部核查，请**不要**提前调用 `report_task_done` 放行，可在回复末尾单独一行输出 `[NEED_MCP_RESUME]`，本机守护会自动发送下一轮续接直到你核查完毕并回传报告。"
     )
     return "\n".join(lines)

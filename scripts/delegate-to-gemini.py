@@ -2671,6 +2671,7 @@ def _run_gemini_web(
     prompt_text: str,
     cwd: str,
     attachments: list[str],
+    context_files: list[Path] | None = None,
     http_opener: urllib.request.OpenerDirector,
     secret: str,
     fallback_reason: str = "",
@@ -2683,9 +2684,20 @@ def _run_gemini_web(
     poll_wait = max(1.0, min(60.0, float(args.poll_wait)))
     if getattr(args, "_test_prerun", False):
         passed, code, tail = args._test_result
+        raw_log_path = str(getattr(args, "test_output_file", "") or "").strip()
+        log_note = (
+            f" Full test log file (inspect directly with local MCP tools if needed): `{Path(os.path.expanduser(raw_log_path)).resolve()}`."
+            if raw_log_path
+            else ""
+        )
         prompt_text += (
-            f"\n\nThe tests were already run locally: `{args.test_cmd}` exited {code} (passed={passed}). "
+            f"\n\nThe tests were already run locally: `{args.test_cmd}` exited {code} (passed={passed}).{log_note} "
             f"Tail of the log:\n```text\n{tail[-6000:]}\n```"
+        )
+    if context_files:
+        prompt_text += (
+            "\n\nExplicit context/reference files (read directly with local MCP tools as needed):\n"
+            + "\n".join(f"- {p}" for p in context_files)
         )
     rule_labels: list[str] = []
     if not getattr(args, "no_rules", False):
@@ -3758,6 +3770,7 @@ def _execute_in_process(
             prompt_text=prompt_text,
             cwd=cwd,
             attachments=validated_attachments,
+            context_files=validated_context_files,
             http_opener=http_opener,
             secret=secret,
             fallback_reason=fallback_reason,
