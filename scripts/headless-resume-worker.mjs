@@ -886,19 +886,56 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
   }
   const target = rawTarget.slice(0, 32);
 
-  const checkAndOpenExpr = `(() => {
-    const target = ${JSON.stringify(target)};
-    const knownRe = /(?:^|[^a-z0-9])(?:fast|thinking|neon|carbon|hydrogen|pro|flash|ultra|gemini|2\\.5|3\\.0|3\\.1|4\\.0)(?:$|[^a-z0-9])|(?:快速|思考|推理|模型)/i;
-    const forbiddenRe = /(?:send|stop|upload|attach|settings|sign\\s*out|delete|share|new\\s*chat|rename|pin|help|feedback|upgrade|subscribe|account|profile|conversation|more\\s*options|发送|停止|上传|附件|设置|退出|删除|分享|新对话|重命名|帮助|反馈|升级|订阅|账号|账户|更多|选项)/i;
-    const matchesTarget = (txt) => {
+  const parseModelTarget = (raw) => {
+    const clean = String(raw || '').replace(/\s+/g, ' ').trim();
+    const levelMap = {
+      '高': ['高', 'high'],
+      high: ['高', 'high'],
+      '中': ['中', 'medium'],
+      medium: ['中', 'medium'],
+      '低': ['低', 'low'],
+      low: ['低', 'low'],
+    };
+    const m = clean.match(/^(.*?)\s+(高|中|低|high|medium|low)$/i);
+    if (m && m[1].trim()) {
+      const k = m[2].toLowerCase();
+      const thinkingLevel = k === 'high' || k === '高' ? '高' : k === 'medium' || k === '中' ? '中' : '低';
+      return { full: clean, baseModel: m[1].trim(), thinkingLevel, levelAliases: levelMap[k] || [m[2]] };
+    }
+    return { full: clean, baseModel: clean, thinkingLevel: '', levelAliases: [] };
+  };
+  const parsedTarget = parseModelTarget(target);
+
+  const sharedHelpersSource = `
+    const parsedTarget = ${JSON.stringify(parsedTarget)};
+    const matchesSingle = (txt, needle) => {
       const clean = String(txt || '').replace(/\\s+/g, ' ').trim();
-      if (!clean) return false;
-      if (/^[a-z0-9._+-]+$/i.test(target)) {
-        const esc = target.replace(/[.*+?^\${}()|[\\]\\\\]/g, '\\\\$&');
+      const t = String(needle || '').replace(/\\s+/g, ' ').trim();
+      if (!clean || !t) return false;
+      if (/^[a-z0-9._+-]+$/i.test(t)) {
+        const esc = t.replace(/[.*+?^\${}()|[\\]\\\\]/g, '\\\\$&');
         return new RegExp('(?:^|[^a-z0-9])' + esc + '(?:$|[^a-z0-9])', 'i').test(clean);
       }
-      return clean.toLowerCase().includes(target.toLowerCase());
+      if (/^[\\u4e00-\\u9fff]+$/.test(t)) {
+        const esc = t.replace(/[.*+?^\${}()|[\\]\\\\]/g, '\\\\$&');
+        return new RegExp('(?:^|[^a-z0-9\\\\u4e00-\\\\u9fff])' + esc + '(?:$|[^a-z0-9\\\\u4e00-\\\\u9fff])').test(clean);
+      }
+      return clean.toLowerCase().includes(t.toLowerCase());
     };
+    const matchesPickerLabel = (txt) => {
+      if (!parsedTarget.thinkingLevel) return matchesSingle(txt, parsedTarget.full);
+      if (!matchesSingle(txt, parsedTarget.baseModel)) return false;
+      if (parsedTarget.thinkingLevel === '高' || parsedTarget.thinkingLevel === '中') {
+        return parsedTarget.levelAliases.some((al) => matchesSingle(txt, al));
+      }
+      return !['高', 'high', '中', 'medium'].some((al) => matchesSingle(txt, al));
+    };
+  `;
+
+  const checkAndOpenExpr = `(() => {
+    ${sharedHelpersSource}
+    const knownRe = /(?:^|[^a-z0-9])(?:fast|thinking|neon|carbon|hydrogen|pro|flash|ultra|gemini|2\\.5|3\\.0|3\\.1|4\\.0)(?:$|[^a-z0-9])|(?:快速|思考|推理|模型)/i;
+    const forbiddenRe = /(?:send|stop|upload|attach|settings|sign\\s*out|delete|share|new\\s*chat|rename|pin|help|feedback|upgrade|subscribe|account|profile|conversation|more\\s*options|发送|停止|上传|附件|设置|退出|删除|分享|新对话|重命名|帮助|反馈|升级|订阅|账号|账户|更多|选项)/i;
     const isVis = (el) => {
       if (!el) return false;
       const r = el.getBoundingClientRect();
@@ -968,7 +1005,7 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
     const picker = findPicker();
     if (!picker) return { status: 'no_picker' };
     const label = (cleanBtnText(picker) + ' ' + (picker.getAttribute('aria-label') || '')).trim();
-    if (matchesTarget(label)) return { status: 'already_locked', label };
+    if (matchesPickerLabel(label)) return { status: 'already_locked', label };
     picker.click();
     return { status: 'opened', label };
   })()`;
@@ -978,21 +1015,30 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
     return { ok: openRes?.status === 'already_locked', status: openRes?.status || 'no_picker', target };
   }
 
-  const pickOptionExpr = `(() => {
-    const target = ${JSON.stringify(target)};
-    const cleanTarget = target.replace(/\\s+/g, ' ').trim().toLowerCase();
+  const buildPickOptionExpr = (needleList) => `(() => {
+    const needles = ${JSON.stringify(needleList)};
+    const cleanNeedles = needles.map((n) => String(n || '').replace(/\\s+/g, ' ').trim()).filter(Boolean);
     const upgradeRe = /(?:upgrade|subscribe|升级|订阅)/i;
     const descFirstLineRe = /(?:^|[^a-z0-9])(?:fast|thinking|neon|carbon|hydrogen|pro|flash|ultra|2\\.5|3\\.0|3\\.1|4\\.0)(?:$|[^a-z0-9])|(?:快速|思考|推理)/i;
     const iconClassRe = /(?:^|\\s)(?:mat-icon|material-icons|material-symbols|google-symbols|google-material-icons)/;
     const blockTags = new Set(['DIV', 'P', 'LI', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER']);
-    const matchesTarget = (txt) => {
+    const matchesNeedle = (txt, t) => {
       const clean = String(txt || '').replace(/\\s+/g, ' ').trim();
-      if (!clean) return false;
-      if (/^[a-z0-9._+-]+$/i.test(target)) {
-        const esc = target.replace(/[.*+?^\${}()|[\\]\\\\]/g, '\\\\$&');
+      if (!clean || !t) return false;
+      if (/^[a-z0-9._+-]+$/i.test(t)) {
+        const esc = t.replace(/[.*+?^\${}()|[\\]\\\\]/g, '\\\\$&');
         return new RegExp('(?:^|[^a-z0-9])' + esc + '(?:$|[^a-z0-9])', 'i').test(clean);
       }
-      return clean.toLowerCase().includes(target.toLowerCase());
+      if (/^[\\u4e00-\\u9fff]+$/.test(t)) {
+        const esc = t.replace(/[.*+?^\${}()|[\\]\\\\]/g, '\\\\$&');
+        return new RegExp('(?:^|[^a-z0-9\\\\u4e00-\\\\u9fff])' + esc + '(?:$|[^a-z0-9\\\\u4e00-\\\\u9fff])').test(clean);
+      }
+      return clean.toLowerCase().includes(t.toLowerCase());
+    };
+    const matchesAny = (txt) => cleanNeedles.some((n) => matchesNeedle(txt, n));
+    const exactAny = (txt) => {
+      const lo = String(txt || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+      return Boolean(lo) && cleanNeedles.some((n) => lo === n.toLowerCase());
     };
     const getLines = (root) => {
       if (!root) return [];
@@ -1079,19 +1125,19 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
           !descFirstLineRe.test(firstLine);
         let tier = 99;
         let titleLen = firstLine.length || txt.length;
-        if (firstLine && firstLine.toLowerCase() === cleanTarget) {
+        if (firstLine && exactAny(firstLine)) {
           tier = 1;
           titleLen = firstLine.length;
-        } else if (firstLine && matchesTarget(firstLine)) {
+        } else if (firstLine && matchesAny(firstLine)) {
           tier = 2;
           titleLen = firstLine.length;
-        } else if (isShortModelSub && subLine.toLowerCase() === cleanTarget) {
+        } else if (isShortModelSub && exactAny(subLine)) {
           tier = 3;
           titleLen = subLine.length;
-        } else if (isShortModelSub && matchesTarget(subLine)) {
+        } else if (isShortModelSub && matchesAny(subLine)) {
           tier = 4;
           titleLen = subLine.length;
-        } else if (!firstLine && matchesTarget(txt)) {
+        } else if (!firstLine && matchesAny(txt)) {
           tier = 5;
           titleLen = txt.length;
         } else {
@@ -1110,12 +1156,56 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
     return 'clicked';
   })()`;
 
-  let picked = false;
-  const deadline = Date.now() + 1800;
-  while (Date.now() < deadline) {
-    await sleep(120);
-    picked = await cdp.evalJs(pickOptionExpr).catch(() => false);
-    if (picked) break;
+  const waitForPick = async (needleList, timeoutMs = 1500) => {
+    const expr = buildPickOptionExpr(needleList);
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      await sleep(110);
+      const res = await cdp.evalJs(expr).catch(() => false);
+      if (res) return res;
+    }
+    return false;
+  };
+
+  let picked = await waitForPick([target], parsedTarget.thinkingLevel ? 600 : 1800);
+
+  if (!picked && parsedTarget.thinkingLevel) {
+    // Gemini Web 2-step flow: first ensure base model (e.g. Neon), then open `thinking_level` submenu and pick level.
+    const baseRes = await waitForPick([parsedTarget.baseModel], 1000);
+    if (baseRes === 'clicked') {
+      await sleep(360);
+      const menuStillOpen = await cdp
+        .evalJs(`(() => Array.from(document.querySelectorAll('gem-menu, [role="menu"]')).some((el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }))()`)
+        .catch(() => false);
+      if (!menuStillOpen) {
+        await cdp.evalJs(checkAndOpenExpr).catch(() => null);
+        await sleep(220);
+      }
+    }
+    if (baseRes) {
+      const openSubmenuExpr = `(() => {
+        const isVis = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && !el.disabled && el.getAttribute('aria-disabled') !== 'true'; };
+        const explicit = document.querySelector('gem-menu-item[value="thinking_level"]');
+        if (isVis(explicit)) { explicit.click(); return true; }
+        for (const el of document.querySelectorAll('gem-menu gem-menu-item[aria-haspopup="true"], .cdk-overlay-container [role="menuitem"][aria-haspopup="true"]')) {
+          if (!isVis(el)) continue;
+          const txt = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+          if (/(?:思考等级|thinking\\s*level)/i.test(txt)) { el.click(); return true; }
+        }
+        return false;
+      })()`;
+      let submenuOpened = false;
+      const subDeadline = Date.now() + 1200;
+      while (Date.now() < subDeadline) {
+        submenuOpened = await cdp.evalJs(openSubmenuExpr).catch(() => false);
+        if (submenuOpened) break;
+        await sleep(100);
+      }
+      if (submenuOpened) {
+        await sleep(180);
+        picked = await waitForPick(parsedTarget.levelAliases, 1500);
+      }
+    }
   }
 
   const dismissMenu = async () => {
@@ -1169,19 +1259,10 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
     return { ok: true, status: 'already_locked', target };
   }
 
-  await sleep(300);
+  await sleep(320);
   const verifyRes = await cdp
     .evalJs(`(() => {
-      const target = ${JSON.stringify(target)};
-      const matchesTarget = (txt) => {
-        const clean = String(txt || '').replace(/\\s+/g, ' ').trim();
-        if (!clean) return false;
-        if (/^[a-z0-9._+-]+$/i.test(target)) {
-          const esc = target.replace(/[.*+?^\${}()|[\\]\\\\]/g, '\\\\$&');
-          return new RegExp('(?:^|[^a-z0-9])' + esc + '(?:$|[^a-z0-9])', 'i').test(clean);
-        }
-        return clean.toLowerCase().includes(target.toLowerCase());
-      };
+      ${sharedHelpersSource}
       const cleanBtnText = (el) => {
         if (!el) return '';
         try {
@@ -1259,13 +1340,14 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
       }
       if (!picker) return { matched: false, label: '' };
       const label = (cleanBtnText(picker) + ' ' + (picker.getAttribute('aria-label') || '')).trim();
-      return { matched: matchesTarget(label), label };
+      return { matched: matchesPickerLabel(label), label };
     })()`)
     .catch(() => ({ matched: false, label: '' }));
   if (!verifyRes || verifyRes.matched !== true) {
     await dismissMenu();
     return { ok: false, status: 'verify_failed', target, label: (verifyRes && verifyRes.label) || '' };
   }
+  await dismissMenu();
   return { ok: true, status: 'switched', target };
 }
 

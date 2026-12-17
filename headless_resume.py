@@ -77,13 +77,18 @@ _MODE_TAG_LABELS = {
 }
 
 
-def format_delegate_mode_tag(mode: str = "") -> str:
-    """Return a concise bracketed Chinese tag for monitor summaries when mode is provided."""
+def format_delegate_mode_tag(mode: str = "", run_id: str = "") -> str:
+    """Return a concise bracketed Chinese tag for monitor summaries when mode or run_id is provided."""
     clean = str(mode or "").strip().lower()
-    if not clean:
+    rid = re.sub(r"[^A-Za-z0-9_-]", "", str(run_id or "").strip())[:8]
+    if not clean and not rid:
         return ""
-    label = _MODE_TAG_LABELS.get(clean, "复审")
-    return f"[{label}] "
+    label = _MODE_TAG_LABELS.get(clean, "复审") if clean else ""
+    if label and rid:
+        return f"[{label} #{rid}] "
+    if label:
+        return f"[{label}] "
+    return f"[#{rid}] "
 
 
 def _emit_activity(
@@ -748,6 +753,9 @@ def _register_delegate_watch(
     task_id: str,
     account_id: str,
     lock_model: str,
+    mode: str = "",
+    run_id: str = "",
+    project_hint: str = "",
 ) -> None:
     """Register an active delegated Gemini conversation for transient permission auto-approve & nudge polling."""
     try:
@@ -778,6 +786,9 @@ def _register_delegate_watch(
             "lock_model": str(lock_model or "").strip(),
             "ephemeral_delegate": True,
             "delegate_task_id": tid,
+            "delegate_mode": str(mode or "").strip(),
+            "delegate_run_id": str(run_id or "").strip(),
+            "project_hint": str(project_hint or "").strip(),
             "delegate_nudge_count": 0,
             "delegate_max_nudges": 6,
             "delegate_last_nudge_at": 0.0,
@@ -1381,10 +1392,18 @@ def trigger_headless_resume(
             _drop_dead_worker(proc)
         return {"ok": False, "reason": "worker_error", "error": err_text}
 
+    delegate_activity: tuple[str, str, str, str] | None = None
     with _LOCK:
         sess = _WATCHED_SESSIONS.get(norm_url)
         reason_code = str(res.get("reason") or "")
         worker_fp = str(res.get("fingerprint") or "").strip()[:320]
+        is_delegate = bool(sess and sess.get("delegate_task_id"))
+        d_tid = str((sess or {}).get("delegate_task_id") or "")
+        d_proj = str((sess or {}).get("project_hint") or "")
+        d_tag = format_delegate_mode_tag(
+            str((sess or {}).get("delegate_mode") or ""),
+            str((sess or {}).get("delegate_run_id") or "") or d_tid[-4:],
+        )
         if sess is not None:
             sess["last_checked_at"] = int(time.time())
             sess["resuming_started_at"] = 0.0
@@ -1409,6 +1428,13 @@ def trigger_headless_resume(
             _save_watcher_config_locked()
             if reason_code == "delegate_nudged":
                 _record_event("resumed", norm_url, f"委派任务未完成，已催办续查（账号 {target_account}）", target_account)
+                if d_tid:
+                    delegate_activity = (
+                        d_tid,
+                        f"{d_tag}Gemini 网页端委派任务未完成，已催办续查（账号 {target_account}）",
+                        "ok",
+                        d_proj,
+                    )
             else:
                 mode_txt = "后台主动巡检并已自动续接" if is_poll else "无头后台已自动续接"
                 _record_event("resumed", norm_url, f"{mode_txt}（账号 {target_account}）", target_account)
@@ -1421,6 +1447,13 @@ def trigger_headless_resume(
             _refresh_global_last_error_locked()
             btn_lbl = str(res.get("label") or "允许")
             _record_event("resumed", norm_url, f"已自动点击权限弹窗「{btn_lbl}」（账号 {target_account}）", target_account)
+            if is_delegate and d_tid:
+                delegate_activity = (
+                    d_tid,
+                    f"{d_tag}已自动点击 Gemini 网页端权限弹窗「{btn_lbl}」（账号 {target_account}）",
+                    "ok",
+                    d_proj,
+                )
         elif reason_code == "login_in_progress":
             if sess is not None:
                 sess["last_status"] = "login_in_progress"
@@ -1462,6 +1495,17 @@ def trigger_headless_resume(
                 if is_poll:
                     sess["next_poll_at"] = time.time() + _POLL_ERROR_BACKOFF_SECONDS
             _record_event("skip", norm_url, f"未续接：{reason}", target_account)
+            if is_delegate and d_tid:
+                delegate_activity = (
+                    d_tid,
+                    f"{d_tag}Gemini 网页端巡检未续接：{reason}",
+                    "error",
+                    d_proj,
+                )
+
+    if delegate_activity is not None:
+        dtid, dsummary, dstatus, dhint = delegate_activity
+        _emit_activity("delegate_task", dtid, dsummary, status=dstatus, category="mutation", project_hint=dhint)
 
     return res
 
@@ -1604,8 +1648,13 @@ def dispatch_delegate_task(
     attachments: list[str] | None = None,
     account_id: str = "",
     lock_model: str | None = None,
+    mode: str = "",
+    run_id: str = "",
+    project_hint: str = "",
 ) -> dict[str, Any]:
     """Dispatch a delegated task (with optional local file attachments) to Gemini Web via headless Chrome CDP."""
+    tid_clean = str(task_id or "").strip()
+    mode_tag = format_delegate_mode_tag(mode, run_id or tid_clean[-4:])
     try:
         acct = _validate_account_id(account_id or _DEFAULT_ACCOUNT_ID)
     except ValueError as exc:
@@ -1673,21 +1722,37 @@ def dispatch_delegate_task(
                 f"已通过 CDP 投递委派任务 {task_id}（账号 {acct}，附件 {res.get('attachedCount', 0)}）",
                 acct,
             )
+        model_desc = f"，锁定 {effective_lock_model}" if effective_lock_model and effective_lock_model != "off" else ""
         _emit_activity(
             "delegate_task",
-            str(task_id or "").strip(),
+            tid_clean,
             (
-                f"CDP 已投递到 {acct}（会话={chat_url}，已挂接轮询）"
+                f"{mode_tag}CDP 已投递到 {acct}{model_desc}（会话={chat_url}，已挂接轮询）"
                 if concrete
-                else f"CDP 投递完成但未取得具体会话链接（url={chat_url}，账号={acct}）"
+                else f"{mode_tag}CDP 投递完成但未取得具体会话链接（url={chat_url}，账号={acct}）"
             ),
             status="ok" if concrete else "error",
+            category="mutation",
+            project_hint=project_hint,
         )
         _register_delegate_watch(
             chat_url,
-            task_id=str(task_id or "").strip(),
+            task_id=tid_clean,
             account_id=acct,
             lock_model=effective_lock_model,
+            mode=mode,
+            run_id=run_id or tid_clean[-4:],
+            project_hint=project_hint,
+        )
+    else:
+        err_brief = str(res.get("error") or res.get("reason") or "error")[:120]
+        _emit_activity(
+            "delegate_task",
+            tid_clean,
+            f"{mode_tag}CDP 投递失败（账号={acct}，原因={err_brief}）",
+            status="error",
+            category="mutation",
+            project_hint=project_hint,
         )
     return res
 
@@ -1841,13 +1906,14 @@ def run_aistudio_web_task(
     keep_session: bool = False,
     project_hint: str = "",
     mode: str = "",
+    run_id: str = "",
 ) -> dict[str, Any]:
     """Execute a prompt on aistudio.google.com Web UI with multi-account rotation.
 
     Browser-level transient failures on every account get one more full rotation while time remains.
     keep_session=True keeps the chat page open and returns session_id for aistudio_followup().
     """
-    mode_tag = format_delegate_mode_tag(mode)
+    mode_tag = format_delegate_mode_tag(mode, run_id)
     deadline = time.monotonic() + max(15.0, min(float(timeout_seconds or 180.0), 1200.0))
     res = _run_aistudio_web_rotation(
         prompt_text=prompt_text,
@@ -1859,6 +1925,7 @@ def run_aistudio_web_task(
         keep_session=keep_session,
         project_hint=project_hint,
         mode=mode,
+        run_id=run_id,
     )
     attempts = res.get("attempts") or []
     # 额度用完的号不算：剩下的号全是浏览器偶发故障时再整轮试一次
@@ -1895,6 +1962,7 @@ def run_aistudio_web_task(
             keep_session=keep_session,
             project_hint=project_hint,
             mode=mode,
+            run_id=run_id,
         )
         retry["attempts"] = attempts + list(retry.get("attempts") or [])
         return retry
@@ -1990,9 +2058,10 @@ def _run_aistudio_web_rotation(
     keep_session: bool = False,
     project_hint: str = "",
     mode: str = "",
+    run_id: str = "",
 ) -> dict[str, Any]:
     """One pass over the accounts (idle ones first)."""
-    mode_tag = format_delegate_mode_tag(mode)
+    mode_tag = format_delegate_mode_tag(mode, run_id)
     try:
         candidates = _resolve_aistudio_account_order(account_id)
     except ValueError as exc:

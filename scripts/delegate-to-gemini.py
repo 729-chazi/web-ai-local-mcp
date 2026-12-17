@@ -2338,7 +2338,9 @@ def _run_aistudio_web(
     http_opener: urllib.request.OpenerDirector,
     secret: str,
     extra_secrets: list[tuple[str, str]],
+    run_id: str = "",
 ) -> tuple[int, dict[str, Any]]:
+    run_id = re.sub(r"[^A-Za-z0-9_-]", "", str(run_id or "").strip())[:8] or secrets.token_hex(2)
     host = str(args.host or "127.0.0.1").strip().lower()
     host_port = _format_host_port(host, int(args.port))
     origin = f"http://{host_port}"
@@ -2427,6 +2429,7 @@ def _run_aistudio_web(
     payload = {
         "prompt": full_prompt,
         "mode": str(getattr(args, "mode", "") or ""),
+        "run_id": run_id,
         "cwd": str(cwd),
         "attachments": validated_attachments,
         "account_id": args.account,
@@ -2498,16 +2501,20 @@ def _run_aistudio_web(
                 if not requests or forced:
                     break
                 images: list[str] = []
+                round_info = ""
                 if deadline - time.monotonic() < low_time:
                     # 总时限快到了：不再查，直接要结论，免得整次复审因超时作废
                     forced = True
                     limit_hit = "time"
+                    round_info = "时间将尽 · 催出终版结论"
                     followup = "Time is almost up. Reply with the final report JSON only (it must contain \"status\")."
                 elif rounds_used < hard_rounds:
                     results, summary = tools.run(requests)
                     images = list(tools.pending_images)
                     explored.extend(summary)
                     rounds_used += 1
+                    brief = ", ".join(str(x) for x in summary[:3])[:90]
+                    round_info = f"第 {rounds_used}/{hard_rounds} 轮" + (f" · {brief}" if brief else "")
                     if rounds_used >= hard_rounds:
                         tail = "Give the final report JSON now (no more tool rounds)."
                     elif rounds_used >= rounds:
@@ -2525,6 +2532,7 @@ def _run_aistudio_web(
                     # 轮数用完还在要文件：不再执行，明确要最终结论，只追这一次
                     forced = True
                     limit_hit = "rounds"
+                    round_info = f"第 {rounds_used}/{hard_rounds} 轮上限 · 催出终版结论"
                     followup = "No more tool rounds are available. Reply with the final report JSON only (it must contain \"status\")."
                 try:
                     if not session_id:
@@ -2532,6 +2540,7 @@ def _run_aistudio_web(
                     # 只要结论的一轮很快：剩 15 秒也发，别让整次复审白跑
                     rt = _round_timeout(15.0 if forced else 30.0)
                     fu_payload = {"session_id": session_id, "mode": str(getattr(args, "mode", "") or ""),
+                                  "run_id": run_id, "round_info": round_info,
                                   "prompt": followup, "timeout_seconds": rt,
                                   "cwd": str(cwd), "attachments": images}
                     try:
@@ -2667,6 +2676,16 @@ def _is_quota_exhausted(exc: "AiStudioFallbackError") -> bool:
     return all("quota" in r or r in unusable for r in last.values())
 
 
+def _gemini_web_lock_model_for_args(args: argparse.Namespace) -> str:
+    thinking = str(getattr(args, "thinking", "") or "").strip().lower()
+    raw_model = str(getattr(args, "model", "") or "").strip().lower()
+    base = "Carbon" if "carbon" in raw_model else "Neon"
+    lvl = {"high": "高", "xhigh": "高", "medium": "中", "low": "低"}.get(thinking, "")
+    if "hydrogen" in raw_model:
+        return "Hydrogen"
+    return f"{base} {lvl}" if lvl else ""
+
+
 def _run_gemini_web(
     *,
     args: argparse.Namespace,
@@ -2677,7 +2696,9 @@ def _run_gemini_web(
     http_opener: urllib.request.OpenerDirector,
     secret: str,
     fallback_reason: str = "",
+    run_id: str = "",
 ) -> tuple[int, dict[str, Any]]:
+    run_id = re.sub(r"[^A-Za-z0-9_-]", "", str(run_id or "").strip())[:8] or secrets.token_hex(2)
     host = str(args.host or "127.0.0.1").strip().lower()
     host_port = _format_host_port(host, int(args.port))
     origin = f"http://{host_port}"
@@ -2717,6 +2738,7 @@ def _run_gemini_web(
 
     create_payload: dict[str, Any] = {
         "mode": args.mode,
+        "run_id": run_id,
         "prompt": prompt_text,
         "cwd": cwd,
         "test_cmd": "" if getattr(args, "_test_prerun", False) else args.test_cmd,
@@ -2725,6 +2747,9 @@ def _run_gemini_web(
         "account_id": args.account,
         "dispatch": not bool(args.no_cdp),
     }
+    lock_model = _gemini_web_lock_model_for_args(args)
+    if lock_model:
+        create_payload["lock_model"] = lock_model
 
     def _with_meta(obj: dict[str, Any]) -> dict[str, Any]:
         enriched = {"backend": "gemini-web", **obj}
@@ -3666,6 +3691,7 @@ def _execute_in_process(
         if backend == "auto" and args.no_cdp:
             backend = "gemini-web"
 
+        run_id = secrets.token_hex(2)
         fallback_reason = ""
         if backend in ("auto", "aistudio-web"):
             try:
@@ -3680,6 +3706,7 @@ def _execute_in_process(
                         http_opener=http_opener,
                         secret=secret,
                         extra_secrets=extra_secrets,
+                        run_id=run_id,
                     )
                 except AiStudioFallbackError as first:
                     if first.reason != "ai_studio_invalid_json":
@@ -3698,6 +3725,7 @@ def _execute_in_process(
                         http_opener=http_opener,
                         secret=secret,
                         extra_secrets=extra_secrets,
+                        run_id=run_id,
                     )
                 emit_fn(_finalize_output(out), args.format)
                 return code
@@ -3776,6 +3804,7 @@ def _execute_in_process(
             http_opener=http_opener,
             secret=secret,
             fallback_reason=fallback_reason,
+            run_id=run_id,
         )
         emit_fn(_finalize_output(out), args.format)
         return code

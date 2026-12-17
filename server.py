@@ -2063,6 +2063,23 @@ async def activity_delegate_list_tasks(request: Request) -> JSONResponse:
     )
 
 
+_DELEGATE_TASK_META: dict[str, dict[str, str]] = {}
+_AISTUDIO_SESSION_META: dict[str, dict[str, str]] = {}
+
+
+def _sanitize_delegate_run_id(raw: Any) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]", "", str(raw or "").strip())[:8]
+
+
+def _remember_bounded_meta(store: dict[str, dict[str, str]], key: str, value: dict[str, str], cap: int = 200) -> None:
+    if not key:
+        return
+    store[key] = value
+    while len(store) > cap:
+        oldest = next(iter(store))
+        store.pop(oldest, None)
+
+
 @mcp.custom_route("/activity/delegate/tasks", methods=["POST"])
 async def activity_delegate_create_task(request: Request) -> JSONResponse:
     if not _is_delegate_authorized(request, require_same_origin_post=True):
@@ -2108,10 +2125,17 @@ async def activity_delegate_create_task(request: Request) -> JSONResponse:
     except ValueError as exc:
         return JSONResponse({"ok": False, "error": "invalid_task", "message": str(exc)}, status_code=400)
 
+    run_id = _sanitize_delegate_run_id(payload.get("run_id")) or task["task_id"][-4:]
+    _remember_bounded_meta(
+        _DELEGATE_TASK_META,
+        task["task_id"],
+        {"mode": task["mode"], "run_id": run_id, "project_hint": task["cwd"]},
+    )
+    mode_tag = format_delegate_mode_tag(task["mode"], run_id)
     record_activity(
         "delegate_task",
         task["task_id"],
-        f"外部 Agent 派发委派任务（模式={task['mode']}，附件={len(task['attachments'])}）",
+        f"{mode_tag}外部 Agent 派发委派任务（附件={len(task['attachments'])}）",
         category="mutation",
         project_hint=task["cwd"],
     )
@@ -2129,6 +2153,10 @@ async def activity_delegate_create_task(request: Request) -> JSONResponse:
             mention=task["mention"],
             attachments=task["attachments"],
             account_id=task["account_id"],
+            lock_model=payload.get("lock_model") if "lock_model" in payload else None,
+            mode=task["mode"],
+            run_id=run_id,
+            project_hint=task["cwd"],
         )
         dispatch_res = _redact_dispatch_result(raw_dispatch)
         if not (dispatch_res and dispatch_res.get("ok")):
@@ -2284,7 +2312,8 @@ async def activity_delegate_aistudio_web(request: Request) -> JSONResponse:
         timeout_seconds = 180.0
 
     mode_raw = str(payload.get("mode") or "").strip()
-    mode_tag = format_delegate_mode_tag(mode_raw)
+    run_id = _sanitize_delegate_run_id(payload.get("run_id"))
+    mode_tag = format_delegate_mode_tag(mode_raw, run_id)
     record_activity(
         "delegate_aistudio_web",
         f"{model}/{thinking}",
@@ -2305,9 +2334,16 @@ async def activity_delegate_aistudio_web(request: Request) -> JSONResponse:
         keep_session=bool(payload.get("keep_session")),
         project_hint=str(cwd_path),
         mode=mode_raw,
+        run_id=run_id,
     )
     dur_ms = max(0, int((time.monotonic() - t0) * 1000))
     ok = bool(res.get("ok"))
+    if ok and res.get("session_id"):
+        _remember_bounded_meta(
+            _AISTUDIO_SESSION_META,
+            str(res.get("session_id") or "").strip(),
+            {"mode": mode_raw, "run_id": run_id},
+        )
     attempts_list = res.get("attempts") or []
     attempts_brief = ", ".join(
         f"{a.get('account_id')}:{a.get('reason') or a.get('status')}"
@@ -2385,11 +2421,20 @@ async def activity_delegate_aistudio_followup(request: Request) -> JSONResponse:
             return JSONResponse({"ok": False, "error": "invalid_attachments", "message": redact_secrets(str(exc))}, status_code=400)
     sid = str(payload.get("session_id") or "")
     hint_cwd = str(payload.get("cwd") or "").strip()
-    mode_tag = format_delegate_mode_tag(str(payload.get("mode") or ""))
+    sess_meta = _AISTUDIO_SESSION_META.get(sid) or {}
+    fu_mode = str(payload.get("mode") or "").strip() or sess_meta.get("mode", "")
+    fu_run_id = _sanitize_delegate_run_id(payload.get("run_id")) or sess_meta.get("run_id", "")
+    mode_tag = format_delegate_mode_tag(fu_mode, fu_run_id)
+    round_info = redact_secrets(str(payload.get("round_info") or "").strip())[:160]
+    start_summary = (
+        f"{mode_tag}开始 AI Studio 追问 · {round_info}（附件={len(validated)}）"
+        if round_info
+        else f"{mode_tag}开始 AI Studio 追问（会话={sid or '-'}，附件={len(validated)}）"
+    )
     record_activity(
         "delegate_aistudio_followup",
         sid or "aistudio",
-        f"{mode_tag}开始 AI Studio 追问（会话={sid or '-'}，附件={len(validated)}）",
+        start_summary,
         status="ok",
         category="mutation",
         project_hint=hint_cwd,
@@ -2404,10 +2449,11 @@ async def activity_delegate_aistudio_followup(request: Request) -> JSONResponse:
     )
     dur_ms = max(0, int((time.monotonic() - t0) * 1000))
     ok_f = bool(res.get("ok"))
+    detail_prefix = f"{round_info}，" if round_info else ""
     record_activity(
         "delegate_aistudio_followup",
         sid or "aistudio",
-        f"{mode_tag}AI Studio 追问{'完成' if ok_f else '失败'}（原因={res.get('reason') or ('ok' if ok_f else 'error')}）",
+        f"{mode_tag}AI Studio 追问{'完成' if ok_f else '失败'}（{detail_prefix}耗时={dur_ms // 1000}s，状态={res.get('reason') or ('ok' if ok_f else 'error')}）",
         status="ok" if ok_f else "error",
         category="mutation",
         project_hint=hint_cwd,
@@ -9598,11 +9644,16 @@ def _get_pending_task_impl(task_id: str = "", ctx: Context | None = None) -> str
         if task_id.strip():
             return f"未找到委派任务 `{task_id.strip()}`。" + _collect_bg_job_notifications(sid)
         return "当前没有待领取的委派任务。" + _collect_bg_job_notifications(sid)
+    meta = _DELEGATE_TASK_META.get(task["task_id"]) or {}
+    mode_tag = format_delegate_mode_tag(
+        task.get("mode") or meta.get("mode", ""),
+        meta.get("run_id", "") or task["task_id"][-4:],
+    )
     record_activity(
         "get_pending_task",
         task["task_id"],
-        f"领取委派任务（模式={task['mode']}）",
-        category="read",
+        f"{mode_tag}Gemini 网页端已领取委派任务",
+        category="mutation",
         session_id=sid,
         client_name=cname,
         project_hint=task["cwd"],
@@ -9637,10 +9688,15 @@ def _report_task_done_impl(
         )
     except (KeyError, ValueError) as exc:
         return f"回传委派报告失败：{exc}" + _collect_bg_job_notifications(sid, include_heartbeat=False)
+    meta = _DELEGATE_TASK_META.get(task["task_id"]) or {}
+    mode_tag = format_delegate_mode_tag(
+        task.get("mode") or meta.get("mode", ""),
+        meta.get("run_id", "") or task["task_id"][-4:],
+    )
     record_activity(
         "report_task_done",
         task["task_id"],
-        f"回传委派报告（status={task['state']}，{task['report_bytes']} B）",
+        f"{mode_tag}回传委派报告（status={task['state']}，{task['report_bytes']} B）",
         category="mutation",
         session_id=sid,
         client_name=cname,

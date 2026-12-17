@@ -245,6 +245,24 @@ class TestModelLockV222(unittest.TestCase):
         self.assertEqual(resp2.status_code, 200)
         self.assertEqual(m_trig.call_args.kwargs.get("lock_model"), "Flash")
 
+    def test_two_step_neon_high_model_lock_and_userscript_v176(self):
+        from pathlib import Path
+
+        repo_root = Path(__file__).resolve().parent.parent
+        self.assertEqual(headless_resume._sanitize_lock_model("Neon 高"), "Neon 高")
+        self.assertEqual(headless_resume._normalize_explicit_lock_model("Neon 高"), "Neon 高")
+
+        worker_src = (repo_root / "scripts" / "headless-resume-worker.mjs").read_text(encoding="utf-8")
+        self.assertIn('gem-menu-item[value="thinking_level"]', worker_src)
+        self.assertIn("parseModelTarget", worker_src)
+        self.assertIn("matchesPickerLabel", worker_src)
+
+        userscript_src = (repo_root / "scripts" / "gemini-mcp-auto-resume.user.js").read_text(encoding="utf-8")
+        self.assertIn("// @version      1.7.6", userscript_src)
+        self.assertIn("defaultModelLockTarget: 'Neon 高'", userscript_src)
+        self.assertIn('gem-menu-item[value="thinking_level"]', userscript_src)
+        self.assertIn("parseModelTarget", userscript_src)
+
 
 if __name__ == "__main__":
     unittest.main()

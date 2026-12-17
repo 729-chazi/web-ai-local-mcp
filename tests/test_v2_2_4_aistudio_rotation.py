@@ -303,6 +303,78 @@ class TestAiStudioMultiAccountRotation(unittest.TestCase):
         self.assertIn("ms-chat-turn[data-turn-role=\"Model\"]", src)
         self.assertNotIn("document.body?.innerText", src)
 
+    def test_monitor_run_id_round_info_and_gemini_web_visibility(self):
+        import argparse
+        import asyncio
+        import importlib.util
+        import server
+        from tests.test_v2_2_2_model_lock import _make_watcher_req
+
+        self.assertEqual(
+            headless_resume.format_delegate_mode_tag("visual-acceptance", "a1b2"),
+            "[视觉验收 #a1b2] ",
+        )
+        self.assertEqual(
+            headless_resume.format_delegate_mode_tag("verify-and-review"),
+            "[代码审查] ",
+        )
+
+        # Verify delegate-to-gemini.py maps --thinking high -> Neon 高
+        spec = importlib.util.spec_from_file_location("delegate_cli_v24", REPO_ROOT / "scripts" / "delegate-to-gemini.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertEqual(mod._gemini_web_lock_model_for_args(argparse.Namespace(thinking="high", model="")), "Neon 高")
+        self.assertEqual(mod._gemini_web_lock_model_for_args(argparse.Namespace(thinking="medium", model="")), "Neon 中")
+        self.assertEqual(mod._gemini_web_lock_model_for_args(argparse.Namespace(thinking="low", model="")), "Neon 低")
+
+        # Verify /activity/delegate/aistudio-web/followup logs mode #run_id + round_info
+        recorded: list[tuple[str, str, dict]] = []
+
+        def _cap_record(action, target, summary, **kwargs):
+            recorded.append((action, summary, kwargs))
+
+        req_fu = _make_watcher_req(
+            "/activity/delegate/aistudio-web/followup",
+            {
+                "session_id": "s-test-1",
+                "mode": "verify-and-review",
+                "run_id": "c3d4",
+                "round_info": "第 2/8 轮 · search:Timeline",
+                "prompt": "next check",
+            },
+        )
+        with mock.patch.object(server, "ENABLE_DELEGATE", True), mock.patch.object(
+            server, "_is_delegate_authorized", return_value=True
+        ), mock.patch.object(
+            server, "aistudio_followup", return_value={"ok": True, "reason": "completed"}
+        ), mock.patch.object(server, "record_activity", side_effect=_cap_record):
+            resp = asyncio.run(server.activity_delegate_aistudio_followup(req_fu))
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(any("[代码审查 #c3d4]" in s and "第 2/8 轮 · search:Timeline" in s for _, s, _ in recorded))
+
+        # Verify get_pending_task logs category='mutation' with mode + run_id
+        recorded.clear()
+        server._DELEGATE_TASK_META["dt-99aabb"] = {
+            "mode": "visual-acceptance",
+            "run_id": "e5f6",
+            "project_hint": str(REPO_ROOT),
+        }
+        fake_task = {
+            "task_id": "dt-99aabb",
+            "mode": "visual-acceptance",
+            "cwd": str(REPO_ROOT),
+            "prompt": "check ui",
+            "attachments": [],
+        }
+        with mock.patch.object(server, "bus_claim_pending_task", return_value=fake_task), mock.patch.object(
+            server, "bus_format_task_for_agent", return_value="TASK"
+        ), mock.patch.object(server, "record_activity", side_effect=_cap_record):
+            out_txt = server._get_pending_task_impl(task_id="dt-99aabb")
+        self.assertEqual(out_txt, "TASK")
+        self.assertEqual(recorded[0][0], "get_pending_task")
+        self.assertEqual(recorded[0][2].get("category"), "mutation")
+        self.assertIn("[视觉验收 #e5f6]", recorded[0][1])
+
 
 if __name__ == "__main__":
     unittest.main()
