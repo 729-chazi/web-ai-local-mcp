@@ -619,4 +619,7 @@ def format_task_for_agent(task: dict[str, Any]) -> str:
     lines.append(
         f"3. 回调报告 JSON 总字节数上限为 **{MAX_REPORT_BYTES} 字节（≤8 KiB）**，请保持精炼、直指文件路径与行号，不要粘贴大段日志或源码。"
     )
+    lines.append(
+        "4. 若本轮因对话工具调用次数上限或上下文过长尚未完成全部核查，请**不要**提前调用 `report_task_done` 放行，可在回复末尾单独一行输出 `[NEED_MCP_RESUME]`，本机守护会自动发送下一轮续接直到你核查完毕并回传报告。"
+    )
     return "\n".join(lines)

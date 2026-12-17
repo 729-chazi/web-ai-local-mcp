@@ -1269,7 +1269,162 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
   return { ok: true, status: 'switched', target };
 }
 
-async function performResumeInHeadless({ url, accountId, lastFingerprint = '', pollMode = false, lockModel = undefined }) {
+async function tryAutoApproveInHeadless(cdp) {
+  return await cdp
+    .evalJs(`(() => {
+      const APPROVE_ALWAYS = new Set(['始终允许','总是允许','一律允许','一律允許','始終允許','總是允許','always allow']);
+      const APPROVE_ONCE = new Set(['允许一次','仅允许一次','本次允许','允許一次','僅允許一次','allow once','allow this time']);
+      const APPROVE_PLAIN = new Set(['允许','允許','allow']);
+      const APPROVE_ALWAYS_RE = /^(?:始终|总是|一律|永久|在此对话中(?:始终|总是)?|对此工具(?:始终|总是)?|为本次对话(?:始终|总是)?)(?:允许|同意)/;
+      const APPROVE_ALWAYS_EN_RE = /^always\\s+allow\\b/i;
+      const APPROVE_ONCE_RE = /^(?:仅?允许(?:一次|本次|此次|此工具|当前操作)|本次允许|仅限此(?:次|对话)允许)/;
+      const APPROVE_ONCE_EN_RE = /^allow\\s+(?:once|this\\s+time|for\\s+this\\s+chat|in\\s+this\\s+chat|this\\s+tool)\\b/i;
+      const APPROVE_PLAIN_RE = /^(?:允许|同意)(?:使用|运行|执行|调用|访问|继续)?$/;
+      const APPROVE_PLAIN_EN_RE = /^allow(?:\\s+(?:use|tool|access|action))?$/i;
+      const NEG_RE = /(?:不允许|不允許|拒绝|拒絕|取消|don'?t\\s+allow|do\\s+not\\s+allow|disallow|deny|reject|cancel)/i;
+      const REJECT_SET = new Set(['拒绝','拒絕','不允许','不允許','暂不允许','暫不允許','跳过','跳過','停止','否','取消','拒絶','cancel','deny','decline',"don't allow",'do not allow','reject','skip','dismiss','not now','stop']);
+      const REJECT_ZH_RE = /^(?:拒绝|拒絕|不允许|不允許|暂不允许|暫不允許|取消|跳过|跳過)/;
+      const REJECT_EN_RE = /^(?:cancel|deny|decline|reject|don'?t\\s+allow|do\\s+not\\s+allow|skip|dismiss|not\\s+now)\\b/i;
+      const HARD_FORBIDDEN_RE = /(?:删除对话|删除此对话|delete\\s+chat|断开连接|移除连接|disconnect|remove\\s+app|退出登录|sign\\s+out)/i;
+      const BROWSER_PERM_RE = /(?:cookie|通知权限|桌面通知|browser\\s+notifications?|剪贴板|clipboard|摄像头|camera|麦克风|microphone|位置信息|获取位置|geolocation)/i;
+      const STRONG_MCP_RE = /(?:web\\s*ai\\s*local\\s*mcp|web-ai-local-mcp|local\\s*mcp|\\bmcp\\b|工具调用|调用工具|扩展程序|关联应用|connected\\s+app|search_files|list_files|batch_read|get_pending_task|report_task_done|work_gate|save_project_memory|run_command|edit_file|write_file|read_file|tool\\s+call)/i;
+      const POSITIVE_RE = /(?:web\\s*ai\\s*local\\s*mcp|web-ai-local-mcp|local\\s*mcp|\\bmcp\\b|工具|tool|扩展|extension|关联应用|connected\\s+app|是否允许|请求使用|请求权限|需要您的许可|需要许可|想要使用|运行|执行|调用|访问|wants?\\s+to\\s+(?:use|run|call|access)|allow\\s+.+\\s+to|confirm\\s+action|permission)/i;
+      const ICON_RE = /(?:^|\\s)(?:mat-icon|material-icons|material-symbols|google-symbols|google-material-icons)/;
+
+      const isVis = (el) => {
+        if (!el || el.nodeType !== 1 || !el.isConnected) return false;
+        const st = getComputedStyle(el);
+        if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const cleanText = (btn) => {
+        if (!btn) return '';
+        const parts = [];
+        const walk = (n) => {
+          if (!n) return;
+          if (n.nodeType === 3) { parts.push(n.nodeValue || ''); return; }
+          if (n.nodeType !== 1) return;
+          const tag = (n.tagName || '').toUpperCase();
+          const cls = typeof n.className === 'string' ? n.className : '';
+          if (n.getAttribute('aria-hidden') === 'true' || n.getAttribute('role') === 'img' || tag === 'MAT-ICON' || tag === 'SVG' || tag === 'STYLE' || tag === 'SCRIPT' || (cls && ICON_RE.test(cls))) return;
+          for (const ch of n.childNodes) walk(ch);
+        };
+        walk(btn);
+        let raw = parts.join(' ');
+        if (!raw.trim()) raw = btn.innerText || btn.textContent || btn.getAttribute('aria-label') || '';
+        return raw.replace(/\\s+/g, ' ').trim();
+      };
+      const classifyApprove = (label) => {
+        const norm = String(label || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+        if (!norm || NEG_RE.test(norm)) return 0;
+        const compact = /[\\u4e00-\\u9fff]/.test(norm) ? norm.replace(/\\s+/g, '') : norm;
+        if (APPROVE_ALWAYS.has(norm) || APPROVE_ALWAYS.has(compact) || APPROVE_ALWAYS_RE.test(compact) || APPROVE_ALWAYS_EN_RE.test(norm)) return 1;
+        if (APPROVE_ONCE.has(norm) || APPROVE_ONCE.has(compact) || APPROVE_ONCE_RE.test(compact) || APPROVE_ONCE_EN_RE.test(norm)) return 2;
+        if (APPROVE_PLAIN.has(norm) || APPROVE_PLAIN.has(compact) || APPROVE_PLAIN_RE.test(compact) || APPROVE_PLAIN_EN_RE.test(norm)) return 3;
+        return 0;
+      };
+      const isReject = (label) => {
+        const norm = String(label || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+        if (!norm) return false;
+        const compact = /[\\u4e00-\\u9fff]/.test(norm) ? norm.replace(/\\s+/g, '') : norm;
+        return REJECT_SET.has(norm) || REJECT_SET.has(compact) || REJECT_ZH_RE.test(compact) || REJECT_EN_RE.test(norm);
+      };
+      const collectBtns = (root, out, seen = new Set()) => {
+        if (!root || seen.has(root)) return;
+        seen.add(root);
+        if (root.nodeType === 1) {
+          const tag = (root.tagName || '').toUpperCase();
+          const role = root.getAttribute ? root.getAttribute('role') : null;
+          if ((tag === 'BUTTON' || role === 'button') && isVis(root) && !root.disabled && root.getAttribute('aria-disabled') !== 'true') out.push(root);
+          if (root.shadowRoot) collectBtns(root.shadowRoot, out, seen);
+        }
+        const ch = root.children;
+        if (ch) for (let i = 0; i < ch.length; i += 1) collectBtns(ch[i], out, seen);
+      };
+      const parentOrHost = (n) => n ? (n.parentElement || (n.parentNode && n.parentNode.nodeType === 11 ? n.parentNode.host : null)) : null;
+      const findContainer = (btn) => {
+        const modalSel = 'mat-dialog-container, dialog, [role="dialog"], [role="alertdialog"], .cdk-overlay-pane, [class*="confirmation" i], [class*="permission" i]';
+        const stopSel = 'model-response, [data-message-author-role="model"], .response-container, main, chat-window';
+        let mc = btn;
+        while (mc) {
+          if (mc.matches && mc.matches(modalSel)) return mc;
+          mc = parentOrHost(mc);
+        }
+        let cur = parentOrHost(btn);
+        let fallback = null;
+        for (let d = 0; cur && d < 10; d += 1) {
+          if (cur === document.body || cur === document.documentElement) break;
+          if (cur.matches && cur.matches(stopSel)) break;
+          const vb = [];
+          collectBtns(cur, vb);
+          if (vb.length >= 2 && vb.length <= 10) {
+            const txt = String(cur.innerText || cur.textContent || '').trim();
+            if (txt.length >= 4 && txt.length <= 4000) {
+              if (vb.some((b) => isReject(cleanText(b) || b.getAttribute('aria-label') || ''))) return cur;
+              if (!fallback && POSITIVE_RE.test(txt)) fallback = cur;
+            }
+          }
+          cur = parentOrHost(cur);
+        }
+        return fallback || (btn.closest && btn.closest('model-response, [data-message-author-role="model"], .response-container')) || parentOrHost(btn);
+      };
+      const btns = [];
+      collectBtns(document.body || document.documentElement, btns);
+      const groups = new Map();
+      for (const btn of btns) {
+        let label = cleanText(btn);
+        let pri = classifyApprove(label);
+        if (pri === 0) {
+          const aria = String(btn.getAttribute('aria-label') || '').trim();
+          pri = classifyApprove(aria);
+          if (pri > 0) label = aria;
+        }
+        if (pri === 0) continue;
+        const c = findContainer(btn);
+        if (!c) continue;
+        if (!groups.has(c)) groups.set(c, []);
+        groups.get(c).push({ btn, label, pri });
+      }
+      for (const [c, items] of groups.entries()) {
+        const text = String(c.innerText || c.textContent || '').replace(/\\s+/g, ' ').trim().slice(-2400);
+        if (!text || HARD_FORBIDDEN_RE.test(text)) continue;
+        const allB = [];
+        collectBtns(c, allB);
+        const hasReject = allB.some((b) => isReject(cleanText(b) || b.getAttribute('aria-label') || ''));
+        const hasStrong = STRONG_MCP_RE.test(text);
+        if (!hasStrong && BROWSER_PERM_RE.test(text)) continue;
+        const hasPos = hasStrong || POSITIVE_RE.test(text);
+        items.sort((a, b) => a.pri - b.pri);
+        const best = items[0];
+        const ok = best.pri === 1 ? (hasStrong || (hasPos && hasReject)) : (hasPos && hasReject);
+        if (!ok) continue;
+        try { if (typeof best.btn.focus === 'function') best.btn.focus({ preventScroll: true }); } catch {}
+        if (typeof PointerEvent === 'function') {
+          for (const t of ['pointerdown', 'pointerup']) {
+            try { best.btn.dispatchEvent(new PointerEvent(t, { bubbles: true, cancelable: true, view: window, isPrimary: true })); } catch {}
+          }
+        }
+        for (const t of ['mousedown', 'mouseup']) {
+          try { best.btn.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: window })); } catch {}
+        }
+        if (typeof best.btn.click === 'function') best.btn.click();
+        return { clicked: true, label: best.label };
+      }
+      return { clicked: false, label: '' };
+    })()`)
+    .catch(() => ({ clicked: false, label: '' }));
+}
+
+async function performResumeInHeadless({
+  url,
+  accountId,
+  lastFingerprint = '',
+  pollMode = false,
+  lockModel = undefined,
+  delegateTaskId = '',
+  delegatePrompt = '',
+}) {
   if (!GEMINI_URL_RE.test(url)) {
     throw new Error('安全拦截：仅允许监听 https://gemini.google.com/app/... 会话链接');
   }
@@ -1375,14 +1530,50 @@ async function performResumeInHeadless({ url, accountId, lastFingerprint = '', p
       if (!state.composerFound) {
         return { ok: false, reason: 'no_composer', error: '未找到 Gemini 输入框' };
       }
-      const fp = String(state.fingerprint || '');
+      // 在检查 generating/sentinel 前优先处理内联 MCP 权限确认弹窗（等待权限确认时 Gemini 常仍显示生成中状态）
+      const approvedNow = await tryAutoApproveInHeadless(cdp);
+      if (approvedNow && approvedNow.clicked) {
+        await sleep(900);
+        return {
+          ok: true,
+          reason: 'approved_permission',
+          label: String(approvedNow.label || ''),
+          fingerprint: String(state.fingerprint || ''),
+        };
+      }
+      let fp = String(state.fingerprint || '');
       if (state.generating) {
         return { ok: pollMode, reason: 'still_generating', fingerprint: fp };
       }
+      let isDelegateNudge = false;
       if (!state.hasSentinel) {
-        return { ok: pollMode, reason: pollMode ? 'idle' : 'no_sentinel', fingerprint: fp };
+        const cleanDelegateId = String(delegateTaskId || '').trim();
+        const cleanDelegatePrompt = String(delegatePrompt || '').trim();
+        if (!cleanDelegateId || !cleanDelegatePrompt) {
+          return { ok: pollMode, reason: pollMode ? 'idle' : 'no_sentinel', fingerprint: fp };
+        }
+        await sleep(1500);
+        const approvedLater = await tryAutoApproveInHeadless(cdp);
+        if (approvedLater && approvedLater.clicked) {
+          await sleep(900);
+          return {
+            ok: true,
+            reason: 'approved_permission',
+            label: String(approvedLater.label || ''),
+            fingerprint: fp,
+          };
+        }
+        const recheck = await cdp.evalJs(inspectExpr).catch(() => null);
+        if (recheck) {
+          state = recheck;
+          fp = String(recheck.fingerprint || '');
+          if (recheck.generating) {
+            return { ok: pollMode, reason: 'still_generating', fingerprint: fp };
+          }
+        }
+        isDelegateNudge = !state.hasSentinel;
       }
-      if (lastFingerprint && fp && fp === lastFingerprint) {
+      if (!isDelegateNudge && lastFingerprint && fp && fp === lastFingerprint) {
         return { ok: true, reason: 'already_resumed', fingerprint: fp };
       }
       if (state.composerText && state.composerText.length > 0) {
@@ -1449,8 +1640,9 @@ async function performResumeInHeadless({ url, accountId, lastFingerprint = '', p
         await sleep(150);
       }
 
+      const suffixText = isDelegateNudge ? String(delegatePrompt || '').trim() : RESUME_SUFFIX;
       await sleep(picked ? 300 : 180);
-      await cdp.send('Input.insertText', { text: ` ${RESUME_SUFFIX}` });
+      await cdp.send('Input.insertText', { text: ` ${suffixText}` });
       await sleep(300);
 
       const clickedSend = await cdp.evalJs(`(() => {
@@ -1508,7 +1700,13 @@ async function performResumeInHeadless({ url, accountId, lastFingerprint = '', p
       }
 
       await sleep(400);
-      return { ok: true, reason: 'resumed', pickedMention: !!picked, fingerprint: fp, modelLock };
+      return {
+        ok: true,
+        reason: isDelegateNudge ? 'delegate_nudged' : 'resumed',
+        pickedMention: !!picked,
+        fingerprint: fp,
+        modelLock,
+      };
     } finally {
       // 切回 about:blank 释放页面持续渲染占用（无论是否触发发送）
       try {
@@ -3602,6 +3800,8 @@ rl.on('line', (line) => {
             lastFingerprint: String(req.last_fingerprint || ''),
             pollMode: Boolean(req.poll_mode),
             lockModel: req.lock_model === undefined || req.lock_model === null ? undefined : String(req.lock_model),
+            delegateTaskId: req.delegate_task_id ? String(req.delegate_task_id) : '',
+            delegatePrompt: req.delegate_prompt ? String(req.delegate_prompt) : '',
           });
           process.stdout.write(JSON.stringify({ id, ...res }) + '\n');
         } finally {

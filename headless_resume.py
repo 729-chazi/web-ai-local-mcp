@@ -531,7 +531,7 @@ def _save_watcher_config_locked() -> None:
         except OSError:
             pass
         sorted_sessions = sorted(
-            _WATCHED_SESSIONS.values(),
+            (s for s in _WATCHED_SESSIONS.values() if s.get("url") and not s.get("ephemeral_delegate")),
             key=lambda x: int(x.get("last_seen") or 0),
             reverse=True,
         )[:10]
@@ -546,7 +546,6 @@ def _save_watcher_config_locked() -> None:
                 "lock_model": str(s.get("lock_model") or "")[:32],
             }
             for s in sorted_sessions
-            if s.get("url")
         ]
         payload = json.dumps(
             {
@@ -574,30 +573,103 @@ def _save_watcher_config_locked() -> None:
         pass
 
 
+_DELEGATE_TERMINAL_STATES = frozenset({"passed", "failed", "needs_human", "cancelled"})
+
+
+def _is_delegate_task_active(task_id: str) -> bool:
+    tid = str(task_id or "").strip()
+    if not tid:
+        return False
+    try:
+        import task_bus
+
+        rec = task_bus.get_task(tid)
+        if not isinstance(rec, dict):
+            return False
+        return str(rec.get("state") or "") not in _DELEGATE_TERMINAL_STATES
+    except Exception:
+        return False
+
+
+def _register_delegate_watch(
+    url: str,
+    *,
+    task_id: str,
+    account_id: str,
+    lock_model: str,
+) -> None:
+    """Register an active delegated Gemini conversation for transient permission auto-approve & nudge polling."""
+    try:
+        norm_url = _validate_gemini_url(url)
+    except Exception:
+        return
+    m = _GEMINI_URL_RE.match(norm_url)
+    if not m or len(m.group(1)) < 6:
+        return
+    tid = str(task_id or "").strip()
+    if not tid:
+        return
+    now = time.time()
+    with _LOCK:
+        _WATCHED_SESSIONS[norm_url] = {
+            "url": norm_url,
+            "title": f"Delegate {tid}",
+            "account_id": str(account_id or "").strip(),
+            "unregistered_email": "",
+            "last_seen": int(now),
+            "last_resumed_at": 0,
+            "last_checked_at": 0,
+            "last_fingerprint": "",
+            "last_status": "delegate_watching",
+            "resuming_started_at": 0.0,
+            "resume_count": 0,
+            "idle_streak": 0,
+            "lock_model": str(lock_model or "").strip(),
+            "ephemeral_delegate": True,
+            "delegate_task_id": tid,
+            "delegate_nudge_count": 0,
+            "delegate_max_nudges": 6,
+            "delegate_last_nudge_at": 0.0,
+            "delegate_dispatched_at": now,
+            "next_poll_at": now + 22.0,
+        }
+        _ensure_poller_thread_locked()
+
+
 def _watcher_poll_loop() -> None:
     """Proactively poll active Gemini session URLs in headless Chrome even when desktop Chrome is hidden."""
     while not _POLLER_STOP.wait(_POLL_INTERVAL_SECONDS):
         now = time.time()
         with _LOCK:
-            if not _ENABLED:
-                continue
+            stale_delegates = [
+                u
+                for u, s in _WATCHED_SESSIONS.items()
+                if s.get("delegate_task_id") and not _is_delegate_task_active(str(s.get("delegate_task_id") or ""))
+            ]
+            for u in stale_delegates:
+                _WATCHED_SESSIONS.pop(u, None)
+
             candidates = [
                 (
                     int(s.get("last_checked_at") or 0),
                     -int(s.get("last_seen") or 0),
                     str(s.get("url") or ""),
+                    bool(s.get("delegate_task_id")),
                 )
                 for s in _WATCHED_SESSIONS.values()
                 if s.get("url")
+                and (_ENABLED or bool(s.get("delegate_task_id")))
                 and (now - float(s.get("last_seen") or 0)) <= _POLL_SESSION_MAX_AGE_SECONDS
                 and now >= float(s.get("next_poll_at") or 0.0)
             ]
+        if not candidates:
+            continue
         candidates.sort()
-        for _, _, url in candidates[:_POLL_MAX_SESSIONS_PER_TICK]:
+        for _, _, url, is_delegate_sess in candidates[:_POLL_MAX_SESSIONS_PER_TICK]:
             if _POLLER_STOP.is_set():
                 break
             with _LOCK:
-                if not _ENABLED:
+                if not _ENABLED and not is_delegate_sess:
                     break
             try:
                 trigger_headless_resume(url, source="poll")
@@ -1022,9 +1094,14 @@ def trigger_headless_resume(
     clean_lock_model = norm_lock_model or ""
 
     with _LOCK:
-        if not _ENABLED:
+        existing_sess = _WATCHED_SESSIONS.get(norm_url)
+        is_delegate_sess = bool(existing_sess and existing_sess.get("delegate_task_id"))
+        if not _ENABLED and not is_delegate_sess:
             return {"ok": False, "reason": "watcher_disabled", "message": "无头后台续接守护未开启"}
-        sess = _WATCHED_SESSIONS.get(norm_url)
+        if is_delegate_sess and not _is_delegate_task_active(str(existing_sess.get("delegate_task_id") or "")):
+            _WATCHED_SESSIONS.pop(norm_url, None)
+            return {"ok": True, "reason": "delegate_done"}
+        sess = existing_sess
         now = time.time()
         if sess is None:
             if len(_WATCHED_SESSIONS) >= _MAX_WATCHED_SESSIONS:
@@ -1097,6 +1174,28 @@ def trigger_headless_resume(
         sess["last_status"] = "checking" if is_poll else "resuming"
         sess["resuming_started_at"] = now
 
+    delegate_tid = ""
+    delegate_prompt = ""
+    with _LOCK:
+        sess_ref = _WATCHED_SESSIONS.get(norm_url)
+        if sess_ref and sess_ref.get("delegate_task_id"):
+            tid = str(sess_ref.get("delegate_task_id") or "").strip()
+            if tid and _is_delegate_task_active(tid):
+                nudge_count = int(sess_ref.get("delegate_nudge_count") or 0)
+                max_nudges = int(sess_ref.get("delegate_max_nudges") or 6)
+                last_touch = max(
+                    float(sess_ref.get("delegate_dispatched_at") or 0.0),
+                    float(sess_ref.get("delegate_last_nudge_at") or 0.0),
+                    float(sess_ref.get("last_resumed_at") or 0.0),
+                )
+                if nudge_count < max_nudges and (now - last_touch) >= 35.0:
+                    delegate_tid = tid
+                    delegate_prompt = (
+                        f"请继续完成委派任务 {tid} 的核查；如已核查完毕请立即调用 "
+                        f"report_task_done(task_id=\"{tid}\", ...) 回传 ≤8 KiB 结构化 JSON 报告；"
+                        "若本轮工具调用次数受限尚未查完，请在回复末尾单独一行输出 [NEED_MCP_RESUME]。"
+                    )
+
     req_id = uuid.uuid4().hex[:10]
     cmd_payload = {
         "id": req_id,
@@ -1107,6 +1206,9 @@ def trigger_headless_resume(
         "poll_mode": is_poll,
         "lock_model": effective_lock_model,
     }
+    if delegate_tid:
+        cmd_payload["delegate_task_id"] = delegate_tid
+        cmd_payload["delegate_prompt"] = delegate_prompt
 
     try:
         res = _worker_rpc(cmd_payload, _WORKER_RPC_TIMEOUT_SECONDS, proc=proc, guard_account=target_account)
@@ -1136,22 +1238,38 @@ def trigger_headless_resume(
             sess["last_checked_at"] = int(time.time())
             sess["resuming_started_at"] = 0.0
 
-        if res.get("ok") and reason_code == "resumed":
+        if res.get("ok") and reason_code in ("resumed", "delegate_nudged"):
             _TOTAL_RESUMED += 1
             if sess is not None:
-                sess["last_resumed_at"] = int(time.time())
-                sess["next_poll_at"] = 0.0
+                now_f = time.time()
+                sess["last_resumed_at"] = int(now_f)
+                sess["next_poll_at"] = (now_f + 35.0) if sess.get("delegate_task_id") else 0.0
                 sess["idle_streak"] = 0
                 final_fp = worker_fp or fp
                 if final_fp:
                     sess["last_fingerprint"] = final_fp
-                sess["last_status"] = "resumed"
+                sess["last_status"] = reason_code
                 sess["last_error"] = ""
                 sess["resume_count"] = int(sess.get("resume_count") or 0) + 1
+                if reason_code == "delegate_nudged":
+                    sess["delegate_nudge_count"] = int(sess.get("delegate_nudge_count") or 0) + 1
+                    sess["delegate_last_nudge_at"] = now_f
             _refresh_global_last_error_locked()
             _save_watcher_config_locked()
-            mode_txt = "后台主动巡检并已自动续接" if is_poll else "无头后台已自动续接"
-            _record_event("resumed", norm_url, f"{mode_txt}（账号 {target_account}）", target_account)
+            if reason_code == "delegate_nudged":
+                _record_event("resumed", norm_url, f"委派任务未完成，已催办续查（账号 {target_account}）", target_account)
+            else:
+                mode_txt = "后台主动巡检并已自动续接" if is_poll else "无头后台已自动续接"
+                _record_event("resumed", norm_url, f"{mode_txt}（账号 {target_account}）", target_account)
+        elif res.get("ok") and reason_code == "approved_permission":
+            if sess is not None:
+                sess["last_status"] = "approved_permission"
+                sess["last_error"] = ""
+                sess["idle_streak"] = 0
+                sess["next_poll_at"] = time.time() + 15.0
+            _refresh_global_last_error_locked()
+            btn_lbl = str(res.get("label") or "允许")
+            _record_event("resumed", norm_url, f"已自动点击权限弹窗「{btn_lbl}」（账号 {target_account}）", target_account)
         elif reason_code == "login_in_progress":
             if sess is not None:
                 sess["last_status"] = "login_in_progress"
@@ -1161,7 +1279,11 @@ def trigger_headless_resume(
         elif reason_code == "already_resumed" or (is_poll and reason_code in ("idle", "still_generating", "draft_present")):
             if sess is not None:
                 sess["last_error"] = ""
-                if reason_code == "still_generating":
+                if sess.get("delegate_task_id"):
+                    sess["last_status"] = reason_code
+                    sess["idle_streak"] = 0
+                    sess["next_poll_at"] = time.time() + 20.0
+                elif reason_code == "still_generating":
                     sess["last_status"] = "generating"
                     sess["next_poll_at"] = 0.0
                     sess["idle_streak"] = 0
@@ -1399,6 +1521,12 @@ def dispatch_delegate_task(
                 f"已通过 CDP 投递委派任务 {task_id}（账号 {acct}，附件 {res.get('attachedCount', 0)}）",
                 acct,
             )
+        _register_delegate_watch(
+            chat_url,
+            task_id=str(task_id or "").strip(),
+            account_id=acct,
+            lock_model=effective_lock_model,
+        )
     return res
 
 
