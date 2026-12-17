@@ -55,7 +55,7 @@ python3 /path/to/web-ai-local-mcp/scripts/delegate-to-gemini.py \
 - For non-Simulator images/PDFs, pass up to 6 local files via `--attach ./path/to/file.png`.
 
 ### 3. Interpreting the Compact JSON Report & Exit Codes
-The CLI blocks locally (consuming 0 Claude tokens while waiting) and prints a compact JSON report (`<= 8 KiB` via AI Studio, `<= 3 KiB` on the Gemini Web fallback) (`backend`, `status`, `summary`, `tests_passed`, `blockers`, `mediums`, `minors`, `next_actions`, `artifacts`):
+The CLI blocks locally (consuming 0 Claude tokens while waiting) and prints a compact JSON report (`<= 8 KiB`) (`backend`, `status`, `summary`, `tests_passed`, `blockers`, `mediums`, `minors`, `next_actions`, `artifacts`):
 - **Exit `0` (`status: "passed"`)**: Verification and review passed with 0 blockers. Proceed to summarize or commit.
 - **Exit `1` (`status: "failed"`)**: Read `blockers[]`, `mediums[]`, `minors[]`, and `next_actions[]` from stdout, fix all reported blockers/mediums in code, and re-run `delegate-to-gemini.py` until exit `0`.
 - **Exit `4` (`needs_human: true`)**: Gemini Web needs manual sign-in / CAPTCHA / 2FA. Pause and ask the user to complete login in the headless profile, then retry.

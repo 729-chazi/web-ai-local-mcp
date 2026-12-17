@@ -131,15 +131,28 @@ class TestV22Batch1DelegateTaskBus(unittest.TestCase):
                 self.assertNotIn(secret_tok, created["prompt"])
                 self.assertIn("[REDACTED", created["prompt"])
 
-                # Oversized report (> 3072 bytes) rejected cleanly
-                huge_summary = "A" * 3500
+                # 4 KiB report (previously > 3072) now accepted cleanly under 8 KiB cap
+                medium_tid = task_bus.create_task(
+                    mode="review",
+                    prompt="Verify 4 KiB payload",
+                    cwd=tmpdir,
+                )["task_id"]
+                mid_msg = server._report_task_done_impl(
+                    task_id=medium_tid,
+                    status="passed",
+                    summary="M" * 4000,
+                )
+                self.assertIn("已成功回传", mid_msg)
+
+                # Oversized report (> 8192 bytes) rejected cleanly
+                huge_summary = "A" * 9000
                 err_msg = server._report_task_done_impl(
                     task_id=tid,
                     status="failed",
                     summary=huge_summary,
                 )
                 self.assertIn("回传委派报告失败", err_msg)
-                self.assertIn("3072", err_msg)
+                self.assertIn("8192", err_msg)
                 self.assertEqual(task_bus.get_task(tid)["state"], "pending")
 
                 # Normal report redacts secrets

@@ -6,7 +6,7 @@ Clean-room implementation for `web-ai-local-mcp` v2.2.0:
 - The local CLI blocks cheaply (via long-poll on a per-task threading.Event) while
   Gemini Web executes tests, inspects diffs/screenshots, runs its own independent
   subagent review, and calls `report_task_done(...)`.
-- Reports are strictly bounded to <= 3 KiB UTF-8 JSON and redacted via `secrets_guard`.
+- Reports are strictly bounded to <= 8 KiB UTF-8 JSON and redacted via `secrets_guard`.
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ from typing import Any
 from safety import HOME_DIR, get_default_workspace
 from secrets_guard import is_protected_secret_file, redact_secrets
 
-MAX_REPORT_BYTES = 3072
+MAX_REPORT_BYTES = 8192
 MAX_PROMPT_BYTES = 32 * 1024
 MAX_TASKS = 50
 MAX_ATTACHMENTS = 6
@@ -442,7 +442,7 @@ def report_task_done(
     next_actions: list[str] | None = None,
     artifacts: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Validate and record a <= 3 KiB structured JSON report, waking any local waiter."""
+    """Validate and record a <= 8 KiB structured JSON report, waking any local waiter."""
     tid = str(task_id or "").strip()
     if not tid:
         raise ValueError("task_id 不能为空。")
@@ -617,6 +617,6 @@ def format_task_for_agent(task: dict[str, Any]) -> str:
         "summary='...', tests_passed=True/False/None, blockers=[...], mediums=[...], minors=[...], next_actions=[...])`。"
     )
     lines.append(
-        f"3. 回调报告 JSON 总字节数上限为 **{MAX_REPORT_BYTES} 字节（≤3 KiB）**，请保持精炼、直指文件路径与行号，不要粘贴大段日志或源码。"
+        f"3. 回调报告 JSON 总字节数上限为 **{MAX_REPORT_BYTES} 字节（≤8 KiB）**，请保持精炼、直指文件路径与行号，不要粘贴大段日志或源码。"
     )
     return "\n".join(lines)

@@ -2118,7 +2118,7 @@ async def activity_delegate_create_task(request: Request) -> JSONResponse:
     if do_dispatch:
         kick_prompt = (
             f"请调用 get_pending_task(task_id=\"{task['task_id']}\") 领取委派任务并严格按要求执行，"
-            f"完成后调用 report_task_done 回传 ≤3 KiB 结构化 JSON 报告。"
+            f"完成后调用 report_task_done 回传 ≤8 KiB 结构化 JSON 报告。"
         )
         raw_dispatch = await asyncio.to_thread(
             dispatch_delegate_task,
@@ -9628,7 +9628,7 @@ if ENABLE_DELEGATE:
         artifacts: list[str] | None = None,
         ctx: Context | None = None,
     ) -> str:
-        """Report completion of a delegated task with a compact <= 3 KiB structured JSON summary to wake up the waiting local agent (opt-in via MCP_ENABLE_DELEGATE=1)."""
+        """Report completion of a delegated task with a compact <= 8 KiB structured JSON summary to wake up the waiting local agent (opt-in via MCP_ENABLE_DELEGATE=1)."""
         return _report_task_done_impl(
             task_id=task_id,
             status=status,

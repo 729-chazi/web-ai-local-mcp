@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Web MCP 自动续接 (Web AI Local MCP Auto-Resume)
 // @namespace    https://github.com/729-chazi/web-ai-local-mcp
-// @version      1.7.3
+// @version      1.7.4
 // @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号自动续接，支持发送前自动附带 @Web AI Local MCP 蓝标、模型锁定（默认锁定 Pro，可按需修改目标模型）、自动点击 MCP 工具调用权限确认（优先「始终允许」，回退「允许一次」/「允许」），并支持后台标签页交由本机无头 Chrome 守护自动续接。
 // @author       web-ai-local-mcp
 // @match        https://gemini.google.com/*
@@ -1054,11 +1054,28 @@
     'allow this time',
   ]);
   const APPROVE_PLAIN_LABELS = new Set(['允许', '允許', 'allow']);
+  const APPROVE_ALWAYS_RE =
+    /^(?:始终|总是|一律|永久|在此对话中(?:始终|总是)?|对此工具(?:始终|总是)?|为本次对话(?:始终|总是)?)(?:允许|同意)/;
+  const APPROVE_ALWAYS_EN_RE = /^always\s+allow\b/i;
+  const APPROVE_ONCE_RE =
+    /^(?:仅?允许(?:一次|本次|此次|此工具|当前操作)|本次允许|仅限此(?:次|对话)允许)/;
+  const APPROVE_ONCE_EN_RE =
+    /^allow\s+(?:once|this\s+time|for\s+this\s+chat|in\s+this\s+chat|this\s+tool)\b/i;
+  const APPROVE_PLAIN_RE = /^(?:允许|同意)(?:使用|运行|执行|调用|访问|继续)?$/;
+  const APPROVE_PLAIN_EN_RE = /^allow(?:\s+(?:use|tool|access|action))?$/i;
+  const APPROVE_NEGATIVE_LABEL_RE =
+    /(?:不允许|不允許|拒绝|拒絕|取消|don'?t\s+allow|do\s+not\s+allow|disallow|deny|reject|cancel)/i;
   const REJECT_SIBLING_LABELS = new Set([
     '拒绝',
     '拒絕',
     '不允许',
     '不允許',
+    '暂不允许',
+    '暫不允許',
+    '跳过',
+    '跳過',
+    '停止',
+    '否',
     '取消',
     '拒絶',
     'cancel',
@@ -1067,13 +1084,22 @@
     "don't allow",
     'do not allow',
     'reject',
+    'skip',
+    'dismiss',
+    'not now',
+    'stop',
   ]);
-  const APPROVE_FORBIDDEN_CONTEXT_RE =
-    /(?:删除对话|删除此对话|delete\s+chat|断开连接|移除连接|disconnect|remove\s+app|退出登录|sign\s+out|cookie|通知权限|桌面通知|browser\s+notifications?|剪贴板|clipboard|摄像头|camera|麦克风|microphone|位置信息|获取位置|geolocation)/i;
+  const REJECT_SIBLING_ZH_RE = /^(?:拒绝|拒絕|不允许|不允許|暂不允许|暫不允許|取消|跳过|跳過)/;
+  const REJECT_SIBLING_EN_RE =
+    /^(?:cancel|deny|decline|reject|don'?t\s+allow|do\s+not\s+allow|skip|dismiss|not\s+now)\b/i;
+  const APPROVE_HARD_FORBIDDEN_RE =
+    /(?:删除对话|删除此对话|delete\s+chat|断开连接|移除连接|disconnect|remove\s+app|退出登录|sign\s+out)/i;
+  const APPROVE_BROWSER_PERM_RE =
+    /(?:cookie|通知权限|桌面通知|browser\s+notifications?|剪贴板|clipboard|摄像头|camera|麦克风|microphone|位置信息|获取位置|geolocation)/i;
   const APPROVE_STRONG_MCP_RE =
-    /(?:web\s*ai\s*local\s*mcp|\bmcp\b|工具调用|调用工具|扩展程序|关联应用|connected\s+app|run_command|edit_file|write_file|read_file|tool\s+call)/i;
+    /(?:web\s*ai\s*local\s*mcp|web-ai-local-mcp|local\s*mcp|\bmcp\b|工具调用|调用工具|扩展程序|关联应用|connected\s+app|search_files|list_files|batch_read|get_pending_task|report_task_done|work_gate|save_project_memory|run_command|edit_file|write_file|read_file|tool\s+call)/i;
   const APPROVE_POSITIVE_CONTEXT_RE =
-    /(?:web\s*ai\s*local\s*mcp|\bmcp\b|工具|tool|扩展|extension|关联应用|connected\s+app|是否允许|请求权限|运行|执行|调用|访问|allow\s+.+\s+to|confirm\s+action|permission)/i;
+    /(?:web\s*ai\s*local\s*mcp|web-ai-local-mcp|local\s*mcp|\bmcp\b|工具|tool|扩展|extension|关联应用|connected\s+app|是否允许|请求使用|请求权限|需要您的许可|需要许可|想要使用|运行|执行|调用|访问|wants?\s+to\s+(?:use|run|call|access)|allow\s+.+\s+to|confirm\s+action|permission)/i;
   const ICON_CLASS_RE =
     /(?:^|\s)(?:mat-icon|material-icons|material-symbols|google-symbols|google-material-icons)/;
 
@@ -1116,50 +1142,141 @@
 
   function classifyApproveLabel(label) {
     const norm = String(label || '').replace(/\s+/g, ' ').trim().toLowerCase();
-    if (!norm) return 0;
+    if (!norm || APPROVE_NEGATIVE_LABEL_RE.test(norm)) return 0;
     const compact = /[\u4e00-\u9fff]/.test(norm) ? norm.replace(/\s+/g, '') : norm;
-    if (APPROVE_ALWAYS_LABELS.has(norm) || APPROVE_ALWAYS_LABELS.has(compact)) return 1;
-    if (APPROVE_ONCE_LABELS.has(norm) || APPROVE_ONCE_LABELS.has(compact)) return 2;
-    if (APPROVE_PLAIN_LABELS.has(norm) || APPROVE_PLAIN_LABELS.has(compact)) return 3;
+    if (
+      APPROVE_ALWAYS_LABELS.has(norm) ||
+      APPROVE_ALWAYS_LABELS.has(compact) ||
+      APPROVE_ALWAYS_RE.test(compact) ||
+      APPROVE_ALWAYS_EN_RE.test(norm)
+    ) {
+      return 1;
+    }
+    if (
+      APPROVE_ONCE_LABELS.has(norm) ||
+      APPROVE_ONCE_LABELS.has(compact) ||
+      APPROVE_ONCE_RE.test(compact) ||
+      APPROVE_ONCE_EN_RE.test(norm)
+    ) {
+      return 2;
+    }
+    if (
+      APPROVE_PLAIN_LABELS.has(norm) ||
+      APPROVE_PLAIN_LABELS.has(compact) ||
+      APPROVE_PLAIN_RE.test(compact) ||
+      APPROVE_PLAIN_EN_RE.test(norm)
+    ) {
+      return 3;
+    }
     return 0;
   }
 
-  function findPermissionContainer(btn) {
-    if (!btn || !btn.closest) return null;
-    // 1. 模态弹窗/浮层优先直接作为容器
-    const modal = btn.closest('mat-dialog-container, [role="dialog"], [role="alertdialog"], .cdk-overlay-pane');
-    if (modal) return modal;
+  function isRejectSiblingLabel(label) {
+    const norm = String(label || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    if (!norm) return false;
+    const compact = /[\u4e00-\u9fff]/.test(norm) ? norm.replace(/\s+/g, '') : norm;
+    return (
+      REJECT_SIBLING_LABELS.has(norm) ||
+      REJECT_SIBLING_LABELS.has(compact) ||
+      REJECT_SIBLING_ZH_RE.test(compact) ||
+      REJECT_SIBLING_EN_RE.test(norm)
+    );
+  }
 
-    // 2. 内联卡片：向上寻找最小卡片祖先（遇到 model-response/main 即止），避免被整条长回复的文本污染
-    const stopSelector = 'model-response, [data-message-author-role="model"], .response-container, main, chat-window';
-    let cur = btn.parentElement;
-    for (let depth = 0; cur && depth < 6; depth += 1) {
-      if (cur === document.body || cur === document.documentElement) break;
-      if (cur.matches && cur.matches(stopSelector)) break;
-      const visibleBtns = Array.from(cur.querySelectorAll('button, [role="button"]')).filter((b) => isVisible(b));
-      if (visibleBtns.length >= 2 && visibleBtns.length <= 6) {
-        const textLen = String(cur.innerText || cur.textContent || '').trim().length;
-        if (textLen >= 8 && textLen <= 1500) return cur;
+  function collectVisibleButtons(root, out, controlBar, seen = new Set()) {
+    if (!root || seen.has(root)) return;
+    seen.add(root);
+    if (controlBar && root === controlBar) return;
+    if (root.nodeType === 1) {
+      const tag = (root.tagName || '').toUpperCase();
+      const role = root.getAttribute ? root.getAttribute('role') : null;
+      if (
+        (tag === 'BUTTON' || role === 'button') &&
+        isVisible(root) &&
+        !root.disabled &&
+        root.getAttribute('aria-disabled') !== 'true'
+      ) {
+        out.push(root);
       }
-      cur = cur.parentElement;
+      if (root.shadowRoot) {
+        collectVisibleButtons(root.shadowRoot, out, controlBar, seen);
+      }
+    }
+    const children = root.children;
+    if (!children || !children.length) return;
+    for (let i = 0; i < children.length; i += 1) {
+      collectVisibleButtons(children[i], out, controlBar, seen);
+    }
+  }
+
+  function parentOrShadowHost(node) {
+    if (!node) return null;
+    if (node.parentElement) return node.parentElement;
+    if (node.parentNode && node.parentNode.nodeType === 11 && node.parentNode.host) {
+      return node.parentNode.host;
+    }
+    return null;
+  }
+
+  function findPermissionContainer(btn) {
+    if (!btn) return null;
+    const modalSel =
+      'mat-dialog-container, dialog, [role="dialog"], [role="alertdialog"], .cdk-overlay-pane, [class*="confirmation" i], [class*="permission" i]';
+    const stopSel = 'model-response, [data-message-author-role="model"], .response-container, main, chat-window';
+
+    // 1. 模态弹窗/浮层/权限卡片优先直接作为容器
+    let modalCur = btn;
+    while (modalCur) {
+      if (modalCur.matches && modalCur.matches(modalSel)) return modalCur;
+      modalCur = parentOrShadowHost(modalCur);
     }
 
+    // 2. 内联卡片：向上寻找最小完整确认卡片（含批准与拒绝兄弟按钮、或含正向权限语境），兼容 Shadow DOM
+    let cur = parentOrShadowHost(btn);
+    let fallbackCard = null;
+    for (let depth = 0; cur && depth < 10; depth += 1) {
+      if (cur === document.body || cur === document.documentElement) break;
+      if (cur.matches && cur.matches(stopSel)) break;
+      const visibleBtns = [];
+      collectVisibleButtons(cur, visibleBtns, null);
+      if (visibleBtns.length >= 2 && visibleBtns.length <= 10) {
+        const text = String(cur.innerText || cur.textContent || '').trim();
+        if (text.length >= 4 && text.length <= 4000) {
+          const hasReject = visibleBtns.some((b) => {
+            const label = getCleanButtonText(b) || String(b.getAttribute('aria-label') || '');
+            return isRejectSiblingLabel(label);
+          });
+          if (hasReject) return cur;
+          if (!fallbackCard && APPROVE_POSITIVE_CONTEXT_RE.test(text)) {
+            fallbackCard = cur;
+          }
+        }
+      }
+      cur = parentOrShadowHost(cur);
+    }
+    if (fallbackCard) return fallbackCard;
+
     // 3. 兜底回退到最近的回复容器或直接父节点
-    return btn.closest('model-response, [data-message-author-role="model"], .response-container') || btn.parentElement;
+    return (btn.closest && btn.closest('model-response, [data-message-author-role="model"], .response-container')) || parentOrShadowHost(btn);
   }
 
   function clickApproveElement(el) {
     try {
       if (typeof el.focus === 'function') el.focus({ preventScroll: true });
     } catch (_) {}
-    if ((el.tagName || '').toUpperCase() !== 'BUTTON') {
-      for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
+    if (typeof PointerEvent === 'function') {
+      for (const type of ['pointerdown', 'pointerup']) {
         try {
-          el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
+          el.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, view: window, isPrimary: true }));
         } catch (_) {}
       }
     }
-    el.click();
+    for (const type of ['mousedown', 'mouseup']) {
+      try {
+        el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
+      } catch (_) {}
+    }
+    if (typeof el.click === 'function') el.click();
   }
 
   function tryAutoApprovePermission() {
@@ -1177,19 +1294,15 @@
     }
 
     const controlBar = document.getElementById('web-ai-local-mcp-control-bar');
-    const candidates = Array.from(
-      document.querySelectorAll(
-        'mat-dialog-container button, [role="dialog"] button, [role="alertdialog"] button, .cdk-overlay-pane button, main button, chat-window button, model-response button, mat-dialog-container [role="button"], [role="dialog"] [role="button"], [role="alertdialog"] [role="button"], .cdk-overlay-pane [role="button"], model-response [role="button"]'
-      )
-    );
+    const candidates = [];
+    collectVisibleButtons(document.body || document.documentElement, candidates, controlBar);
 
     const byContainer = new Map();
     for (const btn of candidates) {
       if (!btn) continue;
       const lastClicked = clickedApproveButtons.get(btn);
       if (lastClicked && now - lastClicked < CONFIG.autoApproveButtonRetryMs) continue;
-      if (controlBar && controlBar.contains(btn)) continue;
-      if (!isVisible(btn) || btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
+      if (controlBar && controlBar.contains && controlBar.contains(btn)) continue;
       let label = getCleanButtonText(btn);
       let priority = classifyApproveLabel(label);
       if (priority === 0) {
@@ -1212,20 +1325,21 @@
     }
 
     for (const [container, items] of byContainer.entries()) {
-      // 取尾部 2000 字符，确保长回复底部的确认卡片文案不会被头部截断
+      // 取尾部 2400 字符，确保长回复底部的确认卡片文案不会被头部截断
       const containerText = String(container.innerText || container.textContent || '')
         .replace(/\s+/g, ' ')
         .trim()
-        .slice(-2000);
-      if (!containerText || APPROVE_FORBIDDEN_CONTEXT_RE.test(containerText)) continue;
+        .slice(-2400);
+      if (!containerText || APPROVE_HARD_FORBIDDEN_RE.test(containerText)) continue;
 
-      const allBtns = Array.from(container.querySelectorAll('button, [role="button"]')).filter((b) => isVisible(b));
+      const allBtns = [];
+      collectVisibleButtons(container, allBtns, controlBar);
       const hasRejectSibling = allBtns.some((b) => {
-        const t = getCleanButtonText(b).toLowerCase();
-        const compact = /[\u4e00-\u9fff]/.test(t) ? t.replace(/\s+/g, '') : t;
-        return REJECT_SIBLING_LABELS.has(t) || REJECT_SIBLING_LABELS.has(compact);
+        const label = getCleanButtonText(b) || String(b.getAttribute('aria-label') || '');
+        return isRejectSiblingLabel(label);
       });
       const hasStrongMcpContext = APPROVE_STRONG_MCP_RE.test(containerText);
+      if (!hasStrongMcpContext && APPROVE_BROWSER_PERM_RE.test(containerText)) continue;
       const hasPositiveContext = hasStrongMcpContext || APPROVE_POSITIVE_CONTEXT_RE.test(containerText);
 
       // 按优先级排序：始终允许(1) > 允许一次(2) > 允许(3)

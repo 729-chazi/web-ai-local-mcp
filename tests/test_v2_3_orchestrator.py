@@ -1828,6 +1828,155 @@ eval(extractFn('autoAttachMentionAndSend'));
             text = path.read_text(encoding="utf-8")
             self.assertIsNone(personal_path_re.search(text), f"Personal /Users/ path found in {path}")
 
+    def test_userscript_auto_approve_permission_dialog_and_shadow_dom(self):
+        """10j-3. 油猴脚本自动点击 Gemini MCP 权限弹窗：兼容新文案变体、Shadow DOM 与含工具参数的卡片，拦截危险对话。"""
+        import shutil
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node not installed")
+
+        js_path = REPO_ROOT / "scripts" / "gemini-mcp-auto-resume.user.js"
+        harness = r"""
+const fs = require('fs');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+const extractBlock = (anchor, endAnchor) => {
+  const s = src.indexOf(anchor);
+  const e = src.indexOf(endAnchor, s);
+  if (s < 0 || e < 0) throw new Error('missing block: ' + anchor);
+  return src.slice(s, e);
+};
+const block = extractBlock('  const APPROVE_ALWAYS_LABELS =', '  function createStatusPill()');
+
+let bodyEl = null;
+let autoApproveEnabled = true;
+let lastAutoApproveAt = 0;
+let autoApproveCount = 0;
+let approveCooldownTimer = null;
+let autoApproveFeedbackTimer = null;
+const clickedApproveButtons = new WeakMap();
+const CONFIG = { autoApproveCooldownMs: 0, autoApproveButtonRetryMs: 4000 };
+const window = {};
+const document = {
+  get body() { return bodyEl; },
+  get documentElement() { return bodyEl; },
+  getElementById: () => null,
+};
+const isVisible = (el) => Boolean(el && el.nodeType === 1 && !el.hidden);
+const updateAutoApproveBtn = () => {};
+const reportCurrentSession = () => {};
+const PointerEvent = function(type, opts) { return { type, ...opts }; };
+const MouseEvent = function(type, opts) { return { type, ...opts }; };
+
+function mkNode(tag, opts = {}, children = []) {
+  const node = {
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    className: opts.className || '',
+    disabled: Boolean(opts.disabled),
+    hidden: Boolean(opts.hidden),
+    attrs: opts.attrs || {},
+    children: [],
+    childNodes: [],
+    parentElement: null,
+    parentNode: null,
+    shadowRoot: null,
+    events: [],
+    clicked: 0,
+    get innerText() {
+      const own = opts.text || '';
+      const childText = this.children.map((c) => c.innerText).join(' ');
+      const shadowText = this.shadowRoot ? this.shadowRoot.children.map((c) => c.innerText).join(' ') : '';
+      return [own, childText, shadowText].filter(Boolean).join(' ');
+    },
+    get textContent() { return this.innerText; },
+    getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
+    matches(sel) {
+      return sel.split(',').some((s) => {
+        s = s.trim().replace(/\s+i$/, '');
+        if (s === 'dialog') return this.tagName === 'DIALOG';
+        if (s === 'mat-dialog-container') return this.tagName === 'MAT-DIALOG-CONTAINER';
+        if (s === '[role="dialog"]') return this.attrs.role === 'dialog';
+        if (s.includes('permission')) return this.className.toLowerCase().includes('permission');
+        if (s.includes('confirmation')) return this.className.toLowerCase().includes('confirmation');
+        return false;
+      });
+    },
+    closest() { return null; },
+    focus() {},
+    dispatchEvent(ev) { this.events.push(ev.type); return true; },
+    click() { this.clicked += 1; },
+  };
+  for (const ch of children) {
+    ch.parentElement = node;
+    ch.parentNode = node;
+    node.children.push(ch);
+    node.childNodes.push(ch);
+  }
+  if (opts.text) {
+    node.childNodes.push({ nodeType: 3, nodeValue: opts.text });
+  }
+  return node;
+}
+
+eval(block);
+
+// 1. 变体文案 & 拒絶兄弟文案校验
+if (classifyApproveLabel('始终允许此工具') !== 1) throw new Error('expected variant always allow=1');
+if (classifyApproveLabel('Allow for this chat') !== 2) throw new Error('expected Allow for this chat=2');
+if (classifyApproveLabel('允许使用') !== 3) throw new Error('expected 允许使用=3');
+if (classifyApproveLabel('不允许') !== 0) throw new Error('negative label must return 0');
+if (!isRejectSiblingLabel('暂不允许') || !isRejectSiblingLabel('Skip')) throw new Error('reject sibling variant missed');
+
+// 2. Shadow DOM + <dialog> + 强 MCP 参数含「麦克风」不应误拦，且应派发 pointer/mouse/click
+const rejectBtn = mkNode('button', { text: '拒绝' });
+const allowBtn = mkNode('button', { text: '允许使用' });
+const shadowHost = mkNode('mcp-confirm-card', {});
+const cardInner = mkNode('div', { text: 'Web AI Local MCP 工具调用 search_files 关键词「麦克风权限」需要您的许可' }, [rejectBtn, allowBtn]);
+shadowHost.shadowRoot = {
+  nodeType: 11,
+  host: shadowHost,
+  children: [cardInner],
+  get innerText() { return cardInner.innerText; },
+  get textContent() { return cardInner.innerText; },
+};
+cardInner.parentNode = shadowHost.shadowRoot;
+const dialog = mkNode('dialog', { text: '确认操作' }, [shadowHost]);
+bodyEl = mkNode('body', {}, [dialog]);
+
+if (!tryAutoApprovePermission()) throw new Error('expected Shadow DOM MCP dialog to auto-approve');
+if (allowBtn.clicked !== 1 || rejectBtn.clicked !== 0) throw new Error('expected allowBtn clicked once');
+if (!allowBtn.events.includes('pointerdown') || !allowBtn.events.includes('mousedown')) {
+  throw new Error('expected pointer and mouse events dispatched on button');
+}
+
+// 3. 浏览器纯麦克风权限弹窗（无 MCP 语境）与删除对话弹窗绝不能自动点击
+const micAllow = mkNode('button', { text: '始终允许' });
+const micDeny = mkNode('button', { text: '拒绝' });
+const micDialog = mkNode('dialog', { text: 'gemini.google.com 请求使用您的麦克风权限' }, [micAllow, micDeny]);
+bodyEl = mkNode('body', {}, [micDialog]);
+lastAutoApproveAt = 0;
+if (tryAutoApprovePermission()) throw new Error('browser microphone prompt must NOT auto-approve');
+
+const delAllow = mkNode('button', { text: '始终允许' });
+const delDeny = mkNode('button', { text: '取消' });
+const delDialog = mkNode('dialog', { text: '确定要删除此对话吗？MCP 记录将被移除' }, [delAllow, delDeny]);
+bodyEl = mkNode('body', {}, [delDialog]);
+lastAutoApproveAt = 0;
+if (tryAutoApprovePermission()) throw new Error('delete chat prompt must NOT auto-approve');
+
+console.log('USERSCRIPT_AUTO_APPROVE_OK');
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", harness, str(js_path)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn("USERSCRIPT_AUTO_APPROVE_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
