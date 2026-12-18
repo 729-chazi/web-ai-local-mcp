@@ -99,6 +99,7 @@ def _emit_activity(
     status: str = "ok",
     category: str = "mutation",
     project_hint: str = "",
+    group_key: str = "",
     duration_ms: int | None = None,
 ) -> None:
     hook = _ACTIVITY_HOOK
@@ -113,6 +114,7 @@ def _emit_activity(
             category=category,
             project_hint=project_hint,
             duration_ms=duration_ms,
+            **({"group_key": group_key} if group_key else {}),
         )
     except Exception:
         pass
@@ -1905,6 +1907,7 @@ def run_aistudio_web_task(
     timeout_seconds: float = 180.0,
     keep_session: bool = False,
     project_hint: str = "",
+    group_key: str = "",
     mode: str = "",
     run_id: str = "",
 ) -> dict[str, Any]:
@@ -1924,6 +1927,7 @@ def run_aistudio_web_task(
         timeout_seconds=timeout_seconds,
         keep_session=keep_session,
         project_hint=project_hint,
+        group_key=group_key,
         mode=mode,
         run_id=run_id,
     )
@@ -1951,6 +1955,7 @@ def run_aistudio_web_task(
             f"{mode_tag}AI Studio 各号均遇浏览器偶发故障，发起第二轮重试",
             status="ok",
             project_hint=project_hint,
+            group_key=group_key,
         )
         retry = _run_aistudio_web_rotation(
             prompt_text=prompt_text,
@@ -1961,6 +1966,7 @@ def run_aistudio_web_task(
             timeout_seconds=remaining,
             keep_session=keep_session,
             project_hint=project_hint,
+            group_key=group_key,
             mode=mode,
             run_id=run_id,
         )
@@ -2057,6 +2063,7 @@ def _run_aistudio_web_rotation(
     timeout_seconds: float = 180.0,
     keep_session: bool = False,
     project_hint: str = "",
+    group_key: str = "",
     mode: str = "",
     run_id: str = "",
 ) -> dict[str, Any]:
@@ -2100,6 +2107,7 @@ def _run_aistudio_web_rotation(
                 f"{mode_tag}AI Studio 账号 {acct} 处于配额冷却中，跳过",
                 status="ok",
                 project_hint=project_hint,
+                group_key=group_key,
             )
             continue
 
@@ -2126,6 +2134,7 @@ def _run_aistudio_web_rotation(
             f"{mode_tag}AI Studio 网页端开始尝试账号 {acct}（附件={len(clean_attachments)}，超时={int(per_attempt_timeout)}s）",
             status="ok",
             project_hint=project_hint,
+            group_key=group_key,
         )
         kept = False
         with _LOCK:
@@ -2176,6 +2185,7 @@ def _run_aistudio_web_rotation(
                 ),
                 status="error",
                 project_hint=project_hint,
+                group_key=group_key,
             )
             if multi_account and has_next:
                 with _LOCK:
@@ -2203,6 +2213,7 @@ def _run_aistudio_web_rotation(
                 f"{mode_tag}AI Studio 账号 {acct} 失败（{reason}），自动切换下一账号",
                 status="error",
                 project_hint=project_hint,
+                group_key=group_key,
             )
             with _LOCK:
                 _record_event(

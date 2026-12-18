@@ -11,7 +11,7 @@ A lightweight, **zero-domain, zero-OAuth, on-demand** **Streamable HTTP MCP brid
 
 Don't want to configure anything manually? Copy and paste one of the prompts below into **Antigravity, Claude Code, Codex, or Cursor**:
 
-### Option A — Fresh Install (v2.2.0)
+### Option A — Fresh Install (v2.4.15)
 
 ```text
 Please install and set up https://github.com/729-chazi/web-ai-local-mcp on my Mac so I can connect Web AI (such as Gemini Web Custom MCP) to my local projects:
@@ -22,17 +22,17 @@ Please install and set up https://github.com/729-chazi/web-ai-local-mcp on my Ma
 5. Test launching it and walk me through:
    - pasting the generated https://...trycloudflare.com/mcp/<secret> URL into Gemini Web (+ Custom) and setting permissions to "Always allow";
    - opening http://127.0.0.1:8765/activity in my browser;
-   - optionally installing the v1.6.1 Tampermonkey auto-resume & auto-approve script via http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js and turning on macOS Seatbelt sandbox / Headless Multi-Account Auto-Resume in the /activity Settings panel.
+   - optionally installing the v1.7.6 Tampermonkey auto-resume & auto-approve script via http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js and turning on macOS Seatbelt sandbox / Headless Multi-Account Auto-Resume in the /activity Settings panel.
 ```
 
 ### Option B — Upgrade Existing Setup & Enable Multi-Account Headless Auto-Resume
 
 ```text
-Please upgrade my local web-ai-local-mcp installation to the latest v2.2.0 release and help me enable the new features:
-1. Pull the latest main branch (or sync my runtime directory), verify Python dependencies, and restart the local server cleanly once no background jobs are running.
-2. Confirm http://127.0.0.1:8765/activity shows v2.2.0 and http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js serves v1.6.1.
+Please upgrade my local web-ai-local-mcp installation to the latest v2.4.15 release and help me enable the new features:
+1. Pull the latest main branch (or sync my runtime directory), verify Python dependencies, and restart the local server cleanly once no delegated AI requests, background jobs, or writes are running.
+2. Confirm http://127.0.0.1:8765/activity shows v2.4.15 and http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js serves v1.7.6.
 3. Walk me step-by-step through:
-   - opening http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js in EACH Chrome profile window I use for Gemini Web to update Tampermonkey to v1.6.1 (auto-routes by Google email + auto-approves MCP tool permission prompts);
+   - opening http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js in EACH Chrome profile window I use for Gemini Web to update Tampermonkey to v1.7.6 (auto-routes by Google email + auto-approves MCP tool permission prompts);
    - logging into each headless watcher account one by one in /activity Settings and pressing Cmd+Q to fully quit each dedicated login Chrome window on macOS;
    - optionally enabling the macOS Seatbelt sandbox toggle and generating a mobile read-only monitor link / QR code in /activity Settings.
 ```
@@ -63,8 +63,10 @@ Built on standard **MCP Streamable HTTP** (with a 32-character random path secre
   - Strictly restricted to direct localhost requests (`127.0.0.1` / `localhost` / `[::1]`) — any proxied/Cloudflare request receives `403 Forbidden`, unless you explicitly generate a tokenized **Mobile Read-Only** share link / QR code in Settings (strictly read-only, all write/settings/admin routes blocked);
   - Built-in **One-Click Environment Doctor** (deterministic checks for Python/venv, workspace disk space, `.mcp_secret`/`.env` permissions, CLI toolchain, Seatbelt sandbox, concurrency state, and headless watcher) and **Zero-Restart Workspace Hot-Switch** (safely switch `LOCAL_MCP_WORKSPACE` live for the active runtime & hot-restarts when no background jobs or active writes are running, without rotating your tunnel URL or modifying `.env`);
   - Automatically groups events by inferred project/Git repo (including Git worktrees), persists Data Panel layout toggles in `localStorage`, supports 1-click diff rollback, checkpoints, and a live Swarm collaboration board.
-- **Zero-Token Delegate Mode & Native CDP `--attach` (`v2.2.0`, opt-in via `MCP_ENABLE_DELEGATE=1`)**:
-  - Lets local coding agents (Claude Code, Antigravity, Cursor) offload heavy test suites, independent code reviews, and screenshot/PDF visual acceptance (`--attach`) to Gemini Web via `scripts/delegate-to-gemini.py` with **0 host tokens spent waiting** and a compact structured JSON report (`<= 8 KiB`); reviews run in parallel across accounts, the reviewer can read/grep the repo, view repo images, request extra Simulator screenshots and search the full test log over several turns before answering (more rounds for big changes, with `explore_limit_hit` in the report if it was cut short), and it judges the change against your project `AGENTS.md` plus any global rule files you list (`examples/CLAUDE_DELEGATE_RULE.md`).
+- **Zero-Token Delegate Mode & Native CDP `--attach` (introduced in `v2.2.0`, opt-in via `MCP_ENABLE_DELEGATE=1`)**:
+  - Lets local coding agents (Claude Code, Antigravity, Cursor) offload heavy test suites, independent code reviews, and screenshot/PDF visual acceptance (`--attach`) to Gemini Web via `scripts/delegate-to-gemini.py` with **0 host tokens spent waiting** and a compact structured JSON report (`<= 8 KiB`); reviews run in parallel across accounts, the reviewer can read/grep the repo, view repo images, request extra Simulator screenshots and search the full test log over several turns before answering. On AI Studio Web, omit `--explore-rounds` for normal code reviews and visual checks: there is no fixed total, and new evidence can justify more rounds until the deadline or two consecutive rounds without new evidence. The legacy `--explore-rounds N` argument is still accepted for compatibility, but ignored (including 0); local agents cannot choose a cap by passing it. An intentional local cap can be configured separately as described below. An incomplete review reports `review_complete=false` and `unchecked`; `explore_limit_hit` identifies a guard that stopped it. Known undelivered evidence or unfinished checks cannot be turned green by a final reply. A format-only retry is permitted only before collecting evidence, within the original time budget.
+
+    **Optional manual setting:** leave `~/.gemini-local-mcp/review-round-limit.json` absent (or set `{"round_limit": null}`) for evidence-driven review. A user who intentionally wants a limit may create a private, ordinary file containing only `{"round_limit": 6}` (integer 1–8, or 0 to disable). On POSIX it must be owned by the current account with mode 0600 or stricter. Local agents share that account; this setting is not identity authentication, and agents must never edit it without explicit user direction. An invalid setting blocks the review rather than silently consuming more quota. Results include `explore_policy` and the local metadata-only `delegate-round-audit.jsonl` records requested/effective counts and stop reasons, not prompts or repository contents. Reviews follow your project `AGENTS.md` and any global rule files you list (`examples/CLAUDE_DELEGATE_RULE.md`).
 - **Headless Multi-Account Auto-Resume (`v1.5.0` Userscript + Headless Watcher)**:
   - Solves Gemini Web's background-tab pause and automated wakeup reconnects without stealing desktop focus;
   - Tampermonkey `v1.5.0` detects the signed-in Google email in each Chrome profile and automatically routes each chat to its matching headless account (`acct-1`, `acct-2`, ...);

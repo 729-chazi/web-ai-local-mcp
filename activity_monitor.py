@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import ipaddress
 import json
 import os
@@ -288,7 +289,7 @@ def _extract_cwd_from_detail(detail: str) -> str:
     return ""
 
 
-def _infer_project_key(*paths: str) -> str:
+def _infer_project_identity(*paths: str) -> tuple[str, str] | None:
     """Infer a stable project/repo group key from file paths or working directory.
 
     Gemini Web uses stateless per-call MCP connections, so grouping by inferred
@@ -296,6 +297,17 @@ def _infer_project_key(*paths: str) -> str:
     new tab on every tool call.
     """
     ws = get_default_workspace()
+    try:
+        ws = ws.resolve()
+    except (OSError, RuntimeError):
+        return None
+    workspace_hint = None
+    # A project explicitly selected as the workspace is still a project. A
+    # general parent of many projects remains the common workspace group.
+    try:
+        root_project = (ws.name, os.path.normcase(str(ws))) if (ws / ".git").exists() else None
+    except OSError:
+        root_project = None
     for raw in paths:
         if not raw:
             continue
@@ -303,16 +315,18 @@ def _infer_project_key(*paths: str) -> str:
             p = Path(raw)
             if not p.is_absolute():
                 continue
+            # Resolve aliases before testing ancestry so a symlink under one
+            # project never causes another project's event to be misclassified.
+            try:
+                p = p.resolve()
+            except (OSError, RuntimeError):
+                continue
             if not p.is_relative_to(ws):
-                try:
-                    p = p.resolve()
-                except OSError:
-                    continue
-                if not p.is_relative_to(ws):
-                    continue
+                continue
 
             rel = p.relative_to(ws)
-            if not rel.parts:
+            if not rel.parts or (len(rel.parts) == 1 and not p.is_dir()):
+                workspace_hint = root_project or ("工作区通用", os.path.normcase(str(ws)))
                 continue
 
             # Trim internal build/worktree subpaths (e.g. Project/.build/wt/branch -> Project)
@@ -343,8 +357,8 @@ def _infer_project_key(*paths: str) -> str:
             secondary_markers = ("package.json", "pyproject.toml")
 
             cur = ws
-            rule_hit = ""
-            secondary_hit = ""
+            rule_hit: Path | None = None
+            secondary_hit: Path | None = None
             for part in clean_parts:
                 if part in skip_dirs:
                     break
@@ -357,36 +371,147 @@ def _infer_project_key(*paths: str) -> str:
                 cur = nxt
                 try:
                     if (cur / ".git").exists():
-                        return cur.name
+                        return cur.name, os.path.normcase(str(cur))
                     if not rule_hit and any((cur / m).exists() for m in rule_markers):
-                        rule_hit = cur.name
+                        rule_hit = cur
                     if not secondary_hit and (
                         any((cur / m).exists() for m in secondary_markers)
                         or any(cur.glob("*.xcodeproj"))
                     ):
-                        secondary_hit = cur.name
+                        secondary_hit = cur
                 except OSError:
                     break
 
             if rule_hit:
-                return rule_hit
+                return rule_hit.name, os.path.normcase(str(rule_hit))
             if secondary_hit:
-                return secondary_hit
+                return secondary_hit.name, os.path.normcase(str(secondary_hit))
+
+            if root_project is not None:
+                return root_project
 
             top = clean_parts[0]
             if top and not top.startswith("."):
-                return top
+                return top, os.path.normcase(str(ws / top))
         except Exception:
             continue
 
+    return workspace_hint
+
+
+def _scope_digest(canonical: str) -> str:
+    return hashlib.sha256(canonical.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
+def activity_scope_identity(path: str) -> str:
+    """Internal opaque scope identity; never includes the absolute path."""
+    identity = _infer_project_identity(path)
+    return _scope_digest(identity[1]) if identity is not None else ""
+
+
+def _project_activity_key(identity: tuple[str, str]) -> str:
+    label, canonical = identity
+    if label == "工作区通用":
+        return label
+    safe_label = re.sub(r"[\x00-\x1f\x7f/\\]", " ", redact_secrets(label)).strip()[:100] or "项目"
+    # Deterministic canonical root, no basename collision, no secret/local path
+    # in the key. Unlike in-memory counters this works across restart/hot switch.
+    return f"project:{_scope_digest(canonical)}:{safe_label}"
+
+
+def _project_key_parts(key: str) -> tuple[str, str] | None:
+    match = re.fullmatch(r"project:([0-9a-f]{64}):([^\x00-\x1f\x7f/\\]{1,100})", key)
+    return (match[1], match[2]) if match else None
+
+
+def _plain_group_label(key: str) -> str:
+    parts = _project_key_parts(key)
+    return parts[1] if parts else key
+
+
+def _infer_project_key(*paths: str) -> str:
+    identity = _infer_project_identity(*paths)
+    return identity[0] if identity is not None else "其他操作"
+
+
+def _unassigned_activity_group(action: str) -> str:
+    if action in {"delegate_aistudio_web", "delegate_aistudio_followup"}:
+        return "未归属 · AI Studio"
+    if action in {"delegate_task", "get_pending_task", "report_task_done"}:
+        return "未归属 · 网页委派"
+    if action in {"start_background_command", "get_background_job", "wait_background_job",
+                  "list_background_jobs", "stop_background_job", "send_job_input", "control_background_job"}:
+        return "未归属 · 后台任务"
+    if action in {"run_command", "batch_run_commands", "run_admin_command"}:
+        return "未归属 · 命令"
+    if action in {"read_file", "batch_read_files", "get_file_info", "get_file_outline",
+                  "read_image", "list_files", "search_files", "batch_search_files", "search_and_read"}:
+        return "未归属 · 文件读取"
     return "其他操作"
+
+
+def combine_activity_groups(groups: list[str], action: str) -> str:
+    distinct = set(groups)
+    if not distinct:
+        return _unassigned_activity_group(action)
+    if len(distinct) == 1:
+        return next(iter(distinct))
+    if any(g.startswith("未归属 · ") or g in {"其他操作", "跨范围操作"} for g in distinct):
+        return "跨范围操作"
+    return "跨项目操作"
+
+
+def activity_group_key(action: str, target: str = "", project_hint: str = "",
+                       project_hints: list[str] | None = None) -> str:
+    """Use provided scope metadata; never infer a project from a prompt or command."""
+    if project_hints is not None:
+        identities = [_infer_project_identity(p) for p in project_hints]
+        known = {identity for identity in identities if identity is not None}
+        if not known:
+            return _unassigned_activity_group(action)
+        if any(identity is None for identity in identities):
+            return "跨范围操作"
+        if len(known) > 1:
+            return "跨项目操作"
+        return _project_activity_key(next(iter(known)))
+    identity = _infer_project_identity(project_hint or target)
+    return _project_activity_key(identity) if identity is not None else _unassigned_activity_group(action)
+
+
+def _historical_activity_group(item: dict[str, Any]) -> str:
+    action = str(item.get("action") or "")
+    group = item.get("session_id")
+    # Today's workspace may no longer be the one used at write time. The old
+    # group is authoritative; missing metadata stays unassigned rather than
+    # guessing from an opaque session/job ID or a newly changed workspace.
+    if isinstance(group, str) and group and group != "其他操作":
+        if not any(ch in group for ch in "\x00\r\n/\\") and len(group) <= 256:
+            return group
+    if action in {"run_command", "start_background_command", "run_admin_command"}:
+        cwd_hint = _extract_cwd_from_detail(str(item.get("detail") or ""))
+        if cwd_hint:
+            ident = _infer_project_identity(cwd_hint)
+            if ident is not None and ident[0] == "工作区通用":
+                return ident[0]
+    return _unassigned_activity_group(action)
 
 
 def _format_group_label(info: dict[str, Any]) -> str:
     custom = (info.get("custom_name") or "").strip()
     if custom:
         return custom
-    return str(info.get("group_key") or "其他操作")
+    key = str(info.get("group_key") or "其他操作")
+    label = _plain_group_label(key)
+    siblings = [other for other in _GROUP_REGISTRY if other != key and _plain_group_label(other) == label]
+    if not siblings:
+        return label
+    parts = _project_key_parts(key)
+    if parts:
+        return f"{label} · {parts[0][:8]}"
+    if any(_project_key_parts(other) for other in siblings):
+        # No proof which canonical root produced old basename-only records.
+        return f"{label}（历史）"
+    return label
 
 
 def _load_custom_names() -> None:
@@ -429,8 +554,11 @@ def _register_group_locked(group_key: str) -> dict[str, Any]:
         "custom_name": _CUSTOM_NAMES.get(key, ""),
         "group_color": color,
     }
-    info["group_label"] = _format_group_label(info)
     _GROUP_REGISTRY[key] = info
+    label = _plain_group_label(key)
+    for item in _GROUP_REGISTRY.values():
+        if _plain_group_label(str(item["group_key"])) == label:
+            item["group_label"] = _format_group_label(item)
     return info
 
 
@@ -459,8 +587,7 @@ def _load_recent_from_disk() -> None:
             try:
                 item = json.loads(line)
                 if isinstance(item, dict):
-                    cwd_hint = _extract_cwd_from_detail(str(item.get("detail") or ""))
-                    gkey = _infer_project_key(str(item.get("full_target") or ""), cwd_hint)
+                    gkey = _historical_activity_group(item)
                     ginfo = _register_group_locked(gkey)
                     item["session_id"] = ginfo["group_key"]
                     item["session_label"] = ginfo["group_label"]
@@ -517,6 +644,9 @@ def record_activity(
     session_id: str = "",
     client_name: str = "",
     project_hint: str = "",
+    project_hints: list[str] | None = None,
+    group_key: str = "",
+    activity_phase: str = "",
     duration_ms: int | None = None,
     rollback_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -528,7 +658,7 @@ def record_activity(
     short_target = redact_secrets(_shorten_path(target))
     safe_summary = redact_secrets(summary)
     safe_detail = redact_secrets(detail[:131072])[:12000] if detail else ""
-    gkey = _infer_project_key(target, project_hint)
+    gkey = group_key or activity_group_key(action, target, project_hint, project_hints)
 
     icons = {
         "edit_file": "✏️  修改文件",
@@ -620,6 +750,8 @@ def record_activity(
         }
         if clean_duration is not None:
             event["duration_ms"] = clean_duration
+        if activity_phase in {"running", "stalled", "finished", "partial", "failed"}:
+            event["activity_phase"] = activity_phase
 
         try:
             with ACTIVITY_JSONL_FILE.open("a", encoding="utf-8") as jf:
@@ -1204,10 +1336,10 @@ def build_live_summary(
     scope_label = "全局"
     if session_id and session_id != "all":
         scoped = [e for e in all_items if str(e.get("session_id") or "其他操作") == session_id]
-        running = [j for j in running if not j.get("session_id") or str(j.get("session_id")) == session_id]
+        running = [j for j in running if str(j.get("session_id") or "") == session_id]
         approvals = [a for a in approvals if not a.get("session_id") or str(a.get("session_id")) == session_id]
         info = registry_copy.get(session_id)
-        scope_label = str(info["group_label"]) if info else session_id
+        scope_label = str(info["group_label"]) if info else _plain_group_label(session_id)
     else:
         scoped = all_items
 

@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import contextmanager
 import json
 import os
 import tempfile
@@ -50,6 +51,21 @@ def _make_fake_request(
         return {"type": "http.request", "body": b"", "more_body": False}
 
     return Request(scope, _receive)
+
+
+@contextmanager
+def _workspace_switch_fixture():
+    # Keep the fake runtime and requested workspace as siblings, even if the
+    # test runner sets TMPDIR under the real MCP source tree. Do not bypass the
+    # service-dir protection predicate; model both sides of that boundary.
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td).resolve()
+        fake_service = root / "mcp-runtime"
+        fixture_workspace = root / "candidate-workspace"
+        fake_service.mkdir()
+        fixture_workspace.mkdir()
+        with mock.patch.object(server, "BASE_DIR", fake_service):
+            yield fixture_workspace
 
 
 class TestV21Batch2(unittest.TestCase):
@@ -113,8 +129,7 @@ class TestV21Batch2(unittest.TestCase):
         self.assertEqual(asyncio.run(server.activity_doctor(req_xsite)).status_code, 403)
 
     def test_workspace_hot_switch_updates_all_modules(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            target_dir = Path(tmpdir).resolve()
+        with _workspace_switch_fixture() as target_dir:
             sub_file = target_dir / "demo.py"
             sub_file.write_text("print(1)\n", encoding="utf-8")
 
@@ -198,9 +213,23 @@ class TestV21Batch2(unittest.TestCase):
                 403,
             )
 
+    def test_workspace_fixture_keeps_service_boundary_enforced(self) -> None:
+        with _workspace_switch_fixture() as target_dir:
+            nested_runtime = server.BASE_DIR / "child"
+            nested_runtime.mkdir()
+            for blocked in (server.BASE_DIR, server.BASE_DIR.parent, nested_runtime):
+                with self.subTest(blocked=blocked):
+                    status, result = server._switch_workspace_sync(str(blocked))
+                    self.assertEqual(status, 403)
+                    self.assertEqual(result["error"], "protected_path")
+
+            with mock.patch.object(server, "_get_running_bg_jobs_summary", return_value=[]):
+                status, result = server._switch_workspace_sync(str(target_dir))
+            self.assertEqual(status, 200)
+            self.assertEqual(result["workspace"], str(target_dir))
+
     def test_workspace_hot_switch_conflicts_on_bg_jobs_and_active_writes(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            target_dir = Path(tmpdir).resolve()
+        with _workspace_switch_fixture() as target_dir:
             body = json.dumps({"path": str(target_dir)}).encode("utf-8")
 
             def _make_req():
@@ -317,12 +346,12 @@ class TestV21Batch2(unittest.TestCase):
             safety.set_default_workspace("/nonexistent_mcp_ws_123456")
 
         # 3. Symlinked workspace matching in activity_monitor + validate_command protection update + memory write & restart 409
-        with tempfile.TemporaryDirectory() as tmpdir:
-            real_ws = (Path(tmpdir) / "real_ws").resolve()
+        with _workspace_switch_fixture() as fixture_workspace:
+            real_ws = (fixture_workspace / "real_ws").resolve()
             proj = real_ws / "demo_proj"
             proj.mkdir(parents=True)
             (proj / "AGENTS.md").write_text("# demo\n", encoding="utf-8")
-            link_ws = Path(tmpdir) / "link_ws"
+            link_ws = fixture_workspace / "link_ws"
             link_ws.symlink_to(real_ws)
 
             with mock.patch.object(server, "_get_running_bg_jobs_summary", return_value=[]):

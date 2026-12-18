@@ -71,6 +71,9 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Re
 
 from activity_monitor import (
     MAX_ROLLBACK_BYTES,
+    activity_group_key,
+    activity_scope_identity,
+    combine_activity_groups,
     build_live_summary,
     check_same_origin_request,
     claim_rollback_snapshot,
@@ -149,6 +152,7 @@ from orchestrator import (
     extract_command_scope_targets,
     format_heartbeat,
     make_project_session_id,
+    parse_project_scope,
     record_command_result,
     record_file_mutated,
     record_file_read,
@@ -217,12 +221,14 @@ from skills_scanner import (
 )
 from task_bus import (
     MAX_REPORT_BYTES as DELEGATE_MAX_REPORT_BYTES,
+    TaskGateContext,
     abort_undispatched_task as bus_abort_undispatched_task,
     cancel_task as bus_cancel_task,
     claim_pending_task as bus_claim_pending_task,
     create_task as bus_create_task,
     format_task_for_agent as bus_format_task_for_agent,
     get_task as bus_get_task,
+    get_task_gate_context as bus_get_task_gate_context,
     list_tasks as bus_list_tasks,
     mark_task_dispatched as bus_mark_task_dispatched,
     mark_task_needs_human as bus_mark_task_needs_human,
@@ -389,6 +395,7 @@ def _check_permission(
     cname: str = "",
     detail: str = "",
     project_hint: str = "",
+    project_hints: list[str] | None = None,
 ) -> str | None:
     """Enforce live permission profile ('full' | 'confirm' | 'edit' | 'readonly') and log blocked attempts."""
     mode = get_permission_mode()
@@ -409,6 +416,7 @@ def _check_permission(
         session_id=sid,
         client_name=cname,
         project_hint=project_hint,
+        project_hints=project_hints,
     )
     return (
         f"权限拦截：当前本机监控页处于「{mode_label}」模式，已禁止执行 {action}。"
@@ -565,6 +573,32 @@ def _scope_sid_for_path(base_sid: str, path_or_cwd: str | Path, *, remember: boo
     return gate_sid
 
 
+def _directory_identity(path: Path) -> tuple[int, int] | None:
+    if not path.is_absolute() or path.resolve(strict=True) != path:
+        return None
+    st = path.stat()
+    if not stat.S_ISDIR(st.st_mode):
+        return None
+    return st.st_dev, st.st_ino
+
+
+def _capture_delegate_task_gate(cwd: Path) -> TaskGateContext | None:
+    """Best-effort capture of both canonical identities, not public task data."""
+    try:
+        cwd_id = _directory_identity(cwd)
+        if cwd_id is None:
+            return None
+        scope = _resolve_project_scope(cwd)
+        scope_id = _directory_identity(scope)
+        if scope_id is None:
+            return None
+        if _directory_identity(cwd) != cwd_id or _directory_identity(scope) != scope_id:
+            return None
+        return TaskGateContext(cwd, cwd_id, scope, scope_id)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
 def _command_gate_scopes(
     base_sid: str,
     workdir: Path,
@@ -662,7 +696,7 @@ def _build_server_icons() -> list[Icon]:
     return icons
 
 
-SERVER_VERSION = "2.4.14"
+SERVER_VERSION = "2.4.15"
 
 mcp = MCPServer(
     name="web-ai-local-mcp",
@@ -1100,6 +1134,23 @@ async def _wait_high_risk_approval_if_needed(
     return msg
 
 
+def _background_activity_group(job: dict[str, Any]) -> str:
+    return str(job.get("activity_group") or activity_group_key(
+        "start_background_command", project_hint=str(job.get("cwd") or ""),
+    ))
+
+
+def _background_wait_group(jobs: list[dict[str, Any]]) -> str:
+    ids = {
+        j["activity_scope"] if "activity_scope" in j else activity_scope_identity(str(j.get("cwd") or ""))
+        for j in jobs
+    }
+    known = {identity for identity in ids if identity}
+    if len(known) > 1:
+        return "跨范围操作" if "" in ids else "跨项目操作"
+    return combine_activity_groups([_background_activity_group(j) for j in jobs], "wait_background_job")
+
+
 def _get_running_bg_jobs_summary() -> list[dict[str, Any]]:
     now = time.time()
     now_mono = time.monotonic()
@@ -1120,6 +1171,7 @@ def _get_running_bg_jobs_summary() -> list[dict[str, Any]]:
                     "interactive": bool(job.get("interactive", False)),
                     "command": first_line,
                     "cwd": str(job.get("cwd") or ""),
+                    "session_id": _background_activity_group(job),
                 }
             )
     return out
@@ -1181,7 +1233,9 @@ async def activity_events(request: Request) -> JSONResponse:
             "events": events,
             "sessions": sessions,
             "stats": stats,
-            "running_jobs": running_jobs,
+            "running_jobs": running_jobs if session_id in ("", "all") else [
+                j for j in running_jobs if j.get("session_id") == session_id
+            ],
             "pending_approvals": pending_approvals,
             "watcher": get_watcher_snapshot(),
             "high_risk_confirm": get_high_risk_confirm(),
@@ -2118,6 +2172,7 @@ async def activity_delegate_create_task(request: Request) -> JSONResponse:
             account_id=str(payload.get("account_id") or ""),
             mention=str(payload.get("mention") or "Web AI Local MCP"),
             initial_state="dispatching" if do_dispatch else "pending",
+            gate_context_factory=_capture_delegate_task_gate,
         )
 
     try:
@@ -2314,6 +2369,7 @@ async def activity_delegate_aistudio_web(request: Request) -> JSONResponse:
     mode_raw = str(payload.get("mode") or "").strip()
     run_id = _sanitize_delegate_run_id(payload.get("run_id"))
     mode_tag = format_delegate_mode_tag(mode_raw, run_id)
+    activity_group = activity_group_key("delegate_aistudio_web", project_hint=str(cwd_path))
     record_activity(
         "delegate_aistudio_web",
         f"{model}/{thinking}",
@@ -2321,6 +2377,7 @@ async def activity_delegate_aistudio_web(request: Request) -> JSONResponse:
         status="ok",
         category="mutation",
         project_hint=str(cwd_path),
+        group_key=activity_group,
     )
     t0 = time.monotonic()
     res = await asyncio.to_thread(
@@ -2333,6 +2390,7 @@ async def activity_delegate_aistudio_web(request: Request) -> JSONResponse:
         timeout_seconds=timeout_seconds,
         keep_session=bool(payload.get("keep_session")),
         project_hint=str(cwd_path),
+        group_key=activity_group,
         mode=mode_raw,
         run_id=run_id,
     )
@@ -2342,7 +2400,8 @@ async def activity_delegate_aistudio_web(request: Request) -> JSONResponse:
         _remember_bounded_meta(
             _AISTUDIO_SESSION_META,
             str(res.get("session_id") or "").strip(),
-            {"mode": mode_raw, "run_id": run_id},
+            {"mode": mode_raw, "run_id": run_id,
+             "project_hint": str(cwd_path), "group_key": activity_group},
         )
     attempts_list = res.get("attempts") or []
     attempts_brief = ", ".join(
@@ -2362,6 +2421,7 @@ async def activity_delegate_aistudio_web(request: Request) -> JSONResponse:
         status="ok" if ok else "error",
         category="mutation",
         project_hint=str(cwd_path),
+        group_key=activity_group,
         duration_ms=dur_ms,
     )
     status_code = 200 if ok else (200 if res.get("needs_human") else 502)
@@ -2420,8 +2480,20 @@ async def activity_delegate_aistudio_followup(request: Request) -> JSONResponse:
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": "invalid_attachments", "message": redact_secrets(str(exc))}, status_code=400)
     sid = str(payload.get("session_id") or "")
-    hint_cwd = str(payload.get("cwd") or "").strip()
     sess_meta = _AISTUDIO_SESSION_META.get(sid) or {}
+    hint_cwd = sess_meta.get("project_hint", "")
+    if not hint_cwd and str(payload.get("cwd") or "").strip():
+        # Old callers may have no session metadata. Only use a valid directory,
+        # without letting optional display grouping change follow-up semantics.
+        try:
+            hint, hint_err = _resolve_delegate_cwd(payload.get("cwd"))
+            if hint_err is None and hint is not None:
+                hint_cwd = str(hint)
+        except (OSError, RuntimeError, ValueError):
+            pass
+    activity_group = sess_meta.get("group_key") or activity_group_key(
+        "delegate_aistudio_followup", project_hint=hint_cwd,
+    )
     fu_mode = str(payload.get("mode") or "").strip() or sess_meta.get("mode", "")
     fu_run_id = _sanitize_delegate_run_id(payload.get("run_id")) or sess_meta.get("run_id", "")
     mode_tag = format_delegate_mode_tag(fu_mode, fu_run_id)
@@ -2438,6 +2510,7 @@ async def activity_delegate_aistudio_followup(request: Request) -> JSONResponse:
         status="ok",
         category="mutation",
         project_hint=hint_cwd,
+        group_key=activity_group,
     )
     t0 = time.monotonic()
     res = await asyncio.to_thread(
@@ -2457,6 +2530,7 @@ async def activity_delegate_aistudio_followup(request: Request) -> JSONResponse:
         status="ok" if ok_f else "error",
         category="mutation",
         project_hint=hint_cwd,
+        group_key=activity_group,
         duration_ms=dur_ms,
     )
     return JSONResponse(res, status_code=200 if ok_f else 502, headers={"Cache-Control": "no-store"})
@@ -5533,7 +5607,7 @@ def _batch_read_files_sync(
         print_to_terminal=False,
         session_id=sid,
         client_name=cname,
-        project_hint=str(first_target or get_default_workspace()),
+        project_hints=[str(t) for t in targets],
         duration_ms=dur_ms,
     )
     return "\n".join(parts)
@@ -7955,6 +8029,8 @@ async def run_command(
                         "test_gate_sids": list(test_sids),
                         "command": command,
                         "cwd": str(workdir),
+                        "activity_group": activity_group_key("start_background_command", project_hint=str(workdir)),
+                        "activity_scope": activity_scope_identity(str(workdir)),
                         "pid": proc.pid,
                         "proc": proc,
                         "log_path": log_path,
@@ -7991,6 +8067,7 @@ async def run_command(
                     session_id=sid,
                     client_name=cname,
                     project_hint=str(workdir),
+                    group_key=_background_activity_group(_BG_JOBS[promoted_job_id]),
                     duration_ms=dur_ms,
                 )
                 return (
@@ -8359,7 +8436,7 @@ async def batch_run_commands(
         sid=sid,
         cname=cname,
         detail=detail_lines,
-        project_hint=str(specs[0]["workdir"]),
+        project_hints=[str(spec["workdir"]) for spec in specs],
     )
     if perm_err:
         return perm_err
@@ -8499,7 +8576,7 @@ async def batch_run_commands(
         status="ok" if fail_count == 0 else "error",
         session_id=sid,
         client_name=cname,
-        project_hint=str(specs[0]["workdir"]),
+        project_hints=[str(spec["workdir"]) for spec in specs],
         duration_ms=total_ms,
     )
     return "\n".join(sections) + "".join(batch_gate_msgs) + "".join(post_notices) + _collect_bg_job_notifications(
@@ -8536,6 +8613,9 @@ def _refresh_bg_job_output_activity(job: dict[str, Any], now_mono: float) -> flo
             real_idle = 0.0
         job["last_output_size"] = cur_size
         job["last_output_mono"] = now_mono - real_idle
+        # Any confirmed fresh output ends the preceding activity-stall
+        # generation, even when the observation came from the dashboard.
+        job.pop("activity_stall_reported", None)
         if real_idle < _BG_STALL_SECONDS:
             job["last_stall_warn_mono"] = 0.0
         return real_idle
@@ -8928,6 +9008,8 @@ async def start_background_command(
             "test_gate_sids": list(test_sids),
             "command": command,
             "cwd": str(workdir),
+            "activity_group": activity_group_key("start_background_command", project_hint=str(workdir)),
+            "activity_scope": activity_scope_identity(str(workdir)),
             "pid": proc.pid,
             "proc": proc,
             "log_path": log_path,
@@ -8959,6 +9041,7 @@ async def start_background_command(
         session_id=sid,
         client_name=cname,
         project_hint=str(workdir),
+        group_key=_background_activity_group(_BG_JOBS[job_id]),
     )
     rec_wait = job_profile["recommended_wait"]
     interactive_hint = f"\n交互输入已开启，可随时调用 control_background_job(job_id=\"{job_id}\", action=\"input\", text=\"...\") 发送标准输入。" if interactive else ""
@@ -9062,6 +9145,7 @@ async def send_job_input(
         session_id=sid,
         client_name=cname,
         project_hint=str(job.get("cwd") or ""),
+        group_key=_background_activity_group(job),
     )
     return f"已向后台任务 {key} 发送输入（{len(normalized_payload.encode('utf-8'))} bytes）。可调用 wait_background_job(job_id=\"{key}\", timeout_seconds=5) 查看最新输出。" + _collect_bg_job_notifications(sid, exclude_job_id=key, gate_sid=str(job.get("gate_session_id") or ""))
 
@@ -9130,6 +9214,14 @@ async def get_background_job(
             session_id=sid,
             client_name=cname,
             project_hint=job["cwd"],
+            group_key=_background_activity_group(job),
+            status="error" if status_str == "finished" and job.get("returncode") not in (0, None) else "ok",
+            activity_phase=(
+                "failed" if status_str == "finished" and job.get("returncode") not in (0, None)
+                else "finished" if status_str == "finished"
+                else "stalled" if idle_secs >= int(job.get("stall_seconds") or _BG_STALL_SECONDS)
+                else "running"
+            ),
         )
         return tail
 
@@ -9426,6 +9518,9 @@ async def wait_background_job(
 
     per_job_chars = max(3000, min(MAX_COMMAND_OUTPUT_CHARS, MAX_COMMAND_OUTPUT_CHARS // len(jobs)))
     finished_count = 0
+    stalled_count = 0
+    new_stall = False
+    failed_count = 0
     sections: list[str] = []
 
     for job in jobs:
@@ -9434,6 +9529,8 @@ async def wait_background_job(
         is_fin = job["finished_at"] is not None
         if is_fin:
             finished_count += 1
+            if job.get("returncode") not in (0, None):
+                failed_count += 1
             job["notified_finished"] = True
             job["poll_count"] = 0
         elif eff_timeout > 0:
@@ -9458,6 +9555,8 @@ async def wait_background_job(
         if is_fin:
             lines.append(f"退出码：{job['returncode']}")
         else:
+            if idle_secs < stall_limit:
+                job.pop("activity_stall_reported", None)
             need_cpu_probe = (idle_secs >= stall_limit) or (eff_timeout > 0 and poll_count >= 3)
             cpu_str = (
                 await asyncio.to_thread(_sample_proc_cpu_sync, int(job.get("pid") or 0))
@@ -9466,6 +9565,10 @@ async def wait_background_job(
             )
             cpu_part = f"，进程树 CPU {cpu_str}%" if cpu_str else ""
             if idle_secs >= stall_limit:
+                stalled_count += 1
+                if not job.get("activity_stall_reported"):
+                    new_stall = True
+                job["activity_stall_reported"] = True
                 job["last_stall_warn_mono"] = time.monotonic()
                 lines.append(
                     f"⚠️ 警告：已连续 {int(idle_secs)} 秒无新日志输出（阈值 {stall_limit} 秒{cpu_part}），可能卡住或等待输入；"
@@ -9492,11 +9595,17 @@ async def wait_background_job(
         f"后台等待返回（监听 {len(jobs)} 个任务，已完成 {finished_count}/{len(jobs)}，本次等待 {waited_s}s，模式：{wait_mode}）"
     )
     max_poll = max((int(j.get("poll_count") or 0) for j in jobs), default=0)
-    should_log_activity = (finished_count > 0) or (eff_timeout == 0) or (max_poll <= 1) or (max_poll % 5 == 0)
+    should_log_activity = (finished_count > 0) or new_stall or (eff_timeout == 0) or (max_poll <= 1) or (max_poll % 5 == 0)
     if should_log_activity:
+        phase = (
+            "failed" if failed_count else "finished" if finished_count == len(jobs)
+            else "stalled" if stalled_count else "partial" if finished_count else "running"
+        )
         act_summary = (
-            f"完成 {finished_count}/{len(jobs)}（等待 {waited_s}s）"
-            if (finished_count > 0 or eff_timeout == 0)
+            f"完成 {finished_count}/{len(jobs)}（等待 {waited_s}s" +
+            (f"，失败 {failed_count}" if failed_count else "") +
+            (f"，无新输出 {stalled_count}" if stalled_count else "") + "）"
+            if (finished_count > 0 or eff_timeout == 0 or stalled_count)
             else f"进行中 0/{len(jobs)}（第 {max_poll} 次轮询，等待 {waited_s}s）"
         )
         await asyncio.to_thread(
@@ -9508,7 +9617,9 @@ async def wait_background_job(
             print_to_terminal=False,
             session_id=sid,
             client_name=cname,
-            project_hint=jobs[0]["cwd"],
+            group_key=_background_wait_group(jobs),
+            status="error" if failed_count else "ok",
+            activity_phase=phase,
             duration_ms=int(waited_s * 1000),
         )
 
@@ -9592,6 +9703,7 @@ async def _stop_background_job_impl(job_id: str, ctx: Context | None = None) -> 
         session_id=sid,
         client_name=cname,
         project_hint=job["cwd"],
+        group_key=_background_activity_group(job),
     )
     if still_alive:
         return f"警告：已向后台任务 {key}（PID {proc.pid}）发送强制终止信号，但进程暂未退出，请稍后复查。"
@@ -9634,6 +9746,23 @@ async def control_background_job(
     return f"错误：不支持的 action='{action}'，仅支持 'stop' 或 'input'。" + _collect_bg_job_notifications(sid, include_heartbeat=False)
 
 
+def _delegate_task_notifications(sid: str, task: dict[str, Any]) -> str:
+    """Keep task replies successful even if their recorded directory is stale."""
+    gate_sid = ""
+    try:
+        registered = bus_get_task_gate_context(str(task.get("task_id") or ""))
+        cwd = Path(str(task.get("cwd") or ""))
+        if registered is not None and _capture_delegate_task_gate(cwd) == registered:
+            candidate = make_project_session_id(sid, registered.scope)
+            if parse_project_scope(candidate) == os.path.normcase(str(registered.scope)):
+                gate_sid = candidate
+    except (OSError, RuntimeError, ValueError):
+        gate_sid = ""
+    # Claim/report already succeeded. No context (old task), changed identity,
+    # or unresolved root: omit the optional heartbeat, not session notices.
+    return _collect_bg_job_notifications(sid, gate_sid=gate_sid, include_heartbeat=bool(gate_sid))
+
+
 def _get_pending_task_impl(task_id: str = "", ctx: Context | None = None) -> str:
     sid, cname = _extract_session_info(ctx)
     try:
@@ -9658,7 +9787,7 @@ def _get_pending_task_impl(task_id: str = "", ctx: Context | None = None) -> str
         client_name=cname,
         project_hint=task["cwd"],
     )
-    return bus_format_task_for_agent(task) + _collect_bg_job_notifications(sid)
+    return bus_format_task_for_agent(task) + _delegate_task_notifications(sid, task)
 
 
 def _report_task_done_impl(
@@ -9705,7 +9834,7 @@ def _report_task_done_impl(
     return (
         f"已成功回传委派任务 `{task['task_id']}` 报告（status={task['state']}，"
         f"{task['report_bytes']} / {DELEGATE_MAX_REPORT_BYTES} 字节），已唤醒本地调用方。"
-        + _collect_bg_job_notifications(sid)
+        + _delegate_task_notifications(sid, task)
     )
 
 
