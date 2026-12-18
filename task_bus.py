@@ -23,7 +23,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from safety import HOME_DIR, get_default_workspace
 from secrets_guard import is_protected_secret_file, redact_secrets
@@ -130,6 +130,16 @@ def _allowed_attachment_roots(base_cwd: Path) -> list[Path]:
     return roots
 
 
+@dataclass(frozen=True)
+class TaskGateContext:
+    """Private directory and project identity captured when a task is created."""
+
+    cwd: Path
+    cwd_identity: tuple[int, int]
+    scope: Path
+    scope_identity: tuple[int, int]
+
+
 @dataclass
 class _TaskRecord:
     task_id: str
@@ -149,6 +159,7 @@ class _TaskRecord:
     report_bytes: int = 0
     cancel_reason: str = ""
     done_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    gate_context: TaskGateContext | None = field(default=None, repr=False)
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
@@ -272,6 +283,7 @@ def create_task(
     account_id: str = "",
     mention: str = "Web AI Local MCP",
     initial_state: str = "pending",
+    gate_context_factory: Callable[[Path], TaskGateContext | None] | None = None,
 ) -> dict[str, Any]:
     """Create and enqueue a new delegated task on the local task bus."""
     norm_mode = str(mode or "verify-and-review").strip().lower()
@@ -317,6 +329,16 @@ def create_task(
 
     clean_mention = str(mention or "Web AI Local MCP").strip()[:64] or "Web AI Local MCP"
 
+    # Internal caller only: record scope identity with the task, never through
+    # its public dictionary. Failure to establish an optional Gate does not
+    # reject an otherwise valid delegated task.
+    gate_context = None
+    if gate_context_factory is not None:
+        try:
+            gate_context = gate_context_factory(cwd_resolved)
+        except (OSError, RuntimeError, ValueError):
+            pass
+
     task_id = f"dt-{uuid.uuid4().hex[:8]}"
     rec = _TaskRecord(
         task_id=task_id,
@@ -328,6 +350,7 @@ def create_task(
         account_id=clean_account,
         mention=clean_mention,
         state=norm_initial,
+        gate_context=gate_context,
     )
     with _LOCK:
         if not _prune_terminal_locked():
@@ -537,6 +560,14 @@ def mark_task_needs_human(task_id: str, reason: str) -> dict[str, Any] | None:
             rec.finished_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             rec.done_event.set()
         return rec.to_public_dict()
+
+
+def get_task_gate_context(task_id: str) -> TaskGateContext | None:
+    """Internal-only immutable metadata, under the task registry's own lock."""
+    tid = str(task_id or "").strip()
+    with _LOCK:
+        rec = _TASKS.get(tid)
+        return rec.gate_context if rec is not None else None
 
 
 def get_task(task_id: str) -> dict[str, Any] | None:

@@ -2,6 +2,18 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [Unreleased]
+
+## [v2.4.15] - 2026-12-18
+
+- AI Studio Web review and visual acceptance now continue while repo lookups yield new evidence, without a fixed default total. Two consecutive no-progress rounds stop exploration; time and a separately configured local manual limit still apply. The legacy caller flag `--explore-rounds` is accepted but ignored, including 0; a metadata-only round audit records requested/effective limits and terminal reasons. An incomplete review lists `unchecked` items instead of passing, including model-reported omissions or unresolved lookup deliveries. A format-only retry may run once before any evidence collection, within the original deadline; malformed reports after lookup remain incomplete rather than restarting from the original prompt. Invalid non-finite/non-positive timeouts are rejected. Gemini Web auto-resume and stall-nudge protections are unchanged.
+- An attachment rejected by the provider no longer counts as new review evidence. Follow-up timeouts retain unchecked items, HTTP waits honor the remaining review budget, and session replay preserves the full collected text rather than clipping older rounds. If the full replay exceeds the existing 512 KiB request limit, the report makes the incomplete review explicit. The existing permission, manual-limit, and Gemini Web protections are unchanged.
+
+
+- Gemini Web task claim/report notifications use the registered task's project Gate rather than the previous project's Gate. Private in-memory directory and project identities are checked at reply time; stale, absent, replaced or ambiguous contexts simply omit the optional heartbeat while preserving the successful task reply and session notices. Public task JSON and the Gate's security rules are unchanged.
+- Monitor history retains its original project group after a restart; new project events use opaque canonical-root identities, keeping same-named projects separate without publishing local paths. Legacy records without a canonical identity retain their historical group. AI Studio rotation and follow-up events remain associated with the initial review group. Batch reads, command batches and multi-job waits spanning projects are explicitly classified as cross-project; workspace-root and unassigned events get descriptive groups. Running job summaries follow the selected project. Queried nonzero background exits are marked as errors, and queried completed/stalled/failed poll records remain visible. A new stall after observed output recovery generates a new warning event. The activity view folds only repetitive running polls for the same group and job set, with an option to show original rows; persisted audit history is unchanged.
+- Fixed regression fixtures for isolated temporary workspaces and independent project scopes without weakening the service-directory, write-conflict or cross-project protections.
+
 ## [v2.4.14] - 2026-12-15
 
 ### Improved

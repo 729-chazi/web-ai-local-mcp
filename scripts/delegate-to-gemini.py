@@ -69,8 +69,10 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 DEFAULT_AI_STUDIO_MODEL = "gemini-2.5-pro"
 # 报告上限：每条问题要能写清证据（哪个文件哪一行、为什么），3 KiB 常被截断；8 KiB 仍远小于读一个大文件
 MAX_REPORT_BYTES = 8192
-# 复审方追问的默认轮数：代码复审最需要自己翻代码，截图验收偶尔要查一下源码
-DEFAULT_EXPLORE_ROUNDS = {"review": 4, "verify-and-review": 4, "visual-acceptance": 2}
+# 仍只在原有三种评审模式默认启用查证；没有固定的默认总轮数。
+DEFAULT_EXPLORE_MODES = frozenset({"review", "verify-and-review", "visual-acceptance"})
+MAX_EXPLICIT_EXPLORE_ROUNDS = 8  # 私有本机手动设置保留原 0–8 范围
+MAX_NO_PROGRESS_ROUNDS = 2
 MAX_CONTEXT_FILES = 20
 MAX_CONTEXT_FILE_BYTES = 256 * 1024
 MAX_AUTO_CONTEXT_FILES_DEFAULT = 12
@@ -977,7 +979,13 @@ def _emit_output(data: dict[str, Any], fmt: str) -> None:
             print(f"explored={len(data['explored'])} lookup(s)")
         if data.get("explore_rounds"):
             r = data["explore_rounds"]
-            print(f"explore_rounds={r.get('used')}/{r.get('planned')} (max {r.get('max')})")
+            cap = r.get("max")
+            budget = f"/{cap}" if cap is not None else " (evidence-driven)"
+            print(f"explore_rounds={r.get('used')}{budget}")
+        if isinstance(data.get("explore_policy"), dict):
+            p = data["explore_policy"]
+            print(f"explore_policy=requested:{p.get('requested')} effective:{p.get('effective')} "
+                  f"source:{p.get('source')} stop:{p.get('stop_reason')}")
         if data.get("explore_limit_hit"):
             print(f"explore_limit_hit={data['explore_limit_hit']}  <- review was cut short")
         if data.get("images_blocked"):
@@ -992,6 +1000,7 @@ def _emit_output(data: dict[str, Any], fmt: str) -> None:
             ("Blockers", "blockers"),
             ("Mediums", "mediums"),
             ("Minors", "minors"),
+            ("Unchecked", "unchecked"),
             ("Next actions", "next_actions"),
             ("Artifacts", "artifacts"),
         ):
@@ -2209,70 +2218,190 @@ def _extract_json_object_from_text(raw_text: str) -> dict[str, Any]:
     )
 
 
-_REPLAY_TRANSCRIPT_BUDGET = 200 * 1024
+_AISTUDIO_WEB_ROUTE_MAX_PROMPT_BYTES = 512 * 1024
 
 
 def _replay_prompt(base_prompt: str, transcript: list[str]) -> str:
-    """Fresh-chat prompt after a lost session: the task without the tool protocol, then what was read, then the stop line."""
-    stop = "\n\nThe tool session ended. Using everything above, give the final report JSON now (it must contain \"status\")."
-    found = "\n\n".join(transcript)
-    raw = found.encode("utf-8")
-    if len(raw) > _REPLAY_TRANSCRIPT_BUDGET:
-        found = "...[earlier tool results truncated]...\n" + raw[-_REPLAY_TRANSCRIPT_BUDGET:].decode("utf-8", errors="ignore")
-    head_budget = MAX_AISTUDIO_WEB_PROMPT_BYTES - len(found.encode("utf-8")) - len(stop.encode("utf-8")) - 64
-    head = _truncate_utf8_bytes(base_prompt, max(4096, head_budget))
-    return f"{head}\n\n# What you already read\n{found}{stop}"
+    """Keep all collected text; an oversized replacement request fails explicitly, never drops older evidence."""
+    stop = '\n\nThe tool session ended. Using everything above, give the final report JSON now (it must contain "status").'
+    return f"{base_prompt}\n\n# What you already read\n" + "\n\n".join(transcript) + stop
 
 
-EXPLORE_HARD_CAP = 8
-# 改动算「大」：文件多或差异长，复审方要补查的东西多，默认轮数翻倍
-BIG_CHANGE_FILES = 8
-BIG_CHANGE_DIFF_CHARS = 40 * 1024
+def _positive_finite_timeout(raw: str | float) -> float:
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise argparse.ArgumentTypeError("timeout must be a finite positive number") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError("timeout must be a finite positive number")
+    return value
 
 
-def _change_size(cwd: Path, base_rev: str = "", pathspecs: list[str] | None = None) -> tuple[int, int]:
-    """(changed file count incl. untracked, diff length in chars) for picking the exploration budget."""
-    spec = ["--", *pathspecs] if pathspecs else []
-    if base_rev:
-        # 和打包上下文同一口径：基准不许当成 git 选项，且必须是这个仓库里的提交
-        rc_base, _ = (1, "") if base_rev.startswith("-") else _run_git_text(
-            cwd, ["rev-parse", "--verify", f"{base_rev}^{{commit}}"]
-        )
-        if rc_base != 0:
-            base_rev = ""
-    target = base_rev or "HEAD"
-    rc, names = _run_git_text(cwd, ["diff", "--name-only", target, *spec])
-    if rc != 0:
-        return 0, 0
-    files = {n.strip() for n in names.splitlines() if n.strip()}
-    if not base_rev:
-        _, untracked = _run_git_text(cwd, ["ls-files", "--others", "--exclude-standard", *spec])
-        files |= {n.strip() for n in untracked.splitlines() if n.strip()}
-    _, diff = _run_git_text(cwd, ["diff", target, *spec])
-    return len(files), len(diff)
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
 
 
-def _explore_budget(args: argparse.Namespace, cwd: Path) -> tuple[int, int]:
-    """(rounds announced to the reviewer, rounds it may actually use).
+def _local_policy_home() -> Path:
+    # On POSIX use the account's home, not a caller-supplied HOME override.
+    # Same-UID agents and their owner are not separate security principals.
+    if os.name == "posix":
+        import pwd
+        return Path(pwd.getpwuid(os.getuid()).pw_dir) / ".gemini-local-mcp"
+    return Path.home() / ".gemini-local-mcp"
 
-    An explicit --explore-rounds is a hard limit. Otherwise the mode default (doubled for big changes) is announced,
-    and a reviewer that still needs files may continue up to EXPLORE_HARD_CAP: rounds cost only when it asks.
-    """
-    raw = getattr(args, "explore_rounds", None)
-    if raw is not None:
-        n = max(0, min(int(raw), EXPLORE_HARD_CAP))
-        return n, n
-    soft = DEFAULT_EXPLORE_ROUNDS.get(str(getattr(args, "mode", "") or ""), 0)
-    if soft <= 0:
-        return 0, 0
-    files, diff_chars = _change_size(
-        cwd,
-        str(getattr(args, "base", "") or "").strip(),
-        [str(x) for x in (getattr(args, "path", None) or []) if str(x).strip()],
-    )
-    if files > BIG_CHANGE_FILES or diff_chars > BIG_CHANGE_DIFF_CHARS:
-        soft = min(EXPLORE_HARD_CAP, soft * 2)
-    return soft, EXPLORE_HARD_CAP
+
+def _round_policy_path() -> Path:
+    return _local_policy_home() / "review-round-limit.json"
+
+
+def _round_audit_path() -> Path:
+    return _local_policy_home() / "delegate-round-audit.jsonl"
+
+
+def _read_manual_round_limit() -> int | None:
+    """Read separate local configuration; absent/null means evidence-driven."""
+    path = _round_policy_path()
+    fd: int | None = None
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError("expected a regular file")
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        meta = os.fstat(fd)
+        if not stat.S_ISREG(meta.st_mode) or meta.st_size > 4096:
+            raise ValueError("expected a small regular file")
+        if os.name == "posix" and (meta.st_uid != os.getuid() or meta.st_mode & 0o077):
+            raise ValueError("expected private current-account file permissions")
+        data = json.loads(os.read(fd, 4097), object_pairs_hook=_unique_json_object)
+        if not isinstance(data, dict) or set(data) != {"round_limit"}:
+            raise ValueError("expected only round_limit")
+        value = data["round_limit"]
+        if value is None:
+            return None
+        if type(value) is not int or not 0 <= value <= MAX_EXPLICIT_EXPLORE_ROUNDS:
+            raise ValueError("expected null or integer 0–8")
+        return value
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        # Malformed manual config must not silently start an unlimited review.
+        raise AiStudioFallbackError(
+            "delegate_round_policy_invalid",
+            "Invalid local review-round-limit.json; remove it for evidence-driven review or set a private "
+            "regular JSON file containing only round_limit (null or integer 0–8).",
+        ) from exc
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _resolve_explore_policy(args: argparse.Namespace) -> dict[str, Any]:
+    """The deprecated agent CLI flag is accepted and logged, but cannot impose a cap."""
+    requested = getattr(args, "explore_rounds", None)
+    if getattr(args, "_json_only_retry", False):
+        effective, source = 0, "internal_json_retry"
+    elif getattr(args, "mode", "") not in DEFAULT_EXPLORE_MODES:
+        effective, source = 0, "mode_default"
+    else:
+        effective = _read_manual_round_limit()
+        source = "manual_config" if effective is not None else "review_default"
+    return {
+        "requested": requested,
+        "effective": effective,
+        "source": source,
+        "requested_ignored": requested is not None,
+    }
+
+
+def _explore_round_limit(args: argparse.Namespace) -> int | None:
+    """Compatibility helper: only the separate local setting can impose a review cap."""
+    return _resolve_explore_policy(args)["effective"]
+
+
+def _append_round_audit(run_id: str, mode: str, event: str, policy: dict[str, Any],
+                        *, stop_reason: str | None = None, rounds_used: int | None = None) -> None:
+    """Metadata-only audit for synchronous and detached CLI attempts; no prompts or paths."""
+    fd: int | None = None
+    try:
+        path = _round_audit_path()
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0), 0o600)
+        meta = os.fstat(fd)
+        if not stat.S_ISREG(meta.st_mode) or (os.name == "posix" and
+                (meta.st_uid != os.getuid() or meta.st_mode & 0o077)):
+            raise OSError("non-private audit file")
+        record = {
+            "utc_time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "run_id": re.sub(r"[^A-Za-z0-9_-]", "", str(run_id))[:8],
+            "mode": mode if mode in VALID_MODES else "",
+            "event": event,
+            "requested": policy.get("requested"),
+            "effective": policy.get("effective"),
+            "source": policy.get("source"),
+            "requested_ignored": policy.get("requested_ignored"),
+            "rounds_used": rounds_used,
+            "stop_reason": stop_reason,
+            "format_retry_used": bool(policy.get("format_retry_used")),
+            "format_retry_effective": 0 if policy.get("format_retry_used") else None,
+        }
+        os.write(fd, (json.dumps(record, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8"))
+    except OSError:
+        # Logging trouble must not cancel the review or disclose a pathname.
+        print("[delegate round audit] unable to append local policy metadata", file=sys.stderr)
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _run_aistudio_attempt(*, args: argparse.Namespace, run_id: str = "", **kwargs: Any) -> tuple[int, dict[str, Any]]:
+    """Resolve policy once and persist start/finish around actual CLI attempts."""
+    policy: dict[str, Any] = {"requested": getattr(args, "explore_rounds", None), "effective": None,
+                              "source": "invalid_manual_config",
+                              "requested_ignored": getattr(args, "explore_rounds", None) is not None}
+    run_id = re.sub(r"[^A-Za-z0-9_-]", "", str(run_id or "").strip())[:8] or secrets.token_hex(2)
+    mode = str(getattr(args, "mode", "") or "")
+    try:
+        policy = _resolve_explore_policy(args)
+    except AiStudioFallbackError:
+        _append_round_audit(run_id, mode, "finish", policy, stop_reason="invalid_manual_config")
+        raise
+    _append_round_audit(run_id, mode, "start", policy)
+    if policy["requested_ignored"]:
+        print(f"[delegate] legacy --explore-rounds={policy['requested']} ignored; "
+              f"effective={policy['effective']} ({policy['source']})", file=sys.stderr)
+    try:
+        code, out = _run_aistudio_web(args=args, run_id=run_id, round_policy=policy, **kwargs)
+    except BaseException as exc:
+        # Never persist arbitrary provider error messages or response content.
+        reason = ("cancelled" if isinstance(exc, KeyboardInterrupt) else
+                  str(exc.reason) if isinstance(exc, AiStudioFallbackError) else "local_error")
+        if reason not in {
+            "cancelled", "local_error", "delegate_round_policy_invalid", "delegate_invalid_timeout",
+            "ai_studio_invalid_json", "ai_studio_empty_response", "aistudio_web_timeout",
+            "aistudio_web_connection_failed", "aistudio_web_request_error", "aistudio_web_session_gone",
+            "aistudio_web_quota_exceeded", "aistudio_web_media_terms_required", "aistudio_web_ui_not_ready",
+            "aistudio_web_account_busy", "aistudio_web_permission_denied", "aistudio_web_generation_failed",
+            "aistudio_web_model_not_set", "aistudio_web_tools_not_set", "aistudio_web_prompt_too_large",
+        }:
+            reason = "remote_error"
+        _append_round_audit(run_id, mode, "finish", policy, stop_reason=reason)
+        raise
+    actual = out.get("explore_policy") or {}
+    _append_round_audit(run_id, mode, "finish", {**policy, "format_retry_used": actual.get("format_retry_used", False)},
+                        stop_reason=actual.get("stop_reason", "returned_without_policy"),
+                        rounds_used=(out.get("explore_rounds") or {}).get("used", 0))
+    return code, out
+
+
+_UNCHECKED_FINAL = (
+    'Give the final report JSON now. Include an "unchecked" array for any checks you could not '
+    'finish and distinguish those from findings you can substantiate. Do not claim full verification.'
+)
 
 
 def _try_parse(text: str) -> dict[str, Any]:
@@ -2281,6 +2410,28 @@ def _try_parse(text: str) -> dict[str, Any]:
     except AiStudioFallbackError:
         return {}
 
+
+def _reported_unchecked(report: dict[str, Any], extra_secrets: list[tuple[str, str]]) -> list[str]:
+    raw = report.get("unchecked")
+    if isinstance(raw, list):
+        items = [
+            _redact_text(item[:200], extra_secrets)
+            for item in raw[:10] if isinstance(item, str) and item.strip()
+        ]
+        if raw and not items:
+            items.append("Reviewer supplied a non-empty unchecked list.")
+        return items
+    if raw:
+        return [_redact_text(raw[:200], extra_secrets) if isinstance(raw, str)
+                else "Reviewer supplied a non-empty unchecked field."]
+    return []
+
+
+def _pending_review_requests(report: dict[str, Any]) -> list[dict[str, Any]] | None:
+    # The normal request parser intentionally ignores requests when status exists.
+    # For completion checking, a conflicting nonempty request block still means
+    # some evidence was not supplied, even if the model also wrote "passed".
+    return delegate_explore.extract_requests({k: v for k, v in report.items() if k != "status"})
 
 def _post_aistudio(
     http_opener: urllib.request.OpenerDirector,
@@ -2291,6 +2442,8 @@ def _post_aistudio(
     req_timeout: float,
     secret: str,
     extra_secrets: list[tuple[str, str]],
+    *,
+    transport_timeout: float | None = None,
 ) -> dict[str, Any]:
     try:
         http_status, resp_json = _http_json(
@@ -2299,10 +2452,12 @@ def _post_aistudio(
             f"{base_url}{route}",
             origin,
             payload=payload,
-            timeout=req_timeout + 35.0,
+            timeout=min(req_timeout + 35.0, transport_timeout) if transport_timeout is not None else req_timeout + 35.0,
             secret=secret,
         )
     except urllib.error.URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            raise AiStudioFallbackError("aistudio_web_timeout", "AI Studio Web UI request timed out.") from exc
         raise AiStudioFallbackError("aistudio_web_connection_failed", f"Cannot reach local MCP server: {exc.reason}")
     except TimeoutError:
         raise AiStudioFallbackError("aistudio_web_timeout", "AI Studio Web UI request timed out.")
@@ -2339,8 +2494,14 @@ def _run_aistudio_web(
     secret: str,
     extra_secrets: list[tuple[str, str]],
     run_id: str = "",
+    round_policy: dict[str, Any] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     run_id = re.sub(r"[^A-Za-z0-9_-]", "", str(run_id or "").strip())[:8] or secrets.token_hex(2)
+    round_policy = round_policy if round_policy is not None else _resolve_explore_policy(args)
+    try:
+        _positive_finite_timeout(args.timeout)
+    except argparse.ArgumentTypeError as exc:
+        raise AiStudioFallbackError("delegate_invalid_timeout", str(exc)) from exc
     host = str(args.host or "127.0.0.1").strip().lower()
     host_port = _format_host_port(host, int(args.port))
     origin = f"http://{host_port}"
@@ -2382,7 +2543,8 @@ def _run_aistudio_web(
             f"```text\n{redacted_test_out or '(no output)'}\n```"
         )
 
-    rounds, hard_rounds = _explore_budget(args, cwd)
+    round_limit = round_policy["effective"]
+    explore_enabled = round_limit != 0
     sim_bundle = str(getattr(args, "sim_bundle_id", "") or "").strip()
     sim_device = str(getattr(args, "sim_device", "") or "").strip()
     can_screenshot = bool(sim_bundle) and sim_device != "booted" and bool(_SIM_DEVICE_RE.match(sim_device))
@@ -2390,11 +2552,11 @@ def _run_aistudio_web(
         'Final answer: ONLY a single valid JSON object (no markdown prose outside JSON, total <= 8 KiB) with keys:\n'
         '{"status":"passed"|"failed"|"needs_human","summary":"...","tests_passed":true|false,'
         '"blockers":["file:line what is wrong, evidence, fix"],"mediums":["file:line ..."],"minors":["file:line ..."],'
-        '"next_actions":["..."],"artifacts":["..."]}'
+        '"next_actions":["..."],"artifacts":["..."],"unchecked":["checks still unverified"]}'
     )
     explore_section = (
-        delegate_explore.protocol_text(rounds, can_screenshot=can_screenshot, has_test_log=bool(args.test_cmd))
-        if rounds > 0
+        delegate_explore.protocol_text(round_limit, can_screenshot=can_screenshot, has_test_log=bool(args.test_cmd))
+        if explore_enabled
         else ""
     )
 
@@ -2417,7 +2579,7 @@ def _run_aistudio_web(
         ).strip()
 
     rules_text, rule_labels = _rules_section(cwd, extra_secrets, not getattr(args, "no_rules", False))
-    full_prompt = _truncate_utf8_bytes(_compose(rounds > 0), MAX_AISTUDIO_WEB_PROMPT_BYTES)
+    full_prompt = _truncate_utf8_bytes(_compose(explore_enabled), MAX_AISTUDIO_WEB_PROMPT_BYTES)
 
     web_model = model
     req_timeout = max(30.0, min(float(args.timeout), 1200.0))
@@ -2436,14 +2598,14 @@ def _run_aistudio_web(
         "model": web_model,
         "thinking": args.thinking,
         "timeout_seconds": req_timeout,
-        "keep_session": rounds > 0,
+        "keep_session": explore_enabled,
     }
 
-    def _round_timeout(min_left: float = 30.0) -> float:
+    def _round_timeout(min_left: float = 30.0) -> tuple[float, float]:
         left_s = deadline - time.monotonic()
         if left_s < min_left:
             raise AiStudioFallbackError("aistudio_web_timeout", "Exploration rounds used up the --timeout budget.")
-        return min(req_timeout, left_s)
+        return min(req_timeout, left_s), left_s
 
     def _close(sid: str) -> None:
         try:
@@ -2453,7 +2615,7 @@ def _run_aistudio_web(
             pass
 
     resp_json = _post_aistudio(http_opener, base_url, origin, "/activity/delegate/aistudio-web", payload,
-                               req_timeout, secret, extra_secrets)
+                               req_timeout, secret, extra_secrets, transport_timeout=total_budget)
     text = str(resp_json.get("text") or "")
     session_id = str(resp_json.get("session_id") or "")
     # 换过号才记下来：哪个号因为什么失败，排查时不用翻服务端日志
@@ -2462,6 +2624,11 @@ def _run_aistudio_web(
     transcript: list[str] = []
     rounds_used = 0
     limit_hit = ""
+    used_replay = False
+    format_retry_used = False
+    unchecked: list[str] = []
+    seen_evidence: set[bytes] = set()
+    stalled_rounds = 0
     images_blocked = False
     shot_temps: list[str] = []
     last_images: list[str] = []
@@ -2483,8 +2650,8 @@ def _run_aistudio_web(
         return paths[0]
 
     try:
-        if not rounds:
-            parsed_report = _extract_json_object_from_text(text)
+        if not explore_enabled:
+            parsed_report = _try_parse(text)
         else:
             parsed_report = _try_parse(text)
             tools = delegate_explore.RepoTools(
@@ -2501,44 +2668,85 @@ def _run_aistudio_web(
                 if not requests or forced:
                     break
                 images: list[str] = []
+                results: str | None = None
                 round_info = ""
+                prior_stall = stalled_rounds
+                attachment_delivered = False
                 if deadline - time.monotonic() < low_time:
-                    # 总时限快到了：不再查，直接要结论，免得整次复审因超时作废
-                    forced = True
                     limit_hit = "time"
-                    round_info = "时间将尽 · 催出终版结论"
-                    followup = "Time is almost up. Reply with the final report JSON only (it must contain \"status\")."
-                elif rounds_used < hard_rounds:
-                    results, summary = tools.run(requests)
+                    reason, round_info = "The time budget is almost up.", "时间将尽"
+                elif round_limit is not None and rounds_used >= round_limit:
+                    limit_hit = "rounds"
+                    reason, round_info = "The requested round limit has been reached.", f"第 {rounds_used}/{round_limit} 轮上限"
+                else:
+                    results, summary = tools.run(
+                        requests, can_start=lambda: deadline - time.monotonic() >= low_time,
+                    )
                     images = list(tools.pending_images)
                     explored.extend(summary)
                     rounds_used += 1
                     brief = ", ".join(str(x) for x in summary[:3])[:90]
-                    round_info = f"第 {rounds_used}/{hard_rounds} 轮" + (f" · {brief}" if brief else "")
-                    if rounds_used >= hard_rounds:
+                    round_count = f"{rounds_used}/{round_limit}" if round_limit is not None else str(rounds_used)
+                    round_info = f"第 {round_count} 轮" + (f" · {brief}" if brief else "")
+                    fresh = bool((tools.round_evidence | tools.round_image_evidence) - seen_evidence)
+                    stalled_rounds = 0 if fresh else prior_stall + 1
+                    if deadline - time.monotonic() < low_time:
+                        limit_hit = "time"
+                        reason = "The time budget is almost up."
+                    elif round_limit is None and stalled_rounds >= MAX_NO_PROGRESS_ROUNDS:
+                        limit_hit = "no_progress"
+                        reason = f"{stalled_rounds} consecutive lookup rounds yielded no new evidence."
+                    elif round_limit is not None and rounds_used >= round_limit:
                         tail = "Give the final report JSON now (no more tool rounds)."
-                    elif rounds_used >= rounds:
+                    elif not fresh and round_limit is None:
                         tail = (
-                            f"The planned {rounds} round(s) are used; up to {hard_rounds - rounds_used} extra round(s) "
-                            "are allowed if you still need files, otherwise give the final report JSON."
+                            "There is no fixed total round count, but this round yielded no new evidence. "
+                            "Make one targeted request that has not already been answered, or give the final "
+                            "report JSON with the checks that remain unverified."
+                        )
+                    elif round_limit is None:
+                        tail = (
+                            "There is no fixed number of lookup rounds. Keep investigating genuinely new evidence "
+                            "while it is needed and time remains, or give the final report JSON when ready."
                         )
                     else:
-                        tail = f"Reply with another request block ({rounds - rounds_used} round(s) left) or the final report JSON."
-                    followup = f"## Tool results\n{results}\n\n{tail}"
-                    transcript.append(f"## Your request\n{json.dumps(requests, ensure_ascii=False)}\n\n{followup}")
-                    if images:
-                        last_images = images
-                else:
-                    # 轮数用完还在要文件：不再执行，明确要最终结论，只追这一次
+                        tail = (
+                            f"This review has an explicit limit of {round_limit} lookup round(s); "
+                            f"{round_limit - rounds_used} remain. Ask for new evidence or give the final report JSON."
+                        )
+                    if not limit_hit:
+                        followup = f"## Tool results\n{results}\n\n{tail}"
+                        transcript.append(f"## Your request\n{json.dumps(requests, ensure_ascii=False)}\n\n{followup}")
+                        if images:
+                            last_images = images
+                if limit_hit:
                     forced = True
-                    limit_hit = "rounds"
-                    round_info = f"第 {rounds_used}/{hard_rounds} 轮上限 · 催出终版结论"
-                    followup = "No more tool rounds are available. Reply with the final report JSON only (it must contain \"status\")."
+                    goal = parsed_report.get("why")
+                    if isinstance(goal, str) and goal.strip():
+                        unchecked.append(_redact_text(goal.strip()[:240], extra_secrets))
+                    if results is None or limit_hit == "no_progress":
+                        suffix = " (no new evidence)" if results is not None else " (not run)"
+                        unchecked.extend(
+                            _redact_text(delegate_explore.describe_request(req), extra_secrets) + suffix for req in requests
+                        )
+                    unchecked.extend(f"{item} ({why})" for item, why in tools.unfulfilled.items())
+                    if not unchecked:
+                        unchecked.append("Remaining checks were not fully verified before the time budget ran out.")
+                    # If the last tool round was done (but yielded no evidence), still let the reviewer
+                    # distinguish previously answered lookups from checks that remain unverified.
+                    report_prompt = f"{reason} {_UNCHECKED_FINAL}"
+                    if results is not None:
+                        report_prompt = f"## Tool results\n{results}\n\n{report_prompt}"
+                    round_info += " · 只收已核实结论"
+                    followup = report_prompt
+                    if deadline - time.monotonic() < 15.0:
+                        parsed_report = {}
+                        break
                 try:
                     if not session_id:
                         raise AiStudioFallbackError("aistudio_web_session_gone", "no session")
                     # 只要结论的一轮很快：剩 15 秒也发，别让整次复审白跑
-                    rt = _round_timeout(15.0 if forced else 30.0)
+                    rt, transport = _round_timeout(15.0 if forced else 30.0)
                     fu_payload = {"session_id": session_id, "mode": str(getattr(args, "mode", "") or ""),
                                   "run_id": run_id, "round_info": round_info,
                                   "prompt": followup, "timeout_seconds": rt,
@@ -2546,49 +2754,160 @@ def _run_aistudio_web(
                     try:
                         resp_json = _post_aistudio(
                             http_opener, base_url, origin, "/activity/delegate/aistudio-web/followup",
-                            fu_payload, rt, secret, extra_secrets,
+                            fu_payload, rt, secret, extra_secrets, transport_timeout=transport,
                         )
+                        attachment_delivered = bool(images)
                     except AiStudioFallbackError as img_exc:
                         if not images or img_exc.reason != "aistudio_web_media_terms_required":
                             raise
                         # 这个号还没确认过传图条款：同一个对话不带图接着问，并告诉复审方图没送到
                         images_blocked = True
                         last_images = []
-                        rt = _round_timeout()
+                        # Locally captured bytes are not evidence when the provider refuses the upload.
+                        stalled_rounds = 0 if tools.round_evidence - seen_evidence else prior_stall + 1
+                        for label in tools.round_image_labels:
+                            tools.unfulfilled[label] = "image not delivered"
+                        notice = "The requested images were not delivered; state which visual checks remain unverified."
+                        if not forced and round_limit is None and stalled_rounds >= MAX_NO_PROGRESS_ROUNDS:
+                            forced = True
+                            limit_hit = "no_progress"
+                            followup = (
+                                f"## Tool results\n{results or ''}\n\n{notice}\n"
+                                f"{stalled_rounds} consecutive lookup rounds yielded no new evidence. {_UNCHECKED_FINAL}"
+                            )
+                            round_info += " · 只收已核实结论"
+                        else:
+                            followup += f"\n\n{notice}"
+                        rt, transport = _round_timeout(15.0 if forced else 30.0)
                         resp_json = _post_aistudio(
                             http_opener, base_url, origin, "/activity/delegate/aistudio-web/followup",
                             {**fu_payload, "attachments": [], "timeout_seconds": rt,
-                             "prompt": followup + "\n\n(The requested images could not be attached on this account; "
-                             "judge from code and say which visual checks remain unverified.)"},
-                            rt, secret, extra_secrets,
+                             "round_info": round_info, "prompt": followup},
+                            rt, secret, extra_secrets, transport_timeout=transport,
                         )
                 except AiStudioFallbackError as exc:
+                    if forced and limit_hit:
+                        # Stopping is terminal even if the closing reply is lost or malformed.
+                        # Do not open a fresh chat and silently discard the incomplete review.
+                        parsed_report = {}
+                        break
                     if exc.reason == "aistudio_web_timeout":
-                        raise  # 总时限用完：不再新开对话，finally 会关掉旧对话
+                        limit_hit = "time"
+                        unchecked.extend(
+                            _redact_text(delegate_explore.describe_request(req), extra_secrets)
+                            + " (follow-up timed out; delivery and verdict unconfirmed)" for req in requests
+                        )
+                        parsed_report = {}
+                        break
                     # 对话页丢了或这轮出错：关掉旧对话放开号，新开一个对话把原任务和已经查到的结果一次带上，要最终结论
                     if session_id and exc.reason != "aistudio_web_session_gone":
                         _close(session_id)
                     session_id = ""
-                    rt = _round_timeout()
+                    try:
+                        rt, transport = _round_timeout()
+                    except AiStudioFallbackError:
+                        limit_hit = "time"
+                        unchecked.extend(
+                            _redact_text(delegate_explore.describe_request(req), extra_secrets)
+                            + " (the session ended before delivery was confirmed)" for req in requests
+                        )
+                        parsed_report = {}
+                        break
                     replay_attachments = (list(validated_attachments) + last_images)[:6]
-                    resp_json = _post_aistudio(
-                        http_opener, base_url, origin, "/activity/delegate/aistudio-web",
-                        {**payload, "prompt": _replay_prompt(_compose(False), transcript), "keep_session": False,
-                         "timeout_seconds": rt, "attachments": replay_attachments},
-                        rt, secret, extra_secrets,
-                    )
+                    replay_prompt = _replay_prompt(_compose(False), transcript)
+                    try:
+                        if len(replay_prompt.encode("utf-8")) > _AISTUDIO_WEB_ROUTE_MAX_PROMPT_BYTES:
+                            raise AiStudioFallbackError(
+                                "aistudio_web_prompt_too_large", "Complete evidence replay exceeds the existing 512 KiB request limit."
+                            )
+                        resp_json = _post_aistudio(
+                            http_opener, base_url, origin, "/activity/delegate/aistudio-web",
+                            {**payload, "prompt": replay_prompt, "keep_session": False,
+                             "timeout_seconds": rt, "attachments": replay_attachments},
+                            rt, secret, extra_secrets, transport_timeout=transport,
+                        )
+                    except AiStudioFallbackError as replay_error:
+                        if replay_error.reason == "aistudio_web_timeout":
+                            limit_hit = "time"
+                            unchecked.append("The replacement session timed out before a final verdict.")
+                        elif replay_error.reason == "aistudio_web_prompt_too_large":
+                            limit_hit = "replay_too_large"
+                            unchecked.append("Full evidence could not be replayed within the existing 512 KiB request limit.")
+                        else:
+                            raise
+                        unchecked.extend(
+                            _redact_text(delegate_explore.describe_request(req), extra_secrets)
+                            + " (review unconfirmed)" for req in requests
+                        )
+                        parsed_report = {}
+                        break
                     rotations.extend(
                         a for a in (resp_json.get("attempts") or []) if isinstance(a, dict) and a.get("status") != "ok"
                     )
                     forced = True
+                    used_replay = True
+                if results is not None:
+                    seen_evidence.update(tools.round_evidence)
+                    if attachment_delivered:
+                        seen_evidence.update(tools.round_image_evidence)
+                        for label in tools.round_image_labels:
+                            tools.unfulfilled.pop(label, None)
                 parsed_report = _try_parse(str(resp_json.get("text") or ""))
-            if not (isinstance(parsed_report, dict) and "status" in parsed_report):
-                # 没拿到带 status 的结论：严格解析一次，仍不是结论就交给上层「只回 JSON」重试
-                parsed_report = _extract_json_object_from_text(str(resp_json.get("text") or ""))
-                if "status" not in parsed_report:
-                    raise AiStudioFallbackError(
-                        "ai_studio_invalid_json", "Reviewer reply had no final report (missing \"status\")."
+            # A model may omit/clear its own unchecked list despite failed local
+            # lookups or rejected images. Keep unresolved tool evidence until
+            # an actual successful retry clears the corresponding identity.
+            unchecked.extend(_redact_text(f"{item} ({why})", extra_secrets)
+                             for item, why in tools.unfulfilled.items())
+            if limit_hit and "status" not in parsed_report:
+                parsed_report = {"status": "failed", "summary": "Review stopped before a final verdict was returned."}
+        # A single format-only retry is safe only before any tool round has
+        # run, no known unfinished lookup exists, and the original budget has
+        # time remaining. After exploration, a fresh initial prompt would drop
+        # the evidence, so return an explicitly incomplete review instead.
+        pending_requests = _pending_review_requests(parsed_report)
+        reported_unchecked = _reported_unchecked(parsed_report, extra_secrets)
+        valid_final = "status" in parsed_report and not pending_requests
+        if (not valid_final and not limit_hit and rounds_used == 0 and not pending_requests
+                and not reported_unchecked and not unchecked):
+            if session_id:
+                _close(session_id)
+                session_id = ""
+            try:
+                rt, transport = _round_timeout(15.0)
+            except AiStudioFallbackError:
+                limit_hit = "time"
+            else:
+                format_retry_used = True
+                reminder = _JSON_ONLY_REMINDER
+                retry_prompt = _truncate_utf8_bytes(
+                    _compose(False), MAX_AISTUDIO_WEB_PROMPT_BYTES - len(reminder.encode("utf-8"))
+                ) + reminder
+                try:
+                    resp_json = _post_aistudio(
+                        http_opener, base_url, origin, "/activity/delegate/aistudio-web",
+                        {**payload, "prompt": retry_prompt, "keep_session": False, "timeout_seconds": rt},
+                        rt, secret, extra_secrets, transport_timeout=transport,
                     )
+                except AiStudioFallbackError as exc:
+                    if exc.reason != "aistudio_web_timeout":
+                        raise
+                    limit_hit = "time"
+                    parsed_report = {}
+                else:
+                    rotations.extend(
+                        a for a in (resp_json.get("attempts") or []) if isinstance(a, dict) and a.get("status") != "ok"
+                    )
+                    parsed_report = _try_parse(str(resp_json.get("text") or ""))
+                    pending_requests = _pending_review_requests(parsed_report)
+                    reported_unchecked = _reported_unchecked(parsed_report, extra_secrets)
+                    valid_final = "status" in parsed_report and not pending_requests
+        if not valid_final:
+            limit_hit = limit_hit or "invalid_final"
+            unchecked.extend(reported_unchecked)
+            unchecked.append("Reviewer did not return a confirmed final report; remaining review is unverified.")
+            for request in pending_requests or []:
+                unchecked.append(_redact_text(delegate_explore.describe_request(request), extra_secrets) + " (not run)")
+            parsed_report = {"status": "failed", "summary": "Review stopped before a confirmed final verdict was returned."}
     finally:
         if session_id:
             _close(session_id)
@@ -2604,6 +2923,11 @@ def _run_aistudio_web(
         test_cmd=args.test_cmd,
         extra_secrets=extra_secrets,
     )
+    model_unchecked = _reported_unchecked(parsed_report, extra_secrets)
+    incomplete = bool(limit_hit or model_unchecked or unchecked)
+    if incomplete and normalized["status"] == "passed":
+        normalized["status"] = "failed"
+        normalized["summary"] = "Review incomplete. " + normalized["summary"]
     state = normalized["status"]
     out = {
         "ok": state == "passed",
@@ -2616,21 +2940,48 @@ def _run_aistudio_web(
     }
     if explored:
         out["explored"] = explored[:64]
-    if rounds:
-        out["explore_rounds"] = {"used": rounds_used, "planned": rounds, "max": hard_rounds}
+    if explore_enabled:
+        out["explore_rounds"] = {"used": rounds_used, "planned": round_limit, "max": round_limit}
+    if limit_hit:
+        stop_reason = limit_hit
+    elif model_unchecked:
+        stop_reason = "model_reported_unchecked"
+    elif unchecked:
+        stop_reason = "unfulfilled_evidence"
+    elif format_retry_used:
+        stop_reason = "format_retry_final"
+    elif used_replay:
+        stop_reason = "session_replay_final"
+    elif round_limit == 0:
+        stop_reason = "single_shot_final"
+    elif round_limit is not None and rounds_used >= round_limit:
+        stop_reason = "final_report_at_manual_limit"
+    else:
+        stop_reason = "final_report"
+    out["explore_policy"] = {**round_policy, "stop_reason": stop_reason,
+                             "format_retry_used": format_retry_used,
+                             "format_retry_effective": 0 if format_retry_used else None}
     if images_blocked:
         out["images_blocked"] = True
         out["next_actions"] = list(out.get("next_actions") or []) + [
             "Some requested images were not delivered: this AI Studio account has not acknowledged the media upload terms."
         ]
+    if incomplete:
+        out["review_complete"] = False
+        out["unchecked"] = list(dict.fromkeys(item for item in model_unchecked + unchecked if item))[:18]
+        if not limit_hit:
+            out["next_actions"] = list(out.get("next_actions") or []) + [
+                "Verify the remaining unchecked items; this review is not complete."
+            ]
     if limit_hit:
-        # 复审方还想查却被轮数或时间截住：报告里写明，主会话据此决定是否加大 --explore-rounds / --timeout 重审
         out["explore_limit_hit"] = limit_hit
-        hint = (
-            "Reviewer ran out of time while still exploring; rerun with a larger --timeout."
-            if limit_hit == "time"
-            else "Reviewer used every exploration round and still wanted files; split the review with --path."
-        )
+        hint = {
+            "time": "Review stopped at the time budget; continue unchecked items with --timeout or split by --path.",
+            "rounds": "Review reached the configured local exploration limit; continue unchecked items with --path or ask the owner to adjust the manual setting.",
+            "no_progress": "No new evidence in two consecutive rounds; review the unchecked items or continue with a narrower --path.",
+            "replay_too_large": "Complete evidence exceeds the replacement request size; split the review by --path, then verify the unchecked items.",
+            "invalid_final": "The reviewer did not return a valid final report; re-review the unchecked items rather than treating this run as passed.",
+        }[limit_hit]
         out["next_actions"] = list(out.get("next_actions") or []) + [hint]
     if rotations:
         out["rotations"] = rotations[:6]
@@ -3060,8 +3411,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--explore-rounds",
         type=int,
         default=None,
-        help="Rounds in which the reviewer may read files / grep / git log in this repo before answering "
-        "(0-8; default 4 for review modes, 2 for visual-acceptance; 0 disables)",
+        help="Deprecated compatibility argument; accepted and reported but ignored. Review/visual modes "
+        "have no fixed round count by default. Only the separate local review-round-limit.json setting can impose a cap.",
     )
     parser.add_argument(
         "--api-key",
@@ -3135,7 +3486,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--timeout",
-        type=float,
+        type=_positive_finite_timeout,
         default=1500.0,
         help="Max seconds for the whole run incl. exploration rounds; one browser turn is capped at 1200 (default: 1500)",
     )
@@ -3695,45 +4046,27 @@ def _execute_in_process(
         fallback_reason = ""
         if backend in ("auto", "aistudio-web"):
             try:
-                try:
-                    code, out = _run_aistudio_web(
-                        args=args,
-                        prompt_text=prompt_text,
-                        cwd=cwd_path,
-                        validated_attachments=validated_attachments,
-                        context_files=validated_context_files,
-                        model=model,
-                        http_opener=http_opener,
-                        secret=secret,
-                        extra_secrets=extra_secrets,
-                        run_id=run_id,
-                    )
-                except AiStudioFallbackError as first:
-                    if first.reason != "ai_studio_invalid_json":
-                        raise
-                    # 回答写坏了格式：同样免费额度再要一次，明确只回 JSON（比降到 Gemini 网页丢信息少）
-                    print(f"[aistudio-web retry] {first.reason}: {first.message}", file=sys.stderr)
-                    # 重试只要一份结论，不再开查代码的多轮
-                    retry_args = argparse.Namespace(**{**vars(args), "explore_rounds": 0})
-                    code, out = _run_aistudio_web(
-                        args=retry_args,
-                        prompt_text=prompt_text + _JSON_ONLY_REMINDER,
-                        cwd=cwd_path,
-                        validated_attachments=validated_attachments,
-                        context_files=validated_context_files,
-                        model=model,
-                        http_opener=http_opener,
-                        secret=secret,
-                        extra_secrets=extra_secrets,
-                        run_id=run_id,
-                    )
+                code, out = _run_aistudio_attempt(
+                    args=args,
+                    prompt_text=prompt_text,
+                    cwd=cwd_path,
+                    validated_attachments=validated_attachments,
+                    context_files=validated_context_files,
+                    model=model,
+                    http_opener=http_opener,
+                    secret=secret,
+                    extra_secrets=extra_secrets,
+                    run_id=run_id,
+                )
                 emit_fn(_finalize_output(out), args.format)
                 return code
             except AiStudioFallbackError as exc:
                 # 只有 AI Studio 各号今天都用不上（额度用完、要传图而号还没确认传图条款、或整批权限遭拒）才降到 Gemini 网页；别的失败如实报错，
                 # 不往 Gemini 网页乱发半成品任务。设 DELEGATE_GEMINI_FALLBACK=any 可放开
                 allow_any = _delegate_fallback_setting() == "any"
-                if backend == "auto" and not allow_any and not _is_quota_exhausted(exc):
+                if exc.reason in {"delegate_round_policy_invalid", "delegate_invalid_timeout"} or (
+                    backend == "auto" and not allow_any and not _is_quota_exhausted(exc)
+                ):
                     backend = "aistudio-web"
                 if backend == "aistudio-web":
                     err_out = {

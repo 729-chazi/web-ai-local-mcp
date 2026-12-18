@@ -11,7 +11,7 @@
 
 不想自己手动敲命令？直接复制下面对应的一段提示词，发给你本地的 **Antigravity、Claude Code、Codex 或 Cursor**：
 
-### 方案 A — 全新安装配置（v2.2.0）
+### 方案 A — 全新安装配置（v2.4.15）
 
 ```text
 请帮我在 Mac 上安装并配置开源项目 https://github.com/729-chazi/web-ai-local-mcp，让我可以通过网页版 AI（如 Gemini 网页版 Custom MCP）读写本地项目文件：
@@ -22,17 +22,17 @@
 5. 帮我启动测试，拿到 https://...trycloudflare.com/mcp/<密钥> 网址后，用简单的大白话一步步指导我：
    - 粘贴进 Gemini 网页版（+ Custom）并把工具权限设为「始终允许」；
    - 打开本机监控页 http://127.0.0.1:8765/activity；
-   - 可选：在浏览器打开 http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js 安装 v1.6.1 油猴自动续接与自动允许脚本，并在 /activity 设置面板按需开启 macOS 原生沙箱与多账号无头后台续接。
+   - 可选：在浏览器打开 http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js 安装 v1.7.6 油猴自动续接与自动允许脚本，并在 /activity 设置面板按需开启 macOS 原生沙箱与多账号无头后台续接。
 ```
 
 ### 方案 B — 老用户一键升级并配齐多账号无头续接
 
 ```text
-请帮我把本地已安装的 web-ai-local-mcp 升级到最新 v2.2.0 并配好新功能：
-1. 拉取最新 main 分支（或同步运行目录），核对 Python 依赖，确认当前没有运行中的后台任务后安全重启服务。
-2. 校验 http://127.0.0.1:8765/activity 已显示 v2.2.0，且 http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js 返回 v1.6.1。
+请帮我把本地已安装的 web-ai-local-mcp 升级到最新 v2.4.15 并配好新功能：
+1. 拉取最新 main 分支（或同步运行目录），核对 Python 依赖，确认当前没有运行中的委派请求、后台任务和文件写入后安全重启服务。
+2. 校验 http://127.0.0.1:8765/activity 已显示 v2.4.15，且 http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js 返回 v1.7.6。
 3. 用大白话一步步指导我完成：
-   - 在我用来开 Gemini 的每一个 Chrome 独立个人资料窗口里，分别打开 http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js 更新油猴脚本到 v1.6.1（支持多账号按邮箱自动路由 + 自动点击 MCP 权限确认弹窗）；
+   - 在我用来开 Gemini 的每一个 Chrome 独立个人资料窗口里，分别打开 http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js 更新油猴脚本到 v1.7.6（支持多账号按邮箱自动路由 + 自动点击 MCP 权限确认弹窗）；
    - 在 /activity 设置面板逐个选择账号点「登录账号」，登完对应 Google 账号后在 macOS 上按 Cmd+Q 彻底退出专用登录窗口；
    - 按需开启 macOS Seatbelt 沙箱开关，以及在设置面板生成手机只读监控链接或二维码。
 ```
@@ -63,8 +63,10 @@
   - 默认严格仅限本机 `127.0.0.1` 访问（经过公网隧道直接 `403` 拦截），如需在手机上实时盯进度，可在设置面板一键生成带令牌的**手机只读监控链接或二维码**（严格禁止任何写操作、设置改动与管理动作）；
   - 内置**一键环境体检（Doctor）**（零 Shell 检查 Python/虚拟环境、工作区读写与磁盘空间、`.mcp_secret`/`.env` 权限、工具链、Seatbelt 沙箱、并发态与无头守护）与**免重启热切默认工作区**（无活跃后台任务与写入冲突时直接切换当前运行态及热重启期间的 `LOCAL_MCP_WORKSPACE`，无需重启服务、不更换隧道网址，也不改写 `.env`）；
   - 自动从文件路径或命令工作目录识别所属项目/仓库名（支持 Git 根目录与 worktree），自动持久化数据面板显示设置，支持**单次改动一键回滚**、检查点与 **Swarm 协作板**。
-- **零额度阻塞委派模式 & 原生 CDP `--attach` 视觉验收（`v2.2.0`，通过 `MCP_ENABLE_DELEGATE=1` 按需开启）**：
-  - 让 Claude Code / Antigravity / Cursor 写完代码后，用一条 `scripts/delegate-to-gemini.py` 命令把测试验证、独立代码审查或本地截图/PDF 视觉验收（`--attach` 原生注入 Gemini 网页版）交给 Gemini 网页版执行，主 Agent 挂起等待 **0 token 消耗**，完工后仅收回结构化 JSON 报告（不超过 8 KiB）；多个号可同时复审，复审方还能分几轮自己读文件、搜代码、看仓库里的图片、要模拟器截图、搜完整测试日志再下结论，改动大时自动多给轮数，没查完被截住会在报告里写明 `explore_limit_hit`，并自动按项目 `AGENTS.md` 和你指定的全局规则文件挑问题（附 `examples/CLAUDE_DELEGATE_RULE.md` 规则模板）。
+- **零额度阻塞委派模式 & 原生 CDP `--attach` 视觉验收（自 `v2.2.0` 引入，通过 `MCP_ENABLE_DELEGATE=1` 按需开启）**：
+  - 让 Claude Code / Antigravity / Cursor 写完代码后，用一条 `scripts/delegate-to-gemini.py` 命令把测试验证、独立代码审查或本地截图/PDF 视觉验收（`--attach` 原生注入 Gemini 网页版）交给 Gemini 网页版执行，主 Agent 挂起等待 **0 token 消耗**，完工后仅收回结构化 JSON 报告（不超过 8 KiB）；多个号可同时复审，复审方还能分几轮自己读文件、搜代码、看仓库里的图片、要模拟器截图、搜完整测试日志再下结论；AI Studio 网页端的日常代码复审和视觉验收请省略 `--explore-rounds`：没有固定总轮数，有新证据就继续，连续两轮没有新增或到总时限就停。旧 `--explore-rounds N` 仍兼容接收，但仅记录、不生效（包括 0）；代理传参不能自行限轮。确需主动限轮时，单独使用下方本机手动配置。未完成的报告会标记 `review_complete=false`，列出 `unchecked`（未查完的项）；遇到保护条件截断时另有 `explore_limit_hit`。已知未投递或未查证的项目不能被终稿空列表冲掉。只有尚未取证且未超原时限时才允许一次纯格式重试。
+
+    **可选本机手动配置：** 默认不要创建 `~/.gemini-local-mcp/review-round-limit.json`，或写 `{"round_limit": null}`。用户确有固定轮次需求时，可单独建立私有普通文件，内容仅为 `{"round_limit": 6}`（1–8 的整数，0 关闭）；POSIX 上要求当前系统账户所有、文件权限 0600 或更严。同一系统账户的本地代理也能访问该文件，不能视为身份鉴权；未获用户明确要求，代理严禁自行修改。配置无效时先报错，不会悄悄启动无限轮。报告附 `explore_policy`；本机 `delegate-round-audit.jsonl` 仅记录请求/有效轮数与停止原因等元数据，不含提示词或仓库内容。审查仍按项目 `AGENTS.md` 和你指定的全局规则文件执行（附 `examples/CLAUDE_DELEGATE_RULE.md` 规则模板）。
 - **多账号无头后台自动续接（油猴脚本 `v1.5.0` + 无头守护）**：
   - 彻底解决 Gemini 网页版切后台标签页停顿、自动唤醒回合丢 MCP 工具的问题，全程不抢占桌面焦点；
   - 油猴脚本 `v1.5.0` 自动识别每个 Chrome 个人资料右上角登录的 Google 邮箱，将多账号并行会话精准路由到对应无头配置（`acct-1`、`acct-2` 等）；

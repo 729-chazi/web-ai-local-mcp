@@ -2622,6 +2622,7 @@
     }
     const _initPanelPrefs = loadPanelPrefs();
     let filterMode = _initPanelPrefs.filterMode;
+    let compactPollRows = true;
     let searchQuery = '';
     let selectedSession = 'all';
     let paused = false;
@@ -4281,6 +4282,35 @@
       }
     }
 
+    function compactBackgroundPollEvents(events) {
+      // View-only: never mutate the raw events, merge distinct project scopes,
+      // or hide terminal, error, stalled, and unclassified historical entries.
+      const rows = [];
+      const seen = new Map();
+      for (const ev of events) {
+        const isPoll = ev.action === 'get_background_job' || ev.action === 'wait_background_job';
+        const ids = isPoll ? String(ev.target || '').split(',').map(x => x.trim()) : [];
+        const valid = ids.length > 0 && ids.every(id => /^bg-[A-Za-z0-9_-]{1,64}$/.test(id));
+        const key = valid && ev.session_id ? JSON.stringify([
+          ev.session_id, ev.action, Array.from(new Set(ids)).sort()
+        ]) : '';
+        if (key && ev.status === 'ok' && ev.activity_phase === 'running' &&
+            !ev.can_rollback && !ev.rolled_back && !ev.detail) {
+          const index = seen.get(key);
+          if (index !== undefined) {
+            rows[index]._pollCount += 1;
+            continue;
+          }
+          seen.set(key, rows.length);
+          rows.push(Object.assign({}, ev, { _pollCount: 1 }));
+        } else {
+          if (key) seen.delete(key); // never fold across a state transition
+          rows.push(ev);
+        }
+      }
+      return rows;
+    }
+
     function renderView() {
       const sessions = lastSessions || [];
       let events = lastRawEvents || [];
@@ -4297,25 +4327,14 @@
           return hay.includes(searchQuery);
         });
       }
-      const collapsedEvents = [];
-      const seenBgPollIdx = new Map();
-      for (const ev of events) {
-        if (ev.action === 'get_background_job' && ev.status === 'ok' && ev.target) {
-          const prevIdx = seenBgPollIdx.get(ev.target);
-          if (prevIdx !== undefined) {
-            collapsedEvents[prevIdx]._pollCount += 1;
-            continue;
-          }
-          const clone = Object.assign({}, ev, { _pollCount: 1 });
-          seenBgPollIdx.set(ev.target, collapsedEvents.length);
-          collapsedEvents.push(clone);
-        } else {
-          collapsedEvents.push(ev);
-        }
-      }
+      const compacted = compactBackgroundPollEvents(events);
+      const collapsedEvents = compactPollRows ? compacted : events;
+      const foldedCount = events.length - compacted.length;
       const isListExp = Boolean(sectionExpanded.list);
       const sig = JSON.stringify({
         exp: isListExp,
+        compact: compactPollRows,
+        rawCount: events.length,
         m: filterMode,
         q: searchQuery,
         s: selectedSession,
@@ -4345,7 +4364,20 @@
         info.textContent = (isListExp || totalEvCount <= SECTION_LIMITS.list)
           ? `活动记录 · 共 ${totalEvCount} 条`
           : `活动记录 · 默认展示最新 ${visibleEvents.length} / ${totalEvCount} 条`;
+        if (compactPollRows && foldedCount) info.textContent += ' · 已合并 ' + foldedCount + ' 条重复运行中轮询';
         foldBar.appendChild(info);
+        if (foldedCount || !compactPollRows) {
+          const rawBtn = document.createElement('button');
+          rawBtn.type = 'button';
+          rawBtn.className = 'section-fold-btn';
+          rawBtn.textContent = compactPollRows ? '显示全部原始轮询' : '合并重复轮询';
+          rawBtn.addEventListener('click', () => {
+            compactPollRows = !compactPollRows;
+            lastRenderSig = '';
+            renderView();
+          });
+          foldBar.appendChild(rawBtn);
+        }
         if (totalEvCount > SECTION_LIMITS.list) {
           const btn = document.createElement('button');
           btn.type = 'button';

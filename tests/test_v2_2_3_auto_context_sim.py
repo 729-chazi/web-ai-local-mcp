@@ -26,6 +26,8 @@ def _load_delegate_cli():
     spec.loader.exec_module(mod)
     # 测试不读开发机 .env 里的全局规则文件（v2.4.1 起每次复审会带上）
     mod._configured_rule_files = lambda: []
+    mod._read_manual_round_limit = lambda: None
+    mod._append_round_audit = lambda *a, **k: None
     return mod
 
 

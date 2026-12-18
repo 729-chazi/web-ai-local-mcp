@@ -58,7 +58,7 @@ class TestV2ToolMatrix(unittest.TestCase):
             expected_rw.add("report_task_done")
 
         self.assertEqual(names, expected_ro | expected_rw)
-        self.assertEqual(server.SERVER_VERSION, "2.4.14")
+        self.assertEqual(server.SERVER_VERSION, "2.4.15")
 
         for t in tools:
             ann = t.annotations
@@ -466,6 +466,13 @@ class TestV2CommandAndBackgroundJobs(unittest.TestCase):
                     stall_out = await server.wait_background_job(job_id=jid, timeout_seconds=35)
                     self.assertIn("⚠️ 警告", stall_out)
                     self.assertIn("进程树 CPU 12.5%", stall_out)
+                    # First stall is now an explicit activity event, even
+                    # outside the ordinary five-poll sample; repeats still fold.
+                    self.assertEqual(len(recorded), 4)
+                    self.assertIn("无新输出 1", recorded[-1][1])
+                    repeated_stall = await server.wait_background_job(job_id=jid, timeout_seconds=35)
+                    self.assertIn("⚠️ 警告", repeated_stall)
+                    self.assertEqual(len(recorded), 4)
 
                     # 完成后正常记完成事件并清零 poll_count
                     server._BG_JOBS[jid]["finished_at"] = time.time()
@@ -474,7 +481,7 @@ class TestV2CommandAndBackgroundJobs(unittest.TestCase):
                     fin_out = await server.wait_background_job(job_id=jid, timeout_seconds=35)
                     self.assertIn("退出码：0", fin_out)
                     self.assertEqual(server._BG_JOBS[jid]["poll_count"], 0)
-                    self.assertEqual(len(recorded), 4)
+                    self.assertEqual(len(recorded), 5)
                     self.assertIn("完成 1/1", recorded[-1][1])
             finally:
                 server._BG_JOBS.pop(jid, None)

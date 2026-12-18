@@ -44,6 +44,8 @@ def _load_cli(real_rules: bool = False):
     spec = importlib.util.spec_from_file_location("delegate_cli_v24", REPO_ROOT / "scripts" / "delegate-to-gemini.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    mod._read_manual_round_limit = lambda: None
+    mod._append_round_audit = lambda *a, **k: None
     if not real_rules:
         mod._configured_rule_files = lambda: []  # 不读开发机 .env 里的全局规则文件
     return mod
@@ -457,7 +459,7 @@ class TestCliExploreLoop(unittest.TestCase):
         self.assertEqual(out["rotations"], [{"account_id": "acct-2", "status": "failed", "reason": "timeout"}])
         self.assertIn("return 41 + 1", calls[2][1]["prompt"])
 
-    def test_no_verdict_after_last_round_forces_one_more_turn_then_errors(self):
+    def test_no_verdict_after_last_round_forces_one_more_turn_then_reports_incomplete(self):
         req = json.dumps({"requests": [{"tool": "read", "path": "app.py"}]})
         replies = [
             (200, {"ok": True, "session_id": "s-3", "text": req}),
@@ -471,14 +473,16 @@ class TestCliExploreLoop(unittest.TestCase):
             calls.append((url, payload))
             return replies.pop(0)
 
-        with mock.patch.object(self.cli, "_http_json", side_effect=fake_http):
-            with self.assertRaises(self.cli.AiStudioFallbackError) as ctx:
-                self.cli._run_aistudio_web(
-                    args=self._args(1), prompt_text="review", cwd=self.root, validated_attachments=[], context_files=[],
-                    model="Pro", http_opener=None, secret="", extra_secrets=[],
-                )
-        self.assertEqual(ctx.exception.reason, "ai_studio_invalid_json")
-        self.assertIn("No more tool rounds", calls[2][1]["prompt"])
+        with mock.patch.object(self.cli, "_read_manual_round_limit", return_value=1), \
+             mock.patch.object(self.cli, "_http_json", side_effect=fake_http):
+            code, out = self.cli._run_aistudio_web(
+                args=self._args(None), prompt_text="review", cwd=self.root, validated_attachments=[], context_files=[],
+                model="Pro", http_opener=None, secret="", extra_secrets=[],
+            )
+        self.assertEqual(code, self.cli.EXIT_FAILED)
+        self.assertEqual(out["explore_limit_hit"], "rounds")
+        self.assertFalse(out["review_complete"])
+        self.assertIn('"unchecked"', calls[2][1]["prompt"])
         self.assertTrue(calls[3][0].endswith("/close"))
 
     def test_timeout_during_exploration_stops_without_replay(self):
@@ -496,12 +500,14 @@ class TestCliExploreLoop(unittest.TestCase):
             return replies.pop(0)
 
         with mock.patch.object(self.cli, "_http_json", side_effect=fake_http):
-            with self.assertRaises(self.cli.AiStudioFallbackError) as ctx:
-                self.cli._run_aistudio_web(
-                    args=self._args(3), prompt_text="review", cwd=self.root, validated_attachments=[], context_files=[],
-                    model="Pro", http_opener=None, secret="", extra_secrets=[],
-                )
-        self.assertEqual(ctx.exception.reason, "aistudio_web_timeout")
+            rc, out = self.cli._run_aistudio_web(
+                args=self._args(3), prompt_text="review", cwd=self.root, validated_attachments=[], context_files=[],
+                model="Pro", http_opener=None, secret="", extra_secrets=[],
+            )
+        self.assertEqual(rc, self.cli.EXIT_FAILED)
+        self.assertEqual(out["explore_limit_hit"], "time")
+        self.assertFalse(out["review_complete"])
+        self.assertTrue(any("app.py" in item and "unconfirmed" in item for item in out["unchecked"]))
         self.assertEqual([c[0].rsplit("/", 1)[-1] for c in calls], ["aistudio-web", "followup", "close"])
         self.assertLessEqual(calls[1][1]["timeout_seconds"], 60.0, "追问只能用剩下的时间")
 
@@ -530,8 +536,8 @@ class TestCliExploreLoop(unittest.TestCase):
         text = 'I will check {"x": 1} first.\n{"requests": [{"tool": "ls", "path": "."}]}'
         self.assertIn("requests", self.cli._extract_json_object_from_text(text))
 
-    def test_zero_rounds_keeps_the_old_single_shot_path(self):
-        with mock.patch.object(
+    def test_manual_zero_rounds_keeps_the_old_single_shot_path(self):
+        with mock.patch.object(self.cli, "_read_manual_round_limit", return_value=0), mock.patch.object(
             self.cli, "_http_json",
             return_value=(200, {"ok": True, "text": json.dumps({"status": "passed", "summary": "ok"})}),
         ) as http:
@@ -706,14 +712,16 @@ class TestExploreUpgrades(unittest.TestCase):
             self.root, is_sensitive=self.cli._is_sensitive_path_local, redact=lambda t: t, **kw
         )
 
-    def test_budget_doubles_for_big_changes_and_explicit_is_hard(self):
-        self.assertEqual(self.cli._explore_budget(self._args(), self.root), (4, 8))
-        for i in range(10):
-            (self.root / "new" / f"f{i}.py").parent.mkdir(exist_ok=True)
-            (self.root / "new" / f"f{i}.py").write_text("x = 1\n", encoding="utf-8")
-        self.assertEqual(self.cli._explore_budget(self._args(), self.root), (8, 8))
-        self.assertEqual(self.cli._explore_budget(self._args(explore_rounds=3), self.root), (3, 3))
-        self.assertEqual(self.cli._explore_budget(self._args(mode="visual-acceptance"), self.root), (4, 8))
+    def test_default_uses_evidence_while_manual_limit_is_preserved(self):
+        for mode in ("review", "verify-and-review", "visual-acceptance"):
+            self.assertIsNone(self.cli._explore_round_limit(self._args(mode=mode)))
+        for mode in ("verify", "custom"):
+            self.assertEqual(self.cli._explore_round_limit(self._args(mode=mode)), 0)
+        for flag in (0, 3, 99):
+            self.assertIsNone(self.cli._explore_round_limit(self._args(explore_rounds=flag)))
+        for limit in (0, 3, 8):
+            with mock.patch.object(self.cli, "_read_manual_round_limit", return_value=limit):
+                self.assertEqual(self.cli._explore_round_limit(self._args(explore_rounds=6)), limit)
 
     def _run_loop(self, replies, **kw):
         calls = []
@@ -729,16 +737,104 @@ class TestExploreUpgrades(unittest.TestCase):
             )
         return code, out, calls
 
-    def test_reviewer_may_go_past_the_planned_rounds_and_report_says_so(self):
-        req = {"ok": True, "text": json.dumps({"requests": [{"tool": "read", "path": "app.py"}]})}
-        replies = [(200, {**req, "session_id": "s-5"})] + [(200, req)] * 5 + [
-            (200, {"ok": True, "text": json.dumps({"status": "passed", "summary": "ok"})}),
-            (200, {"ok": True, "closed": True}),
+    @staticmethod
+    def _ask(requests, *, session_id="", why=""):
+        return (200, {"ok": True, "session_id": session_id,
+                      "text": json.dumps({"requests": requests, "why": why})})
+
+    @staticmethod
+    def _done(status="passed", **other):
+        return (200, {"ok": True, "text": json.dumps({"status": status, "summary": "test verdict", **other})})
+
+    _CLOSED = (200, {"ok": True, "closed": True})
+
+    def test_new_evidence_continues_past_eight_rounds(self):
+        (self.root / "app.py").write_text(
+            "\n".join(f"source_{i} = {i}" for i in range(12)), encoding="utf-8",
+        )
+        replies = [self._ask([{"tool": "read", "path": "./app.py", "start": n, "end": n}],
+                             session_id="s-new" if n == 1 else "") for n in range(1, 12)]
+        code, out, calls = self._run_loop(replies + [self._done(), self._CLOSED])
+        self.assertEqual(code, self.cli.EXIT_PASSED)
+        self.assertEqual(out["explore_rounds"], {"used": 11, "planned": None, "max": None})
+        self.assertNotIn("explore_limit_hit", out)
+        self.assertIn("no fixed total number of lookup rounds", calls[0][1]["prompt"])
+        self.assertIn("per-round tool count is not a total round limit", calls[0][1]["prompt"])
+        self.assertIn("no fixed number of lookup rounds", calls[1][1]["prompt"])
+
+    def test_cross_tool_repeat_and_empty_stops_with_unchecked_not_passed(self):
+        replies = [
+            self._ask([{"tool": "read", "path": "app.py", "start": 1, "end": 2}], session_id="s-repeat"),
+            self._ask([{"tool": "grep", "path": ".", "pattern": "total|return"}]),
+            self._ask([{"tool": "grep", "pattern": "not-present"}], why="Find behavior absent from the evidence"),
+            self._done(unchecked=["Runtime behavior outside the test"]),
+            self._CLOSED,
         ]
         code, out, calls = self._run_loop(replies)
-        self.assertEqual(out["explore_rounds"], {"used": 6, "planned": 4, "max": 8})
-        self.assertNotIn("explore_limit_hit", out)
-        self.assertIn("extra round", calls[4][1]["prompt"])
+        self.assertEqual(code, self.cli.EXIT_FAILED)
+        self.assertFalse(out["review_complete"])
+        self.assertEqual(out["explore_limit_hit"], "no_progress")
+        self.assertEqual(out["explore_rounds"]["used"], 3)
+        self.assertIn("one targeted request", calls[2][1]["prompt"])
+        self.assertIn('"unchecked"', calls[3][1]["prompt"])
+        self.assertIn("Runtime behavior outside the test", out["unchecked"])
+        self.assertIn("Find behavior absent from the evidence", out["unchecked"])
+        self.assertTrue(any("not-present" in item for item in out["unchecked"]))
+        self.assertTrue(calls[-1][0].endswith("/close"))
+
+    def test_fresh_evidence_resets_no_progress_and_same_image_bytes_repeat(self):
+        good = b"\x89PNG\r\n\x1a\n" + b"0" * 8
+        for name, content in [("same.png", good), ("alias.png", good), ("new.png", good + b"1")]:
+            (self.root / name).write_bytes(content)
+        def view(name, **kw):
+            return self._ask([{"tool": "view", "path": name}], **kw)
+        replies = [
+            view("same.png", session_id="s-images"), view("alias.png"), view("new.png"),
+            view("new.png"), view("same.png"), self._done("failed"), self._CLOSED,
+        ]
+        _code, out, calls = self._run_loop(replies)
+        self.assertEqual(out["explore_rounds"]["used"], 5)
+        self.assertEqual(out["explore_limit_hit"], "no_progress")
+        self.assertIn("genuinely new evidence", calls[3][1]["prompt"])
+
+    def test_errors_are_not_progress_and_no_final_reply_does_not_restart_the_loop(self):
+        reply = self._ask([{"tool": "read", "path": "no-file.py"}], session_id="s-errors")
+        missing = self._ask([{"tool": "unknown"}])
+        code, out, calls = self._run_loop([reply, missing, missing, self._CLOSED])
+        self.assertEqual(code, self.cli.EXIT_FAILED)
+        self.assertEqual(out["explore_rounds"]["used"], 2)
+        self.assertEqual(out["explore_limit_hit"], "no_progress")
+        self.assertTrue(any("no-file.py" in item and "lookup failed" in item for item in out["unchecked"]))
+        self.assertEqual(sum(url.endswith("/aistudio-web") for url, _ in calls), 1)
+        self.assertIn("before a final verdict", out["summary"])
+
+    def test_deadline_stops_before_running_pending_lookups(self):
+        pending = self._ask([{"tool": "read", "path": "app.py"}], session_id="s-time")
+        with mock.patch.object(self.cli.time, "monotonic", side_effect=[0.0, 592.0, 592.0]):
+            code, out, calls = self._run_loop([pending, self._CLOSED])
+        self.assertEqual(code, self.cli.EXIT_FAILED)
+        self.assertEqual(out["explore_rounds"]["used"], 0)
+        self.assertEqual(out["explore_limit_hit"], "time")
+        self.assertIn("read path=app.py (not run)", out["unchecked"])
+        self.assertEqual(len(calls), 2)
+
+    def test_manual_zero_rounds_keeps_single_round_without_local_lookups(self):
+        with mock.patch.object(self.cli, "_read_manual_round_limit", return_value=0):
+            code, out, calls = self._run_loop([self._done()])
+        self.assertEqual(code, self.cli.EXIT_PASSED)
+        self.assertNotIn("explore_rounds", out)
+        self.assertFalse(calls[0][1]["keep_session"])
+        self.assertEqual(len(calls), 1)
+
+    def test_keyboard_interrupt_propagates_after_closing_kept_session(self):
+        pending = self._ask([{"tool": "read", "path": "app.py"}], session_id="s-interrupt")
+        with mock.patch.object(self.cli, "_http_json", side_effect=[pending, KeyboardInterrupt, self._CLOSED]) as post:
+            with self.assertRaises(KeyboardInterrupt):
+                self.cli._run_aistudio_web(
+                    args=self._args(), prompt_text="review", cwd=self.root, validated_attachments=[], context_files=[],
+                    model="Pro", http_opener=None, secret="", extra_secrets=[],
+                )
+        self.assertTrue(post.call_args.args[2].endswith("/close"))
 
     def test_hitting_the_hard_cap_is_flagged(self):
         req = {"ok": True, "text": json.dumps({"requests": [{"tool": "read", "path": "app.py"}]})}
@@ -746,8 +842,14 @@ class TestExploreUpgrades(unittest.TestCase):
             (200, {"ok": True, "text": json.dumps({"status": "failed", "summary": "partial"})}),
             (200, {"ok": True, "closed": True}),
         ]
-        code, out, calls = self._run_loop(replies, explore_rounds=2)
+        with mock.patch.object(self.cli, "_read_manual_round_limit", return_value=2):
+            code, out, calls = self._run_loop(replies)
         self.assertEqual(out["explore_limit_hit"], "rounds")
+        self.assertEqual(out["explore_rounds"]["used"], 2)
+        self.assertFalse(out["review_complete"])
+        self.assertIn("explicit limit of 2", calls[0][1]["prompt"])
+        self.assertIn("1 remain", calls[1][1]["prompt"])
+        self.assertNotIn("no fixed total number", calls[0][1]["prompt"])
         self.assertTrue(any("--path" in x for x in out["next_actions"]))
 
     def test_view_attaches_images_to_the_next_turn(self):
@@ -776,9 +878,11 @@ class TestExploreUpgrades(unittest.TestCase):
         code, out, calls = self._run_loop(replies)
         self.assertEqual(calls[2][1]["attachments"], [])
         self.assertEqual(calls[2][1]["session_id"], "s-9")
-        self.assertIn("could not be attached", calls[2][1]["prompt"])
+        self.assertIn("images were not delivered", calls[2][1]["prompt"])
         self.assertTrue(out["images_blocked"])
-        self.assertEqual(out["status"], "passed")
+        self.assertEqual(out["status"], "failed")
+        self.assertFalse(out["review_complete"])
+        self.assertTrue(any("image not delivered" in item for item in out["unchecked"]))
 
     def test_screenshot_tool_only_with_a_simulator_app(self):
         with self.assertRaises(ValueError):
@@ -854,8 +958,8 @@ class TestExploreUpgrades(unittest.TestCase):
         self.assertIn("only 2 lines", self._tools(test_log=lambda: "a\nb").test_log({"start": 9}))
         with self.assertRaises(ValueError):
             self._tools(test_log=lambda: "a").test_log({"pattern": "x" * 201})
-        # a base that looks like a git option is ignored when sizing the change
-        self.assertEqual(self.cli._change_size(self.root, "--output=/tmp/x"), self.cli._change_size(self.root, ""))
+        # a base that looks like a git option is still refused by the live diff tool
+        self.assertEqual(self._tools(diff_base="--output=/tmp/x")._diff_base, "")
 
     def test_prerun_log_keeps_the_tail_of_huge_logs(self):
         log = self.root / "big.log"

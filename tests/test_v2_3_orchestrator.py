@@ -1690,8 +1690,10 @@ eval(extractFn('autoAttachMentionAndSend'));
 
         proj_a = self.root / "r15_a"
         proj_b = self.root / "r15_b"
-        proj_a.mkdir(parents=True, exist_ok=True)
-        proj_b.mkdir(parents=True, exist_ok=True)
+        # Explicitly model separate projects, not two folders of the same
+        # default workspace (which correctly share one Gate).
+        (proj_a / ".git").mkdir(parents=True, exist_ok=True)
+        (proj_b / ".git").mkdir(parents=True, exist_ok=True)
         t_opt = extract_command_scope_targets(f'bash -o pipefail -c "cd {proj_b} && git commit -m x"', proj_a)
         self.assertIn(proj_b.resolve(), t_opt["commit_dirs"])
 
@@ -1699,6 +1701,7 @@ eval(extractFn('autoAttachMentionAndSend'));
         sid = "default"
         gsid_a = server._scope_sid_for_path(sid, str(proj_a))
         gsid_b = server._scope_sid_for_path(sid, str(proj_b))
+        self.assertNotEqual(gsid_a, gsid_b)
         orch_guard.reset_session(gsid_a)
         orch_guard.reset_session(gsid_b)
         orch_guard.record_file_mutated(gsid_a, [proj_a / "dirty.py"])
@@ -1742,8 +1745,10 @@ eval(extractFn('autoAttachMentionAndSend'));
 
         proj_a = self.root / "r16_a"
         proj_b = self.root / "r16_b"
-        proj_a.mkdir(parents=True, exist_ok=True)
-        proj_b.mkdir(parents=True, exist_ok=True)
+        # Explicitly model separate projects, not two folders of the same
+        # default workspace (which correctly share one Gate).
+        (proj_a / ".git").mkdir(parents=True, exist_ok=True)
+        (proj_b / ".git").mkdir(parents=True, exist_ok=True)
         t_c = extract_command_scope_targets(f'bash -co pipefail "cd {proj_b} && git commit -m x"', proj_a)
         self.assertIn(proj_b.resolve(), t_c["commit_dirs"])
 
@@ -1751,6 +1756,7 @@ eval(extractFn('autoAttachMentionAndSend'));
         sid = "default"
         gsid_a = server._scope_sid_for_path(sid, str(proj_a))
         gsid_b = server._scope_sid_for_path(sid, str(proj_b))
+        self.assertNotEqual(gsid_a, gsid_b)
         orch_guard.reset_session(gsid_a)
         orch_guard.reset_session(gsid_b)
         orch_guard.record_file_mutated(gsid_a, [proj_a / "dirty.py"])

@@ -15,6 +15,7 @@ caps its output, so a confused or hostile answer cannot write, escape the repo o
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shlex
@@ -39,7 +40,7 @@ EXPLORE_PROTOCOL = """\
 You may inspect the repository before giving the final report. To do so, reply with ONLY this JSON
 (no report keys) and nothing else:
 {"requests": [{"tool": "read", "path": "<repo-relative file>", "start": 1, "end": 200}, ...], "why": "<one line>"}
-Tools (up to %(per_round)d requests per round, %(rounds)d round(s) left):
+Tools (up to %(per_round)d requests per round; %(continuation)s):
 - read {path, start?, end?}: file lines with numbers, at most %(read_lines)d lines per request.
 - grep {pattern, path?, glob?, ignore_case?}: extended regex over tracked and new files (git grep -n), at most %(grep_lines)d hits.
 - ls {path?}: files and folders under a directory.
@@ -67,10 +68,15 @@ TEST_LOG_LINE = (
 )
 
 
-def protocol_text(rounds_left: int, *, can_screenshot: bool = False, has_test_log: bool = False) -> str:
+def protocol_text(rounds_left: int | None, *, can_screenshot: bool = False, has_test_log: bool = False) -> str:
     return EXPLORE_PROTOCOL % {
         "per_round": MAX_REQUESTS_PER_ROUND,
-        "rounds": max(0, rounds_left),
+        "continuation": (
+            "there is no fixed total number of lookup rounds. Continue as long as relevant lookups "
+            "yield new evidence and time remains. After two consecutive rounds without new evidence, "
+            "report what is still unchecked. The per-round tool count is not a total round limit"
+            if rounds_left is None else f"the local manual policy set an explicit limit of {rounds_left} lookup round(s)"
+        ),
         "read_lines": MAX_READ_LINES,
         "grep_lines": MAX_GREP_LINES,
         "screenshot_line": (SCREENSHOT_LINE + "\n") if can_screenshot else "",
@@ -132,6 +138,61 @@ def _has_git_part(parts: tuple[str, ...]) -> bool:
     return any(p.lower() == ".git" for p in parts)
 
 
+_NUMBERED_LINE = re.compile(r"^\s*(\d+) {2}(.*)$")
+_FILE_LINE = re.compile(r"^(.+?):(\d+):(.*)$")
+
+
+def describe_request(req: dict[str, Any]) -> str:
+    """A bounded label for a pending lookup; the caller redacts it before any output."""
+    tool = str(req.get("tool") or "").strip()
+    details = [
+        f"{key}={str(req[key])[:120]}" for key in
+        ("path", "start", "end", "pattern", "glob", "ignore_case", "rev", "shot", "wait")
+        if req.get(key) not in (None, "")
+    ]
+    return " ".join([tool[:40], *details])[:200]
+
+
+def _evidence_keys(tool: str, body: str, *, image: str = "") -> set[bytes]:
+    """Fingerprints of actual delivered evidence, excluding query labels and empty/error messages."""
+    if tool in ("view", "screenshot"):
+        try:
+            with Path(image).open("rb") as fp:
+                data = fp.read(MAX_IMAGE_BYTES + 1)
+        except OSError:
+            return set()
+        return {hashlib.sha256(b"image\0" + data).digest()} if 0 < len(data) <= MAX_IMAGE_BYTES else set()
+
+    heading, _, rest = body.partition("\n")
+    if tool == "read":
+        match = re.fullmatch(r"(.+) lines \d+-\d+ of \d+", heading)
+        if not match:
+            return set()
+        path, lines = match[1], rest.splitlines()
+    elif tool in ("grep", "test_log", "ls"):
+        path, lines = heading.rstrip("/") if tool == "ls" else "", rest.splitlines()
+    else:
+        if tool == "diff" and ": no changes against " in heading and not rest:
+            return set()
+        path, lines = "", body.splitlines()
+
+    keys: set[bytes] = set()
+    for line in lines:
+        if not line.strip() or line.startswith(("...(", "...[truncated]...")):
+            continue
+        if tool == "grep":
+            match = _FILE_LINE.match(line)
+            datum = ("source", match[1], match[2], match[3]) if match else None
+        elif tool in ("read", "test_log"):
+            match = _NUMBERED_LINE.match(line)
+            datum = ("source" if tool == "read" else "test", path, match[1], match[2]) if match else None
+        else:
+            datum = (tool, path, line)
+        if datum and datum[-1].strip():
+            keys.add(hashlib.sha256(repr(datum).encode("utf-8")).digest())
+    return keys
+
+
 class RepoTools:
     def __init__(
         self,
@@ -154,6 +215,10 @@ class RepoTools:
             self._diff_base = diff_base if code == 0 else ""  # 不是提交就和打包上下文一样退回 HEAD
         # 这一轮要挂给复审方看的图片（view 与 screenshot 产生），run() 结束时交给调用方
         self.pending_images: list[str] = []
+        self.round_evidence: set[bytes] = set()
+        self.round_image_evidence: set[bytes] = set()
+        self.round_image_labels: list[str] = []
+        self.unfulfilled: dict[str, str] = {}
         self._is_git = (self.root / ".git").exists() or self._git(["rev-parse", "--is-inside-work-tree"])[0] == 0
 
     # ---- helpers ----
@@ -425,9 +490,17 @@ class RepoTools:
         self.pending_images.append(png)
         return f"screenshot {shot.split(':', 1)[0].strip()} will be attached to the next turn (image #{len(self.pending_images)})."
 
-    def run(self, requests: list[dict[str, Any]]) -> tuple[str, list[str]]:
+    def run(
+        self,
+        requests: list[dict[str, Any]],
+        *,
+        can_start: Callable[[], bool] | None = None,
+    ) -> tuple[str, list[str]]:
         """Execute one round; return the text to send back and one-line summaries for the caller's log."""
         self.pending_images = []
+        self.round_evidence = set()
+        self.round_image_evidence = set()
+        self.round_image_labels = []
         handlers = {
             "read": self.read,
             "grep": self.grep,
@@ -447,6 +520,13 @@ class RepoTools:
             tool = str(req.get("tool") or "").strip()
             label = f"{tool} {req.get('path') or req.get('pattern') or req.get('rev') or req.get('shot') or ''}".strip()[:120]
             handler = handlers.get(tool)
+            detail = self._redact(describe_request(req))
+            if can_start is not None and not can_start():
+                self.unfulfilled[detail] = "not run: time budget"
+                parts.append(f"### Result {idx}: {label}\n(skipped: time budget)")
+                continue
+            image_before = len(self.pending_images)
+            failed = False
             try:
                 if handler is None:
                     raise ValueError(f"unknown tool {tool!r}")
@@ -454,13 +534,30 @@ class RepoTools:
                 body = _truncate(self._redact(handler(req)))
                 summary.append(label)
             except (ValueError, TypeError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                failed = True
                 body = self._redact(f"ERROR: {exc}")[:400]
                 summary.append(f"{label} (error)")
             block = f"### Result {idx}: {label}\n```text\n{body}\n```"
             size = len(block.encode("utf-8"))
             if used + size > MAX_ROUND_BYTES:
                 parts.append(f"### Result {idx}: {label}\n(skipped: this round's output budget is used up; ask again next round)")
+                del self.pending_images[image_before:]
+                self.unfulfilled[detail] = "output budget"
                 continue
             used += size
             parts.append(block)
+            if failed:
+                self.unfulfilled[detail] = "lookup failed"
+                continue
+            self.unfulfilled.pop(detail, None)
+            image = self.pending_images[image_before] if len(self.pending_images) > image_before else ""
+            keys = _evidence_keys(tool, body, image=image)
+            if image:
+                self.round_image_evidence.update(keys)
+                self.round_image_labels.append(detail)
+            else:
+                self.round_evidence.update(keys)
+        # A run has a time budget; also bound diagnostic descriptions from noisy/repeated lookups.
+        while len(self.unfulfilled) > 32:
+            self.unfulfilled.pop(next(iter(self.unfulfilled)))
         return "\n\n".join(parts), summary

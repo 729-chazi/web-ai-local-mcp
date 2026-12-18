@@ -229,6 +229,8 @@ class TestAiStudioMultiAccountRotation(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("delegate_cli", REPO_ROOT / "scripts" / "delegate-to-gemini.py")
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
+        mod._read_manual_round_limit = lambda: None
+        mod._append_round_audit = lambda *a, **k: None
         mod._configured_rule_files = lambda: []  # 不读开发机 .env 里的全局规则文件
         args = argparse.Namespace(
             host="127.0.0.1",
@@ -352,28 +354,296 @@ class TestAiStudioMultiAccountRotation(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertTrue(any("[代码审查 #c3d4]" in s and "第 2/8 轮 · search:Timeline" in s for _, s, _ in recorded))
 
-        # Verify get_pending_task logs category='mutation' with mode + run_id
-        recorded.clear()
-        server._DELEGATE_TASK_META["dt-99aabb"] = {
-            "mode": "visual-acceptance",
-            "run_id": "e5f6",
-            "project_hint": str(REPO_ROOT),
-        }
-        fake_task = {
-            "task_id": "dt-99aabb",
-            "mode": "visual-acceptance",
-            "cwd": str(REPO_ROOT),
-            "prompt": "check ui",
-            "attachments": [],
-        }
-        with mock.patch.object(server, "bus_claim_pending_task", return_value=fake_task), mock.patch.object(
-            server, "bus_format_task_for_agent", return_value="TASK"
-        ), mock.patch.object(server, "record_activity", side_effect=_cap_record):
-            out_txt = server._get_pending_task_impl(task_id="dt-99aabb")
-        self.assertEqual(out_txt, "TASK")
-        self.assertEqual(recorded[0][0], "get_pending_task")
-        self.assertEqual(recorded[0][2].get("category"), "mutation")
-        self.assertIn("[视觉验收 #e5f6]", recorded[0][1])
+        # A distinct dirty project must not leak its Gate to a clean delegated project.
+        from orchestrator import guard as orch_guard
+
+        with tempfile.TemporaryDirectory() as td:
+            proj_a = Path(td) / "monitor_dirty_project"
+            proj_b = Path(td) / "monitor_review_project"
+            (proj_a / ".git").mkdir(parents=True)
+            (proj_b / ".git").mkdir(parents=True)
+            sid = "default"
+            gsid_a = server._scope_sid_for_path(sid, proj_a, remember=False)
+            gsid_b = server._scope_sid_for_path(sid, proj_b, remember=False)
+            self.assertNotEqual(gsid_a, gsid_b)
+            task_id = "dt-99aabb"
+            fake_task = {
+                "task_id": task_id,
+                "mode": "visual-acceptance",
+                "cwd": str(proj_b.resolve()),
+                "prompt": "check ui",
+                "attachments": [],
+            }
+            try:
+                with mock.patch.dict(server._LAST_GATE_SCOPE_BY_SID, clear=True), mock.patch.dict(
+                    server._DELEGATE_TASK_META,
+                    {task_id: {
+                        "mode": "visual-acceptance",
+                        "run_id": "e5f6",
+                        "project_hint": str(proj_b),
+                    }},
+                ), mock.patch.object(
+                    server, "bus_get_task_gate_context", return_value=server._capture_delegate_task_gate(proj_b.resolve())
+                ), mock.patch.object(
+                    server, "bus_claim_pending_task", return_value=fake_task
+                ), mock.patch.object(
+                    server, "bus_format_task_for_agent", return_value="TASK"
+                ), mock.patch.object(
+                    server, "record_activity", side_effect=_cap_record
+                ):
+                    orch_guard.record_file_mutated(gsid_a, [proj_a / "dirty.py"])
+                    server._remember_gate_scope(sid, gsid_a)
+                    self.assertIn("monitor_dirty_project", orch_guard.format_heartbeat(gsid_a))
+                    self.assertEqual(orch_guard.format_heartbeat(gsid_b), "")
+                    recorded.clear()
+                    out_txt = server._get_pending_task_impl(task_id=task_id)
+                    self.assertEqual(out_txt, "TASK")
+                    self.assertEqual(recorded[0][0], "get_pending_task")
+                    self.assertEqual(recorded[0][2].get("category"), "mutation")
+                    self.assertIn("[视觉验收 #e5f6]", recorded[0][1])
+            finally:
+                orch_guard.reset_session(gsid_a)
+                orch_guard.reset_session(gsid_b)
+
+    def test_gemini_web_claim_and_report_gate_use_task_scope(self):
+        import server
+        from orchestrator import guard as orch_guard
+
+        # Positive and negative controls for exactly the same task/cwd:
+        # a dirty unrelated project must not leak; a dirty task project must remain visible.
+        with tempfile.TemporaryDirectory() as td:
+            proj_a = Path(td) / "other_gate_project"
+            proj_b = Path(td) / "task_gate_project"
+            (proj_a / ".git").mkdir(parents=True)
+            (proj_b / ".git").mkdir(parents=True)
+            sid = "default"
+            gsid_a = server._scope_sid_for_path(sid, proj_a, remember=False)
+            gsid_b = server._scope_sid_for_path(sid, proj_b, remember=False)
+            self.assertNotEqual(gsid_a, gsid_b)
+            fake_task = {
+                "task_id": "dt-scope-control",
+                "mode": "verify-and-review",
+                "cwd": str(proj_b.resolve()),
+                "state": "passed",
+                "report_bytes": 31,
+            }
+            try:
+                with mock.patch.dict(server._LAST_GATE_SCOPE_BY_SID, clear=True), mock.patch.object(
+                    server, "bus_get_task_gate_context", return_value=server._capture_delegate_task_gate(proj_b.resolve())
+                ), mock.patch.object(
+                    server, "bus_claim_pending_task", return_value=fake_task
+                ), mock.patch.object(
+                    server, "bus_format_task_for_agent", return_value="TASK"
+                ), mock.patch.object(
+                    server, "bus_report_task_done", return_value=fake_task
+                ), mock.patch.object(server, "record_activity"):
+                    orch_guard.record_file_mutated(gsid_a, [proj_a / "dirty.py"])
+                    server._remember_gate_scope(sid, gsid_a)
+                    self.assertIn("other_gate_project", orch_guard.format_heartbeat(gsid_a))
+                    for changed in (False, True):
+                        if changed:
+                            orch_guard.record_file_mutated(gsid_b, [proj_b / "dirty.py", proj_b / "other.py"])
+                        with self.subTest(changed=changed):
+                            claimed = server._get_pending_task_impl(task_id=fake_task["task_id"])
+                            reported = server._report_task_done_impl(
+                                task_id=fake_task["task_id"], status="passed", summary="done",
+                            )
+                            self.assertIn("TASK", claimed)
+                            self.assertIn("已成功回传委派任务", reported)
+                            for operation, out in (("claim", claimed), ("report", reported)):
+                                with self.subTest(operation=operation):
+                                    self.assertNotIn("other_gate_project", out)
+                                    if changed:
+                                        self.assertIn("task_gate_project", out)
+                                        self.assertIn("已改 2 代码文件", out)
+                                    else:
+                                        self.assertNotIn("[Gate:", out)
+                            # Claim/report are read/notification paths; don't move the user's last project focus.
+                            self.assertEqual(server._get_last_gate_sid(sid), gsid_a)
+                    # Scope validation succeeded, then the final key generator
+                    # unexpectedly resolved to a different canonical project.
+                    with mock.patch.object(server, "make_project_session_id", return_value=gsid_a):
+                        claimed = server._get_pending_task_impl(task_id=fake_task["task_id"])
+                        reported = server._report_task_done_impl(
+                            task_id=fake_task["task_id"], status="passed", summary="done",
+                        )
+                    self.assertIn("TASK", claimed)
+                    self.assertIn("已成功回传委派任务", reported)
+                    for operation, out in (("claim", claimed), ("report", reported)):
+                        with self.subTest(operation=operation, changed_key=True):
+                            self.assertNotIn("[Gate:", out)
+            finally:
+                orch_guard.reset_session(gsid_a)
+                orch_guard.reset_session(gsid_b)
+
+
+    def test_gemini_web_task_success_survives_unavailable_cwd(self):
+        import server
+        from orchestrator import guard as orch_guard
+
+        # A task's canonical directory may disappear or be replaced after
+        # dispatch, including a symlink that now points to a dirty other project.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            parent = root / "dirty_parent"
+            (parent / ".git").mkdir(parents=True)
+            other = root / "dirty_other"
+            (other / ".git").mkdir(parents=True)
+            sid = "default"
+            gsid_parent = server._scope_sid_for_path(sid, parent, remember=False)
+            gsid_other = server._scope_sid_for_path(sid, other, remember=False)
+            self.assertNotEqual(gsid_parent, gsid_other)
+            missing = parent / "removed_task"
+            retargeted = parent / "retargeted_task"
+            loop = parent / "loop_task"
+            live = parent / "live_task"
+            contexts = {}
+            for path in (missing, retargeted, loop, live):
+                path.mkdir()
+                contexts[str(path)] = server._capture_delegate_task_gate(path)
+                self.assertIsNotNone(contexts[str(path)])
+            missing.rmdir()
+            retargeted.rmdir()
+            retargeted.symlink_to(other, target_is_directory=True)
+            loop.rmdir()
+            loop.symlink_to(loop, target_is_directory=True)
+            fake_task = {
+                "task_id": "dt-unavailable-cwd",
+                "mode": "verify-and-review",
+                "state": "passed",
+                "report_bytes": 31,
+            }
+            try:
+                with mock.patch.dict(server._LAST_GATE_SCOPE_BY_SID, clear=True), mock.patch.object(
+                    server, "bus_get_task_gate_context", side_effect=lambda _: contexts[fake_task["cwd"]]
+                ), mock.patch.object(
+                    server, "bus_claim_pending_task", side_effect=lambda **_: dict(fake_task)
+                ), mock.patch.object(
+                    server, "bus_format_task_for_agent", return_value="TASK"
+                ), mock.patch.object(
+                    server, "bus_report_task_done", side_effect=lambda **_: dict(fake_task)
+                ), mock.patch.object(
+                    server, "record_activity"
+                ), mock.patch.object(
+                    server, "consume_steering_notes", return_value="SESSION-NOTICE"
+                ) as notify:
+                    orch_guard.record_file_mutated(gsid_parent, [parent / "dirty.py"])
+                    orch_guard.record_file_mutated(gsid_other, [other / "dirty.py"])
+                    server._remember_gate_scope(sid, gsid_other)
+                    for case, cwd in (("removed", missing), ("retargeted", retargeted),
+                                      ("symlink_loop", loop), ("scope_error", live)):
+                        fake_task["cwd"] = str(cwd)  # canonical spelling before dispatch
+                        resolver = server._resolve_project_scope
+                        with mock.patch.object(
+                            server, "_resolve_project_scope",
+                            side_effect=RuntimeError("fixture resolve failed") if case == "scope_error" else resolver,
+                        ):
+                            for operation in ("claim", "report"):
+                                with self.subTest(case=case, operation=operation):
+                                    before = notify.call_count
+                                    if operation == "claim":
+                                        out = server._get_pending_task_impl(task_id=fake_task["task_id"])
+                                        self.assertIn("TASK", out)
+                                    else:
+                                        out = server._report_task_done_impl(
+                                            task_id=fake_task["task_id"], status="passed", summary="done",
+                                        )
+                                        self.assertIn("已成功回传委派任务", out)
+                                    self.assertNotIn("[Gate:", out)
+                                    self.assertIn("SESSION-NOTICE", out)
+                                    self.assertEqual(notify.call_count, before + 1)
+                                    self.assertEqual(server._get_last_gate_sid(sid), gsid_other)
+            finally:
+                orch_guard.reset_session(gsid_parent)
+                orch_guard.reset_session(gsid_other)
+
+
+    def test_gemini_web_task_scope_identity_is_frozen_at_registration(self):
+        import server
+        import task_bus
+        from orchestrator import guard as orch_guard
+        from tests.test_v2_2_2_model_lock import _make_watcher_req
+
+        # This uses the real local task registry/claim/report, with real fake
+        # directories and no CDP dispatch, remote HTTP, or external model.
+        task_bus.clear_all_tasks_for_testing()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            dirty_a = root / "unrelated_project"
+            (dirty_a / ".git").mkdir(parents=True)
+            sid = "default"
+            gate_a = server._scope_sid_for_path(sid, dirty_a, remember=False)
+            activated = {gate_a}
+            try:
+                with mock.patch.dict(server._LAST_GATE_SCOPE_BY_SID, clear=True), mock.patch.dict(
+                    server._DELEGATE_TASK_META, clear=True
+                ), mock.patch.object(server, "ENABLE_DELEGATE", True), mock.patch.object(
+                    server, "_is_delegate_authorized", return_value=True
+                ), mock.patch.object(server, "record_activity"), mock.patch.object(
+                    server, "dispatch_delegate_task"
+                ) as no_dispatch:
+                    orch_guard.record_file_mutated(gate_a, [dirty_a / "dirty.py"])
+                    server._remember_gate_scope(sid, gate_a)
+                    for case in ("stable", "cwd_rebuilt", "root_rebuilt", "scope_changed", "legacy_no_context"):
+                        project = root / f"project_{case}"
+                        (project / ".git").mkdir(parents=True)
+                        cwd = project / "source"
+                        cwd.mkdir()
+                        gate = server._scope_sid_for_path(sid, cwd, remember=False)
+                        activated.add(gate)
+                        self.assertNotEqual(gate, gate_a)
+                        orch_guard.record_file_mutated(gate, [project / "dirty.py"])
+                        if case == "legacy_no_context":
+                            created = task_bus.create_task(mode="review", prompt="offline fixture", cwd=str(cwd))
+                        else:
+                            req = _make_watcher_req("/activity/delegate/tasks", {
+                                "mode": "review", "prompt": "offline fixture", "cwd": str(cwd),
+                                "dispatch": False,
+                            })
+                            resp = asyncio.run(server.activity_delegate_create_task(req))
+                            self.assertEqual(resp.status_code, 201)
+                            created = json.loads(resp.body)["task"]
+                        # Public protocol remains unchanged; internal identity is not exposed.
+                        self.assertNotIn("gate_context", created)
+                        tid = created["task_id"]
+                        old_cwd_ino = cwd.stat().st_ino
+                        old_root_ino = project.stat().st_ino
+                        if case == "cwd_rebuilt":
+                            cwd.rename(project / "old_source")
+                            cwd.mkdir()
+                            self.assertNotEqual(cwd.stat().st_ino, old_cwd_ino)
+                        elif case == "root_rebuilt":
+                            moved = root / "previous_project_root"
+                            project.rename(moved)
+                            (project / ".git").mkdir(parents=True)
+                            (moved / "source").rename(cwd)
+                            self.assertEqual(cwd.stat().st_ino, old_cwd_ino)
+                            self.assertNotEqual(project.stat().st_ino, old_root_ino)
+                        elif case == "scope_changed":
+                            (project / ".git").rmdir()
+                            (cwd / ".git").mkdir()
+                            changed_gate = server._scope_sid_for_path(sid, cwd, remember=False)
+                            self.assertNotEqual(changed_gate, gate)
+                            activated.add(changed_gate)
+                            orch_guard.record_file_mutated(changed_gate, [cwd / "new_gate.py"])
+                        claimed = server._get_pending_task_impl(task_id=tid)
+                        self.assertEqual(task_bus.get_task(tid)["state"], "running")
+                        reported = server._report_task_done_impl(task_id=tid, status="passed", summary="done")
+                        self.assertEqual(task_bus.get_task(tid)["state"], "passed")
+                        for operation, out in (("claim", claimed), ("report", reported)):
+                            with self.subTest(case=case, operation=operation):
+                                self.assertNotIn("unrelated_project", out)
+                                if case == "stable":
+                                    self.assertIn("project_stable", out)
+                                    self.assertIn("[Gate:", out)
+                                else:
+                                    self.assertNotIn("[Gate:", out)
+                        self.assertEqual(server._get_last_gate_sid(sid), gate_a)
+                    no_dispatch.assert_not_called()
+            finally:
+                for gate in activated:
+                    orch_guard.reset_session(gate)
+                task_bus.clear_all_tasks_for_testing()
 
 
 if __name__ == "__main__":
