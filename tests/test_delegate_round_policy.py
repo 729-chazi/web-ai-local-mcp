@@ -237,9 +237,11 @@ class TestDelegateRoundPolicy(unittest.TestCase):
         self.assertEqual(code, self.cli.EXIT_PASSED)
         self.assertEqual(len(sent), 2)
         self.assertEqual(sent[0][1]["run_id"], sent[1][1]["run_id"])
-        self.assertFalse(sent[1][1]["keep_session"])
+        self.assertTrue(sent[1][1]["keep_session"])
+        self.assertIn("requests", sent[1][1]["prompt"])
         self.assertLessEqual(sent[1][2], 160.0)
         self.assertEqual(out["explore_policy"]["stop_reason"], "format_retry_final")
+        self.assertIsNone(out["explore_policy"]["format_retry_effective"])
 
     def test_timeout_rejects_nonfinite_and_nonpositive_before_remote_call(self):
         import io
@@ -338,3 +340,75 @@ class TestDelegateRoundPolicy(unittest.TestCase):
         self.assertEqual(code, self.cli.EXIT_FAILED)
         self.assertFalse(out["review_complete"])
         self.assertTrue(any("proof1.py" in item for item in out["unchecked"]))
+
+    def test_first_bad_format_retry_keeps_explore_tools_and_runs_followups(self):
+        import io
+        sent = []
+        def fake(opener, method, url, origin, payload, timeout, secret):
+            route = url.rsplit("/", 1)[-1]
+            sent.append((route, payload))
+            if route == "aistudio-web":
+                if len(sent) == 1:
+                    return 200, {"ok": True, "session_id": "s1", "text": "Not JSON yet"}
+                return 200, {"ok": True, "session_id": "s2", "text": '{"requests":[{"tool":"read","path":"proof1.py"}]}'}
+            if route == "close":
+                return 200, {"ok": True}
+            return 200, {"ok": True, "text": '{"status":"passed","summary":"checked proof1"}'}
+        stdout = io.StringIO()
+        with patch.object(self.cli, "_http_json", side_effect=fake), patch.object(
+            self.cli, "_round_audit_path", return_value=self.audit
+        ), patch("sys.stdout", stdout):
+            code = self.cli.main(["--backend", "aistudio-web", "--mode", "review", "--cwd", str(self.root),
+                                  "--prompt", "offline", "--no-rules", "--no-detach"])
+        out = json.loads(stdout.getvalue())
+        self.assertEqual(code, self.cli.EXIT_PASSED)
+        self.assertEqual(out["explore_rounds"]["used"], 1)
+        self.assertEqual(out["explore_policy"]["stop_reason"], "final_report")
+        self.assertTrue(out["explore_policy"]["format_retry_used"])
+        self.assertEqual(sent[1][0], "close")
+        self.assertEqual(sent[1][1]["session_id"], "s1")
+        self.assertEqual(sent[2][0], "aistudio-web")
+        self.assertTrue(sent[2][1]["keep_session"])
+        self.assertEqual(sent[3][0], "followup")
+        self.assertEqual(sent[3][1]["session_id"], "s2")
+        self.assertTrue(out.get("explored"))
+
+    def test_git_diff_truncation_lists_omitted_files_and_prioritizes_small_code_files(self):
+        import subprocess
+        repo = self.root / "gitrepo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+        (repo / "A_Catalog.xcstrings").write_text("{}", encoding="utf-8")
+        (repo / "M_Medium.swift").write_text("let m = 1\n", encoding="utf-8")
+        (repo / "Z_Small.swift").write_text("let a = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+        big_entries = ",\n".join(f'"{i}": "{("x" * 180)}"' for i in range(400))
+        (repo / "A_Catalog.xcstrings").write_text("{\n" + big_entries + "\n}\n", encoding="utf-8")
+        (repo / "M_Medium.swift").write_text("// " + ("m" * 190) + "\n", encoding="utf-8")
+        (repo / "Z_Small.swift").write_text("let a = 2\n", encoding="utf-8")
+        with patch.object(self.cli, "MAX_DIFF_CHARS", 400), patch.object(
+            self.cli, "MAX_CHANGED_FILES_BUDGET_CHARS", 200
+        ):
+            ctx = self.cli._collect_git_and_file_context(repo, [], auto_context=False, extra_secrets=[])
+        self.assertIn("#### Z_Small.swift", ctx)
+        self.assertIn("#### M_Medium.swift", ctx)
+        self.assertNotIn("#### A_Catalog.xcstrings", ctx)
+        self.assertIn("A_Catalog.xcstrings (over the context budget; use read)", ctx)
+        self.assertIn("use diff/read tool for incomplete or omitted files: A_Catalog.xcstrings, M_Medium.swift, Z_Small.swift", ctx)
+
+    def test_design_system_tokens_allowed_while_secret_tokens_blocked(self):
+        import sys
+        spec = importlib.util.spec_from_file_location("task_bus_under_test", ROOT / "task_bus.py")
+        tb = importlib.util.module_from_spec(spec)
+        sys.modules["task_bus_under_test"] = tb
+        spec.loader.exec_module(tb)
+        for checker in (self.cli._is_sensitive_path_local, tb._is_sensitive_attachment_path):
+            self.assertFalse(checker(self.root / "DesignSystem" / "Tokens.swift"))
+            self.assertFalse(checker(self.root / "theme" / "tokens.json"))
+            self.assertTrue(checker(self.root / "auth" / "tokens.json"))
+            self.assertTrue(checker(self.root / "secrets" / "Tokens.swift"))
+            self.assertTrue(checker(self.root / "api_token.swift"))
+            self.assertTrue(checker(self.root / "token.txt"))

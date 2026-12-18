@@ -182,6 +182,29 @@ class _TaskRecord:
         }
 
 
+_DESIGN_TOKEN_PARENTS = frozenset({"designsystem", "design", "theme", "themes", "style", "styles"})
+_DESIGN_TOKEN_STEMS = frozenset({
+    "token", "tokens", "themetoken", "themetokens",
+    "colortoken", "colortokens", "uitoken", "uitokens",
+})
+_DESIGN_TOKEN_SUFFIXES = frozenset({
+    ".swift", ".ts", ".tsx", ".js", ".jsx", ".css", ".scss", ".less",
+    ".json", ".kt", ".dart", ".xml",
+})
+
+
+def _is_design_token_source_file(resolved: Path) -> bool:
+    name_low = resolved.name.lower()
+    if re.fullmatch(r"design[-_]?tokens?\.[^.]+", name_low):
+        return True
+    stem_norm = re.sub(r"[-_]", "", resolved.stem.lower())
+    if stem_norm not in _DESIGN_TOKEN_STEMS:
+        return False
+    if resolved.suffix.lower() not in _DESIGN_TOKEN_SUFFIXES:
+        return False
+    return any(re.sub(r"[-_]", "", part.lower()) in _DESIGN_TOKEN_PARENTS for part in resolved.parts[:-1])
+
+
 def _is_sensitive_attachment_path(resolved: Path) -> bool:
     if is_protected_secret_file(resolved):
         return True
@@ -198,8 +221,12 @@ def _is_sensitive_attachment_path(resolved: Path) -> bool:
         or resolved.suffix.lower() in _SENSITIVE_EXTS
     ):
         return True
-    # 设计令牌文件（DesignTokens.swift、design-tokens.json）是配色表，不是凭据
-    if any(tok in re.sub(r"design[-_]?tokens?", "", name_low) for tok in _SENSITIVE_NAME_TOKENS):
+    # 设计令牌文件（如 DesignTokens.swift、DesignSystem/Tokens.swift）是 UI 样式表，不是凭据
+    if _is_design_token_source_file(resolved):
+        scrubbed = re.sub(r"(?:design[-_]?)?tokens?", "", name_low)
+    else:
+        scrubbed = name_low
+    if any(tok in scrubbed for tok in _SENSITIVE_NAME_TOKENS):
         return True
     return False
 

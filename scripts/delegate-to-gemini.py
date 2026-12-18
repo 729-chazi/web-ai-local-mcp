@@ -1043,6 +1043,33 @@ def _is_within_dir(child: Path, parent: Path) -> bool:
     return c.startswith(prefix)
 
 
+_DESIGN_TOKEN_PARENTS = frozenset({"designsystem", "design", "theme", "themes", "style", "styles"})
+_DESIGN_TOKEN_STEMS = frozenset({
+    "token", "tokens", "themetoken", "themetokens",
+    "colortoken", "colortokens", "uitoken", "uitokens",
+})
+_DESIGN_TOKEN_SUFFIXES = frozenset({
+    ".swift", ".ts", ".tsx", ".js", ".jsx", ".css", ".scss", ".less",
+    ".json", ".kt", ".dart", ".xml",
+})
+_BULK_CATALOG_EXTS = frozenset({
+    ".xcstrings", ".strings", ".stringsdict", ".pbxproj", ".storyboard",
+    ".xib", ".svg", ".json", ".yaml", ".yml", ".lock", ".map",
+})
+
+
+def _is_design_token_source_file(resolved: Path) -> bool:
+    name_low = resolved.name.lower()
+    if re.fullmatch(r"design[-_]?tokens?\.[^.]+", name_low):
+        return True
+    stem_norm = re.sub(r"[-_]", "", resolved.stem.lower())
+    if stem_norm not in _DESIGN_TOKEN_STEMS:
+        return False
+    if resolved.suffix.lower() not in _DESIGN_TOKEN_SUFFIXES:
+        return False
+    return any(re.sub(r"[-_]", "", part.lower()) in _DESIGN_TOKEN_PARENTS for part in resolved.parts[:-1])
+
+
 def _is_sensitive_path_local(resolved: Path) -> bool:
     if _task_bus is not None:
         try:
@@ -1066,8 +1093,12 @@ def _is_sensitive_path_local(resolved: Path) -> bool:
         or resolved.suffix.lower() in _SENSITIVE_EXTS
     ):
         return True
-    # 设计令牌文件（DesignTokens.swift、design-tokens.json）是配色表，不是凭据：只为它把「token」字样拿掉再查
-    return any(tok in re.sub(r"design[-_]?tokens?", "", name_low) for tok in _SENSITIVE_NAME_TOKENS)
+    # 设计令牌文件（如 DesignTokens.swift、DesignSystem/Tokens.swift）是 UI 样式表，不是凭据
+    if _is_design_token_source_file(resolved):
+        scrubbed = re.sub(r"(?:design[-_]?)?tokens?", "", name_low)
+    else:
+        scrubbed = name_low
+    return any(tok in scrubbed for tok in _SENSITIVE_NAME_TOKENS)
 
 
 def _allowed_roots(base_cwd: Path) -> list[Path]:
@@ -1632,7 +1663,27 @@ def _collect_git_and_file_context(
         if diff_out_raw.strip():
             diff_redacted = _redact_text(diff_out_raw.strip(), extra_secrets)
             if len(diff_redacted) > MAX_DIFF_CHARS:
-                diff_redacted = diff_redacted[:MAX_DIFF_CHARS] + "\n...[git diff truncated]..."
+                headers = []
+                for m in re.finditer(
+                    r'(?m)^diff --git (?:"a/[^"\n]+"|a/[^\n]+?) (?:"b/([^"\n]+)"|b/([^\n]+))$',
+                    diff_redacted,
+                ):
+                    rel_h = (m.group(1) or m.group(2) or "").strip()
+                    if rel_h:
+                        headers.append((m.start(), rel_h))
+                cut_idx = max((i for i, (pos, _) in enumerate(headers) if pos < MAX_DIFF_CHARS), default=-1)
+                omitted_diff_paths: list[str] = []
+                if cut_idx >= 0:
+                    for _, rel_h in headers[cut_idx:]:
+                        if rel_h not in omitted_diff_paths:
+                            omitted_diff_paths.append(rel_h)
+                suffix = "\n...[git diff truncated"
+                if omitted_diff_paths:
+                    shown = ", ".join(omitted_diff_paths[:40])
+                    extra = f", +{len(omitted_diff_paths) - 40} more" if len(omitted_diff_paths) > 40 else ""
+                    suffix += f"; use diff/read tool for incomplete or omitted files: {shown}{extra}"
+                suffix += "]..."
+                diff_redacted = diff_redacted[:MAX_DIFF_CHARS] + suffix
             title = f"git diff {base_rev}" if base_ok else "git diff"
             sections.append(f"### {title}\n```diff\n{diff_redacted}\n```")
 
@@ -1654,11 +1705,20 @@ def _collect_git_and_file_context(
             if rel and rel not in changed_rel_paths:
                 changed_rel_paths.append(rel)
 
-        # Include full source of changed/untracked text files within budget for deeper review accuracy
+        def _full_source_sort_key(rel_path: str) -> tuple[int, int, str]:
+            low = rel_path.lower()
+            is_bulk = 1 if (Path(low).suffix in _BULK_CATALOG_EXTS or low.endswith((".min.js", ".min.css"))) else 0
+            try:
+                fsize = (repo_root / rel_path).stat().st_size
+            except OSError:
+                fsize = 1 << 30
+            return (is_bulk, fsize, rel_path)
+
+        # Include full source of changed/untracked text files within budget; small code files come before huge catalogs
         budget = MAX_CHANGED_FILES_BUDGET_CHARS
         included_files: list[str] = []
         not_included: list[str] = []  # 没整份放进来的改动文件：明确告诉复审方，让它按需用工具去读或看
-        for rel in changed_rel_paths:
+        for rel in sorted(changed_rel_paths, key=_full_source_sort_key):
             cand_raw = repo_root / rel
             if cand_raw.is_symlink():
                 continue
@@ -2347,7 +2407,7 @@ def _append_round_audit(run_id: str, mode: str, event: str, policy: dict[str, An
             "rounds_used": rounds_used,
             "stop_reason": stop_reason,
             "format_retry_used": bool(policy.get("format_retry_used")),
-            "format_retry_effective": 0 if policy.get("format_retry_used") else None,
+            "format_retry_effective": policy.get("effective") if policy.get("format_retry_used") else None,
         }
         os.write(fd, (json.dumps(record, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8"))
     except OSError:
@@ -2650,10 +2710,42 @@ def _run_aistudio_web(
         return paths[0]
 
     try:
-        if not explore_enabled:
-            parsed_report = _try_parse(text)
-        else:
-            parsed_report = _try_parse(text)
+        parsed_report = _try_parse(text)
+        first_requests = delegate_explore.extract_requests(parsed_report) if explore_enabled else []
+        first_unchecked = _reported_unchecked(parsed_report, extra_secrets)
+        # Format-only retry on Turn 1 must preserve explore tools & session when exploration is enabled.
+        if "status" not in parsed_report and not first_requests and not first_unchecked:
+            if session_id:
+                _close(session_id)
+                session_id = ""
+            try:
+                rt, transport = _round_timeout(15.0)
+            except AiStudioFallbackError:
+                limit_hit = "time"
+            else:
+                format_retry_used = True
+                reminder = _JSON_EXPLORE_RETRY_REMINDER if explore_enabled else _JSON_ONLY_REMINDER
+                retry_prompt = _truncate_utf8_bytes(
+                    _compose(explore_enabled), MAX_AISTUDIO_WEB_PROMPT_BYTES - len(reminder.encode("utf-8"))
+                ) + reminder
+                try:
+                    resp_json = _post_aistudio(
+                        http_opener, base_url, origin, "/activity/delegate/aistudio-web",
+                        {**payload, "prompt": retry_prompt, "keep_session": explore_enabled, "timeout_seconds": rt},
+                        rt, secret, extra_secrets, transport_timeout=transport,
+                    )
+                except AiStudioFallbackError as exc:
+                    if exc.reason != "aistudio_web_timeout":
+                        raise
+                    limit_hit = "time"
+                    parsed_report = {}
+                else:
+                    session_id = str(resp_json.get("session_id") or "")
+                    rotations.extend(
+                        a for a in (resp_json.get("attempts") or []) if isinstance(a, dict) and a.get("status") != "ok"
+                    )
+                    parsed_report = _try_parse(str(resp_json.get("text") or ""))
+        if explore_enabled and not limit_hit:
             tools = delegate_explore.RepoTools(
                 cwd,
                 is_sensitive=_is_sensitive_path_local,
@@ -2860,47 +2952,9 @@ def _run_aistudio_web(
                              for item, why in tools.unfulfilled.items())
             if limit_hit and "status" not in parsed_report:
                 parsed_report = {"status": "failed", "summary": "Review stopped before a final verdict was returned."}
-        # A single format-only retry is safe only before any tool round has
-        # run, no known unfinished lookup exists, and the original budget has
-        # time remaining. After exploration, a fresh initial prompt would drop
-        # the evidence, so return an explicitly incomplete review instead.
         pending_requests = _pending_review_requests(parsed_report)
         reported_unchecked = _reported_unchecked(parsed_report, extra_secrets)
         valid_final = "status" in parsed_report and not pending_requests
-        if (not valid_final and not limit_hit and rounds_used == 0 and not pending_requests
-                and not reported_unchecked and not unchecked):
-            if session_id:
-                _close(session_id)
-                session_id = ""
-            try:
-                rt, transport = _round_timeout(15.0)
-            except AiStudioFallbackError:
-                limit_hit = "time"
-            else:
-                format_retry_used = True
-                reminder = _JSON_ONLY_REMINDER
-                retry_prompt = _truncate_utf8_bytes(
-                    _compose(False), MAX_AISTUDIO_WEB_PROMPT_BYTES - len(reminder.encode("utf-8"))
-                ) + reminder
-                try:
-                    resp_json = _post_aistudio(
-                        http_opener, base_url, origin, "/activity/delegate/aistudio-web",
-                        {**payload, "prompt": retry_prompt, "keep_session": False, "timeout_seconds": rt},
-                        rt, secret, extra_secrets, transport_timeout=transport,
-                    )
-                except AiStudioFallbackError as exc:
-                    if exc.reason != "aistudio_web_timeout":
-                        raise
-                    limit_hit = "time"
-                    parsed_report = {}
-                else:
-                    rotations.extend(
-                        a for a in (resp_json.get("attempts") or []) if isinstance(a, dict) and a.get("status") != "ok"
-                    )
-                    parsed_report = _try_parse(str(resp_json.get("text") or ""))
-                    pending_requests = _pending_review_requests(parsed_report)
-                    reported_unchecked = _reported_unchecked(parsed_report, extra_secrets)
-                    valid_final = "status" in parsed_report and not pending_requests
         if not valid_final:
             limit_hit = limit_hit or "invalid_final"
             unchecked.extend(reported_unchecked)
@@ -2948,7 +3002,7 @@ def _run_aistudio_web(
         stop_reason = "model_reported_unchecked"
     elif unchecked:
         stop_reason = "unfulfilled_evidence"
-    elif format_retry_used:
+    elif format_retry_used and rounds_used == 0:
         stop_reason = "format_retry_final"
     elif used_replay:
         stop_reason = "session_replay_final"
@@ -2960,7 +3014,7 @@ def _run_aistudio_web(
         stop_reason = "final_report"
     out["explore_policy"] = {**round_policy, "stop_reason": stop_reason,
                              "format_retry_used": format_retry_used,
-                             "format_retry_effective": 0 if format_retry_used else None}
+                             "format_retry_effective": round_policy.get("effective") if format_retry_used else None}
     if images_blocked:
         out["images_blocked"] = True
         out["next_actions"] = list(out.get("next_actions") or []) + [
@@ -2995,6 +3049,12 @@ def _run_aistudio_web(
 _JSON_ONLY_REMINDER = (
     "\n\nFORMAT REMINDER: your previous answer could not be parsed. Reply with exactly one JSON object and "
     "nothing else. Inside string values never use raw double quotes; use single quotes or 「」 instead."
+)
+_JSON_EXPLORE_RETRY_REMINDER = (
+    "\n\nFORMAT REMINDER: your previous answer could not be parsed. Reply with exactly one JSON object and "
+    "nothing else — either a tool-lookup object (`{\"requests\": [...]}`) if you need to inspect omitted or "
+    "truncated files, or the final report JSON object (`{\"status\": ...}`). Inside string values never use "
+    "raw double quotes; use single quotes or 「」 instead."
 )
 
 
