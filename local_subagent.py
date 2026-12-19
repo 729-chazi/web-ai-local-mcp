@@ -43,7 +43,8 @@ MAX_WEB_INLINE_TEXT_BYTES = 96 * 1024
 MAX_WEB_PROMPT_UTF8_BYTES = 100 * 1024
 MAX_INLINE_BINARY_BYTES = 8 * 1024 * 1024
 MAX_WEB_BINARY_BYTES = 20 * 1024 * 1024
-_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,80}$")
+_MODEL_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{1,80}\Z")
+_WEB_MODEL_NAME_RE = re.compile(r"\A[^\x00-\x1f\x7f]{1,80}\Z")
 _ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _STRIPPED_SUBPROC_ENV_KEYS = ("GOOGLE_AI_STUDIO_API_KEY", "GEMINI_API_KEY", "MCP_SECRET")
 _VALID_THINKING_LEVELS = {"LOW", "MEDIUM", "HIGH"}
@@ -85,12 +86,40 @@ _BACKEND_ALIASES = {
 }
 
 _MODEL_ALIASES = {
-    "": DEFAULT_MODEL,
-    "default": DEFAULT_MODEL,
     "pro": "gemini-2.5-pro",
     "gemini-2.5-pro": "gemini-2.5-pro",
     "gemini-3.1-pro-preview": "gemini-3.1-pro-preview",
 }
+
+
+def _is_valid_rest_model(candidate: str) -> bool:
+    return candidate.lower() in _MODEL_ALIASES or bool(_MODEL_ID_RE.fullmatch(candidate))
+
+
+def _default_model_from_env(*, allow_web_display_name: bool = False) -> str:
+    """Resolve default model from AI_STUDIO_MODEL / GEMINI_MODEL before falling back to DEFAULT_MODEL."""
+    for env_key in ("AI_STUDIO_MODEL", "GEMINI_MODEL"):
+        val = os.environ.get(env_key, "").strip()
+        if not val or val.lower() == "default":
+            continue
+        if allow_web_display_name:
+            if _WEB_MODEL_NAME_RE.fullmatch(val):
+                return val
+        elif _is_valid_rest_model(val):
+            return val
+    return DEFAULT_MODEL
+
+
+def resolve_default_model(model_name: str = "", *, allow_web_display_name: bool = False) -> str:
+    """Resolve explicit or env-derived default model name for display/logging without raising."""
+    raw_model = str(model_name or "").strip()
+    if not raw_model or raw_model.lower() == "default":
+        raw_model = _default_model_from_env(allow_web_display_name=allow_web_display_name)
+    if not allow_web_display_name:
+        lower = raw_model.lower()
+        if lower in _MODEL_ALIASES:
+            return _MODEL_ALIASES[lower]
+    return raw_model
 
 _WEB_CLI_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
 
@@ -297,15 +326,29 @@ def _resolve_ai_studio_api_key() -> str:
     )
 
 
-def _resolve_model_and_thinking(model_name: str, thinking_level: str = DEFAULT_THINKING_LEVEL) -> tuple[str, str]:
-    raw_model = str(model_name or DEFAULT_MODEL).strip()
-    lower = raw_model.lower()
-    if lower in _MODEL_ALIASES:
-        resolved = _MODEL_ALIASES[lower]
-    elif _MODEL_ID_RE.match(raw_model):
-        resolved = raw_model
+def _resolve_model_and_thinking(
+    model_name: str,
+    thinking_level: str = DEFAULT_THINKING_LEVEL,
+    *,
+    allow_web_display_name: bool = False,
+) -> tuple[str, str]:
+    raw_model = str(model_name or "").strip()
+    if not raw_model or raw_model.lower() == "default":
+        raw_model = _default_model_from_env(allow_web_display_name=allow_web_display_name)
+
+    if allow_web_display_name:
+        if _WEB_MODEL_NAME_RE.fullmatch(raw_model):
+            resolved = raw_model
+        else:
+            raise ValueError(f"无效的模型名称：{raw_model!r}")
     else:
-        raise ValueError(f"无效的模型名称：{raw_model!r}")
+        lower = raw_model.lower()
+        if lower in _MODEL_ALIASES:
+            resolved = _MODEL_ALIASES[lower]
+        elif _MODEL_ID_RE.fullmatch(raw_model):
+            resolved = raw_model
+        else:
+            raise ValueError(f"无效的模型名称：{raw_model!r}")
 
     level = str(thinking_level or DEFAULT_THINKING_LEVEL).strip().upper()
     if level not in _VALID_THINKING_LEVELS:
@@ -349,7 +392,7 @@ async def run_parallel_web_subagents(
     *,
     backend: str = DEFAULT_BACKEND,
     account_id: str = DEFAULT_ACCOUNT_ID,
-    model: str = DEFAULT_MODEL,
+    model: str = "",
     thinking_level: str = DEFAULT_THINKING_LEVEL,
     max_concurrency: int = 3,
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
@@ -457,7 +500,11 @@ async def run_parallel_web_subagents(
                 if not external_ai_cmd:
                     from headless_resume import run_aistudio_web_task
 
-                    resolved_model, resolved_level = _resolve_model_and_thinking(model, thinking_level)
+                    resolved_model, resolved_level = _resolve_model_and_thinking(
+                        model,
+                        thinking_level,
+                        allow_web_display_name=True,
+                    )
                     cdp_acct = "" if web_account == "auto" else web_account
                     async with web_lock:
                         if callable(on_task_update):
