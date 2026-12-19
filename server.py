@@ -203,7 +203,7 @@ from safety import (
     is_protected_write_path,
     match_high_risk_command,
     set_default_workspace,
-    validate_command,
+    validate_command_async,
 )
 from secrets_guard import (
     REDACTED_WRITE_ERROR,
@@ -6746,7 +6746,7 @@ async def batch_edit_and_verify(
     if cmd_perm_err:
         return cmd_perm_err
 
-    blocked_reason = validate_command(cmd_clean, verify_workdir)
+    blocked_reason = await validate_command_async(cmd_clean, verify_workdir)
     if blocked_reason:
         return blocked_reason
 
@@ -7926,7 +7926,7 @@ async def run_command(
     if not workdir.exists() or not workdir.is_dir():
         return f"错误：工作目录不存在或不是文件夹：{workdir}"
 
-    blocked_reason = validate_command(command, workdir)
+    blocked_reason = await validate_command_async(command, workdir)
     if blocked_reason:
         return blocked_reason
 
@@ -8444,7 +8444,7 @@ async def batch_run_commands(
     batch_gate_msgs: list[str] = []
     bypass_claimed_sids: set[str] = set()
     for s in specs:
-        blocked = validate_command(s["command"], s["workdir"])
+        blocked = await validate_command_async(s["command"], s["workdir"])
         if blocked:
             return f"第 {s['idx']} 项（{s['label']}）{blocked}"
         s_scopes = _command_gate_scopes(sid, s["workdir"], s["command"])
@@ -8924,7 +8924,7 @@ async def start_background_command(
     if not workdir.exists() or not workdir.is_dir():
         return f"错误：工作目录不存在或不是文件夹：{workdir}"
 
-    blocked_reason = validate_command(command, workdir)
+    blocked_reason = await validate_command_async(command, workdir)
     if blocked_reason:
         return blocked_reason
 
@@ -9107,7 +9107,7 @@ async def send_job_input(
             logical_stream, ended_with_cont = fold_shell_line_continuations(combined_stream)
             if logical_stream.strip():
                 # 整段多行流校验：保留跨行引号、heredoc 与命令替换上下文，防止拆行绕过
-                blocked_reason = validate_command(logical_stream, job_cwd)
+                blocked_reason = await validate_command_async(logical_stream, job_cwd)
                 if blocked_reason:
                     return blocked_reason
                 approval_err = await _wait_high_risk_approval_if_needed(
@@ -9908,7 +9908,7 @@ if ALLOW_GUI_SUDO:
 
         # Strip leading `sudo ` if the AI included it; macOS runs the script as root after user approval.
         cleaned_cmd = re.sub(r"^\s*sudo(?:\s+-[a-zA-Z]+)*\s+", "", command.strip())
-        blocked_reason = validate_command(cleaned_cmd, workdir, allow_sudo=True)
+        blocked_reason = await validate_command_async(cleaned_cmd, workdir, allow_sudo=True)
         if blocked_reason:
             return blocked_reason
 

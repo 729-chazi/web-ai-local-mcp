@@ -15,6 +15,9 @@ class TestDelegateRoundPolicy(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("delegate_round_policy", ROOT / "scripts/delegate-to-gemini.py")
         self.cli = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.cli)
+        # 防止离线单测向真实 ~/.gemini-local-mcp/debug 与 delegate-round-audit.jsonl 写入假记录
+        parse_json = self.cli._extract_json_object_from_text
+        self.cli._extract_json_object_from_text = lambda raw_text, *, save_debug=True: parse_json(raw_text, save_debug=False)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
@@ -23,6 +26,9 @@ class TestDelegateRoundPolicy(unittest.TestCase):
         self.policy_patch = patch.object(self.cli, "_round_policy_path", return_value=self.policy)
         self.policy_patch.start()
         self.addCleanup(self.policy_patch.stop)
+        self.audit_patch = patch.object(self.cli, "_round_audit_path", return_value=self.audit)
+        self.audit_patch.start()
+        self.addCleanup(self.audit_patch.stop)
         for i in range(1, 10):
             (self.root / f"proof{i}.py").write_text(f"evidence_{i} = {i}\n", encoding="utf-8")
         self.args = self.cli.build_parser().parse_args(["--mode", "review", "--explore-rounds", "6", "--timeout", "600", "--no-rules"])

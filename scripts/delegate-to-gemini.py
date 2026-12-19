@@ -2168,22 +2168,134 @@ def _run_ai_studio(
     return (EXIT_PASSED if state == "passed" else EXIT_FAILED), out
 
 
+_JSON_VALUE_START_RE = re.compile(
+    r'(?:"|\{|\[|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?(?=\s*(?:[,}\]]|$))|(?:true|false|null)(?=\s*(?:[,}\]]|$)))'
+)
+_JSON_KEY_COLON_RE = re.compile(r'"(?:\\.|[^"\\])*"\s*:')
+_ROOT_CONTINUATION_RE = re.compile(r'"\s*(?:,\s*"(?:\\.|[^"\\])*"\s*:|\})')
+
+
+def _is_outer_container_close(
+    text: str,
+    pos: int,
+    top: str,
+    containers: list[str],
+    *,
+    allow_later_object_line: bool = False,
+) -> bool:
+    """Check whether `top` (`}` or `]`) at `pos` looks like a real outer JSON container close."""
+    n = len(text)
+    k = pos + 1
+    while k < n and text[k] in " \t\r\n":
+        k += 1
+    if len(containers) == 1:
+        if (
+            k >= n
+            or text.startswith("```", k)
+            or text.find(top, pos + 1) == -1
+            or bool(re.match(r'\{\s*"', text[k:]))
+        ):
+            return True
+        if allow_later_object_line:
+            later_m = re.search(r'\n\s*\{\s*"', text[k:])
+            if later_m is not None:
+                between = text[k : k + later_m.start()]
+                if not _ROOT_CONTINUATION_RE.search(between):
+                    return True
+        return False
+    parent = containers[-2]
+    if k >= n or text.find(top, pos + 1) == -1 or text[k] == parent:
+        return True
+    if text[k] == ",":
+        m_idx = k + 1
+        while m_idx < n and text[m_idx] in " \t\r\n":
+            m_idx += 1
+        if parent == "}":
+            return m_idx >= n or text[m_idx] == "}" or bool(_JSON_KEY_COLON_RE.match(text, m_idx))
+        return (
+            m_idx >= n
+            or text[m_idx] == "]"
+            or (bool(_JSON_VALUE_START_RE.match(text, m_idx)) and not _JSON_KEY_COLON_RE.match(text, m_idx))
+        )
+    return False
+
+
+def _comma_reaches_outer_close(text: str, start: int, top: str, containers: list[str]) -> bool:
+    """When inner_open > 0 at a comma, check if scanning forward reaches an outer container close."""
+    open_ch = "{" if top == "}" else "["
+    n = len(text)
+
+    def _scan(respect_quotes: bool) -> bool | None:
+        bal = 0
+        in_q = False
+        p = start
+        while p < n:
+            c = text[p]
+            if respect_quotes:
+                if in_q:
+                    if c == "\\" and p + 1 < n:
+                        p += 2
+                        continue
+                    if c == '"':
+                        in_q = False
+                    p += 1
+                    continue
+                if c == '"':
+                    in_q = True
+                    p += 1
+                    continue
+            if c == open_ch:
+                bal += 1
+            elif c == top:
+                if bal == 0:
+                    return _is_outer_container_close(text, p, top, containers, allow_later_object_line=False)
+                bal -= 1
+            p += 1
+        return None
+
+    res = _scan(True)
+    if res is not None:
+        return res
+    fallback = _scan(False)
+    return bool(fallback)
+
+
 def _escape_inner_quotes(text: str) -> str:
     """Escape double quotes that a model left raw inside a JSON string value, e.g. `uses "o01-x" here`.
 
-    Inside a string, a quote only closes it when what follows looks like JSON structure: } ] or the end,
-    or a , / : that is itself followed by the start of a value or key. Any other quote is escaped.
+    Tracks JSON container context (object key/value vs array element) and unbalanced inner braces/brackets
+    so embedded code like `${x:-"'"}"`, embedded JSON snippets, or prose like `", the ...` does not
+    prematurely close a string or corrupt multi-object boundaries.
     """
     out: list[str] = []
     in_string = False
+    containers: list[str] = []
+    expect_key: list[bool] = []
+    str_brace_depth = 0
+    str_bracket_depth = 0
     i = 0
     n = len(text)
     while i < n:
         ch = text[i]
         if not in_string:
             out.append(ch)
-            if ch == '"':
+            if ch == '"' and containers:
                 in_string = True
+                str_brace_depth = 0
+                str_bracket_depth = 0
+            elif ch == "{":
+                containers.append("}")
+                expect_key.append(True)
+            elif ch == "[":
+                containers.append("]")
+                expect_key.append(False)
+            elif ch == ":" and containers and containers[-1] == "}":
+                expect_key[-1] = False
+            elif ch == "," and containers and containers[-1] == "}":
+                expect_key[-1] = True
+            elif ch in "}]" and containers and containers[-1] == ch:
+                containers.pop()
+                expect_key.pop()
             i += 1
             continue
         if ch == "\\" and i + 1 < n:
@@ -2194,13 +2306,43 @@ def _escape_inner_quotes(text: str) -> str:
             j = i + 1
             while j < n and text[j] in " \t\r\n":
                 j += 1
-            closes = j >= n or text[j] in "}]"
-            if not closes and j < n and text[j] in ",:":
-                # after a real separator the next token must start a JSON value or key
+            top = containers[-1] if containers else ""
+            in_key = bool(expect_key and top == "}" and expect_key[-1])
+            closes = False
+            if j >= n:
+                closes = True
+            elif in_key:
+                if text[j] == ":":
+                    k = j + 1
+                    while k < n and text[k] in " \t\r\n":
+                        k += 1
+                    closes = k >= n or bool(_JSON_VALUE_START_RE.match(text, k))
+            elif top and text[j] == top:
+                inner_open = str_brace_depth if top == "}" else str_bracket_depth
+                closes = _is_outer_container_close(
+                    text, j, top, containers, allow_later_object_line=(inner_open == 0)
+                )
+            elif text[j] == ",":
                 k = j + 1
                 while k < n and text[k] in " \t\r\n":
                     k += 1
-                closes = k >= n or text[k] in '"{[-0123456789tfn' or (text[j] == "," and text[k] in "}]")
+                if top == "}":
+                    syntax_ok = k >= n or text[k] == "}" or bool(_JSON_KEY_COLON_RE.match(text, k))
+                else:
+                    syntax_ok = (
+                        k >= n
+                        or text[k] == "]"
+                        or (
+                            bool(_JSON_VALUE_START_RE.match(text, k))
+                            and not _JSON_KEY_COLON_RE.match(text, k)
+                        )
+                    )
+                if syntax_ok:
+                    inner_open = str_brace_depth if top == "}" else str_bracket_depth
+                    if inner_open == 0 or not top or k >= n:
+                        closes = True
+                    else:
+                        closes = _comma_reaches_outer_close(text, k, top, containers)
             if closes:
                 in_string = False
                 out.append(ch)
@@ -2208,6 +2350,14 @@ def _escape_inner_quotes(text: str) -> str:
                 out.append('\\"')
             i += 1
             continue
+        if ch == "{":
+            str_brace_depth += 1
+        elif ch == "}" and str_brace_depth > 0:
+            str_brace_depth -= 1
+        elif ch == "[":
+            str_bracket_depth += 1
+        elif ch == "]" and str_bracket_depth > 0:
+            str_bracket_depth -= 1
         if ch in "\n\r\t":
             out.append({"\n": "\\n", "\r": "\\r", "\t": "\\t"}[ch])
             i += 1
@@ -2225,7 +2375,7 @@ def _escape_inner_quotes_from_object(text: str) -> str:
     return text[: m.start()] + _escape_inner_quotes(text[m.start():])
 
 
-def _extract_json_object_from_text(raw_text: str) -> dict[str, Any]:
+def _extract_json_object_from_text(raw_text: str, *, save_debug: bool = True) -> dict[str, Any]:
     cleaned = str(raw_text or "").strip()
     if not cleaned:
         raise AiStudioFallbackError("ai_studio_empty_response", "AI Studio returned empty content.")
@@ -2249,29 +2399,46 @@ def _extract_json_object_from_text(raw_text: str) -> dict[str, Any]:
         re.sub(r",\s*([}\]])", r"\1", escaped),
         _escape_inner_quotes_from_object(re.sub(r",\s*([}\]])", r"\1", escaped)),
     )
-    for candidate in candidates:
+    for candidate in candidates[1:]:
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+    for cand_idx, candidate in enumerate(candidates):
+        truncated_root = False
         for m in re.finditer(r"\{", candidate):
             try:
-                parsed, _ = decoder.raw_decode(candidate, m.start())
+                parsed, end = decoder.raw_decode(candidate, m.start())
             except json.JSONDecodeError:
                 continue
             if isinstance(parsed, dict) and (
                 "status" in parsed or "summary" in parsed or "blockers" in parsed or isinstance(parsed.get("requests"), list)
             ):
+                if cand_idx < len(candidates) - 1:
+                    next_brace = candidate.find("{", end)
+                    tail = candidate[end:] if next_brace == -1 else candidate[end:next_brace]
+                    if _ROOT_CONTINUATION_RE.search(tail):
+                        truncated_root = True
+                        break
                 return parsed
             if isinstance(parsed, dict) and best is None:
                 best = parsed
+        if truncated_root:
+            continue
     if best is not None:
         return best
     raw_path = ""
-    try:
-        debug_dir = Path.home() / ".gemini-local-mcp" / "debug"
-        debug_dir.mkdir(parents=True, exist_ok=True)
-        raw_file = debug_dir / f"aistudio-raw-{int(time.time() * 1000)}.txt"
-        raw_file.write_text(cleaned, encoding="utf-8")
-        raw_path = str(raw_file)
-    except OSError:
-        pass
+    if save_debug:
+        try:
+            debug_dir = Path.home() / ".gemini-local-mcp" / "debug"
+            debug_dir.mkdir(parents=True, exist_ok=True)
+            raw_file = debug_dir / f"aistudio-raw-{int(time.time() * 1000)}.txt"
+            raw_file.write_text(cleaned, encoding="utf-8")
+            raw_path = str(raw_file)
+        except OSError:
+            pass
     raise AiStudioFallbackError(
         "ai_studio_invalid_json",
         f"AI Studio returned non-JSON output ({len(cleaned)} chars){'; raw saved to ' + raw_path if raw_path else ''}.",

@@ -2,13 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
+import json
+import math
 import os
 import re
 import shlex
+import signal
+import subprocess
 import sys
 import threading
 from pathlib import Path
+
+try:
+    from secrets_guard import redact_secrets as _redact_secrets
+except Exception:  # pragma: no cover - 仅在独立单测缺失依赖模块时兜底
+    def _redact_secrets(text: str) -> str:
+        return text
 
 HOME_DIR = Path.home().resolve()
 _WORKSPACE_LOCK = threading.RLock()
@@ -462,6 +473,297 @@ def _check_rm_segments(command: str, cwd: Path) -> str | None:
     return None
 
 
+_MAX_GUARD_CAPTURE_BYTES = 64 * 1024
+_MAX_GUARD_ERROR_CHARS = 600
+
+
+def _resolve_command_guard_timeout() -> float:
+    """解析外部命令安全钩子的超时时间（秒），默认 10 秒并夹紧在 1~30 秒。"""
+    raw = os.environ.get("LOCAL_MCP_COMMAND_GUARD_TIMEOUT", "").strip()
+    if not raw:
+        return 10.0
+    try:
+        val = float(raw)
+    except ValueError:
+        return 10.0
+    if not math.isfinite(val):
+        return 10.0
+    return max(1.0, min(val, 30.0))
+
+
+def _format_guard_error(detail: str, fallback: str = "") -> str:
+    """先脱敏再截断外部安全钩子报错并去重「安全拦截：」前缀。"""
+    raw = (detail or "").strip() or (fallback or "").strip()
+    redacted = _redact_secrets(raw)
+    if len(redacted) > _MAX_GUARD_ERROR_CHARS:
+        redacted = redacted[: _MAX_GUARD_ERROR_CHARS - 3] + "..."
+    if not redacted:
+        return "安全拦截：外部命令安全钩子拒绝执行。"
+    if redacted.startswith("安全拦截："):
+        return redacted
+    return f"安全拦截：{redacted}"
+
+
+def _extract_guard_json_reason(data: dict) -> str:
+    """从 PreToolUse / 通用钩子 JSON 对象提取拒绝理由文本。"""
+    hso = data.get("hookSpecificOutput")
+    candidates: list[object] = []
+    if isinstance(hso, dict):
+        candidates.extend([hso.get("permissionDecisionReason"), hso.get("reason")])
+    candidates.extend(
+        [
+            data.get("permissionDecisionReason"),
+            data.get("reason"),
+            data.get("stopReason"),
+            data.get("agent_message"),
+            data.get("user_message"),
+        ]
+    )
+    for item in candidates:
+        if isinstance(item, str) and item.strip():
+            return item.strip()
+    return ""
+
+
+def _parse_guard_exit0_json(stdout_text: str) -> str | None:
+    """解析退出码 0 时的 PreToolUse JSON 决策输出，阻断 deny/ask/block/continue=false 与坏 JSON。"""
+    stripped = (stdout_text or "").strip()
+    if not stripped or not stripped.startswith("{"):
+        return None
+    try:
+        data = json.loads(stripped)
+    except Exception:
+        return _format_guard_error("外部命令安全钩子返回了无效的 JSON 决策输出，已按 fail-closed 拦截。")
+    if not isinstance(data, dict):
+        return _format_guard_error("外部命令安全钩子返回了非对象 JSON 决策输出，已按 fail-closed 拦截。")
+
+    reason = _extract_guard_json_reason(data)
+
+    if "continue" in data and data.get("continue") is not True:
+        return _format_guard_error(reason, "外部命令安全钩子要求中止执行 (continue=false)。")
+
+    if data.get("decision") is not None:
+        dec = data.get("decision")
+        if not isinstance(dec, str) or dec.strip().lower() not in {"", "allow", "approve"}:
+            return _format_guard_error(reason, f"外部命令安全钩子拒绝执行 (decision={dec})。")
+
+    if data.get("permission") is not None:
+        perm = data.get("permission")
+        if not isinstance(perm, str) or perm.strip().lower() not in {"", "allow"}:
+            return _format_guard_error(reason, f"外部命令安全钩子拒绝执行 (permission={perm})。")
+
+    if data.get("permissionDecision") is not None:
+        top_pdec = data.get("permissionDecision")
+        if not isinstance(top_pdec, str) or top_pdec.strip().lower() not in {"", "allow"}:
+            return _format_guard_error(reason, f"外部命令安全钩子拒绝执行 (permissionDecision={top_pdec})。")
+
+    if data.get("updatedInput") is not None:
+        return _format_guard_error(reason, "外部命令安全钩子要求重写命令参数 (updatedInput)，当前模式不支持重写，已按 fail-closed 拦截。")
+
+    if data.get("hookSpecificOutput") is not None:
+        hso = data.get("hookSpecificOutput")
+        if not isinstance(hso, dict):
+            return _format_guard_error(reason, "外部命令安全钩子返回了无效的 hookSpecificOutput，已按 fail-closed 拦截。")
+        pdec = hso.get("permissionDecision")
+        if pdec is not None:
+            if not isinstance(pdec, str) or pdec.strip().lower() not in {"", "allow"}:
+                return _format_guard_error(reason, f"外部命令安全钩子拒绝执行 (permissionDecision={pdec})。")
+        if hso.get("updatedInput") is not None:
+            return _format_guard_error(reason, "外部命令安全钩子要求重写命令参数 (hookSpecificOutput.updatedInput)，当前模式不支持重写，已按 fail-closed 拦截。")
+
+    return None
+
+
+def _read_bounded_stream(stream, limit_bytes: int, chunks: list[bytes]) -> None:
+    """有界读取子进程输出流并在达到上限后继续排空管道，防内存膨胀与子进程写阻塞。"""
+    captured = 0
+    try:
+        while True:
+            data = stream.read(4096)
+            if not data:
+                break
+            if captured < limit_bytes:
+                remain = limit_bytes - captured
+                if len(data) <= remain:
+                    chunks.append(data)
+                    captured += len(data)
+                else:
+                    chunks.append(data[:remain])
+                    captured = limit_bytes
+    except Exception:
+        pass
+    finally:
+        try:
+            stream.close()
+        except Exception:
+            pass
+
+
+def _write_stdin_payload(stream, payload_bytes: bytes) -> None:
+    """异步线程写入并关闭子进程标准输入，避免大载荷或早退钩子触发管道死锁。"""
+    try:
+        stream.write(payload_bytes)
+        stream.flush()
+    except Exception:
+        pass
+    finally:
+        try:
+            stream.close()
+        except Exception:
+            pass
+
+
+def _terminate_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    """超时后强制结束钩子及其整个进程组，防止子孙进程泄漏为孤儿进程。"""
+    if os.name != "nt":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    else:
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+        except Exception:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    try:
+        proc.wait(timeout=2.0)
+    except Exception:
+        pass
+
+
+def run_external_command_guard(command: str, cwd: Path) -> str | None:
+    """按需调用 LOCAL_MCP_COMMAND_GUARD 指向的外部安全钩子（兼容 PreToolUse JSON 协议，fail-closed）。"""
+    raw_guard = os.environ.get("LOCAL_MCP_COMMAND_GUARD", "").strip()
+    if not raw_guard:
+        return None
+
+    try:
+        if "\x00" in raw_guard:
+            raise ValueError("guard path contains NUL byte")
+        guard_path = Path(os.path.expanduser(raw_guard)).resolve(strict=True)
+        if not guard_path.is_file():
+            return _format_guard_error(f"外部命令安全钩子不存在或不是文件：{guard_path}")
+        if os.name != "nt" and not os.access(guard_path, os.X_OK):
+            return _format_guard_error(f"外部命令安全钩子缺少可执行权限：{guard_path}")
+        cwd_str = os.path.abspath(str(cwd))
+    except FileNotFoundError:
+        return _format_guard_error(f"外部命令安全钩子不存在或不是文件：{raw_guard}")
+    except (OSError, RuntimeError, ValueError) as exc:
+        return _format_guard_error(f"外部命令安全钩子路径无效或不可访问（{exc}），已按 fail-closed 拦截。")
+
+    payload_bytes = json.dumps(
+        {
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "cwd": cwd_str,
+            "tool_input": {"command": command},
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+    # 通用可选环境变量剥离：通过逗号分隔的 LOCAL_MCP_COMMAND_GUARD_STRIP_ENV 指定
+    guard_env = os.environ.copy()
+    strip_env_raw = os.environ.get("LOCAL_MCP_COMMAND_GUARD_STRIP_ENV", "")
+    if strip_env_raw:
+        for raw_name in strip_env_raw.split(","):
+            env_name = raw_name.strip()
+            if env_name:
+                guard_env.pop(env_name, None)
+
+    timeout_s = _resolve_command_guard_timeout()
+    popen_kwargs: dict[str, object] = {}
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+    else:
+        create_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        if create_group:
+            popen_kwargs["creationflags"] = create_group
+
+    try:
+        proc = subprocess.Popen(
+            [str(guard_path)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=guard_env,
+            **popen_kwargs,
+        )
+    except OSError as exc:
+        return _format_guard_error(f"无法执行外部命令安全钩子（{exc}），已按 fail-closed 拦截。")
+
+    stdout_chunks: list[bytes] = []
+    stderr_chunks: list[bytes] = []
+    t_out = threading.Thread(
+        target=_read_bounded_stream,
+        args=(proc.stdout, _MAX_GUARD_CAPTURE_BYTES, stdout_chunks),
+        daemon=True,
+    )
+    t_err = threading.Thread(
+        target=_read_bounded_stream,
+        args=(proc.stderr, _MAX_GUARD_CAPTURE_BYTES, stderr_chunks),
+        daemon=True,
+    )
+    t_in = threading.Thread(
+        target=_write_stdin_payload,
+        args=(proc.stdin, payload_bytes),
+        daemon=True,
+    )
+    t_out.start()
+    t_err.start()
+    t_in.start()
+
+    try:
+        returncode = proc.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        _terminate_process_tree(proc)
+        t_out.join(timeout=0.5)
+        t_err.join(timeout=0.5)
+        t_in.join(timeout=0.5)
+        return _format_guard_error(f"外部命令安全钩子执行超时（>{timeout_s:g}s），已按 fail-closed 拦截。")
+    except BaseException as exc:
+        _terminate_process_tree(proc)
+        t_out.join(timeout=0.5)
+        t_err.join(timeout=0.5)
+        t_in.join(timeout=0.5)
+        if isinstance(exc, OSError):
+            return _format_guard_error(f"等待外部命令安全钩子异常（{exc}），已按 fail-closed 拦截。")
+        raise
+
+    t_out.join(timeout=1.0)
+    t_err.join(timeout=1.0)
+    t_in.join(timeout=0.5)
+
+    stdout_lingering = t_out.is_alive()
+    stderr_lingering = t_err.is_alive()
+    if stdout_lingering or stderr_lingering:
+        _terminate_process_tree(proc)
+        t_out.join(timeout=0.5)
+        t_err.join(timeout=0.5)
+        if returncode == 0 and stdout_lingering:
+            return _format_guard_error("外部命令安全钩子退出后标准输出管道仍未关闭（可能残留后台子进程），已按 fail-closed 拦截。")
+
+    stdout_text = b"".join(stdout_chunks).decode("utf-8", errors="replace")
+    stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+
+    if returncode == 0:
+        return _parse_guard_exit0_json(stdout_text)
+
+    detail = stderr_text.strip() or stdout_text.strip()
+    return _format_guard_error(detail, f"外部命令安全钩子拒绝执行（退出码 {returncode}）。")
+
+
 def validate_command(command: str, cwd: Path, *, allow_sudo: bool = False) -> str | None:
     """Return an error reason if the command is blocked, or None if allowed."""
     stripped = command.strip()
@@ -487,7 +789,17 @@ def validate_command(command: str, cwd: Path, *, allow_sudo: bool = False) -> st
     if win_rm_error:
         return win_rm_error
 
+    # 传递原始未折行命令给外部安全钩子，保留引号与多行脚本原貌
+    ext_guard_error = run_external_command_guard(command, cwd)
+    if ext_guard_error:
+        return ext_guard_error
+
     return None
+
+
+async def validate_command_async(command: str, cwd: Path, *, allow_sudo: bool = False) -> str | None:
+    """异步包装器：将命令校验与外部安全钩子子进程放到工作线程执行，避免阻塞 asyncio 事件循环。"""
+    return await asyncio.to_thread(validate_command, command, cwd, allow_sudo=allow_sudo)
 
 
 _WIN_DELETE_CMDS = {"remove-item", "ri", "rd", "rmdir", "del", "erase", "rm"}

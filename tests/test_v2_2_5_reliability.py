@@ -45,6 +45,129 @@ class TestV225Reliability(unittest.TestCase):
         raw = '{"status": "passed", "summary": "a, ] b \\"q\\"", "blockers": []}'
         self.assertEqual(self.cli._extract_json_object_from_text(raw)["summary"], 'a, ] b "q"')
 
+    def test_inner_quotes_before_brace_colon_or_english_prose_do_not_corrupt_report(self):
+        raw = (
+            '{"status":"failed","summary":"Uses echo "${x:-"\'"}" ; git reset, the bug is real",'
+            '"tests_passed":true,'
+            '"blockers":['
+            '"scripts/guard.sh:10 on echo "${x:-"\'"}" ; echo "\'", the inner quote closes it",'
+            '"scripts/guard.sh:20 ignores quote (\'"\' or "\'") and "foo": "bar", for 100 items"'
+            '],"mediums":[],"minors":[],"next_actions":[],"artifacts":[],"unchecked":[]}'
+        )
+        report = self.cli._extract_json_object_from_text(raw)
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(len(report["blockers"]), 2)
+        self.assertIn("the inner quote closes it", report["blockers"][0])
+        self.assertIn("for 100 items", report["blockers"][1])
+
+    def test_inner_quotes_with_trailing_prose_after_root_object(self):
+        raw = (
+            'Note: {"hint": "ok"} and "Sheet" view.\n'
+            '{"status": "passed", "summary": "checks "foo" and "bar"", "blockers": []} Hope this helps!'
+        )
+        report = self.cli._extract_json_object_from_text(raw)
+        self.assertEqual(report["status"], "passed")
+        self.assertIn("foo", report["summary"])
+        self.assertIn("bar", report["summary"])
+
+    def test_inner_quotes_with_unmatched_open_brace_or_bracket_at_container_end(self):
+        raw_arr = '{"status": "failed", "blockers": ["foo.py:1 checks "[broken" list"], "mediums": []}'
+        rep_arr = self.cli._extract_json_object_from_text(raw_arr)
+        self.assertEqual(rep_arr["status"], "failed")
+        self.assertEqual(len(rep_arr["blockers"]), 1)
+        self.assertIn("[broken", rep_arr["blockers"][0])
+
+        raw_obj = '{"status": "failed", "summary": "checks startswith("{")"}'
+        rep_obj = self.cli._extract_json_object_from_text(raw_obj)
+        self.assertEqual(rep_obj["status"], "failed")
+        self.assertIn("startswith", rep_obj["summary"])
+
+    def test_embedded_json_snippet_in_array_item_does_not_split_elements(self):
+        raw = (
+            '{"status":"failed","summary":"1 medium",'
+            '"blockers":[],"mediums":['
+            '"safety.py:515 emitting \'{"permissionDecision": "deny", "permissionDecisionReason": "..."}\' is allowed"'
+            '],"minors":[]}'
+        )
+        rep = self.cli._extract_json_object_from_text(raw)
+        self.assertEqual(rep["status"], "failed")
+        self.assertEqual(len(rep["mediums"]), 1)
+        self.assertIn("permissionDecisionReason", rep["mediums"][0])
+
+    def test_embedded_json_object_in_object_value_and_array_in_array_item(self):
+        raw_obj = (
+            '{"status":"failed","summary":"safety.py:515 emitting '
+            '\'{"permissionDecision": "deny", "permissionDecisionReason": "..."}\' is allowed","blockers":[]}'
+        )
+        rep_obj = self.cli._extract_json_object_from_text(raw_obj)
+        self.assertEqual(rep_obj["status"], "failed")
+        self.assertNotIn("permissionDecisionReason", rep_obj)
+        self.assertIn("is allowed", rep_obj["summary"])
+
+        raw_arr = '{"status":"failed","summary":"1 medium","blockers":[],"mediums":["foo.py:10 checks ["a", "b"] here"],"minors":[]}'
+        rep_arr = self.cli._extract_json_object_from_text(raw_arr)
+        self.assertEqual(rep_arr["status"], "failed")
+        self.assertEqual(len(rep_arr["mediums"]), 1)
+        self.assertIn('["a", "b"] here', rep_arr["mediums"][0])
+
+        raw_unmatched_nonfinal = (
+            '{"status":"failed","summary":"checks startswith("{")",'
+            '"blockers":["foo.py:1 checks "[broken" list","second item"],"mediums":[]}'
+        )
+        rep_nf = self.cli._extract_json_object_from_text(raw_unmatched_nonfinal)
+        self.assertEqual(rep_nf["status"], "failed")
+        self.assertIn("startswith", rep_nf["summary"])
+        self.assertEqual(len(rep_nf["blockers"]), 2)
+        self.assertEqual(rep_nf["blockers"][1], "second item")
+
+        raw_comma_after_embedded = (
+            '{"status":"failed","summary":"safety.py:515 emitting '
+            '{"permissionDecision": "deny", "permissionDecisionReason": "..."}, which blocks",'
+            '"blockers":["real blocker"]}'
+        )
+        rep_ca = self.cli._extract_json_object_from_text(raw_comma_after_embedded)
+        self.assertEqual(rep_ca["status"], "failed")
+        self.assertNotIn("permissionDecisionReason", rep_ca)
+        self.assertIn("which blocks", rep_ca["summary"])
+        self.assertEqual(rep_ca["blockers"], ["real blocker"])
+
+        raw_nested_embedded = (
+            '{"status":"failed","summary":"safety.py:567 handles '
+            '{"hookSpecificOutput": {"permissionDecision": "deny", "permissionDecisionReason": "..."}} ok",'
+            '"blockers":["b1"]}'
+        )
+        rep_ne = self.cli._extract_json_object_from_text(raw_nested_embedded)
+        self.assertEqual(rep_ne["status"], "failed")
+        self.assertNotIn("permissionDecisionReason", rep_ne)
+        self.assertIn("ok", rep_ne["summary"])
+        self.assertEqual(rep_ne["blockers"], ["b1"])
+
+        raw_pretty_requests = (
+            '{"status": "passed", "summary": "saw {"a": "b"} in file", "requests": [\n'
+            '  {"tool": "read", "path": "proof1.py"}\n'
+            ']}'
+        )
+        rep_pr = self.cli._extract_json_object_from_text(raw_pretty_requests)
+        self.assertEqual(rep_pr["status"], "passed")
+        self.assertIn("in file", rep_pr["summary"])
+        self.assertEqual(rep_pr["requests"], [{"tool": "read", "path": "proof1.py"}])
+
+        raw_multiline_json_line = (
+            '{"status": "failed", "summary": "saw {"a": "b"} before\n'
+            '{"c": "d"}", "blockers": ["real"]}'
+        )
+        rep_ml = self.cli._extract_json_object_from_text(raw_multiline_json_line)
+        self.assertEqual(rep_ml["status"], "failed")
+        self.assertEqual(rep_ml["blockers"], ["real"])
+
+        raw_inner_open_zero_brace_comma = (
+            '{"status": "failed", "summary": "matches "}, which is wrong", "blockers": ["real blocker"]}'
+        )
+        rep_zbc = self.cli._extract_json_object_from_text(raw_inner_open_zero_brace_comma)
+        self.assertEqual(rep_zbc["status"], "failed")
+        self.assertIn("which is wrong", rep_zbc["summary"])
+        self.assertEqual(rep_zbc["blockers"], ["real blocker"])
+
     def test_fallback_setting_is_read_from_env_file(self):
         with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
             self.cli, "_parse_env_file_map", return_value={"DELEGATE_GEMINI_FALLBACK": "ANY"}
