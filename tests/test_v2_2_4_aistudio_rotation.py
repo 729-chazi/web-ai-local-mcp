@@ -646,5 +646,129 @@ class TestAiStudioMultiAccountRotation(unittest.TestCase):
                 task_bus.clear_all_tasks_for_testing()
 
 
+    def test_ask_local_ai_and_local_subagent_respect_env_default_model(self):
+        import inspect
+        import server
+
+        sig = inspect.signature(server.ask_local_ai)
+        self.assertEqual(sig.parameters["model"].default, "")
+
+        # Built-in headless AI Studio Web honors AI_STUDIO_MODEL (including display names with spaces)
+        # without being overridden by a stale hardcoded default or REST alias mapping.
+        with mock.patch.dict(
+            os.environ,
+            {"AI_STUDIO_MODEL": "Pro", "GEMINI_MODEL": "fallback-model"},
+            clear=False,
+        ), mock.patch.object(
+            headless_resume,
+            "run_aistudio_web_task",
+            return_value={"ok": True, "text": "Env Model OK", "account_id": "acct-3"},
+        ) as m_web:
+            os.environ.pop("LOCAL_MCP_EXTERNAL_AI_CMD", None)
+            out = asyncio.run(
+                local_subagent.run_parallel_web_subagents(
+                    [{"id": "t1", "prompt": "Review diff"}],
+                    backend="aistudio_web",
+                )
+            )
+        self.assertEqual(out["succeeded"], 1)
+        self.assertEqual(m_web.call_args.kwargs["model"], "Pro")
+        self.assertEqual(m_web.call_args.kwargs["thinking"], "high")
+
+        with mock.patch.dict(
+            os.environ,
+            {"AI_STUDIO_MODEL": "Custom Model Pro"},
+            clear=False,
+        ), mock.patch.object(
+            headless_resume,
+            "run_aistudio_web_task",
+            return_value={"ok": True, "text": "Display Name OK", "account_id": "acct-1"},
+        ) as m_web_space:
+            os.environ.pop("LOCAL_MCP_EXTERNAL_AI_CMD", None)
+            out2 = asyncio.run(
+                local_subagent.run_parallel_web_subagents(
+                    [{"id": "t1", "prompt": "Review diff"}],
+                    backend="aistudio_web",
+                    model="default",
+                )
+            )
+        self.assertEqual(out2["succeeded"], 1)
+        self.assertEqual(m_web_space.call_args.kwargs["model"], "Custom Model Pro")
+
+        # Falls back to GEMINI_MODEL when AI_STUDIO_MODEL is unset, then DEFAULT_MODEL when both are unset
+        with mock.patch.dict(os.environ, {"AI_STUDIO_MODEL": "", "GEMINI_MODEL": "gemini-3.1-pro-preview"}, clear=False):
+            m_env, lvl = local_subagent._resolve_model_and_thinking("", "HIGH", allow_web_display_name=True)
+            self.assertEqual((m_env, lvl), ("gemini-3.1-pro-preview", "HIGH"))
+
+        with mock.patch.dict(os.environ, {"AI_STUDIO_MODEL": "", "GEMINI_MODEL": ""}, clear=False):
+            m_def, lvl = local_subagent._resolve_model_and_thinking("", "HIGH", allow_web_display_name=True)
+            self.assertEqual((m_def, lvl), (local_subagent.DEFAULT_MODEL, "HIGH"))
+
+        # REST api mode skips space-containing web display names in AI_STUDIO_MODEL and falls back cleanly
+        with mock.patch.dict(
+            os.environ,
+            {"AI_STUDIO_MODEL": "Custom Model Pro", "GEMINI_MODEL": "gemini-3.1-pro-preview"},
+            clear=False,
+        ):
+            m_api, lvl = local_subagent._resolve_model_and_thinking("", "HIGH", allow_web_display_name=False)
+            self.assertEqual((m_api, lvl), ("gemini-3.1-pro-preview", "HIGH"))
+
+        with mock.patch.dict(
+            os.environ,
+            {"AI_STUDIO_MODEL": "Custom Model Pro", "GEMINI_MODEL": ""},
+            clear=False,
+        ):
+            m_api2, lvl = local_subagent._resolve_model_and_thinking("", "HIGH", allow_web_display_name=False)
+            self.assertEqual((m_api2, lvl), (local_subagent.DEFAULT_MODEL, "HIGH"))
+
+        # Literal "default" in env is skipped rather than passed through verbatim
+        with mock.patch.dict(os.environ, {"AI_STUDIO_MODEL": "default", "GEMINI_MODEL": ""}, clear=False):
+            m_w, _ = local_subagent._resolve_model_and_thinking("", "HIGH", allow_web_display_name=True)
+            m_r, _ = local_subagent._resolve_model_and_thinking("", "HIGH", allow_web_display_name=False)
+            self.assertEqual(m_w, local_subagent.DEFAULT_MODEL)
+            self.assertEqual(m_r, local_subagent.DEFAULT_MODEL)
+
+        # REST API mode keeps strict model ID validation and _WEB_MODEL_NAME_RE rejects trailing/embedded newlines
+        with self.assertRaises(ValueError):
+            local_subagent._resolve_model_and_thinking("Custom Model Pro", "HIGH", allow_web_display_name=False)
+        with self.assertRaises(ValueError):
+            local_subagent._resolve_model_and_thinking("bad\nmodel", "HIGH", allow_web_display_name=True)
+        self.assertIsNone(local_subagent._WEB_MODEL_NAME_RE.fullmatch("Pro\n"))
+
+        # Runtime execution of server.ask_local_ai: forwards model="" and builds REST/api target_label accurately
+        captured_perm: list[str] = []
+        fake_report = {
+            "backend": "aistudio_web",
+            "account_id": "acct-3",
+            "model": "AI Studio Web",
+            "total": 1,
+            "succeeded": 1,
+            "failed": 0,
+            "elapsed_seconds": 0.1,
+            "results": [{"id": "ask-1", "role": "本地 AI 视觉/文件分析", "status": "ok", "elapsed_seconds": 0.1, "text": "OK"}],
+        }
+
+        def _cap_perm(tool, target, **_kw):
+            captured_perm.append(target)
+            return None
+
+        with mock.patch.dict(
+            os.environ,
+            {"AI_STUDIO_MODEL": "Custom Model Pro", "GEMINI_MODEL": "gemini-3.1-pro-preview"},
+            clear=False,
+        ), mock.patch.object(server, "_check_permission", side_effect=_cap_perm), mock.patch.object(
+            server, "record_activity"
+        ), mock.patch.object(
+            server, "run_parallel_web_subagents", new=mock.AsyncMock(return_value=fake_report)
+        ) as m_run:
+            asyncio.run(server.ask_local_ai(prompt="check ui"))
+            self.assertEqual(m_run.call_args.kwargs["model"], "")
+            self.assertIn("aistudio_web", captured_perm[-1])
+
+            asyncio.run(server.ask_local_ai(prompt="check api", backend="rest", model="default"))
+            self.assertEqual(m_run.call_args.kwargs["model"], "default")
+            self.assertEqual(captured_perm[-1], "api · 1 路 (gemini-3.1-pro-preview/HIGH)")
+
+
 if __name__ == "__main__":
     unittest.main()
