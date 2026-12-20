@@ -2483,6 +2483,7 @@
         <div id="swarmPanel" class="panel-card"></div>
       </div>
       <div class="main-feed-col">
+        <div id="delegateReviewRuns" class="feed-fold-bar" style="display:none" aria-label="独立审查进度"></div>
         <div id="feedFoldBar" class="feed-fold-bar"></div>
         <div id="list"></div>
       </div>
@@ -4311,6 +4312,31 @@
       return rows;
     }
 
+    function renderDelegateReviewRuns(runs, activeIO = 0) {
+      const host = document.getElementById('delegateReviewRuns');
+      if (!host) return;
+      const items = Array.isArray(runs) ? runs.slice(0, 8) : [];
+      const inFlight = Number.isInteger(activeIO) && activeIO > 0 ? activeIO : 0;
+      host.style.display = items.length || inFlight ? 'block' : 'none';
+      const fmtTime = value => Number.isFinite(value) ? new Date(value * 1000).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'}) : '—';
+      host.innerHTML = items.length || inFlight ? '<strong>独立审查与委派</strong>'
+        + (inFlight ? '<div>网页后端仍有 ' + inFlight + ' 个请求在执行或收尾，暂不能热重启</div>' : '') + items.map(r => {
+        const rounds = Number.isInteger(r.rounds) ? ' · 追问 ' + r.rounds + ' 轮' : '';
+        const counts = r.counts || {};
+        const found = Number(counts.blockers || 0) + Number(counts.mediums || 0) + Number(counts.minors || 0);
+        const result = r.state === 'running' ? '进行中' : (r.status_label || r.state);
+        const orig = r.original_counts || {};
+        const original = Number(orig.blockers || 0) + Number(orig.mediums || 0) + Number(orig.minors || 0);
+        const findings = r.state === 'running' ? '' : !r.has_report ? ' · 未取得最终报告' :
+          r.report_complete === false ? ' · 已保留 ' + found + ' / 原始 ' + original + ' 项（报告不完整）' :
+          ' · 发现 ' + found + ' 项';
+        return '<div class="card" style="margin-top:6px;padding:8px 12px"><strong>' +
+          escapeHtml(r.title + ' · ' + result) + '</strong> · ' + escapeHtml(r.session_label || '') +
+          '<div>' + escapeHtml('开始 ' + fmtTime(r.started_at) + ' · 结束 ' + fmtTime(r.finished_at) +
+          rounds + findings) + '</div></div>';
+      }).join('') : '';
+    }
+
     function renderView() {
       const sessions = lastSessions || [];
       let events = lastRawEvents || [];
@@ -5210,6 +5236,7 @@
         lastCheckpoints = data.checkpoints || [];
         lastSteeringNotes = data.steering_notes || { pending: [], delivered: [] };
         renderBgJobs(runningJobs);
+        renderDelegateReviewRuns(data.delegate_runs || [], Math.max(data.delegate_io_active || 0, data.delegate_worker_rpc_pending || 0));
         renderSteeringBar(lastSteeringNotes);
         renderStats(lastStats);
         renderMetrics(lastStats);

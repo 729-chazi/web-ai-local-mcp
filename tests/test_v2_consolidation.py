@@ -466,8 +466,7 @@ class TestV2CommandAndBackgroundJobs(unittest.TestCase):
                     stall_out = await server.wait_background_job(job_id=jid, timeout_seconds=35)
                     self.assertIn("⚠️ 警告", stall_out)
                     self.assertIn("进程树 CPU 12.5%", stall_out)
-                    # First stall is now an explicit activity event, even
-                    # outside the ordinary five-poll sample; repeats still fold.
+                    # First stall is an explicit activity event; repeats still fold.
                     self.assertEqual(len(recorded), 4)
                     self.assertIn("无新输出 1", recorded[-1][1])
                     repeated_stall = await server.wait_background_job(job_id=jid, timeout_seconds=35)
@@ -495,6 +494,15 @@ class TestV2ContextAndPrivacyHooks(unittest.TestCase):
         server.set_permission_mode("full")
         self.tmpdir = tempfile.TemporaryDirectory(prefix="mcp_v2_ctx_")
         self.root = Path(self.tmpdir.name)
+        import interactive_handoff
+        handoff_state = self.root / "handoff-state"
+        handoff_patch = mock.patch.multiple(
+            interactive_handoff, STATE_DIR=handoff_state,
+            HANDOFF_FILE=handoff_state / "session_handoff.json",
+            HANDOFF_LOCK_FILE=handoff_state / ".session_handoff.lock",
+        )
+        handoff_patch.start()
+        self.addCleanup(handoff_patch.stop)
         (self.root / "pyproject.toml").write_text("[project]\nname = 'demo'\n", encoding="utf-8")
 
     def tearDown(self):
@@ -631,6 +639,30 @@ class TestDetachedDelegateLedger(unittest.TestCase):
     def _script_path(self) -> Path:
         return Path(__file__).resolve().parents[1] / "scripts" / "delegate-to-gemini.py"
 
+
+    def _isolated_cli_fixture(self, directory: str):
+        """Child tests must not inherit the real user's records or API configuration."""
+        import shutil
+
+        fixture = Path(directory)
+        home = fixture / "home"
+        home.mkdir(mode=0o700)
+        repo = fixture / "cli-fixture"
+        source = self._script_path().parents[1]
+        # Copy executable source only, not .env, credentials, project rules or
+        # data. The detached grandchild uses the same isolated script root.
+        for rel in ("scripts/delegate-to-gemini.py", "scripts/delegate_explore.py",
+                    "delegate_records.py", "activity_scope.py", "secrets_guard.py",
+                    "task_bus.py", "safety.py"):
+            dst = repo / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source / rel, dst)
+        env = {k: v for k, v in os.environ.items()
+               if k in ("PATH", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "LC_CTYPE", "SYSTEMROOT", "WINDIR")}
+        env.update(HOME=str(home), USERPROFILE=str(home), LOCAL_MCP_HOME=str(home),
+                   LOCAL_MCP_WORKSPACE=str(fixture), PYTHONDONTWRITEBYTECODE="1")
+        return repo / "scripts" / "delegate-to-gemini.py", env
+
     def test_detached_run_creates_0600_ledger_and_supports_status_resume_list(self):
         import json
         import subprocess
@@ -639,11 +671,11 @@ class TestDetachedDelegateLedger(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             runs_dir = Path(td) / "runs"
-            env = {k: v for k, v in os.environ.items() if k not in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "AI_STUDIO_API_KEY_FILE", "DELEGATE_NO_DETACH")}
+            script, env = self._isolated_cli_fixture(td)
             proc = subprocess.run(
                 [
                     sys.executable,
-                    str(self._script_path()),
+                    str(script),
                     "--backend",
                     "ai-studio",
                     "--mode",
@@ -656,6 +688,7 @@ class TestDetachedDelegateLedger(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 env=env,
+                cwd=td,
                 timeout=30,
             )
             self.assertEqual(proc.returncode, 2)
@@ -676,10 +709,12 @@ class TestDetachedDelegateLedger(unittest.TestCase):
             self.assertEqual(stderr_path.stat().st_mode & 0o777, 0o600)
 
             st = subprocess.run(
-                [sys.executable, str(self._script_path()), "--status", run_id, "--runs-dir", str(runs_dir)],
+                [sys.executable, str(script), "--status", run_id, "--runs-dir", str(runs_dir)],
                 capture_output=True,
                 text=True,
                 timeout=15,
+                env=env,
+                cwd=td,
             )
             self.assertEqual(st.returncode, 0)
             snap = json.loads(st.stdout)
@@ -688,10 +723,12 @@ class TestDetachedDelegateLedger(unittest.TestCase):
             self.assertEqual(snap["output"]["error"], "missing_api_key")
 
             res = subprocess.run(
-                [sys.executable, str(self._script_path()), "--resume", "latest", "--runs-dir", str(runs_dir)],
+                [sys.executable, str(script), "--resume", "latest", "--runs-dir", str(runs_dir)],
                 capture_output=True,
                 text=True,
                 timeout=15,
+                env=env,
+                cwd=td,
             )
             self.assertEqual(res.returncode, 2)
             res_out = json.loads(res.stdout)
@@ -699,10 +736,12 @@ class TestDetachedDelegateLedger(unittest.TestCase):
             self.assertEqual(res_out["error"], "missing_api_key")
 
             ls = subprocess.run(
-                [sys.executable, str(self._script_path()), "--list-runs", "--runs-dir", str(runs_dir)],
+                [sys.executable, str(script), "--list-runs", "--runs-dir", str(runs_dir)],
                 capture_output=True,
                 text=True,
                 timeout=15,
+                env=env,
+                cwd=td,
             )
             self.assertEqual(ls.returncode, 0)
             runs = json.loads(ls.stdout)["runs"]
@@ -940,11 +979,11 @@ class TestDetachedDelegateLedger(unittest.TestCase):
             subproj = Path(td) / "subproj"
             subproj.mkdir()
             runs_dir = Path(td) / "runs"
-            env = {k: v for k, v in os.environ.items() if k not in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "AI_STUDIO_API_KEY_FILE", "DELEGATE_NO_DETACH")}
+            script, env = self._isolated_cli_fixture(td)
             res = subprocess.run(
                 [
                     sys.executable,
-                    str(self._script_path()),
+                    str(script),
                     "--detach",
                     "--backend",
                     "ai-studio",
@@ -972,7 +1011,7 @@ class TestDetachedDelegateLedger(unittest.TestCase):
             list_res = subprocess.run(
                 [
                     sys.executable,
-                    str(self._script_path()),
+                    str(script),
                     "--list-runs",
                     "--runs-dir",
                     str(runs_dir),
@@ -982,13 +1021,15 @@ class TestDetachedDelegateLedger(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 timeout=10,
+                env=env,
+                cwd=td,
             )
             self.assertEqual(list_res.returncode, 0)
             self.assertIn(run_id, list_res.stdout)
             status_res = subprocess.run(
                 [
                     sys.executable,
-                    str(self._script_path()),
+                    str(script),
                     "--status",
                     run_id,
                     "--runs-dir",
@@ -999,6 +1040,8 @@ class TestDetachedDelegateLedger(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 timeout=10,
+                env=env,
+                cwd=td,
             )
             self.assertEqual(status_res.returncode, 0)
             self.assertIn(f"run_id={run_id}", status_res.stdout)
@@ -1163,6 +1206,25 @@ class TestDetachedDelegateLedger(unittest.TestCase):
                 {"run_id": rid_sym, "state": "done", "cwd": str(real_proj), "created_at": time.time(), "updated_at": time.time()},
             )
             self.assertEqual(mod._resolve_run_id(runs_dir, "latest", str(sym_proj)), rid_sym)
+
+
+
+
+# These tests use the real local result writer; isolate it even outside the offline sandbox.
+def setUpModule():
+    import tempfile
+    from pathlib import Path
+    from unittest.mock import patch
+    import delegate_records
+    global _private_records_tmp, _private_records_patch
+    _private_records_tmp = tempfile.TemporaryDirectory()
+    _private_records_patch = patch.object(delegate_records, "RECORD_HOME", Path(_private_records_tmp.name) / "private")
+    _private_records_patch.start()
+
+
+def tearDownModule():
+    _private_records_patch.stop()
+    _private_records_tmp.cleanup()
 
 
 if __name__ == "__main__":

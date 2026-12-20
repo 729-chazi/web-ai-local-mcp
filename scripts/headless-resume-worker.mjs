@@ -15,6 +15,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
+import { createHash } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 
 const APP_MENTION_NAME = 'Web AI Local MCP';
@@ -774,14 +775,15 @@ async function injectCookiesIntoBrowser(port, accountId) {
   }
 }
 
-function buildInspectPageExpr(expectedConvId = '') {
+function buildInspectPageExpr(expectedConvId = '', expectedUserSuffix = '') {
   return `(() => {
   const href = String(location.href || '');
   const pathname = String(location.pathname || '');
   const expectedId = ${JSON.stringify(String(expectedConvId || ''))};
   const convMatch = pathname.match(/^\\/(?:u\\/\\d+\\/)?app\\/([A-Za-z0-9_-]+)(?:\\/|$)/);
-  const onTargetConv = !expectedId || Boolean(convMatch && convMatch[1] === expectedId);
-  const onBareAppHome = /^\\/(?:u\\/\\d+\\/)?app\\/?$/.test(pathname);
+  const geminiOrigin = location.origin === "https://gemini.google.com";
+  const onTargetConv = geminiOrigin && (!expectedId || Boolean(convMatch && convMatch[1] === expectedId));
+  const onBareAppHome = geminiOrigin && /^\\/(?:u\\/\\d+\\/)?app\\/?$/.test(pathname);
   const isVisibleEl = (el) => {
     if (!el) return false;
     const r = el.getBoundingClientRect();
@@ -835,6 +837,38 @@ function buildInspectPageExpr(expectedConvId = '') {
       break;
     }
   }
+  // Observe only turn count and whether the last user turn matches the
+  // proposed continuation. No user message text leaves this expression.
+  let userTurnCount = 0;
+  let userTurnMatches = false;
+  const expectedSuffix = ${JSON.stringify(String(expectedUserSuffix || ''))};
+  const cleanTurn = value => String(value || '').replace(/\\s+/g,' ').trim();
+  for (const sel of ['user-query','[data-message-author-role="user"]','.user-query-container']) {
+    const turns = Array.from(document.querySelectorAll(sel));
+    if (!turns.length) continue;
+    userTurnCount = turns.length;
+    const last = turns[turns.length - 1];
+    const content = last.querySelector('query-text, .query-text, [data-test-id="user-query-content"]') || last;
+    const actual = cleanTurn(content.innerText || content.textContent || '');
+    const fullActual = cleanTurn(last.innerText || last.textContent || '');
+    const suffix = cleanTurn(expectedSuffix);
+    const mention = ${JSON.stringify(APP_MENTION_NAME)};
+    const mentionLower = mention.toLowerCase();
+    const suffixLower = suffix.toLowerCase();
+    const actualLower = actual.toLowerCase();
+    const fullLower = fullActual.toLowerCase();
+    const maxLen = mention.length + suffix.length + 32;
+    userTurnMatches = Boolean(suffix) && (
+      actual === suffix
+      || actual === mention + ' ' + suffix
+      || actual === '@' + mention + ' ' + suffix
+      || actual === suffix + ' ' + mention
+      || actual === suffix + ' @' + mention
+      || (actualLower.includes(suffixLower) && actualLower.includes(mentionLower) && actual.length <= maxLen)
+      || (fullLower.includes(suffixLower) && fullLower.includes(mentionLower) && fullActual.length <= maxLen)
+    );
+    break;
+  }
   const composerSelectors = [
     'rich-textarea div.ql-editor[contenteditable="true"]',
     'input-container div.ql-editor[contenteditable="true"]',
@@ -870,6 +904,8 @@ function buildInspectPageExpr(expectedConvId = '') {
     generating,
     respCount,
     latestTextLen: latestText.length,
+    userTurnCount,
+    userTurnMatches,
     composerFound,
     composerText,
     hasSentinel,
@@ -1531,10 +1567,13 @@ async function performResumeInHeadless({
   url,
   accountId,
   lastFingerprint = '',
+  lastFingerprintHash = '',
   pollMode = false,
   lockModel = undefined,
   delegateTaskId = '',
   delegatePrompt = '',
+  resumeAttemptId = '',
+  observePending = null,
 }) {
   if (!GEMINI_URL_RE.test(url)) {
     throw new Error('安全拦截：仅允许监听 https://gemini.google.com/app/... 会话链接');
@@ -1543,7 +1582,28 @@ async function performResumeInHeadless({
     throw new Error(`无效的账号 ID: ${accountId}`);
   }
   const expectedConvId = (url.match(/\/app\/([A-Za-z0-9_-]+)/) || [])[1] || '';
-  const inspectExpr = buildInspectPageExpr(expectedConvId);
+  const observedSuffix = observePending?.kind === 'nudge' ? String(delegatePrompt || '').trim()
+    : observePending?.kind === 'sentinel' ? RESUME_SUFFIX : '';
+  const inspectExpr = buildInspectPageExpr(expectedConvId, observedSuffix);
+  // All mutating DOM actions check origin and exact conversation inside the
+  // same evaluation. No global keys or text injection on an uncertain page.
+  const guarded = cdp => ({
+    evalJs: (expr, timeout) => cdp.evalJs(`(() => {
+      const match = location.pathname.match(/^\\/(?:u\\/\\d+\\/)?app\\/([A-Za-z0-9_-]+)(?:\\/|$)/);
+      if (location.origin !== 'https://gemini.google.com' || !match || match[1] !== ${JSON.stringify(expectedConvId)}) throw new Error('target conversation changed');
+      return (${expr});
+    })()`, timeout),
+    send: async () => { throw new Error('global input disabled for guarded conversation'); },
+  });
+  const progressMeter = value => ({
+    user_turns: Number.isInteger(value.userTurnCount) ? value.userTurnCount : null,
+    model_turns: Number.isInteger(value.respCount) ? value.respCount : null,
+    visible_chars: Number.isInteger(value.latestTextLen) ? value.latestTextLen : null,
+    fingerprint_hash: createHash('sha256').update(String(value.fingerprint || '')).digest('hex'),
+  });
+  const hasTurnEvidence = (value, before) => Boolean(value && value.onTargetConv && !value.isLogin
+    && Number.isInteger(before) && before > 0 && Number.isInteger(value.userTurnCount)
+    && value.userTurnCount > before && value.userTurnMatches === true);
 
   const runAttempt = async (forceSync) => {
     let entry;
@@ -1568,16 +1628,22 @@ async function performResumeInHeadless({
       await cdp.send('Page.bringToFront');
       await cdp.send('Page.navigate', { url });
 
-      // 等待目标会话内容与输入框完成水合，并立即识别未登录/跳回首页/账号不匹配
+      // The app can briefly show its home composer while the target route
+      // and authenticated conversation hydrate. Never send on that page.
       let state = null;
       let bareHomeTicks = 0;
-      const loadDeadline = Date.now() + 30000;
+      let retriedTarget = false;
+      let ready = false;
+      const loadStarted = Date.now();
+      const loadDeadline = loadStarted + 30000;
+      const isTargetReady = value => value && value.onTargetConv && value.composerFound
+        && !value.isLogin && (value.generating || (value.respCount > 0 && value.latestTextLen > 0));
       while (Date.now() < loadDeadline) {
         await sleep(800);
         try {
           state = await cdp.evalJs(inspectExpr);
         } catch {
-          // 页面跳转期间旧执行上下文可能销毁，继续重试直到新页面就绪
+          state = null;  // Navigation destroyed the old execution context.
           continue;
         }
         if (!state) continue;
@@ -1590,59 +1656,79 @@ async function performResumeInHeadless({
         }
         if (expectedConvId && !state.onTargetConv && state.onBareAppHome && state.composerFound) {
           bareHomeTicks += 1;
-          if (bareHomeTicks >= 2) {
-            return {
-              ok: false,
-              reason: 'wrong_account_or_missing',
-              error: `账号 ${accountId} 无法打开该会话（被跳回 Gemini 首页，可能属于其他 Google 账号）`,
-            };
+          if (!retriedTarget && bareHomeTicks >= 2 && Date.now() - loadStarted >= 8000) {
+            // One same-account, same-URL recovery; original deadline is unchanged.
+            retriedTarget = true;
+            bareHomeTicks = 0;
+            state = null;
+            await cdp.send('Page.navigate', { url }, Math.max(1, loadDeadline - Date.now())).catch(() => {});
           }
           continue;
         }
         bareHomeTicks = 0;
-        if (state.onTargetConv && state.composerFound && state.respCount > 0 && state.latestTextLen > 0) {
-          // 若尚未检测到暗号且未在生成中，多等 1 次短暂稳定帧，避免长会话最后一条消息尚未水合完
+        if (isTargetReady(state)) {
           if (!state.hasSentinel && !state.generating) {
             const prevLen = state.latestTextLen;
             const prevCount = state.respCount;
             await sleep(700);
-            try {
-              const settled = await cdp.evalJs(inspectExpr);
-              if (settled) {
-                state = settled;
-                if (settled.latestTextLen !== prevLen || settled.respCount !== prevCount) {
-                  await sleep(700);
-                  const settled2 = await cdp.evalJs(inspectExpr).catch(() => null);
-                  if (settled2) state = settled2;
-                }
-              }
-            } catch {}
+            const settled = await cdp.evalJs(inspectExpr).catch(() => null);
+            state = settled;
+            if (!isTargetReady(state)) continue;
+            if (state.latestTextLen !== prevLen || state.respCount !== prevCount) {
+              await sleep(700);
+              state = await cdp.evalJs(inspectExpr).catch(() => null);
+              if (!isTargetReady(state)) continue;
+            }
           }
+          ready = true;
           break;
         }
       }
-      if (!state) {
-        return { ok: false, reason: 'load_timeout', error: '会话页面加载超时' };
+      if (!ready) {
+        if (state && expectedConvId && !state.onTargetConv) {
+          return {
+            ok: false,
+            reason: 'wrong_account_or_missing',
+            error: `账号 ${accountId} 等待后仍未进入目标会话（可能暂未加载或会话不可访问），未发送续接消息`,
+          };
+        }
+        return { ok: false, reason: state && !state.composerFound ? 'no_composer' : 'load_timeout',
+          error: '目标会话尚未加载完成，未发送续接消息' };
       }
-      if (state.isLogin) {
-        return {
-          ok: false,
-          reason: 'auth_required',
-          error: `账号 ${accountId} 无头浏览器未登录或登录态已失效，请在设置面板点击「登录无头账号」完成一次登录`,
-        };
+      if (observePending) {
+        // An earlier click may have happened. This path remains read-only
+        // (including model and permissions) until a matching new turn or
+        // conversation progression proves the pending ticket is no longer active.
+        if (observedSuffix && hasTurnEvidence(state, observePending.user_turns)) {
+          return { ok: true, reason: 'resume_observed', resume_attempt: observePending };
+        }
+        const curFpHash = createHash('sha256').update(String(state.fingerprint || '')).digest('hex');
+        const progressedPastSentinel = Boolean(
+          observePending.kind === 'sentinel'
+          && observePending.fingerprint_hash
+          && (
+            (curFpHash !== observePending.fingerprint_hash && !state.hasSentinel)
+            || (Number.isInteger(observePending.user_turns) && observePending.user_turns > 0
+                && Number.isInteger(state.userTurnCount) && state.userTurnCount > observePending.user_turns
+                && !state.hasSentinel)
+          )
+        );
+        const unknownResolved = Boolean(
+          observePending.kind === 'unknown' && (state.generating || !state.hasSentinel)
+        );
+        if (progressedPastSentinel || unknownResolved) {
+          return {
+            ok: true,
+            reason: 'resume_observed',
+            resume_attempt: observePending,
+            cleared_without_resume: true,
+          };
+        }
+        return { ok: false, reason: 'submit_observation_pending', error: '上次续接提交待确认，未重复发送' };
       }
-      if (expectedConvId && !state.onTargetConv) {
-        return {
-          ok: false,
-          reason: 'wrong_account_or_missing',
-          error: `账号 ${accountId} 无法打开该会话（页面未停留在目标会话）`,
-        };
-      }
-      if (!state.composerFound) {
-        return { ok: false, reason: 'no_composer', error: '未找到 Gemini 输入框' };
-      }
+      const safe = guarded(cdp);
       // 在检查 generating/sentinel 前优先处理内联 MCP 权限确认弹窗（等待权限确认时 Gemini 常仍显示生成中状态）
-      const approvedNow = await tryAutoApproveInHeadless(cdp);
+      const approvedNow = await tryAutoApproveInHeadless(safe);
       if (approvedNow && approvedNow.clicked) {
         await sleep(900);
         return {
@@ -1654,7 +1740,7 @@ async function performResumeInHeadless({
       }
       let fp = String(state.fingerprint || '');
       if (state.generating) {
-        return { ok: pollMode, reason: 'still_generating', fingerprint: fp };
+        return { ok: pollMode, reason: 'still_generating', fingerprint: fp, progress_meter: progressMeter(state) };
       }
       let isDelegateNudge = false;
       if (!state.hasSentinel) {
@@ -1664,7 +1750,11 @@ async function performResumeInHeadless({
           return { ok: pollMode, reason: pollMode ? 'idle' : 'no_sentinel', fingerprint: fp };
         }
         await sleep(1500);
-        const approvedLater = await tryAutoApproveInHeadless(cdp);
+        const waitingState = await cdp.evalJs(inspectExpr).catch(() => null);
+        if (!isTargetReady(waitingState)) {
+          return { ok: false, reason: 'conversation_not_ready', error: '目标会话状态尚未确认，未发送续接消息' };
+        }
+        const approvedLater = await tryAutoApproveInHeadless(safe);
         if (approvedLater && approvedLater.clicked) {
           await sleep(900);
           return {
@@ -1675,23 +1765,25 @@ async function performResumeInHeadless({
           };
         }
         const recheck = await cdp.evalJs(inspectExpr).catch(() => null);
-        if (recheck) {
-          state = recheck;
-          fp = String(recheck.fingerprint || '');
-          if (recheck.generating) {
-            return { ok: pollMode, reason: 'still_generating', fingerprint: fp };
-          }
+        if (!isTargetReady(recheck)) {
+          return { ok: false, reason: 'conversation_not_ready', error: '目标会话状态尚未确认，未发送续接消息' };
+        }
+        state = recheck;
+        fp = String(recheck.fingerprint || '');
+        if (recheck.generating) {
+          return { ok: pollMode, reason: 'still_generating', fingerprint: fp, progress_meter: progressMeter(state) };
         }
         isDelegateNudge = !state.hasSentinel;
       }
-      if (!isDelegateNudge && lastFingerprint && fp && fp === lastFingerprint) {
+      if (!isDelegateNudge && fp && ((lastFingerprint && fp === lastFingerprint)
+          || (lastFingerprintHash && createHash('sha256').update(fp).digest('hex') === lastFingerprintHash))) {
         return { ok: true, reason: 'already_resumed', fingerprint: fp };
       }
       if (state.composerText && state.composerText.length > 0) {
         return { ok: false, reason: 'draft_present', fingerprint: fp };
       }
 
-      const modelLock = await ensureLockedModelInHeadless(cdp, lockModel).catch(() => ({
+      const modelLock = await ensureLockedModelInHeadless(safe, lockModel).catch(() => ({
         ok: false,
         status: 'error',
       }));
@@ -1706,29 +1798,36 @@ async function performResumeInHeadless({
         };
       }
 
-      // 聚焦主输入框并用真 CDP Input.insertText 输入 @Web AI Local MCP
-      const focused = await cdp.evalJs(`(() => {
-        const sels = [
-          'rich-textarea div.ql-editor[contenteditable="true"]',
+      const beforeInput = await cdp.evalJs(inspectExpr).catch(() => null);
+      if (!isTargetReady(beforeInput) || beforeInput.generating || beforeInput.composerText) {
+        return { ok: false, reason: 'conversation_not_ready', error: '输入前未能确认目标会话处于可续接状态，未发送续接消息' };
+      }
+      if ((!isDelegateNudge && !beforeInput.hasSentinel) || (isDelegateNudge && beforeInput.hasSentinel)
+          || String(beforeInput.fingerprint || '') !== fp) {
+        return { ok: false, reason: 'conversation_changed', error: '目标会话已变化，下次巡检重新判断' };
+      }
+
+      const insertText = async (text, requireEmpty) => safe.evalJs(`(() => {
+        for (const sel of ['rich-textarea div.ql-editor[contenteditable="true"]',
           'input-container div.ql-editor[contenteditable="true"]',
-          'main div.ql-editor[contenteditable="true"]',
-        ];
-        for (const s of sels) {
-          const el = document.querySelector(s);
-          if (el) { el.focus(); el.click(); return true; }
+          'main div.ql-editor[contenteditable="true"]']) {
+          const el = document.querySelector(sel);
+          if (!el || !el.isConnected) continue;
+          if (${JSON.stringify(requireEmpty)} && (el.innerText || el.textContent || '').trim()) return false;
+          el.focus();
+          if (document.activeElement !== el && !el.contains(document.activeElement)) return false;
+          return document.execCommand('insertText', false, ${JSON.stringify(text)});
         }
         return false;
-      })()`);
-      if (!focused) return { ok: false, reason: 'focus_failed' };
-
-      await sleep(180);
-      await cdp.send('Input.insertText', { text: `@${APP_MENTION_NAME}` });
-
+      })()`).catch(() => false);
+      if (!await insertText(`@${APP_MENTION_NAME}`, true)) {
+        return { ok: false, reason: 'focus_failed', error: '无法在目标会话输入续接消息，未发送' };
+      }
       // 等待官方 @Web AI Local MCP 联想菜单出现并点击
       let picked = false;
       const menuDeadline = Date.now() + 5000;
       while (Date.now() < menuDeadline) {
-        picked = await cdp.evalJs(`(() => {
+        picked = await safe.evalJs(`(() => {
           const target = ${JSON.stringify(APP_MENTION_NAME.toLowerCase())};
           const sels = [
             '[role="listbox"] [role="option"]',
@@ -1753,71 +1852,51 @@ async function performResumeInHeadless({
 
       const suffixText = isDelegateNudge ? String(delegatePrompt || '').trim() : RESUME_SUFFIX;
       await sleep(picked ? 300 : 180);
-      await cdp.send('Input.insertText', { text: ` ${suffixText}` });
+      if (!await insertText(` ${suffixText}`, false)) return { ok: false, reason: 'focus_failed', error: '未能完整输入续接消息，未发送' };
       await sleep(300);
 
-      const clickedSend = await cdp.evalJs(`(() => {
-        const sels = [
-          'button.send-button',
-          'button[aria-label*="Send" i]',
-          'button[aria-label*="发送"]',
-          'button[mattooltip*="Send" i]',
-          'button[mattooltip*="发送"]',
-        ];
-        for (const sel of sels) {
-          for (const btn of document.querySelectorAll(sel)) {
-            const r = btn.getBoundingClientRect();
-            if (r.width > 0 && r.height > 0 && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
-              btn.click();
-              return true;
+      const beforeSend = await cdp.evalJs(inspectExpr).catch(() => null);
+      const clean = value => String(value || '').replace(/\s+/g,' ').trim();
+      if (!isTargetReady(beforeSend) || beforeSend.generating
+          || String(beforeSend.fingerprint || '') !== fp
+          || !Number.isInteger(beforeSend.userTurnCount) || beforeSend.userTurnCount <= 0
+          || beforeSend.userTurnCount !== state.userTurnCount
+          || !clean(beforeSend.composerText).includes(clean(suffixText))) {
+        return { ok: false, reason: 'conversation_changed', error: '发送前无法确认目标会话和完整内容，未发送续接消息' };
+      }
+      const attempt = {id: resumeAttemptId, kind: isDelegateNudge ? 'nudge' : 'sentinel',
+        user_turns: beforeSend.userTurnCount, fingerprint_hash: createHash('sha256').update(fp).digest('hex')};
+      let clicked;
+      try {
+        clicked = await safe.evalJs(`(() => {
+          for (const sel of ['button.send-button','button[aria-label*="Send" i]',
+              'button[aria-label*="发送"]','button[mattooltip*="Send" i]','button[mattooltip*="发送"]']) {
+            for (const btn of document.querySelectorAll(sel)) {
+              const r = btn.getBoundingClientRect();
+              if (r.width > 0 && r.height > 0 && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
+                btn.click();
+                return true;
+              }
             }
           }
-        }
-        return false;
-      })()`);
-
-      if (!clickedSend) {
-        await cdp.send('Input.dispatchKeyEvent', {
-          type: 'keyDown',
-          key: 'Enter',
-          code: 'Enter',
-          windowsVirtualKeyCode: 13,
-          nativeVirtualKeyCode: 13,
-        });
-        await cdp.send('Input.dispatchKeyEvent', {
-          type: 'keyUp',
-          key: 'Enter',
-          code: 'Enter',
-          windowsVirtualKeyCode: 13,
-          nativeVirtualKeyCode: 13,
-        });
+          return false;
+        })()`);
+      } catch {
+        // Click reply can be lost; no Enter or second click.
+        return { ok: false, reason: 'submit_unconfirmed', resume_attempt: attempt };
       }
-
-      // 等待输入框清空或进入生成态，确认请求已发出后再切回 about:blank
+      if (clicked !== true) return { ok: false, reason: 'send_button_missing', error: '没有可确认的发送按钮，未发送续接消息' };
+      const confirmExpr = buildInspectPageExpr(expectedConvId, suffixText);
       const confirmDeadline = Date.now() + 4500;
-      let submitted = false;
+      let confirmed = false;
       while (Date.now() < confirmDeadline) {
         await sleep(300);
-        try {
-          const post = await cdp.evalJs(inspectExpr);
-          if (post && (post.generating || (post.composerFound && !post.composerText))) {
-            submitted = true;
-            break;
-          }
-        } catch {}
+        const post = await cdp.evalJs(confirmExpr).catch(() => null);
+        if (hasTurnEvidence(post, attempt.user_turns)) { confirmed = true; break; }
       }
-      if (!submitted) {
-        return { ok: false, reason: 'submit_unconfirmed' };
-      }
-
-      await sleep(400);
-      return {
-        ok: true,
-        reason: isDelegateNudge ? 'delegate_nudged' : 'resumed',
-        pickedMention: !!picked,
-        fingerprint: fp,
-        modelLock,
-      };
+      if (!confirmed) return { ok: false, reason: 'submit_unconfirmed', resume_attempt: attempt };
+      return { ok: true, reason: isDelegateNudge ? 'delegate_nudged' : 'resumed',
+        pickedMention: !!picked, fingerprint: fp, modelLock, resume_attempt: attempt };
     } finally {
       // 切回 about:blank 释放页面持续渲染占用（无论是否触发发送）
       try {
@@ -1989,7 +2068,8 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
         ok: false,
         status: 'error',
       }));
-      // Only the never-submitted new conversation may recover a missing picker via a single reload.
+      // Only the never-submitted new conversation may recover a missing picker.
+      // Recheck identity and the same exact lock; never pick a different model.
       const isFreshHome = (v) => Boolean(
         v && /^https:\/\/gemini\.google\.com\/(?:u\/\d+\/)?app\/?(?:[?#].*)?$/.test(String(v.href || ''))
           && !v.isLogin && !v.generating && !v.uploading && !v.composerText
@@ -2000,6 +2080,7 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
           return { ok: false, needs_human: true, reason: 'auth_required', failure_stage: 'authentication', submission_state: 'not_sent', error: 'Gemini 登录态需要确认' };
         }
         if (isFreshHome(preReload)) {
+          // Reload once instead of waiting passively on a half-hydrated SPA shell.
           const reloadAt = Date.now();
           await cdp.send('Page.bringToFront').catch(() => {});
           await cdp.send('Page.navigate', { url: 'https://gemini.google.com/app' }, Math.min(15000, Math.max(3000, totalDeadline - Date.now()))).catch(() => {});
@@ -2048,9 +2129,7 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
         const quotaNote = modelLock.quotaHint ? `；${modelLock.quotaHint}` : '';
         return {
           ok: false,
-          reason: 'model_lock_blocked',
-          failure_stage: 'model_settings',
-          submission_state: 'not_sent',
+          reason: 'model_lock_blocked', failure_stage: 'model_settings', submission_state: 'not_sent',
           status: modelLock.status || 'failed',
           modelLock,
           error: `无法切回锁定模型「${modelLock.target || lockModel || process.env.MCP_HEADLESS_LOCK_MODEL || ''}」，已拦截派发（${modelLock.status || 'failed'}${quotaNote}${diagNote}）`,
@@ -2635,43 +2714,25 @@ async function applyAistudioToolToggles(cdp) {
   return { result: check.out, groundingStillOn: Boolean(!wanted[0].on && grounding && grounding.on) };
 }
 
-async function runAiStudioWebInHeadless({
-  promptText,
-  attachments = [],
-  accountId = 'acct-1',
-  model = 'Pro',
-  thinking = 'high',
-  timeoutMs = 180000,
-  keepSession = false,
-}) {
-  if (!ACCOUNT_ID_RE.test(accountId)) {
-    throw new Error(`无效的账号 ID: ${accountId}`);
-  }
-  // 这个号还留着上一个追问对话：同一个浏览器只有一个页面，不能同时开第二个对话
-  if (accountHasKeptSession(accountId)) {
-    return { ok: false, reason: 'account_busy', error: `账号 ${accountId} 正在进行另一个追问对话` };
-  }
-  let keptSession = false;
-  const cleanPrompt = String(promptText || '').trim();
-  if (!cleanPrompt) {
-    return { ok: false, reason: 'empty_prompt', error: 'AI Studio 网页端提示词不能为空' };
-  }
-  const targetModel = String(model || 'Pro').trim().slice(0, 48) || 'Pro';
-  const targetThinking = String(thinking || 'high').trim().toLowerCase() || 'high';
-  const checked = validateAttachmentList(attachments);
-  if (!checked.ok) return checked;
-  const safeFiles = checked.files;
-
-  const clampedTimeout = Math.max(15000, Math.min(Number(timeoutMs) || 180000, 1200000));
-  const totalDeadline = Date.now() + clampedTimeout;
-  const isTimedOut = () => Date.now() >= totalDeadline;
-
-  const inspectExpr = `(() => {
+function buildAiStudioInspectExpr() {
+  return `(() => {
     const href = location.href;
     const isLogin =
       href.includes('accounts.google.com') ||
       href.includes('ServiceLogin') ||
       Boolean(document.querySelector('input[type="password"]'));
+    const actuallyVisible = el => {
+      if (!el || el.isConnected === false) return false;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
+      for (let n = el; n; n = n.parentElement || n.getRootNode?.()?.host || null) {
+        if (n.hidden || n.getAttribute?.('aria-hidden') === 'true') return false;
+        const style = getComputedStyle(n);
+        if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse'
+            || (style.opacity !== '' && style.opacity != null && Number(style.opacity) <= 0)) return false;
+      }
+      return true;
+    };
     const quotaRe = /(?:quota\\s*exceeded|rate\\s*limit|resource\\s*exhausted|daily\\s*limit|too\\s*many\\s*requests|reached\\s*(?:your|the)\\s*limit|exceeded\\s*your\\s*current\\s*quota|超出配额|额度已用完|今日额度|请求过于频繁)/i;
     const errorBanners = Array.from(
       document.querySelectorAll(
@@ -2680,14 +2741,23 @@ async function runAiStudioWebInHeadless({
     )
       .filter((el) => {
         if (el.closest('ms-chat-turn, ms-prompt-input-wrapper, ms-autosize-textarea')) return false;
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0;
+        return actuallyVisible(el);
       })
       .map((el) => (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim())
       .filter(Boolean);
     const quotaHit = errorBanners.find((t) => quotaRe.test(t)) || '';
     const permRe = /(?:permission\\s*denied|权限遭拒|failed\\s*to\\s*generate\\s*content)/i;
     const permHit = errorBanners.find((t) => permRe.test(t)) || '';
+    // Match only short UI failure notices, never arbitrary model prose or
+    // pasted code. The visible inline internal-error turn is not a quota hit.
+    const classifyGenerationError = value => {
+      const text = String(value || '').replace(/\\s+/g,' ').replace(/^error(?:_outline)?\\s+/i,'').trim();
+      if (text.length > 240 || text.startsWith('{') || text.startsWith('\`\`\`')) return '';
+      if (/^(?:an internal error has occurred|internal server error|发生内部错误|内部错误)(?:[.!。！]|$)/i.test(text)) return 'internal_error';
+      if (/^(?:service unavailable|the service is temporarily unavailable|temporarily unavailable|backend error|服务暂不可用)(?:[.!。！]|$)/i.test(text)) return 'service_unavailable';
+      return '';
+    };
+    const bannerGenerationError = errorBanners.map(classifyGenerationError).find(Boolean) || '';
 
     const composerSels = [
       'textarea[aria-label="Enter a prompt"]',
@@ -2704,8 +2774,7 @@ async function runAiStudioWebInHeadless({
     let composer = null;
     for (const sel of composerSels) {
       for (const el of document.querySelectorAll(sel)) {
-        const r = el.getBoundingClientRect();
-        if (r.width > 0 && r.height > 0 && !el.closest('mat-dialog-container, [role="dialog"]')) {
+        if (actuallyVisible(el) && !el.closest('mat-dialog-container, [role="dialog"]')) {
           composer = el;
           break;
         }
@@ -2726,8 +2795,7 @@ async function runAiStudioWebInHeadless({
         if (btn.closest('aside, ms-run-settings, [data-test-id*="settings" i], mat-dialog-container, [role="dialog"]')) continue;
         const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
         if (aria.includes('sequence')) continue;
-        const r = btn.getBoundingClientRect();
-        if (r.width > 0 && r.height > 0 && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
+        if (actuallyVisible(btn) && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
           generating = true;
           break;
         }
@@ -2737,8 +2805,7 @@ async function runAiStudioWebInHeadless({
     if (!generating) {
       for (const el of document.querySelectorAll('run-button, button.run-button, [role="status"]')) {
         if (el.closest('ms-chat-turn, ms-prompt-input-wrapper, aside, ms-run-settings')) continue;
-        const r = el.getBoundingClientRect();
-        if (r.width <= 0 || r.height <= 0) continue;
+        if (!actuallyVisible(el)) continue;
         if (/Running\\.\\.\\./.test(el.innerText || el.textContent || '')) {
           generating = true;
           break;
@@ -2748,8 +2815,7 @@ async function runAiStudioWebInHeadless({
     if (!generating) {
       for (const btn of document.querySelectorAll('run-button button, button.run-button, button[type="submit"], button')) {
         if (btn.closest('aside, ms-run-settings, [data-test-id*="settings" i], mat-dialog-container, [role="dialog"]')) continue;
-        const r = btn.getBoundingClientRect();
-        if (r.width <= 0 || r.height <= 0 || btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
+        if (!actuallyVisible(btn) || btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
         const rawTxt = (btn.innerText || btn.textContent || '').trim();
         if (/^(?:progress_activity\\s*)?stop$/i.test(rawTxt) || rawTxt === '停止') {
           generating = true;
@@ -2785,8 +2851,7 @@ async function runAiStudioWebInHeadless({
     let modelTurns = [];
     for (const sel of modelTurnSels) {
       const found = Array.from(document.querySelectorAll(sel)).filter((el) => {
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0;
+        return actuallyVisible(el);
       });
       if (found.length > 0) {
         modelTurns = found;
@@ -2795,29 +2860,53 @@ async function runAiStudioWebInHeadless({
     }
     const latestTurnEl = modelTurns.length > 0 ? modelTurns[modelTurns.length - 1] : null;
     const latestTurnText = latestTurnEl ? extractModelTurnText(latestTurnEl) : '';
-    const hasTurnErrorDom = Boolean(
-      latestTurnEl &&
-        (latestTurnEl.querySelector('.error-message, .turn-error, ms-error-banner, [role="alert"]') ||
-          Array.from(latestTurnEl.querySelectorAll('mat-icon')).some((ic) =>
-            /^(?:error|error_outline|warning)$/i.test((ic.innerText || ic.textContent || '').trim())
-          ))
-    );
+    const visibleErrorNode = actuallyVisible;
+    const hasTurnErrorDom = Boolean(latestTurnEl && (
+      Array.from(latestTurnEl.querySelectorAll('.error-message, .turn-error, ms-error-banner, ms-error-message, [role="alert"]')).some(visibleErrorNode)
+      || Array.from(latestTurnEl.querySelectorAll('mat-icon')).some(ic =>
+        visibleErrorNode(ic) && /^(?:error|error_outline|warning)$/i.test((ic.innerText || ic.textContent || '').trim()))));
     const trimmedTurn = latestTurnText.trim();
-    const turnPermHit =
-      !generating &&
-      hasTurnErrorDom &&
-      trimmedTurn &&
-      trimmedTurn.length < 240 &&
-      !trimmedTurn.startsWith('{') &&
-      !trimmedTurn.startsWith('\`\`\`') &&
-      permRe.test(trimmedTurn)
-        ? trimmedTurn
-        : '';
+    let inlineGenerationError = '';
+    const visibleChatTurns = Array.from(document.querySelectorAll('ms-chat-turn')).filter(visibleErrorNode);
+    const latestChatTurn = visibleChatTurns[visibleChatTurns.length - 1] || latestTurnEl;
+    const latestRole = String(latestChatTurn?.getAttribute('data-turn-role') || '').toLowerCase();
+    if (latestChatTurn && latestRole !== 'user' && latestRole !== 'human') {
+      const markers = Array.from(latestChatTurn.querySelectorAll(
+        '.error-message, .turn-error, ms-error-banner, ms-error-message, [role="alert"]'));
+      for (const node of markers) {
+        if (!actuallyVisible(node)) continue;
+        inlineGenerationError = classifyGenerationError(node.innerText || node.textContent || '');
+        if (inlineGenerationError) break;
+      }
+      if (!inlineGenerationError && latestChatTurn === latestTurnEl && hasTurnErrorDom)
+        inlineGenerationError = classifyGenerationError(trimmedTurn);
+    }
+    // Inline errors must belong to the most recent chat turn, not a
+    // previous model reply left visible beside a newly submitted user turn.
+    const turnSignal = re => {
+      if (!latestChatTurn || latestRole === 'user' || latestRole === 'human') return '';
+      const onlyUiError = text => text.length < 240 && !text.startsWith('{')
+        && !text.startsWith('\`\`\`') && re.test(text);
+      for (const node of latestChatTurn.querySelectorAll(
+        '.error-message, .turn-error, ms-error-banner, ms-error-message, [role="alert"]')) {
+        if (!actuallyVisible(node)) continue;
+        const text = String(node.innerText || node.textContent || '').trim();
+        if (text && onlyUiError(text)) return text;
+      }
+      return latestChatTurn === latestTurnEl && hasTurnErrorDom && trimmedTurn
+        && onlyUiError(trimmedTurn) ? trimmedTurn : '';
+    };
+    const turnPermHit = turnSignal(permRe);
+    const turnQuotaHit = turnSignal(quotaRe);
     return {
       href,
       isLogin,
-      quotaHit,
-      permHit: permHit || turnPermHit,
+      quotaHit: turnQuotaHit || quotaHit,
+      permHit: turnPermHit || permHit,
+      bannerQuotaHit: quotaHit, turnQuotaHit,
+      bannerPermHit: permHit, turnPermHit,
+      generationError: inlineGenerationError ? {code:inlineGenerationError,scope:'turn'}
+        : bannerGenerationError ? {code:bannerGenerationError,scope:'banner'} : null,
       errorBanners: errorBanners.slice(0, 3),
       composerFound: Boolean(composer),
       composerTag: composer ? composer.tagName : '',
@@ -2826,6 +2915,40 @@ async function runAiStudioWebInHeadless({
       latestTurnText,
     };
   })()`;
+}
+
+async function runAiStudioWebInHeadless({
+  promptText,
+  attachments = [],
+  accountId = 'acct-1',
+  model = 'Pro',
+  thinking = 'high',
+  timeoutMs = 180000,
+  keepSession = false,
+}) {
+  if (!ACCOUNT_ID_RE.test(accountId)) {
+    throw new Error(`无效的账号 ID: ${accountId}`);
+  }
+  // 这个号还留着上一个追问对话：同一个浏览器只有一个页面，不能同时开第二个对话
+  if (accountHasKeptSession(accountId)) {
+    return { ok: false, reason: 'account_busy', error: `账号 ${accountId} 正在进行另一个追问对话` };
+  }
+  let keptSession = false;
+  const cleanPrompt = String(promptText || '').trim();
+  if (!cleanPrompt) {
+    return { ok: false, reason: 'empty_prompt', error: 'AI Studio 网页端提示词不能为空' };
+  }
+  const targetModel = String(model || 'Pro').trim().slice(0, 48) || 'Pro';
+  const targetThinking = String(thinking || 'high').trim().toLowerCase() || 'high';
+  const checked = validateAttachmentList(attachments);
+  if (!checked.ok) return checked;
+  const safeFiles = checked.files;
+
+  const clampedTimeout = Math.max(15000, Math.min(Number(timeoutMs) || 180000, 1200000));
+  const totalDeadline = Date.now() + clampedTimeout;
+  const isTimedOut = () => Date.now() >= totalDeadline;
+
+  const inspectExpr = buildAiStudioInspectExpr();
 
   const runAttempt = async (forceSync) => {
     let entry;
@@ -2833,14 +2956,22 @@ async function runAiStudioWebInHeadless({
       entry = await ensureWatcherBrowser(accountId, forceSync);
     } catch (err) {
       if (err && err.code === 'LOGIN_IN_PROGRESS') {
-        return { ok: false, needs_human: true, reason: 'login_in_progress', error: err.message };
+        return { ok: false, needs_human: true, reason: 'login_in_progress', error: err.message, failure_stage: 'authentication', submission_state: 'not_sent' };
       }
-      throw err;
+      return { ok: false, reason: 'worker_unavailable', error: 'AI Studio 浏览器启动失败', failure_stage: 'browser_connect', submission_state: 'not_sent' };
     }
-    const target = await waitForTarget(entry.port, 8000);
-    const cdp = new CdpClient(target.webSocketDebuggerUrl);
-    await cdp.connect();
-    await applyHumanUserAgent(cdp);
+    let cdp;
+    try {
+      const target = await waitForTarget(entry.port, 8000);
+      cdp = new CdpClient(target.webSocketDebuggerUrl);
+      await cdp.connect();
+      await applyHumanUserAgent(cdp);
+    } catch {
+      if (cdp) cdp.close();
+      return { ok: false, reason: 'ui_not_ready', error: 'AI Studio 浏览器连接或页面目标未就绪', failure_stage: 'browser_connect', submission_state: 'not_sent' };
+    }
+    let failureStage = 'navigation';
+    let enteredTurn = false;
     try {
       await cdp.send('Page.enable');
       await cdp.send('Runtime.enable');
@@ -2863,12 +2994,23 @@ async function runAiStudioWebInHeadless({
       });
       await cdp.send('Network.enable').catch(() => {});
       let navStartedAt = Date.now();
-      try {
-        await cdp.send('Page.navigate', { url: 'https://aistudio.google.com/prompts/new_chat' }, 20000);
-      } catch (navErr) {
-        // 这个号的浏览器卡在打开页面这一步：报成可换号的失败，让上层换下一个号，而不是整次复审直接失败
-        return { ok: false, reason: 'ui_not_ready', error: `打开 aistudio.google.com 超时：${String(navErr?.message || navErr).slice(0, 120)}` };
+      let navigated = false;
+      for (let attempt = 0; attempt < 2 && Date.now() + 3000 < totalDeadline; attempt++) {
+        try {
+          navStartedAt = Date.now();
+          await cdp.send('Page.navigate', { url: 'https://aistudio.google.com/prompts/new_chat' },
+            Math.min(20000, Math.max(1000, totalDeadline - Date.now())));
+          navigated = true;
+          break;
+        } catch {
+          if (attempt === 0 && Date.now() + 5000 < totalDeadline) await sleep(1200);
+        }
       }
+      if (!navigated) {
+        return { ok: false, reason: 'ui_not_ready', error: 'AI Studio 页面导航未成功（尚未发送）',
+          failure_stage: 'navigation', submission_state: 'not_sent' };
+      }
+      failureStage = 'composer';
 
       let state = null;
       const loadDeadline = Math.min(totalDeadline, Date.now() + 40000);
@@ -2889,13 +3031,13 @@ async function runAiStudioWebInHeadless({
           return {
             ok: false,
             needs_human: true,
-            reason: 'auth_required',
+            reason: 'auth_required', failure_stage: 'authentication', submission_state: 'not_sent',
             error: `账号 ${accountId} 在 aistudio.google.com 未登录或登录态已失效`,
           };
         }
         loginSince = 0;
         if (state.quotaHit) {
-          return { ok: false, reason: 'quota_exceeded', error: `AI Studio 网页端配额受限：${state.quotaHit}` };
+          return { ok: false, reason: 'quota_exceeded', failure_stage: 'quota', submission_state: 'rejected', error: `AI Studio 网页端配额受限：${state.quotaHit}` };
         }
         if (state.composerFound) break;
       }
@@ -2915,7 +3057,7 @@ async function runAiStudioWebInHeadless({
               continue;
             }
             if (state?.quotaHit) {
-              return { ok: false, reason: 'quota_exceeded', error: `AI Studio 网页端配额受限：${state.quotaHit}` };
+              return { ok: false, reason: 'quota_exceeded', failure_stage: 'quota', submission_state: 'rejected', error: `AI Studio 网页端配额受限：${state.quotaHit}` };
             }
             if (state?.composerFound) break;
           }
@@ -2924,22 +3066,27 @@ async function runAiStudioWebInHeadless({
           return {
             ok: false,
             needs_human: true,
-            reason: 'auth_required',
+            reason: 'auth_required', failure_stage: 'authentication', submission_state: 'not_sent',
             error: `账号 ${accountId} 在 aistudio.google.com 未登录或登录态已失效`,
           };
         }
       }
       if (isTimedOut()) {
-        return { ok: false, reason: 'timeout', error: '等待 AI Studio 网页端就绪超时' };
+        return { ok: false, reason: 'timeout', failure_stage: 'composer', submission_state: 'not_sent', error: '等待 AI Studio 网页端就绪超时' };
       }
       if (!state || !state.composerFound) {
         const evidence = await captureAistudioEvidence(cdp, accountId, netFailures);
-        return { ok: false, reason: 'ui_not_ready', error: `未在 aistudio.google.com 找到输入框${reopened ? '（已重开一次页面）' : ''}${evidence}` };
+        return { ok: false, reason: 'ui_not_ready', failure_stage: 'composer', submission_state: 'not_sent', error: `未在 aistudio.google.com 找到输入框${reopened ? '（已重开一次页面）' : ''}${evidence}` };
       }
 
       // 0. 输入框出现不等于页面就绪：模型列表、运行设置还在加载时就发送，AI Studio 会回「权限遭拒」。
       //    像人一样等：导航后至少 10 秒，且右侧模型名已加载、页面不再有加载圈，再选模型、打字、发送
-      await waitForAistudioSettled(cdp, navStartedAt, Math.min(totalDeadline, Date.now() + 30000));
+      failureStage = 'page_settle';
+      if (!(await waitForAistudioSettled(cdp, navStartedAt, Math.min(totalDeadline, Date.now() + 30000)))) {
+        return { ok: false, reason: 'ui_not_ready', error: 'AI Studio 页面设置仍在加载（尚未发送）',
+          failure_stage: 'page_settle', submission_state: 'not_sent' };
+      }
+      failureStage = 'model_settings';
 
       // 1. Best-effort select target model in AI Studio right-side settings panel
       // 只认目标模型名本身，避免按代际前缀误匹配同代默认模型
@@ -3044,7 +3191,7 @@ async function runAiStudioWebInHeadless({
         const evidence = await captureAistudioEvidence(cdp, accountId, netFailures);
         return {
           ok: false,
-          reason: 'model_not_set',
+          reason: 'model_not_set', failure_stage: 'model_settings', submission_state: 'not_sent',
           error: `AI Studio 网页端没能把模型换成「${targetModel}」，已停止发送（看到：${JSON.stringify(modelNow).slice(0, 200)}）${evidence}`,
         };
       }
@@ -3160,7 +3307,7 @@ async function runAiStudioWebInHeadless({
         const evidence = await captureAistudioEvidence(cdp, accountId, netFailures);
         return {
           ok: false,
-          reason: 'thinking_not_set',
+          reason: 'thinking_not_set', failure_stage: 'model_settings', submission_state: 'not_sent',
           error: `AI Studio 网页端没能核对思考档位为「${targetThinking}」，已停止发送（看到：${JSON.stringify(thinkingNow).slice(0, 600)}）${evidence}`,
         };
       }
@@ -3173,22 +3320,24 @@ async function runAiStudioWebInHeadless({
         const evidence = await captureAistudioEvidence(cdp, accountId, netFailures);
         return {
           ok: false,
-          reason: 'tools_not_set',
+          reason: 'tools_not_set', failure_stage: 'model_settings', submission_state: 'not_sent',
           error: `AI Studio 网页端没能关掉「用 Google 搜索」，已停止发送（看到：${JSON.stringify(toggles.result).slice(0, 400)}）${evidence}`,
         };
       }
 
       // 3. Optional native CDP file attachments
+      failureStage = 'attachments';
       let attachedCount = 0;
       if (safeFiles.length > 0) {
         const att = await attachAistudioFiles(cdp, safeFiles);
-        if (!att.ok) return att;
+        if (!att.ok) return { ...att, failure_stage: 'attachments', submission_state: 'not_sent' };
         attachedCount = att.count;
       }
 
       // 选完模型与思考档位后页面会重算运行设置，稍等再打字
       await sleep(1500);
 
+      enteredTurn = true;
       const turnRes = await sendAistudioTurn({
         cdp,
         cleanPrompt,
@@ -3218,6 +3367,10 @@ async function runAiStudioWebInHeadless({
         return { ...turnRes, session_id: sessionId };
       }
       return turnRes;
+    } catch {
+      return {ok: false, reason: 'worker_error', error: 'AI Studio 页面操作中断',
+        failure_stage: enteredTurn ? 'generation' : failureStage,
+        submission_state: enteredTurn ? 'unknown' : 'not_sent'};
     } finally {
       try {
         await cdp.send('Page.setInterceptFileChooserDialog', { enabled: false }, 2000);
@@ -3236,28 +3389,30 @@ async function runAiStudioWebInHeadless({
   // 关掉这个号的无头浏览器重开一次（重开时会经 accounts.google.com 被动续登，不重注入 Cookie），
   // 在同一个号上重试一次，还不行再交给上层换号
   // 剩余时间不够重开浏览器（最多约 45 秒）再跑一轮时不重试，原样报权限遭拒让上层换号
-  if (!first.ok && first.reason === 'permission_denied' && totalDeadline - Date.now() > 120000) {
+  if (!first.ok && (first.submission_state === 'not_sent' || first.submission_state === 'rejected') &&
+      ['permission_denied', 'ui_not_ready', 'composer_lost', 'worker_unavailable'].includes(first.reason) &&
+      totalDeadline - Date.now() > 120000) {
     if (await restartAccountBrowser(accountId)) {
       let retry;
       try {
         retry = await runAttempt(false);
       } catch {
-        return first;   // 重开浏览器或重发时出错：报回权限遭拒，上层照常换号
+        return {ok:false, reason:'worker_error', error:'同账号恢复未确认提交状态', failure_stage:'transport', submission_state:'unknown'};
       }
-      if (retry.ok) return { ...retry, retried_after: 'permission_denied' };
+      if (retry.ok) return { ...retry, retried_after: first.reason };
       // 重试撞上超时之类的过渡失败时，报回第一次的权限遭拒，上层才会算这个号用不上
-      return retry.reason === 'timeout' ? first : retry;
+      return { ...retry, retried_after: first.reason };
     }
   }
   // 只有真没登录才重新注入 Cookie；「权限遭拒」与 Cookie 无关，重注入反而会盖掉无头目录里正常的登录会话
-  if (!first.ok && first.reason === 'auth_required' && syncExternalCookiesEnabled() && !isTimedOut()) {
+  if (!first.ok && first.reason === 'auth_required' && syncExternalCookiesEnabled() && first.submission_state === 'not_sent' && !isTimedOut()) {
     try {
       return await runAttempt(true);
     } catch (syncErr) {
       return {
         ok: false,
-        needs_human: first.reason === 'auth_required',
-        reason: first.reason,
+        needs_human: true,
+        reason: 'auth_required', failure_stage: 'authentication', submission_state: 'unknown',
         error: String(syncErr?.message || first.error || '无头浏览器未登录'),
       };
     }
@@ -3281,11 +3436,34 @@ async function sendAistudioTurn({
   targetThinking,
   attachedCount = 0,
 }) {
+  const turnStartedAt = Date.now();
   const isTimedOut = () => Date.now() >= totalDeadline;
+  const originalCdp = cdp;
+  const remainingCall = (limit = 15000) => {
+    const remaining = totalDeadline - Date.now();
+    if (remaining <= 0) throw new Error('turn deadline reached');
+    return Math.min(limit, remaining);
+  };
+  // Native CdpClient.send timers now cannot exceed the shared turn deadline,
+  // including evidence, dialog and final read operations.
+  const withinDeadline = async operation => {
+    const value = await operation();
+    if (isTimedOut()) throw new Error('turn deadline reached');
+    return value;
+  };
+  cdp = {
+    evalJs: async (expr, limit) => withinDeadline(() => originalCdp.evalJs(expr, remainingCall(limit))),
+    send: async (method, params, limit) => withinDeadline(() => originalCdp.send(method, params, remainingCall(limit))),
+  };
   // 只看这一轮里新出的失败请求：留着追问的对话里，前几轮的 401/403 不算这一轮的
   const netStart = netFailures.length;
   // 4. Focus composer and insert prompt via native CDP Input.insertText (triggers Angular change detection)
-  const preCount = (await cdp.evalJs(inspectExpr).catch(() => ({ modelTurnCount: 0 })))?.modelTurnCount || 0;
+  const beforeTurn = await cdp.evalJs(inspectExpr).catch(() => null);
+  if (!beforeTurn || !Number.isInteger(beforeTurn.modelTurnCount)) {
+    return { ok: false, reason: 'ui_not_ready', error: '无法确认发送前的对话状态（尚未发送）',
+      failure_stage: 'composer', submission_state: 'not_sent' };
+  }
+  const preCount = beforeTurn.modelTurnCount;
   const focusedComposer = await cdp
     .evalJs(`(() => {
       const sels = [
@@ -3317,7 +3495,7 @@ async function sendAistudioTurn({
     .catch(() => false);
 
   if (!focusedComposer) {
-    return { ok: false, reason: 'composer_lost', error: 'AI Studio 输入框定位失败' };
+    return { ok: false, reason: 'composer_lost', error: 'AI Studio 输入框定位失败', failure_stage: 'composer', submission_state: 'not_sent' };
   }
   await sleep(150);
   // 长提示词（代码复审常见几百 KB）逐字 insertText 会超时：先用原生 value 写入整段并发 input 事件，
@@ -3380,18 +3558,61 @@ async function sendAistudioTurn({
     try {
       await cdp.send('Input.insertText', { text: cleanPrompt }, insertTimeout);
     } catch (err) {
-      throw new Error(`${err?.message || err}（${fillDiag || 'fill=skipped'}）`);
+      return {ok:false, reason:'composer_lost', error:'AI Studio 输入内容未确认（尚未发送）', failure_stage:'input', submission_state:'not_sent'};
     }
   }
   // 长提示词写进去后页面要数词元，等它算完再点运行
   await sleep(cleanPrompt.length > 8000 ? 4000 : 1200);
 
+  const composerProbe = `(() => {
+    const sels = ['textarea[aria-label="Enter a prompt"]','ms-autosize-textarea textarea',
+      'textarea[aria-label*="prompt" i]','textarea[aria-label*="Type something" i]',
+      'textarea[placeholder*="Type something" i]','textarea[placeholder*="Start typing" i]',
+      'ms-prompt-input-wrapper textarea','main textarea','footer textarea','[contenteditable="true"][role="textbox"]'];
+    const matches = el => !!el && sels.some(sel => el.matches(sel)) &&
+      el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0 &&
+      !el.closest('mat-dialog-container,[role="dialog"]');
+    const active = document.activeElement;
+    const candidates = [...new Set(sels.flatMap(sel => Array.from(document.querySelectorAll(sel))))].filter(matches);
+    const el = matches(active) ? active : candidates.length === 1 ? candidates[0] : null;
+    if (!el) return false;
+    const value = el.tagName === 'TEXTAREA' || el.tagName === 'INPUT' ? el.value : el.innerText;
+    return value === ${JSON.stringify(cleanPrompt)};
+  })()`;
+  const checkComposer = () => Date.now() >= totalDeadline ? Promise.resolve(false) :
+    cdp.evalJs(composerProbe, Math.min(15000, Math.max(1,totalDeadline-Date.now()))).catch(() => false);
+  if (!(await checkComposer())) {
+    // The first fill may have partly succeeded (including the last character).
+    // Replace the whole value once, never append another guessed suffix.
+    const repaired = await cdp.evalJs(`(() => {
+      const el = document.activeElement;
+      if (!el || el.closest('mat-dialog-container,[role="dialog"]') || el.getBoundingClientRect().width <= 0 ||
+          el.getBoundingClientRect().height <= 0 || !(el.tagName === 'TEXTAREA' || el.matches('[contenteditable="true"][role="textbox"]'))) return false;
+      if (el.tagName === 'TEXTAREA') {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(el, ${JSON.stringify(cleanPrompt)});
+      } else {
+        el.textContent = ${JSON.stringify(cleanPrompt)};
+      }
+      el.dispatchEvent(new Event('input',{bubbles:true}));
+      return true;
+    })()`).catch(() => false);
+    if (repaired) await sleep(1200);
+    if (!repaired || !(await checkComposer())) {
+      return {ok:false, reason:'composer_lost', error:'输入内容与完整请求不一致，已停止发送',
+        failure_stage:'input', submission_state:'not_sent'};
+    }
+  }
+
+  if (Date.now() >= totalDeadline) return {ok:false,reason:"timeout",error:"发送前总时限已到",failure_stage:"input",submission_state:"not_sent"};
+
   // 5. Click Run button (poll briefly for Angular to enable it, then Cmd+Enter fallback)
   let clickedRun = false;
+  let submissionUnknown = false;
   const runBtnDeadline = Math.min(totalDeadline, Date.now() + (cleanPrompt.length > 8000 ? 15000 : 5000));
   while (Date.now() < runBtnDeadline) {
     clickedRun = await cdp
       .evalJs(`(() => {
+        if (!(${composerProbe})) return 'input_changed';
         const sels = [
           'run-button button',
           'button.run-button',
@@ -3420,13 +3641,18 @@ async function sendAistudioTurn({
           }
         }
         return false;
-      })()`)
-      .catch(() => false);
-    if (clickedRun) break;
+      })()`, Math.min(15000, Math.max(1,totalDeadline-Date.now())))
+      .catch(() => { submissionUnknown = true; return false; });
+    if (clickedRun === "input_changed") return {ok:false, reason:"composer_lost", error:"点击前输入内容变动，已停止发送", failure_stage:"input", submission_state:"not_sent"};
+    if (clickedRun || submissionUnknown) break;
     await sleep(250);
   }
 
-  if (!clickedRun) {
+  if (!clickedRun && !submissionUnknown) {
+    if (Date.now() >= totalDeadline) return {ok:false,reason:"timeout",error:"总时限已到，尚未发送",failure_stage:"submission",submission_state:"not_sent"};
+    if (!(await checkComposer())) return {ok:false,reason:"composer_lost", error:"发送前输入内容未确认",failure_stage:"input",submission_state:"not_sent"};
+    if (Date.now() >= totalDeadline) return {ok:false,reason:"timeout",error:"总时限已到，尚未发送",failure_stage:"submission",submission_state:"not_sent"};
+    try {
     await cdp.send('Input.dispatchKeyEvent', {
       type: 'keyDown',
       key: 'Enter',
@@ -3441,6 +3667,7 @@ async function sendAistudioTurn({
       modifiers: 4,
       windowsVirtualKeyCode: 13,
     });
+    } catch { submissionUnknown = true; }
   }
 
   // 6. Wait for generation to start and finish cleanly
@@ -3448,6 +3675,23 @@ async function sendAistudioTurn({
   let lastText = '';
   let stableTicks = 0;
   let lastCur = null;
+  let bannerCleared = beforeTurn.generationError?.scope !== 'banner';
+  // Keep quota/permission and generic generation failures scoped exactly
+  // like the dedicated generation error. Old identical global notifications
+  // do not become current just because a new model reply appeared.
+  const bannerSignal = (snap, kind) => String(snap['banner' + kind + 'Hit']
+    ?? (kind === 'Perm' ? snap.permHit : snap.quotaHit) ?? '');
+  const turnSignal = (snap, kind) => String(snap['turn' + kind + 'Hit'] || '');
+  const beforeBanner = {Perm: bannerSignal(beforeTurn,'Perm'), Quota: bannerSignal(beforeTurn,'Quota')};
+  const beforeInline = {Perm: turnSignal(beforeTurn,'Perm'), Quota: turnSignal(beforeTurn,'Quota')};
+  const cleared = {Perm: !beforeBanner.Perm, Quota: !beforeBanner.Quota};
+  const currentSignal = (snapshot, kind) => {
+    const banner = bannerSignal(snapshot,kind);
+    const inline = turnSignal(snapshot,kind);
+    if (!banner) cleared[kind] = true;
+    if (inline && (inline !== beforeInline[kind] || snapshot.modelTurnCount > preCount)) return inline;
+    return banner && (banner !== beforeBanner[kind] || cleared[kind]) ? banner : '';
+  };
   const startGraceDeadline = Math.min(totalDeadline, Date.now() + 25000);
   while (!isTimedOut()) {
     await sleep(900);
@@ -3455,9 +3699,15 @@ async function sendAistudioTurn({
     try {
       cur = await cdp.evalJs(inspectExpr);
     } catch {
+      stableTicks = 0;
+      lastText = '';
       continue;
     }
-    if (!cur) continue;
+    if (!cur) {
+      stableTicks = 0;
+      lastText = '';
+      continue;
+    }
     lastCur = cur;
     // AI Studio 首次保存对话时弹「存到 Google Drive」：选不存盘的「临时对话」，不开 Drive，也不挡住结果
     await cdp
@@ -3472,27 +3722,54 @@ async function sendAistudioTurn({
       })()`)
       .catch(() => false);
     if (cur.isLogin) {
-      return { ok: false, needs_human: true, reason: 'auth_required', error: 'AI Studio 登录态在执行期间失效' };
+      return { ok: false, needs_human: true, reason: 'auth_required', failure_stage: 'authentication', submission_state: 'unknown', error: 'AI Studio 登录态在执行期间失效' };
     }
     // 上传条款框晚弹出来时也立刻停：它挡着发送，框里的「Generating」示意图还会被误认成正在生成
-    if ((await handleMediaTermsDialog(cdp)) === 'blocked') return { ...MEDIA_TERMS_FAILURE };
-    if (cur.quotaHit) {
-      return { ok: false, reason: 'quota_exceeded', error: `AI Studio 网页端配额受限：${cur.quotaHit}` };
+    const mediaStatus = await handleMediaTermsDialog(cdp);
+    if (isTimedOut()) break;
+    if (mediaStatus === 'blocked') return { ...MEDIA_TERMS_FAILURE, failure_stage: 'attachments', submission_state: 'unknown' };
+    const currentQuota = currentSignal(cur,'Quota');
+    const currentPerm = currentSignal(cur,'Perm');
+    if (currentQuota) {
+      return { ok: false, reason: 'quota_exceeded', failure_stage: 'quota',
+        failure_observed_after_ms: Math.max(0,Date.now()-turnStartedAt),
+        submission_state: !sawActivity && !cur.generating && cur.modelTurnCount <= preCount && !submissionUnknown ? 'rejected' : 'unknown',
+        error: `AI Studio 网页端配额受限：${currentQuota}` };
     }
-    if (cur.permHit) {
+    if (currentPerm) {
+      const observedAt = Math.max(0,Date.now()-turnStartedAt);
       const evidence = await captureAistudioEvidence(cdp, accountId, netFailures);
       // 页面上的「Failed to generate content」不一定是权限问题：只有原文写明 permission denied
       // 或网络记录里有 401/403 才叫权限遭拒，其余如实报「生成失败」加页面原文
       const denied =
-        /permission\s*denied|权限遭拒/i.test(cur.permHit) ||
-        netFailures.slice(netStart).some((f) => f.status === 401 || f.status === 403);
+        /permission\s*denied|权限遭拒/i.test(currentPerm) ||
+        netFailures.slice(netStart).some((f) => (f.status === 401 || f.status === 403)
+          && /(?:generateaccesstoken|streamgeneratecontent|generatecontent)/i.test(String(f.url || '')));
       return {
         ok: false,
         reason: denied ? 'permission_denied' : 'generation_failed',
+        failure_stage: 'generation', failure_observed_after_ms: observedAt,
+        submission_state: denied && !sawActivity && !cur.generating && cur.modelTurnCount <= preCount && !submissionUnknown ? 'rejected' : 'unknown',
         error: denied
-          ? `AI Studio 账号 ${accountId} 权限遭拒：${cur.permHit}${evidence}`
-          : `AI Studio 账号 ${accountId} 生成失败（页面原文）：${cur.permHit}${evidence}`,
+          ? `AI Studio 账号 ${accountId} 权限遭拒：${currentPerm}${evidence}`
+          : `AI Studio 账号 ${accountId} 生成失败（页面原文）：${currentPerm}${evidence}`,
       };
+    }
+    const pageError = cur.generationError;
+    const beforeError = beforeTurn.generationError;
+    if (!pageError || pageError.scope !== 'banner') bannerCleared = true;
+    const changedError = !beforeError || beforeError.code !== pageError?.code || beforeError.scope !== pageError?.scope;
+    const newGenerationError = pageError && ['internal_error','service_unavailable'].includes(pageError.code)
+      && (pageError.scope === 'turn' ? (changedError || cur.modelTurnCount > preCount)
+        : pageError.scope === 'banner' && (changedError || bannerCleared));
+    if (newGenerationError) {
+      // Same turn visibly failed. Preserve local screenshot best-effort, never
+      // claim completion or ask the same/other account to repeat a sent turn.
+      const observedAt = Math.max(0,Date.now()-turnStartedAt);
+      const evidence = await captureAistudioEvidence(cdp, accountId, []);
+      return {ok:false, reason:pageError.code === 'internal_error' ? 'generation_internal_error' : 'generation_service_unavailable',
+        failure_stage:'generation', submission_state:'unknown', failure_observed_after_ms:observedAt,
+        error:pageError.code === 'internal_error' ? 'AI Studio returned an internal error.' + evidence : 'AI Studio service unavailable.' + evidence};
     }
     if (cur.generating || cur.modelTurnCount > preCount) {
       sawActivity = true;
@@ -3502,17 +3779,19 @@ async function sendAistudioTurn({
       const evidence = await captureAistudioEvidence(cdp, accountId, netFailures);
       return {
         ok: false,
-        reason: 'run_not_started',
+        reason: 'run_not_started', failure_stage: 'submission', submission_state: 'unknown',
         error: `AI Studio 网页端未检测到生成开始（可能未登录、配额受限或 UI 变更）${evidence}`,
       };
     }
-    if (sawActivity && !cur.generating && cur.modelTurnCount > preCount && cur.latestTurnText) {
+    if (sawActivity && !cur.generating && (!cur.generationError || cur.generationError.scope === 'banner')
+        && cur.modelTurnCount > preCount && cur.latestTurnText) {
       if (cur.latestTurnText === lastText) {
         stableTicks += 1;
         if (stableTicks >= 2) {
+          if (isTimedOut()) break;
           return {
             ok: true,
-            reason: 'completed',
+            reason: 'completed', submission_state: 'confirmed',
             text: cur.latestTurnText,
             model: targetModel,
             thinking: targetThinking,
@@ -3524,28 +3803,21 @@ async function sendAistudioTurn({
         lastText = cur.latestTurnText;
         stableTicks = 1;
       }
+    } else {
+      stableTicks = 0;
+      lastText = '';
     }
   }
 
-  // 到点时如果已有完整回答（只是稳定判定没赶上），照样交回；否则留证说明卡在哪
-  if (lastCur && !lastCur.generating && lastCur.modelTurnCount > preCount && lastCur.latestTurnText) {
-    return {
-      ok: true,
-      reason: 'completed_at_deadline',
-      text: lastCur.latestTurnText,
-      model: targetModel,
-      thinking: targetThinking,
-      attachedCount,
-      url: lastCur.href,
-    };
-  }
+  // A single non-generating-looking read at the deadline is not a completed
+  // turn. Only two stable, in-budget reads can produce success above.
   const evidence = await captureAistudioEvidence(cdp, accountId, netFailures);
   const where = lastCur
     ? `生成中=${Boolean(lastCur.generating)}，模型回合 ${lastCur.modelTurnCount}（发送前 ${preCount}），已出字 ${String(lastCur.latestTurnText || '').length}`
     : '页面无状态';
   return {
     ok: false,
-    reason: 'timeout',
+    reason: 'timeout', failure_stage: 'generation', submission_state: 'unknown',
     error: `AI Studio 网页端生成超时（>${Math.round(clampedTimeout / 1000)}s，${where}）${evidence}`,
   };
 }
@@ -3627,7 +3899,7 @@ async function waitForGeminiSettled(cdp, navStartedAt, deadline) {
   })()`;
   let readyTicks = 0;
   while (Date.now() < deadline) {
-    const st = await cdp.evalJs(probe).catch(() => null);
+    const st = await cdp.evalJs(probe, Math.min(5000, Math.max(1,deadline-Date.now()))).catch(() => null);
     const ready = st && st.label && !st.loading;
     readyTicks = ready ? readyTicks + 1 : 0;
     if (readyTicks >= 2 && Date.now() - navStartedAt >= 10000) return true;
@@ -3644,7 +3916,7 @@ async function captureAistudioEvidence(cdp, accountId, netFailures) {
     fs.mkdirSync(dir, { recursive: true });
     const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }, 10000);
     const file = path.join(dir, `aistudio-${accountId}-${Date.now()}.png`);
-    fs.writeFileSync(file, Buffer.from(shot.data, 'base64'));
+    fs.writeFileSync(file, Buffer.from(shot.data, 'base64'), {mode:0o600});
     parts.push(`截图 ${file}`);
     // 取证截图只留最近 40 张，不让它们一直堆在用户主目录里
     const old = fs
@@ -3756,11 +4028,12 @@ async function closeAistudioSession(sessionId) {
 async function followupAistudioSession({ sessionId, promptText, timeoutMs = 180000, attachments = [] }) {
   const sess = aistudioSessions.get(sessionId);
   if (!sess) {
-    return { ok: false, reason: 'session_gone', error: '这个追问对话已经关掉或过期' };
+    return { ok: false, reason: 'session_gone', failure_stage: 'browser_connect', submission_state: 'not_sent', error: '这个追问对话已经关掉或过期' };
   }
   const cleanPrompt = String(promptText || '').trim();
   if (!cleanPrompt) return { ok: false, reason: 'empty_prompt', error: '追问内容不能为空' };
   const clampedTimeout = Math.max(15000, Math.min(Number(timeoutMs) || 180000, 1200000));
+  const totalDeadline = Date.now() + clampedTimeout;
   sess.lastUsedAt = Date.now();
   const checked = validateAttachmentList(attachments);
   if (!checked.ok) return { ...checked, session_id: sessionId, account_id: sess.accountId };
@@ -3773,14 +4046,14 @@ async function followupAistudioSession({ sessionId, promptText, timeoutMs = 1800
       if (!att.ok) {
         // 图没挂上：对话本身还好好的，不关，交给上层决定不带图再问
         sess.lastUsedAt = Date.now();
-        return { ...att, session_id: sessionId, account_id: sess.accountId, keep_session: true };
+        return { ...att, session_id: sessionId, account_id: sess.accountId, keep_session: true, failure_stage: 'attachments', submission_state: 'not_sent' };
       }
       attachedCount = att.count;
     }
-    res = await sendAistudioTurn({
+    const attempt = () => sendAistudioTurn({
       cdp: sess.cdp,
       cleanPrompt,
-      totalDeadline: Date.now() + clampedTimeout,
+      totalDeadline,
       clampedTimeout,
       inspectExpr: sess.inspectExpr,
       netFailures: sess.netFailures,
@@ -3789,11 +4062,17 @@ async function followupAistudioSession({ sessionId, promptText, timeoutMs = 1800
       targetThinking: sess.targetThinking,
       attachedCount,
     });
+    res = await attempt();
+    if (!res.ok && res.submission_state === 'not_sent' &&
+        ['ui_not_ready','composer_lost'].includes(res.reason) && Date.now() + 6000 < totalDeadline) {
+      await sleep(1200);
+      res = await attempt();
+    }
   } catch (err) {
-    res = { ok: false, reason: 'error', error: String(err?.message || err) };
+    res = { ok: false, reason: 'error', error: '追问操作异常，发送状态未确认', failure_stage: 'transport', submission_state: 'unknown' };
   }
   sess.lastUsedAt = Date.now();
-  if (!res.ok && res.reason === 'media_terms_required') {
+  if (!res.ok && res.reason === 'media_terms_required' && res.submission_state === 'not_sent') {
     // 条款框已被取消、这轮没发出去：对话还能用，留给上层不带图再问
     return { ...res, session_id: sessionId, account_id: sess.accountId, keep_session: true };
   }
@@ -3979,10 +4258,13 @@ rl.on('line', (line) => {
             url: String(req.url || ''),
             accountId: acctId,
             lastFingerprint: String(req.last_fingerprint || ''),
+            lastFingerprintHash: String(req.last_fingerprint_hash || ''),
             pollMode: Boolean(req.poll_mode),
             lockModel: req.lock_model === undefined || req.lock_model === null ? undefined : String(req.lock_model),
             delegateTaskId: req.delegate_task_id ? String(req.delegate_task_id) : '',
             delegatePrompt: req.delegate_prompt ? String(req.delegate_prompt) : '',
+            resumeAttemptId: String(req.resume_attempt_id || ''),
+            observePending: req.observe_pending && typeof req.observe_pending === 'object' ? req.observe_pending : null,
           });
           process.stdout.write(JSON.stringify({ id, ...res }) + '\n');
         } finally {

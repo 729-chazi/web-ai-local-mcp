@@ -6,7 +6,7 @@ Clean-room implementation for `web-ai-local-mcp` v2.2.0:
 - The local CLI blocks cheaply (via long-poll on a per-task threading.Event) while
   Gemini Web executes tests, inspects diffs/screenshots, runs its own independent
   subagent review, and calls `report_task_done(...)`.
-- Reports are strictly bounded to <= 8 KiB UTF-8 JSON and redacted via `secrets_guard`.
+- Findings are preserved in a private structured report, with explicit incomplete status at the resource boundary.
 """
 
 from __future__ import annotations
@@ -28,7 +28,8 @@ from typing import Any, Callable
 from safety import HOME_DIR, get_default_workspace
 from secrets_guard import is_protected_secret_file, redact_secrets
 
-MAX_REPORT_BYTES = 8192
+from delegate_records import MAX_REPORT_BYTES, bound_report, persist_report
+from activity_scope import registered_delegate_group
 MAX_PROMPT_BYTES = 32 * 1024
 MAX_TASKS = 50
 MAX_ATTACHMENTS = 6
@@ -157,9 +158,12 @@ class _TaskRecord:
     finished_at: str = ""
     report: dict[str, Any] | None = None
     report_bytes: int = 0
+    delegate_followups: int | None = None
     cancel_reason: str = ""
     done_event: threading.Event = field(default_factory=threading.Event, repr=False)
     gate_context: TaskGateContext | None = field(default=None, repr=False)
+    activity_group_key: str = field(default="未归属 · 网页委派", repr=False)
+    control_request_token: str = field(default="", repr=False)
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
@@ -178,6 +182,7 @@ class _TaskRecord:
             "finished_at": self.finished_at,
             "report": self.report,
             "report_bytes": self.report_bytes,
+            "delegate_followups": self.delegate_followups,
             "cancel_reason": self.cancel_reason,
         }
 
@@ -311,6 +316,7 @@ def create_task(
     mention: str = "Web AI Local MCP",
     initial_state: str = "pending",
     gate_context_factory: Callable[[Path], TaskGateContext | None] | None = None,
+    control_request_token: str = "",
 ) -> dict[str, Any]:
     """Create and enqueue a new delegated task on the local task bus."""
     norm_mode = str(mode or "verify-and-review").strip().lower()
@@ -324,6 +330,9 @@ def create_task(
     clean_account = str(account_id or "").strip()
     if clean_account and not _ACCOUNT_ID_RE.match(clean_account):
         raise ValueError(f"无效的账号 ID：{clean_account!r}（仅允许 1-32 位字母、数字、下划线或连字符）。")
+
+    if not isinstance(control_request_token, str) or (control_request_token and not re.fullmatch(r"[0-9a-f]{32}", control_request_token)):
+        raise ValueError("Invalid delegate control request token.")
 
     clean_prompt = redact_secrets(str(prompt or "").strip())
     if len(clean_prompt.encode("utf-8")) > MAX_PROMPT_BYTES:
@@ -378,6 +387,8 @@ def create_task(
         mention=clean_mention,
         state=norm_initial,
         gate_context=gate_context,
+        control_request_token=control_request_token,
+        activity_group_key=registered_delegate_group(get_default_workspace(), cwd_resolved, "未归属 · 网页委派"),
     )
     with _LOCK:
         if not _prune_terminal_locked():
@@ -465,7 +476,7 @@ def claim_pending_task(task_id: str = "") -> dict[str, Any] | None:
         return rec.to_public_dict()
 
 
-def _normalize_string_list(items: Any, *, field_name: str, max_items: int = 20) -> list[str]:
+def _normalize_string_list(items: Any, *, field_name: str) -> list[str]:
     if items is None:
         return []
     if isinstance(items, str):
@@ -473,11 +484,24 @@ def _normalize_string_list(items: Any, *, field_name: str, max_items: int = 20) 
     if not isinstance(items, list):
         raise ValueError(f"{field_name} 必须是字符串数组。")
     out: list[str] = []
-    for raw in items[:max_items]:
+    for raw in items:
         s = redact_secrets(str(raw or "").strip())
         if s:
             out.append(s)
     return out
+
+
+def observe_delegate_followup(task_id: str, *, initial: bool = False) -> None:
+    """Count only confirmed headless follow-up sends; unknown for untracked callers."""
+    with _LOCK:
+        rec = _TASKS.get(task_id)
+        if rec is None:
+            return
+        if initial:
+            if rec.delegate_followups is None:
+                rec.delegate_followups = 0
+        else:
+            rec.delegate_followups = (rec.delegate_followups or 0) + 1
 
 
 def report_task_done(
@@ -491,8 +515,10 @@ def report_task_done(
     minors: list[str] | None = None,
     next_actions: list[str] | None = None,
     artifacts: list[str] | None = None,
+    unchecked: list[str] | None = None,
+    review_complete: bool | None = None,
 ) -> dict[str, Any]:
-    """Validate and record a <= 8 KiB structured JSON report, waking any local waiter."""
+    """Validate, preserve, and record structured evidence, waking the local waiter."""
     tid = str(task_id or "").strip()
     if not tid:
         raise ValueError("task_id 不能为空。")
@@ -510,6 +536,9 @@ def report_task_done(
     if tests_passed is not None and not isinstance(tests_passed, bool):
         raise ValueError("tests_passed 必须为布尔值或省略。")
 
+    if review_complete is not None and not isinstance(review_complete, bool):
+        raise ValueError("review_complete 必须为布尔值或省略。")
+
     report_obj: dict[str, Any] = {
         "task_id": tid,
         "status": norm_status,
@@ -519,15 +548,15 @@ def report_task_done(
         "mediums": _normalize_string_list(mediums, field_name="mediums"),
         "minors": _normalize_string_list(minors, field_name="minors"),
         "next_actions": _normalize_string_list(next_actions, field_name="next_actions"),
-        "artifacts": _normalize_string_list(artifacts, field_name="artifacts", max_items=10),
+        "artifacts": _normalize_string_list(artifacts, field_name="artifacts"),
+        "unchecked": _normalize_string_list(unchecked, field_name="unchecked"),
     }
 
-    encoded = json.dumps(report_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    if len(encoded) > MAX_REPORT_BYTES:
-        raise ValueError(
-            f"结构化报告超出 {MAX_REPORT_BYTES} 字节上限（当前 {len(encoded)} 字节），"
-            "请精简 summary / blockers / mediums / minors 后重新调用 report_task_done。"
-        )
+    if report_obj["unchecked"] or review_complete is False:
+        report_obj["review_complete"] = False
+    if norm_status == "passed" and (report_obj["blockers"] or tests_passed is False or report_obj.get("review_complete") is False):
+        report_obj["status"] = "failed"
+    report_obj = bound_report(report_obj)
 
     with _LOCK:
         rec = _TASKS.get(tid)
@@ -535,9 +564,16 @@ def report_task_done(
             raise KeyError(f"未找到任务：{tid}")
         if rec.state in TERMINAL_TASK_STATES:
             raise ValueError(f"任务 {tid} 已处于终态（{rec.state}），不可重复回传或覆写报告。")
-        rec.state = norm_status
+        if rec.test_cmd and tests_passed is not True:
+            report_obj["review_complete"] = False
+            if report_obj["status"] == "passed":
+                report_obj["status"] = "failed"
+            report_obj.setdefault("unchecked", []).append("Requested test outcome was not verified as passed.")
+            report_obj = bound_report(report_obj)
+        report_obj = persist_report(report_obj)
+        rec.state = report_obj["status"]
         rec.report = report_obj
-        rec.report_bytes = len(encoded)
+        rec.report_bytes = len(json.dumps(report_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         rec.finished_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         rec.done_event.set()
         return rec.to_public_dict()
@@ -589,6 +625,14 @@ def mark_task_needs_human(task_id: str, reason: str) -> dict[str, Any] | None:
         return rec.to_public_dict()
 
 
+def get_task_activity_group(task_id: str) -> str:
+    """Frozen at registration; never infer an old task under a changed workspace."""
+    tid = str(task_id or "").strip()
+    with _LOCK:
+        rec = _TASKS.get(tid)
+        return rec.activity_group_key if rec is not None else "未归属 · 网页委派"
+
+
 def get_task_gate_context(task_id: str) -> TaskGateContext | None:
     """Internal-only immutable metadata, under the task registry's own lock."""
     tid = str(task_id or "").strip()
@@ -627,6 +671,32 @@ def wait_for_task(task_id: str, timeout: float = 25.0) -> dict[str, Any] | None:
     with _LOCK:
         rec = _TASKS.get(tid)
         return rec.to_public_dict() if rec is not None else None
+
+
+def get_control_task(task_id: str, timeout: float = 0.0, *, expected_token: str) -> dict[str, Any] | None:
+    """Authenticated control-plane snapshot only; never expose a token in the public task.
+
+    Compare the supplied opaque token and capture the task under the same registry
+    lock, including after a long wait. A reused short ID is not the same request.
+    Old control callers continue using get_task/wait_for_task and see no token.
+    """
+    if not isinstance(expected_token, str) or not re.fullmatch(r"[0-9a-f]{32}", expected_token):
+        return None
+    tid = str(task_id or "").strip()
+    wait_sec = max(0.0, min(float(timeout), 60.0))
+    with _LOCK:
+        rec = _TASKS.get(tid)
+        if rec is None or rec.control_request_token != expected_token:
+            return None
+        if rec.state in TERMINAL_TASK_STATES or wait_sec == 0.0:
+            return {"task": rec.to_public_dict(), "control_request_token": rec.control_request_token}
+        ev = rec.done_event
+    ev.wait(timeout=wait_sec)
+    with _LOCK:
+        rec = _TASKS.get(tid)
+        if rec is None or rec.control_request_token != expected_token:
+            return None
+        return {"task": rec.to_public_dict(), "control_request_token": rec.control_request_token}
 
 
 def clear_all_tasks_for_testing() -> None:
@@ -679,10 +749,10 @@ def format_task_for_agent(task: dict[str, Any]) -> str:
     next_idx = 3 if mode == "verify-and-review" else 2
     lines.append(
         f"{next_idx}. 完成后**必须**调用 `report_task_done(task_id={task['task_id']!r}, status='passed'|'failed'|'needs_human', "
-        "summary='...', tests_passed=True/False/None, blockers=[...], mediums=[...], minors=[...], next_actions=[...])`。"
+        "summary='...', tests_passed=True/False/None, blockers=[...], mediums=[...], minors=[...], next_actions=[...], unchecked=[...], review_complete=True/False)`。"
     )
     lines.append(
-        f"{next_idx + 1}. 回调报告 JSON 总字节数上限为 **{MAX_REPORT_BYTES} 字节（≤8 KiB）**，请保持精炼、直指文件路径与行号，不要粘贴大段日志或源码。"
+        f"{next_idx + 1}. 请报告所有已发现的问题和未查项（unchecked），直指文件路径与行号；本机 UTF-8 JSON 安全边界为 {MAX_REPORT_BYTES} 字节，超过时明确标记未完成，绝不因精简而省略问题。报告会保存在本机，调用方可以按 report_id 读取。"
     )
     lines.append(
         f"{next_idx + 2}. 若本轮因对话工具调用次数上限或上下文过长尚未完成全部核查，请**不要**提前调用 `report_task_done` 放行，可在回复末尾单独一行输出 `[NEED_MCP_RESUME]`，本机守护会自动发送下一轮续接直到你核查完毕并回传报告。"

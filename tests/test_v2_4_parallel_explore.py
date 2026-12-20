@@ -158,7 +158,7 @@ class TestBusyAccountsAndRetry(unittest.TestCase):
         with mock.patch.dict(os.environ, {"MCP_AISTUDIO_ACCOUNTS": "acct-3,acct-1"}), mock.patch.object(
             headless_resume,
             "_run_aistudio_web_single",
-            side_effect=lambda **kw: {"ok": False, "reason": "quota_exceeded", "account_id": kw["acct"]},
+            side_effect=lambda **kw: {"ok": False, "reason": "quota_exceeded", "account_id": kw["acct"], "submission_state": "rejected"},
         ), mock.patch.object(headless_resume, "_mark_aistudio_account_exhausted_today"):
             res = headless_resume.run_aistudio_web_task(prompt_text="review", timeout_seconds=600)
         self.assertEqual(res["reason"], "quota_exceeded")
@@ -810,7 +810,8 @@ class TestExploreUpgrades(unittest.TestCase):
 
     def test_deadline_stops_before_running_pending_lookups(self):
         pending = self._ask([{"tool": "read", "path": "app.py"}], session_id="s-time")
-        with mock.patch.object(self.cli.time, "monotonic", side_effect=[0.0, 592.0, 592.0]):
+        ticks = iter([0.0, 0.0, 592.0])
+        with mock.patch.object(self.cli.time, "monotonic", side_effect=lambda: next(ticks, 592.0)):
             code, out, calls = self._run_loop([pending, self._CLOSED])
         self.assertEqual(code, self.cli.EXIT_FAILED)
         self.assertEqual(out["explore_rounds"]["used"], 0)
@@ -871,7 +872,7 @@ class TestExploreUpgrades(unittest.TestCase):
         png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 32)
         replies = [
             (200, {"ok": True, "session_id": "s-9", "text": json.dumps({"requests": [{"tool": "view", "path": "mock.png"}]})}),
-            (502, {"ok": False, "reason": "media_terms_required", "needs_human": True, "keep_session": True}),
+            (502, {"ok": False, "reason": "media_terms_required", "needs_human": True, "keep_session": True, "submission_state": "not_sent"}),
             (200, {"ok": True, "text": json.dumps({"status": "passed", "summary": "code only"})}),
             (200, {"ok": True, "closed": True}),
         ]
@@ -924,7 +925,7 @@ class TestExploreUpgrades(unittest.TestCase):
         log = self.root / "test.log"
         log.write_text("Executed 289 tests, with 0 failures\n", encoding="utf-8")
         with mock.patch.object(self.cli, "_run_local_test_cmd") as runner, mock.patch.object(
-            self.cli, "_run_aistudio_web", return_value=(0, {"ok": True, "status": "passed"})
+            self.cli, "_run_aistudio_web", return_value=(0, {"ok": True, "status": "passed", "summary": "prerun ok", "review_complete": True})
         ) as web, mock.patch.object(sys, "stdout", io.StringIO()):
             code = self.cli.main(["--cwd", str(self.root), "--prompt", "p", "--test-output-file", str(log),
                                   "--test-exit-code", "0", "--test-cmd", "xcodebuild test"])

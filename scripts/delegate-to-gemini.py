@@ -7,7 +7,7 @@ Supports two backends with automatic priority routing (`--backend auto`, default
      - Runs `--test-cmd` locally, captures bounded `git diff` + changed files +
        optional `--context-file`s, encodes `--attach` images/PDFs as inlineData,
        and calls Gemini (default `gemini-2.5-pro` with `high` thinking level) for a
-       strict <= 8 KiB structured JSON report.
+       complete structured JSON report, with an explicit local resource boundary.
      - Automatically falls back to Gemini Web CDP if AI Studio has no key, hits
        quota/rate limits (HTTP 402/403/429/5xx), exceeds inline payload limits, or
        encounters network errors.
@@ -27,6 +27,9 @@ from __future__ import annotations
 
 import argparse
 import base64
+import errno
+import hashlib
+import http.client
 import json
 import math
 import os
@@ -37,6 +40,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -50,6 +54,10 @@ import delegate_explore  # noqa: E402  只读查代码工具，与本脚本同�
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
+
+from delegate_records import (MAX_REPORT_BYTES, REPORT_FIELDS, bound_report, persist_report, read_report,
+                              persist_format_evidence, read_format_evidence, write_lifecycle, read_lifecycle, valid_group)
+from activity_scope import registered_delegate_group
 
 try:
     from secrets_guard import redact_secrets as _repo_redact_secrets
@@ -67,8 +75,6 @@ VALID_THINKING_LEVELS = ("low", "medium", "high", "xhigh")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 DEFAULT_AI_STUDIO_MODEL = "gemini-2.5-pro"
-# 报告上限：每条问题要能写清证据（哪个文件哪一行、为什么），3 KiB 常被截断；8 KiB 仍远小于读一个大文件
-MAX_REPORT_BYTES = 8192
 # 仍只在原有三种评审模式默认启用查证；没有固定的默认总轮数。
 DEFAULT_EXPLORE_MODES = frozenset({"review", "verify-and-review", "visual-acceptance"})
 MAX_EXPLICIT_EXPLORE_ROUNDS = 8  # 私有本机手动设置保留原 0–8 范围
@@ -84,7 +90,7 @@ MAX_DIFF_CHARS = 96 * 1024
 MAX_CHANGED_FILES_BUDGET_CHARS = 96 * 1024
 MAX_TEST_OUTPUT_CHARS = 12 * 1024
 MAX_AI_STUDIO_INLINE_BYTES = 15 * 1024 * 1024
-MAX_AISTUDIO_WEB_PROMPT_BYTES = 480 * 1024
+MAX_AISTUDIO_WEB_PROMPT_BYTES = 512 * 1024
 AI_STUDIO_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 
 _AUTO_CONTEXT_SKIP_NAMES = frozenset(
@@ -235,10 +241,14 @@ _RUN_ID_RE = re.compile(r"^run-\d{8}-\d{6}-[0-9a-f]{6}\Z")
 _MAX_KEPT_RUNS = 40
 
 
-def _resolve_runs_dir(override: str = "") -> Path:
+def _resolve_runs_dir(override: str = "", *, prepare: bool = True) -> Path:
     raw = str(override or os.environ.get("DELEGATE_RUNS_DIR") or "").strip()
     base = Path(os.path.expanduser(raw)) if raw else (Path.home() / ".gemini-local-mcp" / "delegate-runs")
-    base.mkdir(parents=True, exist_ok=True)
+    if not prepare:
+        return base
+    if not raw:
+        base.parent.mkdir(mode=0o700, exist_ok=True)
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         os.chmod(base, 0o700)
     except OSError:
@@ -282,16 +292,111 @@ def _is_strict_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
 
+_MAX_NATIVE_PID = (1 << 31) - 1
+
+
 def _pid_alive(pid: Any) -> bool:
-    if not _is_strict_int(pid) or pid <= 0:
+    if not _is_strict_int(pid) or not 0 < pid <= _MAX_NATIVE_PID:
         return False
     try:
         os.kill(pid, 0)
         return True
     except PermissionError:
         return True
-    except OSError:
+    except (OSError,OverflowError):
         return False
+
+
+def _run_scope(cwd: str) -> dict[str, Any] | None:
+    try:
+        path = Path(cwd).resolve(strict=True)
+        st = path.stat()
+        if not stat.S_ISDIR(st.st_mode):
+            return None
+        return {"path": str(path), "dev": st.st_dev, "ino": st.st_ino}
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _process_start_marker(pid: int) -> tuple[str, str]:
+    """Local process metadata only. Presence of a reused PID is not liveness
+    of this run. A missing marker is explicitly unverified, not a verdict."""
+    if not _pid_alive(pid):
+        return "absent", ""
+    try:
+        if sys.platform.startswith("linux"):
+            with Path(f"/proc/{pid}/stat").open("r",encoding="utf-8") as f:
+                tail = f.read(4096).rsplit(")",1)[-1].strip().split()
+            if tail[0] == "Z":
+                return "absent", ""
+            if len(tail)>19 and tail[19].isdigit():
+                value = f"linux:{pid}:{tail[19]}"
+                return "present", hashlib.sha256(value.encode()).hexdigest()
+        elif sys.platform == "darwin":
+            result = subprocess.run(["/bin/ps","-p",str(pid),"-o","lstart=","-o","pgid=","-o","stat="],
+                                    capture_output=True,text=True,timeout=1.0,env={"LC_ALL":"C","TZ":"UTC"})
+            fields = result.stdout.strip().split() if result.returncode == 0 else []
+            if fields and fields[-1].startswith("Z"):
+                return "absent", ""
+            if len(fields)==7 and fields[-2].isdigit():
+                value = f"darwin:{pid}:" + " ".join(fields[:-1])
+                return "present", hashlib.sha256(value.encode()).hexdigest()
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        pass
+    return "present" if _pid_alive(pid) else "absent", ""
+
+
+def _batch_process_start_markers(pids: set[int], *, timeout: float = 1.0) -> dict[int, tuple[str, str]]:
+    """One bounded native identity snapshot for a batch, with no raw ps output.
+
+    On macOS, avoid launching a separate ps for every handle. Failure to
+    identify a process is unverified, not evidence that its run is alive.
+    """
+    valid = sorted(pid for pid in pids if _is_strict_int(pid) and 0 < pid <= _MAX_NATIVE_PID)
+    if not valid:
+        return {}
+    if sys.platform != "darwin":
+        return {pid: _process_start_marker(pid) for pid in valid}
+    markers: dict[int, tuple[str, str]] = {}
+    try:
+        result = subprocess.run(["/bin/ps", "-p", ",".join(str(pid) for pid in valid),
+                                 "-o", "pid=", "-o", "lstart=", "-o", "pgid=", "-o", "stat="],
+                                capture_output=True, text=True, timeout=max(.05,min(1.0,timeout)), env={"LC_ALL":"C","TZ":"UTC"})
+        if result.returncode == 0:
+            for line in result.stdout.splitlines():
+                fields = line.split()
+                if len(fields) != 8 or not fields[0].isdigit() or not fields[-2].isdigit():
+                    continue
+                pid = int(fields[0])
+                if pid not in valid:
+                    continue
+                if pid in markers:
+                    markers[pid] = ("present", "")  # conflicting samples are unverified
+                    continue
+                if fields[-1].startswith("Z"):
+                    markers[pid] = ("absent", "")
+                else:
+                    value = f"darwin:{pid}:" + " ".join(fields[1:-1])
+                    markers[pid] = ("present", hashlib.sha256(value.encode()).hexdigest())
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
+        pass
+    for pid in valid:
+        if pid not in markers:
+            markers[pid] = ("present" if _pid_alive(pid) else "absent", "")
+    return markers
+
+
+def _worker_identity_state(rec: dict[str, Any], *, identity_probe: Any = None) -> str:
+    pid = rec.get("pid")
+    if not _is_strict_int(pid) or pid <= 0:
+        return "unverified"
+    present, marker = (identity_probe or _process_start_marker)(pid)
+    if present == "absent":
+        return "absent"
+    expected = rec.get("worker_start_marker")
+    if not isinstance(expected,str) or not re.fullmatch(r"[0-9a-f]{64}",expected) or not marker:
+        return "unverified"
+    return "confirmed" if marker == expected else "different_process"
 
 
 def _iter_run_ledgers_by_mtime(runs_dir: Path) -> list[Path]:
@@ -385,6 +490,374 @@ def _list_runs_summary(runs_dir: Path, limit: int = 10) -> list[dict[str, Any]]:
     return out
 
 
+_PROGRESS_PHASES = frozenset({"preparing","dispatching","waiting_provider","reconnecting","collecting_evidence","processing_result","finalizing"})
+_TERMINAL_REVIEW_STATES = frozenset({"passed","failed","incomplete","needs_human","cancelled","error"})
+
+_POLL_STOP_REASONS = frozenset({
+    "time","rounds","no_progress","replay_too_large","invalid_final","format_recovery_incomplete","model_reported_unchecked",
+    "unfulfilled_evidence","format_retry_final","session_replay_final","single_shot_final",
+    "final_report_at_manual_limit","final_report","report_size_limit","interrupted","timeout",
+    "poll_connection_failed","poll_reconnect_exhausted","poll_task_identity_mismatch","poll_authorization_lost",
+    "poll_task_unavailable","poll_delegate_disabled","poll_invalid_response","poll_failed","local_control_redirect_blocked",
+    "run_scope_changed","connection_failed","worker_died","missing_api_key",
+    "submission_unconfirmed","generation_internal_error","generation_service_unavailable",
+    "aistudio_web_timeout","aistudio_web_connection_failed","aistudio_web_prompt_too_large","aistudio_web_local_control_redirect_blocked",
+    "aistudio_web_generation_internal_error","aistudio_web_generation_service_unavailable",
+    "aistudio_web_permission_denied","aistudio_web_generation_failed","aistudio_web_quota_exceeded",
+    "aistudio_web_ui_not_ready","aistudio_web_model_not_set","aistudio_web_media_terms_required",
+    "delegate_round_policy_invalid","delegate_invalid_timeout","invalid_attachment","review_incomplete",
+    "remote_error","cancelled","needs_human",
+})
+
+
+_MAX_POLL_LEDGER_BYTES = 2 * 1024 * 1024
+
+
+def _poll_ledger(runs_dir: Path, run_id: str) -> dict[str, Any] | None:
+    if not _RUN_ID_RE.fullmatch(run_id):
+        return None
+    # Never read a pipe, device, symlink, oversized/corrupt or other user's
+    # record. O_NONBLOCK prevents a substituted FIFO from trapping a query.
+    p = runs_dir / f"{run_id}.json"
+    try:
+        fd=os.open(p,os.O_RDONLY|getattr(os,"O_NOFOLLOW",0)|getattr(os,"O_NONBLOCK",0))
+        with os.fdopen(fd,"rb") as fh:
+            st=os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size>_MAX_POLL_LEDGER_BYTES:
+                return None
+            if os.name=="posix" and (st.st_uid!=os.getuid() or st.st_mode&0o077):
+                return None
+            raw=fh.read(_MAX_POLL_LEDGER_BYTES+1)
+        if len(raw)>_MAX_POLL_LEDGER_BYTES:
+            return None
+        rec=json.loads(raw,object_pairs_hook=_unique_json_object)
+        if not isinstance(rec,dict) or rec.get("run_id")!=run_id or rec.get("state") not in ("running","done","error"):
+            return None
+        created=_finite_number(rec.get("created_at"))
+        if created is None or created<=0:
+            return None
+        pid=rec.get("pid")
+        if pid is not None and (not _is_strict_int(pid) or not 0<pid<=_MAX_NATIVE_PID):
+            return None
+        if rec["state"] in ("done","error") and not _is_strict_int(rec.get("exit_code")):
+            return None
+        return rec
+    except (OSError,ValueError,TypeError,OverflowError,RecursionError):
+        return None
+
+
+def _resolve_poll_run(runs_dir: Path, raw: str, cwd: str) -> str:
+    target = str(raw or "").strip()
+    # Unlike the legacy status/resume lookup, "latest" is scoped and refers
+    # to the newest original launch, not whichever older job finished last.
+    scope = _run_scope(cwd or os.getcwd()) if target == "latest" or cwd else None
+    if target == "latest":
+        if scope is None:
+            return ""
+        newest: tuple[float,str] | None = None
+        for p in _iter_run_ledgers_by_mtime(runs_dir):
+            rec = _poll_ledger(runs_dir,p.stem)
+            if rec and rec.get("cwd_scope") == scope:
+                created = _finite_number(rec.get("created_at"))
+                if created is not None and (newest is None or (created,p.stem)>newest):
+                    newest=(created,p.stem)
+        return newest[1] if newest is not None else ""
+    rec = _poll_ledger(runs_dir,target)
+    if not rec or (cwd and (scope is None or rec.get("cwd_scope") != scope)):
+        return ""
+    return target
+
+
+def _finite_number(value: Any) -> float | None:
+    if not isinstance(value,(int,float)) or isinstance(value,bool):
+        return None
+    try:
+        number=float(value)
+        return number if math.isfinite(number) else None
+    except (ValueError,OverflowError):
+        return None
+
+
+def _poll_snapshot(runs_dir: Path, run_id: str, *, record: dict[str, Any] | None = None,
+                   identity_probe: Any = None) -> dict[str, Any]:
+    rec = _poll_ledger(runs_dir,run_id) if record is None else record
+    if not rec:
+        return {"ok":False,"error":"run_not_found","run_id":run_id,"terminal":False,"review_passed":False}
+    now = time.time()
+    created = _finite_number(rec.get("created_at"))
+    updated = _finite_number(rec.get("updated_at"))
+    ledger_terminal = rec.get("state") in ("done","error")
+    life = {}
+    try:
+        life = read_lifecycle(_detached_lifecycle_id(run_id))
+    except (OSError,ValueError,TypeError):
+        pass
+    if life.get("pid") != rec.get("pid"):
+        life = {}
+    mode = rec.get("mode")
+    backend = life.get("backend")
+    snap: dict[str,Any] = {"ok":True,"run_id":run_id,"terminal":ledger_terminal,
+                           "review_passed":False,"result_ready":False}
+    if mode in VALID_MODES:snap["mode"]=mode
+    if backend in VALID_BACKENDS:snap["backend"]=backend
+    if created is not None:
+        end = updated if ledger_terminal and updated is not None else now
+        snap["elapsed_seconds"]=round(max(0.0,end-created),1)
+    if ledger_terminal:
+        out = rec["output"] if isinstance(rec.get("output"),dict) else {}
+        exit_code = rec.get("exit_code")
+        snap["result_ready"] = isinstance(rec.get("output"),dict)
+        if _is_strict_int(exit_code):snap["exit_code"]=exit_code
+        state = life.get("state")
+        if not isinstance(state,str) or state not in _TERMINAL_REVIEW_STATES:
+            raw_state=out.get("state")
+            state = raw_state if isinstance(raw_state,str) and raw_state in _TERMINAL_REVIEW_STATES else "error"
+        if out.get("review_complete") is False or out.get("report_complete") is False:
+            if state not in ("cancelled","needs_human"):state="incomplete"
+        report_id = out.get("report_id")
+        verified_pass=False
+        required_core=(out.get("status") in ("passed","failed","needs_human")
+                       and isinstance(out.get("summary"),str) and bool(out["summary"].strip()))
+        if required_core and out.get("report_saved") is True and isinstance(report_id,str) and re.fullmatch(r"report-[0-9a-f]{32}",report_id):
+            try:
+                verified = read_report(report_id)
+                # Bind the handle to the report actually recorded in this
+                # ledger, not merely an existing file with a valid ID.
+                core_keys=("status","summary","task_id","tests_passed",*REPORT_FIELDS,
+                           "review_complete","report_complete","review_scope")
+                if (verified.get("report_id")==report_id and verified.get("report_saved") is True
+                        and all(verified.get(k)==out.get(k) for k in core_keys)):
+                    snap["report_id"]=report_id
+                    verified_pass=(verified.get("status")=="passed" and verified.get("review_complete") is not False
+                                   and verified.get("report_complete") is not False and not verified.get("unchecked")
+                                   and not verified.get("blockers"))
+            except (OSError,ValueError,TypeError):
+                pass
+        snap["report_available"]="report_id" in snap
+        for key in ("review_complete","report_complete"):
+            if type(out.get(key)) is bool:snap[key]=out[key]
+        if state=="passed":
+            if not (exit_code==EXIT_PASSED and out.get("ok") is True and out.get("status")=="passed"
+                    and verified_pass and snap.get("review_complete") is not False
+                    and snap.get("report_complete") is not False and not out.get("unchecked") and not out.get("blockers")):
+                state="incomplete"
+            else:
+                snap["review_passed"]=True
+        snap.update(state=state,phase="finished")
+        if state=="incomplete":snap["review_complete"]=False
+        for key in ("poll_reconnect_attempts", "poll_recoveries"):
+            if _is_strict_int(out.get(key)) and out[key] >= 0:snap[key]=out[key]
+        for key in ("cancel_attempted", "cancel_confirmed", "browser_stopped_confirmed"):
+            if type(out.get(key)) is bool:snap[key]=out[key]
+        policy=out.get("explore_policy") if isinstance(out.get("explore_policy"),dict) else {}
+        for raw_reason in (policy.get("stop_reason"),out.get("error"),life.get("reason")):
+            if isinstance(raw_reason,str) and raw_reason in _POLL_STOP_REASONS:
+                snap["stop_reason"]=raw_reason
+                break
+        if out.get("backend") in VALID_BACKENDS:snap["backend"]=out["backend"]
+        counts={}
+        for key in REPORT_FIELDS:
+            if isinstance(out.get(key),list):counts[key]=len(out[key])
+        if counts:snap["counts"]=counts
+        rounds = life.get("rounds")
+        if _is_strict_int(rounds) and rounds>=0:snap["reported_rounds"]=rounds
+        for key in ("confirmed_rounds","observed_followups"):
+            value=life.get(key)
+            if _is_strict_int(value) and value>=0:snap[key]=value
+        if snap["result_ready"]:snap["next_action"]="resume"
+        return snap
+    if rec.get("state")!="running":
+        snap.update(state="worker_unconfirmed",phase="unknown")
+        return snap
+    pid=rec.get("pid")
+    pid_valid=_is_strict_int(pid) and pid>0
+    identity=_worker_identity_state(rec) if identity_probe is None else _worker_identity_state(rec,identity_probe=identity_probe)
+    age=max(0.0,now-created) if created is not None else None
+    if identity in ("absent","different_process") or (not pid_valid and age is not None and age>=_WORKER_STARTUP_GRACE_SECONDS):
+        snap.update(state="worker_unavailable",phase="unknown",worker_identity=identity,
+                    next_action="inspect_or_resume_existing_run")
+        return snap
+    phase=life.get("phase")
+    if isinstance(life.get("state"),str) and life["state"] in _TERMINAL_REVIEW_STATES:phase="finalizing"
+    if not isinstance(phase,str) or phase not in _PROGRESS_PHASES:phase="unknown"
+    state="running" if identity=="confirmed" else ("starting" if not pid_valid else "worker_unconfirmed")
+    snap.update(state=state,phase=phase,worker_identity=identity)
+    progress_at = _finite_number(life.get("progress_at"))
+    if progress_at is not None:snap["progress_age_seconds"]=round(max(0.0,now-progress_at),1)
+    for key in ("confirmed_rounds","observed_followups"):
+        value=life.get(key)
+        if _is_strict_int(value) and value>=0:snap[key]=value
+    snap["next_action"]="poll_or_resume"
+    return snap
+
+
+def _poll_detached_run(runs_dir: Path, run_id: str, wait_seconds: float, output_format: str) -> int:
+    end=time.monotonic()+wait_seconds
+    while True:
+        snap=_poll_snapshot(runs_dir,run_id)
+        if (not snap["ok"] or snap["terminal"] or snap.get("state")=="worker_unavailable"
+                or time.monotonic()>=end):
+            _emit_output(snap,output_format)
+            return EXIT_PASSED if snap["ok"] else EXIT_ERROR
+        time.sleep(min(.5,max(0.0,end-time.monotonic())))
+
+
+_MAX_PARALLEL_POLL_HANDLES = 8
+
+
+def _poll_batch_identity(rec: dict[str, Any]) -> tuple[Any, ...] | None:
+    """Freeze the recorded launch, not a path name or a reused worker PID."""
+    scope = rec.get("cwd_scope")
+    if scope is not None:
+        if (not isinstance(scope, dict) or not isinstance(scope.get("path"), str)
+                or not _is_strict_int(scope.get("dev")) or not _is_strict_int(scope.get("ino"))):
+            return None
+        scope = (scope["path"],scope["dev"],scope["ino"])
+    return (_finite_number(rec.get("created_at")),scope)
+
+
+def _emit_poll_many(data: dict[str, Any], fmt: str) -> None:
+    if fmt == "text":
+        print(f"[parallel poll: {data['stop_reason']}] {data['terminal_count']} terminal, {data['waiting_count']} waiting, "
+              f"{data['unavailable_count']} unavailable, {data['query_error_count']} query errors")
+        for row in data["runs"]:
+            if not row.get("ok"):
+                handle = f" run_id={row['run_id']}" if row.get("run_id") else ""
+                print(f"[query_error] index={row['index']+1}{handle} error={row['error']}")
+            else:
+                _emit_output(row,fmt)
+    else:
+        _emit_output(data,fmt)
+
+
+def _poll_many(runs_dir: Path, handles: list[str], cwd: str, wait_seconds: float, output_format: str) -> int:
+    """Read only these explicit handles, at one shared wait deadline.
+
+    A completed or unavailable handle returns the whole batch promptly; other
+    workers continue independently. Query success never means review success.
+    """
+    handles = [str(raw).strip() for raw in handles]
+    if (not math.isfinite(wait_seconds) or not 0 <= wait_seconds <= 60
+            or not 1 <= len(handles) <= _MAX_PARALLEL_POLL_HANDLES or len(set(handles)) != len(handles)):
+        _emit_output({"ok":False,"error":"invalid_parallel_poll_handles","review_passed":False},output_format)
+        return EXIT_ERROR
+    expected_scope = _run_scope(cwd) if cwd else None
+    frozen: dict[str,tuple[Any,...]] = {}
+    claims: dict[str,tuple[int|None,str|None]] = {}
+    end = time.monotonic() + wait_seconds
+    started = time.monotonic()
+
+    def problem(index: int, rid: str, reason: str) -> dict[str, Any]:
+        row={"ok":False,"index":index,"error":reason,"terminal":False,"review_passed":False,"state":"query_error"}
+        if _RUN_ID_RE.fullmatch(rid):
+            row["run_id"]=rid
+        return row
+
+    def bind_record(rid: str, rec: dict[str,Any]) -> str:
+        identity = _poll_batch_identity(rec)
+        if identity is None or (cwd and rec.get("cwd_scope") != expected_scope):
+            return "run_not_found_or_scope_mismatch"
+        pid,marker = rec.get("pid"),rec.get("worker_start_marker")
+        if marker in (None, ""):
+            marker = None
+        elif not isinstance(marker,str) or not re.fullmatch(r"[0-9a-f]{64}",marker) or pid is None:
+            return "run_identity_changed"
+        if rid in frozen:
+            old_pid,old_marker = claims[rid]
+            # A launch may be claimed and later gain its start marker once.
+            # Never substitute or lose a worker identity that this query has
+            # already associated with the original launch, even at completion.
+            if (frozen[rid] != identity or (old_pid is not None and pid != old_pid)
+                    or (old_marker is not None and marker != old_marker)):
+                return "run_identity_changed"
+        if rec.get("state") in ("done", "error") and isinstance(rec.get("output"),dict):
+            out=rec["output"]
+            if (("run_id" in out and out["run_id"] != rid) or
+                    ("review_run_id" in out and out["review_run_id"] != _detached_lifecycle_id(rid))):
+                return "run_identity_changed"
+        frozen.setdefault(rid,identity)
+        claims[rid]=(pid,marker)
+        return ""
+
+    while True:
+        rows: list[dict[str,Any] | None] = [None]*len(handles)
+        records: dict[int,dict[str,Any]] = {}
+        scope_changed = bool(cwd and (expected_scope is None or _run_scope(cwd) != expected_scope))
+        for index,rid in enumerate(handles):
+            if not _RUN_ID_RE.fullmatch(rid):
+                rows[index] = problem(index,rid,"invalid_run_handle")
+                continue
+            if scope_changed:
+                rows[index] = problem(index,rid,"run_scope_changed")
+                continue
+            rec = _poll_ledger(runs_dir,rid)
+            if rec is None:
+                rows[index] = problem(index,rid,"run_not_found_or_scope_mismatch")
+                continue
+            error = bind_record(rid,rec)
+            if error:
+                rows[index] = problem(index,rid,error)
+                continue
+            records[index]=rec
+        # A detached worker owns one run. If two distinct active ledgers
+        # claim the same exact process identity, neither claim is authoritative.
+        owners: dict[tuple[int,str],list[int]] = {}
+        for index,rec in records.items():
+            pid,marker=rec.get("pid"),rec.get("worker_start_marker")
+            if rec.get("state")=="running" and _is_strict_int(pid) and isinstance(marker,str) and re.fullmatch(r"[0-9a-f]{64}",marker):
+                owners.setdefault((pid,marker),[]).append(index)
+        for claimed in owners.values():
+            if len(claimed)>1:
+                for index in claimed:
+                    rows[index]=problem(index,handles[index],"worker_identity_ambiguous")
+                    records.pop(index)
+        pids = {rec["pid"] for rec in records.values() if rec.get("state")=="running" and _is_strict_int(rec.get("pid"))}
+        # Complete one snapshot even for wait=0. Subsequent sweeps share the
+        # remaining budget and cannot each take a new wait interval.
+        markers = _batch_process_start_markers(pids, timeout=max(.05, min(1.0,end-time.monotonic())) if wait_seconds else 1.0)
+        for index,rec in records.items():
+            rid = handles[index]
+            row = _poll_snapshot(runs_dir,rid,record=rec,identity_probe=lambda pid:markers.get(pid,("present","")))
+            if row.get("state") == "worker_unavailable":
+                # Worker may have exited immediately after writing its result.
+                # Recheck only this unavailable ledger, against the frozen launch.
+                fresh = _poll_ledger(runs_dir,rid)
+                if fresh is not None:
+                    error=bind_record(rid,fresh)
+                    if error:
+                        row = problem(index,rid,error)
+                    elif fresh.get("state") in ("done","error"):
+                        row = _poll_snapshot(runs_dir,rid,record=fresh)
+            rows[index]={**row,"index":index}
+        if cwd and _run_scope(cwd) != expected_scope:
+            rows=[problem(index,rid,"run_scope_changed" if _RUN_ID_RE.fullmatch(rid) else "invalid_run_handle") for index,rid in enumerate(handles)]
+        assert all(row is not None for row in rows)
+        terminal = sum(row["ok"] and row["terminal"] for row in rows)
+        unavailable = sum(row["ok"] and not row["terminal"] and row.get("state")=="worker_unavailable" for row in rows)
+        errors = sum(not row["ok"] for row in rows)
+        waiting = len(rows)-terminal-unavailable-errors
+        if errors:
+            stop = "query_error"
+        elif terminal:
+            stop = "terminal_available"
+        elif unavailable:
+            stop = "worker_unavailable"
+        elif time.monotonic() >= end:
+            stop = "wait_elapsed"
+        else:
+            time.sleep(min(1.0,max(0.0,end-time.monotonic())))
+            if time.monotonic() < end:
+                continue
+            # Do not start another per-handle sweep after the shared deadline.
+            # The last sampled batch is at most one polling interval old.
+            stop = "wait_elapsed"
+        data={"ok":not errors,"review_passed":False,"stop_reason":stop,"all_terminal":terminal==len(rows),
+              "terminal_count":terminal,"waiting_count":waiting,"unavailable_count":unavailable,"query_error_count":errors,
+              "elapsed_seconds":round(max(0.0,time.monotonic()-started),3),"runs":rows}
+        _emit_poll_many(data,output_format)
+        return EXIT_ERROR if errors else EXIT_PASSED
+
+
 def _emit_finished_ledger(rec: dict[str, Any], run_id: str, output_format: str) -> int:
     out_obj = rec.get("output")
     if not isinstance(out_obj, dict):
@@ -421,6 +894,7 @@ def _mark_worker_died(
     except OSError:
         pass
     stderr_tail = _read_stderr_tail(runs_dir, run_id)
+    _finish_dead_lifecycle(run_id)
     err_out = {
         "ok": False,
         "run_id": run_id,
@@ -503,7 +977,8 @@ def _wait_for_detached_run(
                 if rec:
                     pid = rec.get("pid")
                     if _is_strict_int(pid) and pid > 0:
-                        if not _pid_alive(pid):
+                        identity = _worker_identity_state(rec) if rec.get("worker_start_marker") else ("unverified" if _pid_alive(pid) else "absent")
+                        if identity in ("absent","different_process"):
                             dead_checks += 1
                             if dead_checks >= 2:
                                 fresh = _read_ledger(ledger_path)
@@ -589,12 +1064,14 @@ _KEY_ENV_NAMES = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "AI_STUDIO_API_KEY")
 class AiStudioFallbackError(Exception):
     """Raised when AI Studio fails in a way that auto mode can safely fall back from."""
 
-    def __init__(self, reason: str, message: str, http_status: int | None = None, needs_human: bool = False):
+    def __init__(self, reason: str, message: str, http_status: int | None = None, needs_human: bool = False, submission_state: str = "", activity_group_key: str = ""):
         super().__init__(message)
         self.reason = reason
         self.message = message
         self.http_status = http_status
         self.needs_human = needs_human
+        self.submission_state = submission_state
+        self.activity_group_key = activity_group_key
 
 
 class AiStudioFatalError(Exception):
@@ -607,9 +1084,18 @@ class AiStudioFatalError(Exception):
         self.http_status = http_status
 
 
+class _LocalControlNoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # The local control routes have exact URLs. Never forward the MCP
+        # secret, request correlation header, or POST body to another URL.
+        return None
+
+
 def _build_opener() -> urllib.request.OpenerDirector:
-    """Bypass system HTTP_PROXY/HTTPS_PROXY so loopback traffic never hits a proxy."""
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    """Loopback control requests bypass all proxies and never follow redirects."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _LocalControlNoRedirect())
+    opener._local_control_no_redirect = True
+    return opener
 
 
 def _build_external_opener() -> urllib.request.OpenerDirector:
@@ -891,6 +1377,8 @@ def _http_json(
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with opener.open(req, timeout=timeout) as resp:
+            if getattr(opener, "_local_control_no_redirect", False) is True and 300 <= int(resp.status) < 400:
+                return int(resp.status), {"ok": False, "error": "local_control_redirect_blocked", "submission_state": "unknown"}
             raw = resp.read().decode("utf-8", errors="replace")
             try:
                 parsed = json.loads(raw) if raw.strip() else {}
@@ -898,6 +1386,9 @@ def _http_json(
                 parsed = {"ok": False, "error": "invalid_json_response", "raw": raw[:500]}
             return int(resp.status), parsed if isinstance(parsed, dict) else {"data": parsed}
     except urllib.error.HTTPError as exc:
+        if getattr(opener, "_local_control_no_redirect", False) is True and 300 <= exc.code < 400:
+            exc.close()
+            return int(exc.code), {"ok": False, "error": "local_control_redirect_blocked", "submission_state": "unknown"}
         raw = ""
         try:
             raw = exc.read().decode("utf-8", errors="replace")
@@ -910,28 +1401,36 @@ def _http_json(
         return int(exc.code), parsed if isinstance(parsed, dict) else {"data": parsed}
 
 
-def _cancel_task_best_effort(
-    opener: urllib.request.OpenerDirector,
-    base_url: str,
-    origin: str,
-    task_id: str,
-    reason: str,
-    secret: str = "",
-) -> None:
-    if not task_id:
-        return
-    try:
-        _http_json(
-            opener,
-            "POST",
-            f"{base_url}/activity/delegate/tasks/{urllib.parse.quote(task_id, safe='')}/cancel",
-            origin,
-            payload={"reason": reason},
-            timeout=5.0,
-            secret=secret,
-        )
-    except Exception:
-        pass
+_GEMINI_TERMINAL_STATES = frozenset({"passed", "failed", "needs_human", "cancelled"})
+_GEMINI_TASK_STATES = _GEMINI_TERMINAL_STATES | {"dispatching", "pending", "running"}
+_GEMINI_RECONNECT_CONSECUTIVE = 3
+_GEMINI_RECONNECT_TOTAL = 8
+
+
+def _gemini_task_identity(task: Any, scope: dict[str, Any], mode: str) -> tuple[str, ...] | None:
+    """Freeze the local bus's existing immutable task metadata, never its prompt in a record."""
+    if not isinstance(task, dict):
+        return None
+    tid, created, cwd, prompt, account = (task.get(k) for k in ("task_id", "created_at", "cwd", "prompt", "account_id"))
+    state = task.get("state")
+    if (not isinstance(tid, str) or not re.fullmatch(r"dt-[0-9a-f]{8}", tid)
+            or not isinstance(created, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", created)
+            or not isinstance(cwd, str) or _run_scope(cwd) != scope
+            or task.get("mode") != mode or not isinstance(prompt, str) or not isinstance(account, str)
+            or not isinstance(state, str) or state not in _GEMINI_TASK_STATES
+            or task.get("is_terminal") is not (state in _GEMINI_TERMINAL_STATES)):
+        return None
+    return tid, created, mode, hashlib.sha256(prompt.encode("utf-8", errors="surrogatepass")).hexdigest(), account
+
+
+def _gemini_transient_get_error(exc: Exception) -> bool:
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    return (isinstance(reason, (TimeoutError, ConnectionError, http.client.RemoteDisconnected, http.client.IncompleteRead))
+            or isinstance(reason, OSError) and reason.errno in {
+                errno.ETIMEDOUT, errno.ECONNRESET, errno.ECONNREFUSED, errno.ECONNABORTED,
+                errno.EPIPE, errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH})
+
+
 
 
 def _emit_output(data: dict[str, Any], fmt: str) -> None:
@@ -945,6 +1444,12 @@ def _emit_output(data: dict[str, Any], fmt: str) -> None:
             header += f" alive={str(bool(data['alive'])).lower()}"
         if data.get("elapsed_seconds") is not None:
             header += f" elapsed={data['elapsed_seconds']}s"
+        if data.get("phase") is not None:
+            header += f" phase={data['phase']}"
+        if data.get("confirmed_rounds") is not None:
+            header += f" confirmed_rounds={data['confirmed_rounds']}"
+        if data.get("terminal") is not None:
+            header += f" terminal={str(data['terminal']).lower()}"
         if data.get("exit_code") is not None:
             header += f" exit_code={data['exit_code']}"
         if data.get("backend"):
@@ -953,6 +1458,14 @@ def _emit_output(data: dict[str, Any], fmt: str) -> None:
             header += f" model={data['model']}"
         if data.get("task_id"):
             header += f" task_id={data['task_id']}"
+        if data.get("report_id"):
+            header += f" report_id={data['report_id']}"
+        if data.get("report_saved") is False:
+            header += " report_saved=false"
+        if data.get("review_complete") is False:
+            header += " review_complete=false"
+        if data.get("report_complete") is False:
+            header += " report_complete=false"
         if data.get("tests_passed") is not None:
             header += f" tests_passed={data['tests_passed']}"
         print(header)
@@ -1643,7 +2156,7 @@ def _collect_git_and_file_context(
             rc_base, _ = _run_git_text(cwd, ["rev-parse", "--verify", f"{base_rev}^{{commit}}"])
             base_ok = rc_base == 0
         if base_rev and not base_ok:
-            sections.append(f"### --base\n(ignored: `{base_rev}` is not a commit in this repository)")
+            raise ValueError("Requested --base is not a valid commit in this repository; no substitute review performed.")
         if base_ok:
             # 审已提交的改动：对比基准提交到当前工作区（含未提交部分）
             spec = ["--", *pathspecs] if pathspecs else []
@@ -1656,8 +2169,8 @@ def _collect_git_and_file_context(
         elif rc_head == 0:
             _, diff_out_raw = _run_git_text(cwd, ["diff", "HEAD", *(["--", *pathspecs] if pathspecs else [])])
         else:
-            _, diff_unstaged = _run_git_text(cwd, ["diff"])
-            _, diff_staged = _run_git_text(cwd, ["diff", "--cached"])
+            _, diff_unstaged = _run_git_text(cwd, ["diff", *(["--", *pathspecs] if pathspecs else [])])
+            _, diff_staged = _run_git_text(cwd, ["diff", "--cached", *(["--", *pathspecs] if pathspecs else [])])
             diff_out_raw = (diff_unstaged + "\n" + diff_staged).strip()
 
         if diff_out_raw.strip():
@@ -1817,6 +2330,8 @@ def _collect_git_and_file_context(
                         + "\n```"
                     )
     else:
+        if base_rev:
+            raise ValueError("Requested --base cannot be verified outside a Git repository.")
         sections.append("### git status\n(not a git repository)")
 
     if context_files:
@@ -1844,45 +2359,8 @@ def _collect_git_and_file_context(
 
 
 def _fit_report_to_budget(report: dict[str, Any], max_bytes: int = MAX_REPORT_BYTES) -> dict[str, Any]:
-    """Ensure structured report fits strictly within max_bytes of UTF-8 JSON."""
-
-    def _encode_len(obj: dict[str, Any]) -> int:
-        return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-
-    if _encode_len(report) <= max_bytes:
-        return report
-
-    trimmed = dict(report)
-    for key in ("minors", "artifacts", "next_actions", "mediums", "blockers"):
-        items = list(trimmed.get(key) or [])
-        min_keep = 1 if (key == "blockers" and items) else 0
-        while len(items) > min_keep and _encode_len(trimmed) > max_bytes:
-            items.pop()
-            trimmed[key] = items
-        if key == "blockers" and len(items) == 1 and _encode_len(trimmed) > max_bytes:
-            b0 = str(items[0])
-            while len(b0) > 40 and _encode_len(trimmed) > max_bytes:
-                next_len = min(len(b0) - 1, max(40, int(len(b0) * 0.7)))
-                b0 = b0[:next_len].rstrip() + "..."
-                if len(b0) >= len(items[0]):
-                    b0 = items[0][: max(1, len(items[0]) - 4)] + "..."
-                items[0] = b0
-                trimmed[key] = items
-                if len(b0) <= 43:
-                    break
-        if _encode_len(trimmed) <= max_bytes:
-            return trimmed
-
-    summary = str(trimmed.get("summary") or "")
-    while len(summary) > 40 and _encode_len(trimmed) > max_bytes:
-        next_len = min(len(summary) - 4, max(40, int(len(summary) * 0.75)))
-        if next_len <= 40:
-            trimmed["summary"] = summary[:40].rstrip() + "..."
-            break
-        summary = summary[:next_len].rstrip() + "..."
-        trimmed["summary"] = summary
-
-    return trimmed
+    """Preserve all findings, or explicitly mark a resource-limited partial report."""
+    return bound_report(report, max_bytes)
 
 
 def _normalize_ai_studio_report(
@@ -1892,29 +2370,44 @@ def _normalize_ai_studio_report(
     local_tests_passed: bool | None,
     test_cmd: str,
     extra_secrets: list[tuple[str, str]],
+    fit: bool = True,
 ) -> dict[str, Any]:
-    status = str(raw_obj.get("status") or "failed").strip().lower()
+    malformed: list[str] = []
+    status = str(raw_obj.get("status") or "").strip().lower()
     if status not in ("passed", "failed", "needs_human"):
+        malformed.append("Reviewer supplied an invalid verdict.")
         status = "failed"
+    if raw_obj.get("review_complete") is not None and type(raw_obj["review_complete"]) is not bool:
+        malformed.append("Reviewer supplied an invalid review_complete field.")
+    if raw_obj.get("requests"):
+        malformed.append("Reviewer left tool requests in the final report.")
 
-    def _norm_list(val: Any) -> list[str]:
+    def _norm_list(key: str) -> list[str]:
+        val = raw_obj.get(key)
         if isinstance(val, str):
             val = [val] if val.strip() else []
         if not isinstance(val, list):
-            return []
+            if val is None:
+                return []
+            malformed.append(f"Reviewer supplied malformed {key}.")
+            val = [val]
         out: list[str] = []
-        for item in val[:15]:
-            s = _redact_text(str(item or "").strip(), extra_secrets)
+        for item in val:
+            if not isinstance(item, str):
+                malformed.append(f"Reviewer supplied a non-string {key} item.")
+            s = _redact_text(str(item if item is not None else "").strip(), extra_secrets)
             if s:
                 out.append(s)
         return out
 
-    blockers = _norm_list(raw_obj.get("blockers"))
-    mediums = _norm_list(raw_obj.get("mediums"))
-    minors = _norm_list(raw_obj.get("minors"))
-    next_actions = _norm_list(raw_obj.get("next_actions"))
-    artifacts = _norm_list(raw_obj.get("artifacts"))
-    summary = _redact_text(str(raw_obj.get("summary") or "").strip(), extra_secrets) or "Review completed."
+    blockers = _norm_list("blockers")
+    mediums = _norm_list("mediums")
+    minors = _norm_list("minors")
+    next_actions = _norm_list("next_actions")
+    artifacts = _norm_list("artifacts")
+    if not isinstance(raw_obj.get("summary"), str) or not raw_obj["summary"].strip():
+        malformed.append("Reviewer did not supply a usable final summary.")
+    summary = _redact_text(str(raw_obj.get("summary") or "").strip(), extra_secrets) or "Review has no usable final summary."
 
     if has_test_cmd:
         tests_passed = bool(local_tests_passed)
@@ -1925,9 +2418,13 @@ def _normalize_ai_studio_report(
                 blockers.append(f"Local test command failed: {redacted_cmd}")
     else:
         raw_tp = raw_obj.get("tests_passed")
+        if raw_tp is not None and type(raw_tp) is not bool:
+            malformed.append("Reviewer supplied an invalid tests_passed field.")
         tests_passed = raw_tp if isinstance(raw_tp, bool) else None
 
-    if blockers and status == "passed":
+    unchecked = list(dict.fromkeys(_reported_unchecked(raw_obj, extra_secrets) + malformed))
+    incomplete = bool(unchecked or raw_obj.get("review_complete") is False)
+    if (blockers or tests_passed is False or incomplete) and status == "passed":
         status = "failed"
 
     report = {
@@ -1940,7 +2437,11 @@ def _normalize_ai_studio_report(
         "next_actions": next_actions,
         "artifacts": artifacts,
     }
-    return _fit_report_to_budget(report, MAX_REPORT_BYTES)
+    if unchecked:
+        report["unchecked"] = unchecked
+    if incomplete:
+        report["review_complete"] = False
+    return _fit_report_to_budget(report, MAX_REPORT_BYTES) if fit else report
 
 
 def _extract_ai_studio_text(resp_json: dict[str, Any]) -> str:
@@ -1981,6 +2482,7 @@ def _run_ai_studio(
     opener: urllib.request.OpenerDirector,
     extra_secrets: list[tuple[str, str]],
 ) -> tuple[int, dict[str, Any]]:
+    _record_delegate_progress(args,"preparing","ai-studio",confirmed_rounds=0)
     # Encode/size-check attachments BEFORE running --test-cmd so oversized payloads fall back immediately
     parts: list[dict[str, Any]] = []
     total_inline_bytes = 0
@@ -2066,7 +2568,7 @@ def _run_ai_studio(
         "and/or visual acceptance. Note: you do NOT have local MCP file tools in this mode; rely strictly on "
         "the provided test output, git diff, full changed files, context files, and attached images/PDFs. "
         "Never fabricate test results or file paths. Cite exact file:line for every blocker/medium/minor. "
-        "Return ONLY valid JSON matching the schema and keep the total report concise (<= 8 KiB)."
+        "Return ONLY valid JSON matching the schema. Include every finding and unfinished check; never discard findings to fit a summary. The local safety boundary is 256 KiB of UTF-8 JSON."
     )
 
     request_body: dict[str, Any] = {
@@ -2086,12 +2588,15 @@ def _run_ai_studio(
                     "minors": {"type": "ARRAY", "items": {"type": "STRING"}},
                     "next_actions": {"type": "ARRAY", "items": {"type": "STRING"}},
                     "artifacts": {"type": "ARRAY", "items": {"type": "STRING"}},
+                    "unchecked": {"type": "ARRAY", "items": {"type": "STRING"}},
+                    "review_complete": {"type": "BOOLEAN"},
                 },
                 "required": ["status", "summary", "blockers", "mediums", "minors", "next_actions", "artifacts"],
             },
         },
     }
 
+    _record_delegate_progress(args,"waiting_provider","ai-studio",confirmed_rounds=0)
     url = f"{AI_STUDIO_BASE_URL}/{urllib.parse.quote(model, safe='')}:generateContent"
     try:
         http_status, resp_json = _http_json(
@@ -2129,6 +2634,7 @@ def _run_ai_studio(
             http_status=http_status,
         )
 
+    _record_delegate_progress(args,"processing_result","ai-studio",confirmed_rounds=0)
     raw_text = _extract_ai_studio_text(resp_json)
     if not raw_text:
         raise AiStudioFallbackError("ai_studio_empty_response", "AI Studio returned empty candidate content.")
@@ -2138,12 +2644,28 @@ def _run_ai_studio(
         cleaned_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned_text, flags=re.DOTALL).strip()
 
     try:
-        parsed_report = json.loads(cleaned_text)
+        parsed_report = json.loads(cleaned_text, object_pairs_hook=_unique_json_object)
     except json.JSONDecodeError as exc:
         raise AiStudioFallbackError("ai_studio_invalid_json", f"AI Studio returned non-JSON output: {exc}")
+    except ValueError:
+        parsed_report = _invalid_final_report("Duplicate JSON keys make the report ambiguous.")
 
     if not isinstance(parsed_report, dict):
         raise AiStudioFallbackError("ai_studio_invalid_schema", "AI Studio JSON output is not an object.")
+
+    candidate = (resp_json.get("candidates") or [{}])[0]
+    finish_reason = candidate.get("finishReason") if isinstance(candidate, dict) else None
+    if finish_reason and finish_reason != "STOP":
+        parsed_report["review_complete"] = False
+        parsed_report["unchecked"] = _reported_unchecked(parsed_report, extra_secrets) + [
+            "Provider stopped without a confirmed complete report."
+        ]
+
+    if "[context file truncated]" in git_context or (args.mode in ("review","verify-and-review") and any(marker in git_context for marker in ("[git diff truncated", "Changed Files Not Shown In Full"))):
+        parsed_report["review_complete"] = False
+        parsed_report["unchecked"] = _reported_unchecked(parsed_report, extra_secrets) + [
+            "Some requested changed-source or explicit context was not included, and this backend has no repository lookup tools."
+        ]
 
     normalized = _normalize_ai_studio_report(
         parsed_report,
@@ -2375,21 +2897,72 @@ def _escape_inner_quotes_from_object(text: str) -> str:
     return text[: m.start()] + _escape_inner_quotes(text[m.start():])
 
 
+def _invalid_final_report(reason: str, reports: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    result = {"status": "failed", "summary": "Reviewer returned an ambiguous structured report.",
+              "review_complete": False, "unchecked": [reason], "_parser_invalid_report": True}
+    for report in reports or []:
+        for key in ("blockers", "mediums", "minors", "artifacts", "next_actions", "unchecked"):
+            value = report.get(key)
+            if isinstance(value, list):
+                result.setdefault(key, []).extend(value)
+    return result
+
+
 def _extract_json_object_from_text(raw_text: str, *, save_debug: bool = True) -> dict[str, Any]:
     cleaned = str(raw_text or "").strip()
+    if cleaned.startswith("\ufeff"):
+        cleaned = cleaned[1:].strip()
     if not cleaned:
         raise AiStudioFallbackError("ai_studio_empty_response", "AI Studio returned empty content.")
     if cleaned.startswith("```"):
-        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.DOTALL).strip()
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.DOTALL | re.IGNORECASE).strip()
+        if cleaned.startswith("\ufeff"):
+            cleaned = cleaned[1:].strip()
+    # Full JSON wrappers can be removed without guessing or losing an item.
+    # A valid but ambiguous wrapper must not fall through to fragment extraction.
     try:
-        parsed = json.loads(cleaned)
+        parsed = json.loads(cleaned, object_pairs_hook=_unique_json_object)
+    except json.JSONDecodeError:
+        if cleaned.startswith(("[", '"')):
+            # An unfinished JSON wrapper cannot prove that its first complete
+            # object is the sole verdict. Collect only recognizable complete
+            # objects as partial findings, never as a successful verdict.
+            decoder = json.JSONDecoder(object_pairs_hook=_unique_json_object)
+            partial_reports = []
+            consumed = 0
+            for match in re.finditer(r"\{", cleaned):
+                if match.start() < consumed:
+                    continue
+                try:
+                    item, end = decoder.raw_decode(cleaned, match.start())
+                except (ValueError, RecursionError):
+                    continue
+                consumed = end
+                if isinstance(item, dict) and any(key in item for key in ("status", "summary", "review_complete", *REPORT_FIELDS)):
+                    partial_reports.append(item)
+            return _invalid_final_report("An incomplete JSON wrapper cannot establish a single complete verdict.", partial_reports)
+    except ValueError:
+        return _invalid_final_report("Duplicate JSON keys make the report ambiguous.")
+    else:
         if isinstance(parsed, dict):
             return parsed
-    except json.JSONDecodeError:
-        pass
+        if isinstance(parsed, str):
+            try:
+                inner = json.loads(parsed, object_pairs_hook=_unique_json_object)
+            except (ValueError, RecursionError):
+                return _invalid_final_report("JSON string wrapper did not contain one complete report object.")
+            if isinstance(inner, dict):
+                return inner
+            return _invalid_final_report("JSON string wrapper did not contain one complete report object.")
+        if isinstance(parsed, list):
+            if len(parsed) == 1 and isinstance(parsed[0], dict):
+                return parsed[0]
+            return _invalid_final_report("JSON array did not contain exactly one report object.",
+                                         [item for item in parsed if isinstance(item, dict)])
+        return _invalid_final_report("Reviewer returned valid JSON but not a structured report object.")
     # Fallback: scan every "{" and let the decoder find a complete object. Web UI text often carries
     # thinking notes or prose with braces before the report, so a greedy regex is not enough.
-    decoder = json.JSONDecoder()
+    decoder = json.JSONDecoder(object_pairs_hook=_unique_json_object)
     best: dict[str, Any] | None = None
     # Models often write Swift/regex text such as `\.dismiss` inside strings: escape stray backslashes
     escaped = re.sub(r'\\(["\\/bfnrtu])|\\', lambda m: m.group(0) if m.group(1) else "\\\\", cleaned)
@@ -2401,20 +2974,39 @@ def _extract_json_object_from_text(raw_text: str, *, save_debug: bool = True) ->
     )
     for candidate in candidates[1:]:
         try:
-            parsed = json.loads(candidate)
-            if isinstance(parsed, dict):
-                return parsed
+            parsed = json.loads(candidate, object_pairs_hook=_unique_json_object)
         except json.JSONDecodeError:
             pass
+        except ValueError:
+            return _invalid_final_report("Duplicate JSON keys make the report ambiguous.")
+        else:
+            if isinstance(parsed, dict):
+                return parsed
+    report_fragment = re.compile(r'\{\s*"')
     for cand_idx, candidate in enumerate(candidates):
+        found: list[dict[str, Any]] = []
+        incomplete_report = False
         truncated_root = False
+        consumed = 0
         for m in re.finditer(r"\{", candidate):
+            if m.start() < consumed:
+                continue
             try:
                 parsed, end = decoder.raw_decode(candidate, m.start())
             except json.JSONDecodeError:
+                # A complete first object followed by an unfinished second
+                # report is not a single verified verdict. Keep arbitrary prose
+                # braces compatible, but do not ignore an incomplete JSON
+                # object, even when its key itself was cut off.
+                if report_fragment.match(candidate, m.start()):
+                    incomplete_report = True
                 continue
+            except ValueError:
+                return _invalid_final_report("Duplicate JSON keys make the report ambiguous.")
+            consumed = end
             if isinstance(parsed, dict) and (
-                "status" in parsed or "summary" in parsed or "blockers" in parsed or isinstance(parsed.get("requests"), list)
+                "status" in parsed or "summary" in parsed or "review_complete" in parsed
+                or any(k in parsed for k in REPORT_FIELDS) or "requests" in parsed
             ):
                 if cand_idx < len(candidates) - 1:
                     next_brace = candidate.find("{", end)
@@ -2422,11 +3014,17 @@ def _extract_json_object_from_text(raw_text: str, *, save_debug: bool = True) ->
                     if _ROOT_CONTINUATION_RE.search(tail):
                         truncated_root = True
                         break
-                return parsed
-            if isinstance(parsed, dict) and best is None:
+                found.append(parsed)
+            elif isinstance(parsed, dict) and best is None:
                 best = parsed
         if truncated_root:
             continue
+        if len(found) > 1:
+            return _invalid_final_report("More than one structured verdict was returned.", found)
+        if found and incomplete_report:
+            return _invalid_final_report("A complete report is accompanied by an unfinished report fragment.", found)
+        if found:
+            return found[0]
     if best is not None:
         return best
     raw_path = ""
@@ -2564,7 +3162,7 @@ def _append_round_audit(run_id: str, mode: str, event: str, policy: dict[str, An
             raise OSError("non-private audit file")
         record = {
             "utc_time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "run_id": re.sub(r"[^A-Za-z0-9_-]", "", str(run_id))[:8],
+            "run_id": re.sub(r"[^A-Za-z0-9_-]", "", str(run_id))[:32],
             "mode": mode if mode in VALID_MODES else "",
             "event": event,
             "requested": policy.get("requested"),
@@ -2575,6 +3173,10 @@ def _append_round_audit(run_id: str, mode: str, event: str, policy: dict[str, An
             "stop_reason": stop_reason,
             "format_retry_used": bool(policy.get("format_retry_used")),
             "format_retry_effective": policy.get("effective") if policy.get("format_retry_used") else None,
+            "format_recovery_attempted": policy.get("format_recovery_attempted") is True,
+            "format_recovery_result": policy.get("format_recovery_result") if policy.get("format_recovery_result") in {
+                "recovered_incomplete","invalid_response","response_unconfirmed","session_mismatch",
+                "budget_exhausted","original_evidence_unavailable","original_retained_incomplete"} else None,
         }
         os.write(fd, (json.dumps(record, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8"))
     except OSError:
@@ -2590,7 +3192,7 @@ def _run_aistudio_attempt(*, args: argparse.Namespace, run_id: str = "", **kwarg
     policy: dict[str, Any] = {"requested": getattr(args, "explore_rounds", None), "effective": None,
                               "source": "invalid_manual_config",
                               "requested_ignored": getattr(args, "explore_rounds", None) is not None}
-    run_id = re.sub(r"[^A-Za-z0-9_-]", "", str(run_id or "").strip())[:8] or secrets.token_hex(2)
+    run_id = re.sub(r"[^A-Za-z0-9_-]", "", str(run_id or "").strip())[:32] or secrets.token_hex(16)
     mode = str(getattr(args, "mode", "") or "")
     try:
         policy = _resolve_explore_policy(args)
@@ -2613,13 +3215,16 @@ def _run_aistudio_attempt(*, args: argparse.Namespace, run_id: str = "", **kwarg
             "aistudio_web_connection_failed", "aistudio_web_request_error", "aistudio_web_session_gone",
             "aistudio_web_quota_exceeded", "aistudio_web_media_terms_required", "aistudio_web_ui_not_ready",
             "aistudio_web_account_busy", "aistudio_web_permission_denied", "aistudio_web_generation_failed",
+            "aistudio_web_generation_internal_error", "aistudio_web_generation_service_unavailable",
             "aistudio_web_model_not_set", "aistudio_web_tools_not_set", "aistudio_web_prompt_too_large",
         }:
             reason = "remote_error"
         _append_round_audit(run_id, mode, "finish", policy, stop_reason=reason)
         raise
     actual = out.get("explore_policy") or {}
-    _append_round_audit(run_id, mode, "finish", {**policy, "format_retry_used": actual.get("format_retry_used", False)},
+    _append_round_audit(run_id, mode, "finish", {**policy, "format_retry_used": actual.get("format_retry_used", False),
+                        "format_recovery_attempted": actual.get("format_recovery_attempted", False),
+                        "format_recovery_result": actual.get("format_recovery_result")},
                         stop_reason=actual.get("stop_reason", "returned_without_policy"),
                         rounds_used=(out.get("explore_rounds") or {}).get("used", 0))
     return code, out
@@ -2631,9 +3236,9 @@ _UNCHECKED_FINAL = (
 )
 
 
-def _try_parse(text: str) -> dict[str, Any]:
+def _try_parse(text: str, *, save_debug: bool = True) -> dict[str, Any]:
     try:
-        return _extract_json_object_from_text(text)
+        return _extract_json_object_from_text(text, save_debug=save_debug)
     except AiStudioFallbackError:
         return {}
 
@@ -2642,14 +3247,14 @@ def _reported_unchecked(report: dict[str, Any], extra_secrets: list[tuple[str, s
     raw = report.get("unchecked")
     if isinstance(raw, list):
         items = [
-            _redact_text(item[:200], extra_secrets)
-            for item in raw[:10] if isinstance(item, str) and item.strip()
+            _redact_text(item, extra_secrets)
+            for item in raw if isinstance(item, str) and item.strip()
         ]
         if raw and not items:
             items.append("Reviewer supplied a non-empty unchecked list.")
         return items
     if raw:
-        return [_redact_text(raw[:200], extra_secrets) if isinstance(raw, str)
+        return [_redact_text(raw, extra_secrets) if isinstance(raw, str)
                 else "Reviewer supplied a non-empty unchecked field."]
     return []
 
@@ -2659,6 +3264,41 @@ def _pending_review_requests(report: dict[str, Any]) -> list[dict[str, Any]] | N
     # For completion checking, a conflicting nonempty request block still means
     # some evidence was not supplied, even if the model also wrote "passed".
     return delegate_explore.extract_requests({k: v for k, v in report.items() if k != "status"})
+
+def _deadline_http_json(opener: Any, method: str, url: str, origin: str,
+                        *, payload: dict[str, Any] | None, timeout: float, secret: str,
+                        extra_headers: dict[str, str] | None = None) -> tuple[int, dict[str, Any]]:
+    """A wall-clock cap, not urllib's per-socket-operation timeout.
+
+    A request that crossed the deadline may already have been delivered. The
+    waiting CLI must report unknown and must not issue a duplicate. The daemon
+    thread may drain the original response; server in-flight metadata remains
+    authoritative for safe restart. It cannot delay CLI termination.
+    """
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise TimeoutError("request budget exhausted")
+    end = time.monotonic() + timeout
+    finished = threading.Event()
+    result: dict[str, Any] = {}
+    def request_once() -> None:
+        try:
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("request budget exhausted before sending")
+            result["response"] = _http_json(opener, method, url, origin, payload=payload,
+                                              timeout=min(timeout,remaining), secret=secret,
+                                              **({"extra_headers": extra_headers} if extra_headers else {}))
+        except BaseException as exc:
+            result["error"] = exc
+        finally:
+            finished.set()
+    threading.Thread(target=request_once, name="delegate-http-deadline", daemon=True).start()
+    if not finished.wait(max(0.0, end-time.monotonic())) or time.monotonic() > end:
+        raise TimeoutError("shared HTTP deadline exceeded; delivery/result unknown")
+    if "error" in result:
+        raise result["error"]
+    return result["response"]
+
 
 def _post_aistudio(
     http_opener: urllib.request.OpenerDirector,
@@ -2673,7 +3313,7 @@ def _post_aistudio(
     transport_timeout: float | None = None,
 ) -> dict[str, Any]:
     try:
-        http_status, resp_json = _http_json(
+        http_status, resp_json = _deadline_http_json(
             http_opener,
             "POST",
             f"{base_url}{route}",
@@ -2684,12 +3324,13 @@ def _post_aistudio(
         )
     except urllib.error.URLError as exc:
         if isinstance(exc.reason, TimeoutError):
-            raise AiStudioFallbackError("aistudio_web_timeout", "AI Studio Web UI request timed out.") from exc
-        raise AiStudioFallbackError("aistudio_web_connection_failed", f"Cannot reach local MCP server: {exc.reason}")
+            raise AiStudioFallbackError("aistudio_web_timeout", "AI Studio Web UI request timed out.", submission_state="unknown") from exc
+        raise AiStudioFallbackError("aistudio_web_connection_failed", f"Cannot reach local MCP server: {exc.reason}",
+                                    submission_state="not_sent" if isinstance(exc.reason, ConnectionRefusedError) else "unknown")
     except TimeoutError:
-        raise AiStudioFallbackError("aistudio_web_timeout", "AI Studio Web UI request timed out.")
+        raise AiStudioFallbackError("aistudio_web_timeout", "AI Studio Web UI request timed out.", submission_state="unknown")
     except Exception as exc:
-        raise AiStudioFallbackError("aistudio_web_request_error", _redact_text(str(exc), extra_secrets))
+        raise AiStudioFallbackError("aistudio_web_request_error", _redact_text(str(exc), extra_secrets), submission_state="unknown")
 
     if http_status != 200 or not resp_json.get("ok"):
         reason = str(resp_json.get("reason") or resp_json.get("error") or f"http_{http_status}")
@@ -2705,6 +3346,12 @@ def _post_aistudio(
             err_msg,
             http_status=http_status,
             needs_human=bool(resp_json.get("needs_human")),
+            submission_state=str(resp_json.get("submission_state") or (
+                "not_sent" if reason in ("session_gone", "ui_not_ready", "model_not_set", "thinking_not_set",
+                                          "tools_not_set", "composer_lost", "worker_unavailable", "prompt_too_large", "account_busy")
+                else "unknown"
+            )),
+            activity_group_key=str(resp_json.get("activity_group_key") or ""),
         )
     return resp_json
 
@@ -2723,7 +3370,8 @@ def _run_aistudio_web(
     run_id: str = "",
     round_policy: dict[str, Any] | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    run_id = re.sub(r"[^A-Za-z0-9_-]", "", str(run_id or "").strip())[:8] or secrets.token_hex(2)
+    _record_delegate_progress(args,"preparing","aistudio-web",confirmed_rounds=0)
+    run_id = re.sub(r"[^A-Za-z0-9_-]", "", str(run_id or "").strip())[:32] or secrets.token_hex(16)
     round_policy = round_policy if round_policy is not None else _resolve_explore_policy(args)
     try:
         _positive_finite_timeout(args.timeout)
@@ -2776,7 +3424,7 @@ def _run_aistudio_web(
     sim_device = str(getattr(args, "sim_device", "") or "").strip()
     can_screenshot = bool(sim_bundle) and sim_device != "booted" and bool(_SIM_DEVICE_RE.match(sim_device))
     schema_hint = (
-        'Final answer: ONLY a single valid JSON object (no markdown prose outside JSON, total <= 8 KiB) with keys:\n'
+        'Final answer: ONLY a single valid JSON object (no markdown prose outside JSON, all findings; 256 KiB local safety boundary) with keys:\n'
         '{"status":"passed"|"failed"|"needs_human","summary":"...","tests_passed":true|false,'
         '"blockers":["file:line what is wrong, evidence, fix"],"mediums":["file:line ..."],"minors":["file:line ..."],'
         '"next_actions":["..."],"artifacts":["..."],"unchecked":["checks still unverified"]}'
@@ -2806,7 +3454,15 @@ def _run_aistudio_web(
         ).strip()
 
     rules_text, rule_labels = _rules_section(cwd, extra_secrets, not getattr(args, "no_rules", False))
-    full_prompt = _truncate_utf8_bytes(_compose(explore_enabled), MAX_AISTUDIO_WEB_PROMPT_BYTES)
+    full_prompt = _compose(explore_enabled)
+    initial_input_bytes = len(full_prompt.encode("utf-8"))
+    if initial_input_bytes > MAX_AISTUDIO_WEB_PROMPT_BYTES:
+        raise AiStudioFallbackError(
+            "aistudio_web_prompt_too_large",
+            f"Complete initial prompt is {initial_input_bytes} bytes; local limit is {MAX_AISTUDIO_WEB_PROMPT_BYTES} bytes. "
+            "Nothing was submitted. Split the requested review scope and verify each part separately.",
+            submission_state="not_sent",
+        )
 
     web_model = model
     req_timeout = max(30.0, min(float(args.timeout), 1200.0))
@@ -2835,16 +3491,45 @@ def _run_aistudio_web(
         return min(req_timeout, left_s), left_s
 
     def _close(sid: str) -> None:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return  # ongoing worker drains independently; do not extend budget
         try:
             _post_aistudio(http_opener, base_url, origin, "/activity/delegate/aistudio-web/close",
-                           {"session_id": sid}, 30.0, secret, extra_secrets)
+                           {"session_id": sid}, min(5.0,left), secret, extra_secrets,
+                           transport_timeout=min(5.0,left))
         except AiStudioFallbackError:
             pass
 
+    def _media_fingerprint(path: str) -> str | None:
+        try:
+            digest = hashlib.sha256()
+            with Path(path).open("rb") as fh:
+                count = 0
+                while True:
+                    block = fh.read(256 * 1024)
+                    if not block:
+                        break
+                    count += len(block)
+                    if count > 20 * 1024 * 1024:
+                        return None
+                    digest.update(block)
+            return digest.hexdigest()
+        except OSError:
+            return None
+
+    replay_media = {path: _media_fingerprint(path) for path in validated_attachments}
+    confirmed_rounds = 0
+    _record_delegate_progress(args,"waiting_provider","aistudio-web",confirmed_rounds=confirmed_rounds)
     resp_json = _post_aistudio(http_opener, base_url, origin, "/activity/delegate/aistudio-web", payload,
                                req_timeout, secret, extra_secrets, transport_timeout=total_budget)
+    _record_delegate_progress(args,"processing_result","aistudio-web",confirmed_rounds=confirmed_rounds)
     text = str(resp_json.get("text") or "")
+    _accept_activity_group(args, resp_json.get("activity_group_key"))
     session_id = str(resp_json.get("session_id") or "")
+    initial_session_account = str(resp_json.get("account_id") or "")
+    session_binding_confirmed = bool(session_id and initial_session_account and resp_json.get("submission_state") == "confirmed")
+    last_provider_text = text
     # 换过号才记下来：哪个号因为什么失败，排查时不用翻服务端日志
     rotations = [a for a in (resp_json.get("attempts") or []) if isinstance(a, dict) and a.get("status") != "ok"]
     explored: list[str] = []
@@ -2853,6 +3538,10 @@ def _run_aistudio_web(
     limit_hit = ""
     used_replay = False
     format_retry_used = False
+    format_recovery_attempted = False
+    format_recovery_result = ""
+    format_evidence: dict[str, Any] = {}
+    repair_evidence: dict[str, Any] = {}
     unchecked: list[str] = []
     seen_evidence: set[bytes] = set()
     stalled_rounds = 0
@@ -2881,7 +3570,9 @@ def _run_aistudio_web(
         first_requests = delegate_explore.extract_requests(parsed_report) if explore_enabled else []
         first_unchecked = _reported_unchecked(parsed_report, extra_secrets)
         # Format-only retry on Turn 1 must preserve explore tools & session when exploration is enabled.
-        if "status" not in parsed_report and not first_requests and not first_unchecked:
+        if ("status" not in parsed_report and not first_requests and not first_unchecked
+                and not any(parsed_report.get(k) for k in ("blockers", "mediums", "minors"))
+                and parsed_report.get("review_complete") is not False):
             if session_id:
                 _close(session_id)
                 session_id = ""
@@ -2892,26 +3583,33 @@ def _run_aistudio_web(
             else:
                 format_retry_used = True
                 reminder = _JSON_EXPLORE_RETRY_REMINDER if explore_enabled else _JSON_ONLY_REMINDER
-                retry_prompt = _truncate_utf8_bytes(
-                    _compose(explore_enabled), MAX_AISTUDIO_WEB_PROMPT_BYTES - len(reminder.encode("utf-8"))
-                ) + reminder
+                retry_prompt = _compose(explore_enabled) + reminder
                 try:
+                    if len(retry_prompt.encode("utf-8")) > MAX_AISTUDIO_WEB_PROMPT_BYTES:
+                        raise AiStudioFallbackError(
+                            "aistudio_web_prompt_too_large", "Full format retry exceeds the local input limit; no shortened retry sent."
+                        )
+                    _record_delegate_progress(args,"waiting_provider","aistudio-web",confirmed_rounds=confirmed_rounds)
                     resp_json = _post_aistudio(
                         http_opener, base_url, origin, "/activity/delegate/aistudio-web",
                         {**payload, "prompt": retry_prompt, "keep_session": explore_enabled, "timeout_seconds": rt},
                         rt, secret, extra_secrets, transport_timeout=transport,
                     )
                 except AiStudioFallbackError as exc:
-                    if exc.reason != "aistudio_web_timeout":
+                    if exc.reason not in ("aistudio_web_timeout", "aistudio_web_prompt_too_large"):
                         raise
-                    limit_hit = "time"
+                    limit_hit = "time" if exc.reason == "aistudio_web_timeout" else "prompt_too_large"
+                    if limit_hit == "prompt_too_large":
+                        unchecked.append("Full format retry would exceed the local input limit; no truncated request was sent.")
                     parsed_report = {}
                 else:
+                    _record_delegate_progress(args,"processing_result","aistudio-web",confirmed_rounds=confirmed_rounds)
                     session_id = str(resp_json.get("session_id") or "")
                     rotations.extend(
                         a for a in (resp_json.get("attempts") or []) if isinstance(a, dict) and a.get("status") != "ok"
                     )
-                    parsed_report = _try_parse(str(resp_json.get("text") or ""))
+                    last_provider_text = str(resp_json.get("text") or "")
+                    parsed_report = _try_parse(last_provider_text)
         if explore_enabled and not limit_hit:
             tools = delegate_explore.RepoTools(
                 cwd,
@@ -2931,6 +3629,7 @@ def _run_aistudio_web(
                 round_info = ""
                 prior_stall = stalled_rounds
                 attachment_delivered = False
+                followup_response_confirmed = False
                 if deadline - time.monotonic() < low_time:
                     limit_hit = "time"
                     reason, round_info = "The time budget is almost up.", "时间将尽"
@@ -2938,6 +3637,7 @@ def _run_aistudio_web(
                     limit_hit = "rounds"
                     reason, round_info = "The requested round limit has been reached.", f"第 {rounds_used}/{round_limit} 轮上限"
                 else:
+                    _record_delegate_progress(args,"collecting_evidence","aistudio-web",confirmed_rounds=confirmed_rounds)
                     results, summary = tools.run(
                         requests, can_start=lambda: deadline - time.monotonic() >= low_time,
                     )
@@ -3003,21 +3703,23 @@ def _run_aistudio_web(
                         break
                 try:
                     if not session_id:
-                        raise AiStudioFallbackError("aistudio_web_session_gone", "no session")
+                        raise AiStudioFallbackError("aistudio_web_session_gone", "no session", submission_state="not_sent")
                     # 只要结论的一轮很快：剩 15 秒也发，别让整次复审白跑
                     rt, transport = _round_timeout(15.0 if forced else 30.0)
                     fu_payload = {"session_id": session_id, "mode": str(getattr(args, "mode", "") or ""),
                                   "run_id": run_id, "round_info": round_info,
                                   "prompt": followup, "timeout_seconds": rt,
                                   "cwd": str(cwd), "attachments": images}
+                    _record_delegate_progress(args,"waiting_provider","aistudio-web",confirmed_rounds=confirmed_rounds)
                     try:
                         resp_json = _post_aistudio(
                             http_opener, base_url, origin, "/activity/delegate/aistudio-web/followup",
                             fu_payload, rt, secret, extra_secrets, transport_timeout=transport,
                         )
+                        followup_response_confirmed = True
                         attachment_delivered = bool(images)
                     except AiStudioFallbackError as img_exc:
-                        if not images or img_exc.reason != "aistudio_web_media_terms_required":
+                        if not images or img_exc.reason != "aistudio_web_media_terms_required" or img_exc.submission_state != "not_sent":
                             raise
                         # 这个号还没确认过传图条款：同一个对话不带图接着问，并告诉复审方图没送到
                         images_blocked = True
@@ -3044,6 +3746,7 @@ def _run_aistudio_web(
                              "round_info": round_info, "prompt": followup},
                             rt, secret, extra_secrets, transport_timeout=transport,
                         )
+                        followup_response_confirmed = True
                 except AiStudioFallbackError as exc:
                     if forced and limit_hit:
                         # Stopping is terminal even if the closing reply is lost or malformed.
@@ -3055,6 +3758,23 @@ def _run_aistudio_web(
                         unchecked.extend(
                             _redact_text(delegate_explore.describe_request(req), extra_secrets)
                             + " (follow-up timed out; delivery and verdict unconfirmed)" for req in requests
+                        )
+                        parsed_report = {}
+                        break
+                    if exc.reason in ("aistudio_web_generation_internal_error", "aistudio_web_generation_service_unavailable"):
+                        limit_hit = exc.reason.removeprefix("aistudio_web_")
+                        unchecked.extend(
+                            _redact_text(delegate_explore.describe_request(req), extra_secrets)
+                            + " (AI Studio returned a generation error; request not repeated)" for req in requests
+                        )
+                        unchecked.append("No confirmed final verdict followed the service error.")
+                        parsed_report = {}
+                        break
+                    if exc.submission_state not in ("not_sent", "rejected"):
+                        limit_hit = "submission_unconfirmed"
+                        unchecked.extend(
+                            _redact_text(delegate_explore.describe_request(req), extra_secrets)
+                            + " (submission/result unconfirmed; no duplicate request sent)" for req in requests
                         )
                         parsed_report = {}
                         break
@@ -3072,13 +3792,21 @@ def _run_aistudio_web(
                         )
                         parsed_report = {}
                         break
-                    replay_attachments = (list(validated_attachments) + last_images)[:6]
+                    replay_attachments = list(dict.fromkeys([*validated_attachments, *replay_media, *last_images]))
+                    if len(replay_attachments) > 6 or any(
+                        digest is None or _media_fingerprint(p) != digest for p, digest in replay_media.items()
+                    ):
+                        limit_hit = "replay_too_large"
+                        unchecked.append("Complete previous visual evidence could not be preserved for replay (attachment limit or changed image).")
+                        parsed_report = {}
+                        break
                     replay_prompt = _replay_prompt(_compose(False), transcript)
                     try:
                         if len(replay_prompt.encode("utf-8")) > _AISTUDIO_WEB_ROUTE_MAX_PROMPT_BYTES:
                             raise AiStudioFallbackError(
                                 "aistudio_web_prompt_too_large", "Complete evidence replay exceeds the existing 512 KiB request limit."
                             )
+                        _record_delegate_progress(args,"waiting_provider","aistudio-web",confirmed_rounds=confirmed_rounds)
                         resp_json = _post_aistudio(
                             http_opener, base_url, origin, "/activity/delegate/aistudio-web",
                             {**payload, "prompt": replay_prompt, "keep_session": False,
@@ -3105,20 +3833,127 @@ def _run_aistudio_web(
                     )
                     forced = True
                     used_replay = True
+                if followup_response_confirmed:
+                    confirmed_rounds += 1
+                    session_binding_confirmed = bool(session_binding_confirmed and resp_json.get("session_id") == session_id
+                                                     and resp_json.get("account_id") == initial_session_account
+                                                     and resp_json.get("submission_state") == "confirmed")
+                _record_delegate_progress(args,"processing_result","aistudio-web",confirmed_rounds=confirmed_rounds)
                 if results is not None:
                     seen_evidence.update(tools.round_evidence)
                     if attachment_delivered:
+                        for image_path in images:
+                            replay_media[image_path] = _media_fingerprint(image_path)
                         seen_evidence.update(tools.round_image_evidence)
                         for label in tools.round_image_labels:
                             tools.unfulfilled.pop(label, None)
-                parsed_report = _try_parse(str(resp_json.get("text") or ""))
+                last_provider_text = str(resp_json.get("text") or "")
+                # Eligible malformed responses are preserved by the private,
+                # bounded recovery store below, not the legacy debug writer.
+                preserve_privately = (session_binding_confirmed and confirmed_rounds > 0 and not limit_hit and not used_replay)
+                parsed_report = _try_parse(last_provider_text, save_debug=not preserve_privately)
             # A model may omit/clear its own unchecked list despite failed local
             # lookups or rejected images. Keep unresolved tool evidence until
             # an actual successful retry clears the corresponding identity.
             unchecked.extend(_redact_text(f"{item} ({why})", extra_secrets)
                              for item, why in tools.unfulfilled.items())
             if limit_hit and "status" not in parsed_report:
-                parsed_report = {"status": "failed", "summary": "Review stopped before a final verdict was returned."}
+                parsed_report = {**parsed_report, "status": "failed", "summary": "Review stopped before a final verdict was returned."}
+        # A confirmed post-evidence response with an invalid final shape may be
+        # reformatted once in *the same live chat*. Never replace it with a new
+        # review or let an uncertain previous response disappear into a pass.
+        malformed_final = (parsed_report.get("status") not in ("passed", "failed", "needs_human")
+                           or not isinstance(parsed_report.get("summary"), str) or not parsed_report["summary"].strip())
+        same_session = (session_binding_confirmed and resp_json.get("session_id") == session_id
+                        and resp_json.get("account_id") == initial_session_account)
+        parser_invalid = parsed_report.get("_parser_invalid_report") is True
+        if (explore_enabled and confirmed_rounds > 0 and not limit_hit and not used_replay
+                and same_session and (malformed_final or parser_invalid) and not _pending_review_requests(parsed_report)):
+            # Preserve even explicit partial/ambiguous original evidence, but
+            # only make the extra format request when no known check is blocked
+            # and this run has not already used a correction or a manual cap.
+            can_recover = (not parser_invalid and not format_retry_used
+                and (round_limit is None or rounds_used < round_limit) and not parsed_report.get("requests")
+                and not _reported_unchecked(parsed_report, extra_secrets) and not unchecked
+                and parsed_report.get("status") != "needs_human" and parsed_report.get("report_complete") is not False
+                and parsed_report.get("review_complete") is not False)
+            # Original provider response is already scoped to this audit and
+            # redacted. Preserve the whole text privately before any correction.
+            format_evidence = persist_format_evidence(_redact_text(last_provider_text, extra_secrets))
+            if not format_evidence.get("saved"):
+                format_recovery_result = "original_evidence_unavailable"
+                unchecked.append("The original malformed response could not be retained in full; no replacement review or format request was sent.")
+            else:
+                evidence_id = format_evidence["evidence_id"]
+                if not can_recover:
+                    format_recovery_result = "original_retained_incomplete"
+                else:
+                    try:
+                        rt, transport = _round_timeout(15.0)
+                    except AiStudioFallbackError:
+                        format_recovery_result = "budget_exhausted"
+                    else:
+                        format_recovery_attempted = True
+                        _record_delegate_progress(args,"waiting_provider","aistudio-web",confirmed_rounds=confirmed_rounds)
+                        try:
+                            repair_resp = _post_aistudio(http_opener, base_url, origin, "/activity/delegate/aistudio-web/followup",
+                                {"session_id": session_id, "mode": str(args.mode), "run_id": run_id,
+                                 "round_info": "终稿格式补救（不新增查证）", "cwd": str(cwd), "attachments": [],
+                                 "timeout_seconds": rt, "prompt": _SAME_SESSION_FINAL_FORMAT},
+                                rt, secret, extra_secrets, transport_timeout=transport)
+                        except AiStudioFallbackError:
+                            # A format-only request with unknown delivery is never replayed.
+                            format_recovery_result = "response_unconfirmed"
+                        else:
+                            if time.monotonic() >= deadline:
+                                format_recovery_result = "response_unconfirmed"
+                            elif repair_resp.get("submission_state") != "confirmed":
+                                format_recovery_result = "response_unconfirmed"
+                            elif repair_resp.get("session_id") != session_id or repair_resp.get("account_id") != initial_session_account:
+                                format_recovery_result = "session_mismatch"
+                            else:
+                                confirmed_rounds += 1
+                                _record_delegate_progress(args,"processing_result","aistudio-web",confirmed_rounds=confirmed_rounds)
+                                repair_text = str(repair_resp.get("text") or "")
+                                recovered = _try_parse(repair_text, save_debug=False)
+                                recovered_valid = (recovered.get("status") in ("passed","failed","needs_human")
+                                    and isinstance(recovered.get("summary"), str) and bool(recovered["summary"].strip())
+                                    and not recovered.get("requests"))
+                                if not recovered_valid:
+                                    repair_evidence = persist_format_evidence(_redact_text(repair_text, extra_secrets))
+                                # Only data observed in the original confirmed session
+                                # may enrich the original partial report. Retain every
+                                # known finding, any requested checks and false test flag.
+                                prior = _normalize_ai_studio_report(parsed_report,has_test_cmd=False,local_tests_passed=None,
+                                    test_cmd="",extra_secrets=extra_secrets,fit=False)
+                                later = _normalize_ai_studio_report(recovered,has_test_cmd=False,local_tests_passed=None,
+                                    test_cmd="",extra_secrets=extra_secrets,fit=False)
+                                merged = dict(later)
+                                for key in REPORT_FIELDS:
+                                    merged[key] = list(dict.fromkeys((prior.get(key) or []) + (later.get(key) or [])))
+                                old_summary = parsed_report.get("summary")
+                                if isinstance(old_summary, str) and old_summary.strip() and old_summary.strip() != merged["summary"]:
+                                    merged["summary"] = "Original partial summary: " + _redact_text(old_summary, extra_secrets) + "\nFormatted result: " + merged["summary"]
+                                if prior.get("tests_passed") is False:
+                                    merged["tests_passed"] = False
+                                for request in _pending_review_requests(recovered) or []:
+                                    merged["unchecked"].append(_redact_text(delegate_explore.describe_request(request),extra_secrets) + " (not run during format-only correction)")
+                                if repair_evidence:
+                                    if repair_evidence.get("saved"):
+                                        merged["artifacts"].append("Malformed correction evidence: " + repair_evidence["evidence_id"] + " (read locally with --report)")
+                                    else:
+                                        merged["unchecked"].append("The malformed correction could not be retained in full.")
+                                merged.update(status="needs_human" if later.get("status")=="needs_human" else "failed",review_complete=False)
+                                parsed_report = merged
+                                format_recovery_result = "recovered_incomplete" if recovered_valid else "invalid_response"
+                                limit_hit = "format_recovery_incomplete" if recovered_valid else "invalid_final"
+                # The original unstructured bytes are independently retrievable,
+                # regardless of the correction outcome or remaining time.
+                original_artifacts = parsed_report.get("artifacts")
+                if not isinstance(original_artifacts,list):
+                    original_artifacts = [str(original_artifacts)] if original_artifacts else []
+                parsed_report["artifacts"] = [*original_artifacts, "Original response evidence: " + evidence_id + " (read locally with --report)"]
+                unchecked.append("The original final result was not structurally confirmed; formatting alone cannot establish that all earlier findings were captured.")
         pending_requests = _pending_review_requests(parsed_report)
         reported_unchecked = _reported_unchecked(parsed_report, extra_secrets)
         valid_final = "status" in parsed_report and not pending_requests
@@ -3128,7 +3963,11 @@ def _run_aistudio_web(
             unchecked.append("Reviewer did not return a confirmed final report; remaining review is unverified.")
             for request in pending_requests or []:
                 unchecked.append(_redact_text(delegate_explore.describe_request(request), extra_secrets) + " (not run)")
-            parsed_report = {"status": "failed", "summary": "Review stopped before a confirmed final verdict was returned."}
+            original_summary = parsed_report.get("summary")
+            summary = "Review stopped before a final verdict was returned."
+            if format_evidence and isinstance(original_summary, str) and original_summary.strip():
+                summary += " Original partial summary: " + _redact_text(original_summary, extra_secrets)
+            parsed_report = {**parsed_report, "status": "failed", "summary": summary}
     finally:
         if session_id:
             _close(session_id)
@@ -3137,18 +3976,25 @@ def _run_aistudio_web(
                 Path(tmp_png).unlink(missing_ok=True)
             except OSError:
                 pass
+    if not explore_enabled and ("[context file truncated]" in git_context or (args.mode in ("review","verify-and-review") and any(marker in git_context for marker in ("[git diff truncated", "Changed Files Not Shown In Full")))):
+        unchecked.append("Some requested changed-source or explicit context was not included; lookup tools were disabled.")
     normalized = _normalize_ai_studio_report(
         parsed_report,
         has_test_cmd=bool(args.test_cmd),
         local_tests_passed=local_tests_passed,
         test_cmd=args.test_cmd,
         extra_secrets=extra_secrets,
+        fit=False,
     )
     model_unchecked = _reported_unchecked(parsed_report, extra_secrets)
-    incomplete = bool(limit_hit or model_unchecked or unchecked)
-    if incomplete and normalized["status"] == "passed":
-        normalized["status"] = "failed"
-        normalized["summary"] = "Review incomplete. " + normalized["summary"]
+    incomplete = bool(limit_hit or model_unchecked or unchecked or normalized.get("review_complete") is False)
+    if incomplete:
+        normalized["review_complete"] = False
+        normalized["unchecked"] = list(dict.fromkeys(item for item in list(normalized.get("unchecked") or []) + model_unchecked + unchecked if item))
+        if normalized["status"] == "passed":
+            normalized["status"] = "failed"
+            normalized["summary"] = "Review incomplete. " + normalized["summary"]
+    normalized = _fit_report_to_budget(normalized, MAX_REPORT_BYTES)
     state = normalized["status"]
     out = {
         "ok": state == "passed",
@@ -3156,6 +4002,8 @@ def _run_aistudio_web(
         "account_id": str(resp_json.get("account_id") or args.account or ""),
         "model": str(resp_json.get("model") or web_model),
         "thinking": str(resp_json.get("thinking") or args.thinking),
+        "input_bytes": initial_input_bytes,
+        "input_limit_bytes": MAX_AISTUDIO_WEB_PROMPT_BYTES,
         "state": state,
         **normalized,
     }
@@ -3165,7 +4013,9 @@ def _run_aistudio_web(
         out["explore_rounds"] = {"used": rounds_used, "planned": round_limit, "max": round_limit}
     if limit_hit:
         stop_reason = limit_hit
-    elif model_unchecked:
+    elif normalized.get("report_complete") is False:
+        stop_reason = "report_size_limit"
+    elif model_unchecked or normalized.get("review_complete") is False and not unchecked:
         stop_reason = "model_reported_unchecked"
     elif unchecked:
         stop_reason = "unfulfilled_evidence"
@@ -3181,7 +4031,13 @@ def _run_aistudio_web(
         stop_reason = "final_report"
     out["explore_policy"] = {**round_policy, "stop_reason": stop_reason,
                              "format_retry_used": format_retry_used,
-                             "format_retry_effective": round_policy.get("effective") if format_retry_used else None}
+                             "format_retry_effective": round_policy.get("effective") if format_retry_used else None,
+                             "format_recovery_attempted": format_recovery_attempted,
+                             "format_recovery_result": format_recovery_result or None}
+    if format_evidence:
+        out["format_recovery_evidence"] = format_evidence
+    if repair_evidence:
+        out["format_recovery_correction_evidence"] = repair_evidence
     if images_blocked:
         out["images_blocked"] = True
         out["next_actions"] = list(out.get("next_actions") or []) + [
@@ -3189,7 +4045,6 @@ def _run_aistudio_web(
         ]
     if incomplete:
         out["review_complete"] = False
-        out["unchecked"] = list(dict.fromkeys(item for item in model_unchecked + unchecked if item))[:18]
         if not limit_hit:
             out["next_actions"] = list(out.get("next_actions") or []) + [
                 "Verify the remaining unchecked items; this review is not complete."
@@ -3201,7 +4056,12 @@ def _run_aistudio_web(
             "rounds": "Review reached the configured local exploration limit; continue unchecked items with --path or ask the owner to adjust the manual setting.",
             "no_progress": "No new evidence in two consecutive rounds; review the unchecked items or continue with a narrower --path.",
             "replay_too_large": "Complete evidence exceeds the replacement request size; split the review by --path, then verify the unchecked items.",
+            "prompt_too_large": "Complete input exceeds the local prompt limit; split the requested scope by --path and verify each part.",
+            "submission_unconfirmed": "The submitted turn could not be confirmed; no duplicate request was sent. Review the remaining evidence explicitly.",
+            "generation_internal_error": "AI Studio reported an internal error after submission. No duplicate request was sent; verify unchecked items in a separately authorized review.",
+            "generation_service_unavailable": "AI Studio reported service unavailable after submission. No duplicate request was sent; verify unchecked items in a separately authorized review.",
             "invalid_final": "The reviewer did not return a valid final report; re-review the unchecked items rather than treating this run as passed.",
+            "format_recovery_incomplete": "The same conversation returned a formatted result; original unstructured evidence is retained separately. Verify the remaining uncertainties before treating the review as complete.",
         }[limit_hit]
         out["next_actions"] = list(out.get("next_actions") or []) + [hint]
     if rotations:
@@ -3211,6 +4071,14 @@ def _run_aistudio_web(
     if state == "needs_human":
         return EXIT_NEEDS_HUMAN, out
     return (EXIT_PASSED if state == "passed" else EXIT_FAILED), out
+
+
+_SAME_SESSION_FINAL_FORMAT = (
+    "FORMAT ONLY: In this same conversation, restate your immediately previous final review as exactly one valid JSON object "
+    "using the original report schema. Do not restart the review, request tools, or claim any extra checks were done. "
+    "Preserve every previous blocker, medium, minor, artifact, proposed action and unchecked item; do not omit or downgrade any finding. "
+    "If you cannot recover a complete and accurate report, report failure and list what remains unverified. No markdown or extra prose."
+)
 
 
 _JSON_ONLY_REMINDER = (
@@ -3238,6 +4106,8 @@ def _is_quota_exhausted(exc: "AiStudioFallbackError") -> bool:
             attempts = json.loads(m.group(1))
         except json.JSONDecodeError:
             attempts = None
+    if exc.submission_state == "unknown" or exc.submission_state == "confirmed":
+        return False
     if not isinstance(attempts, list):
         return "quota" in exc.reason
     # 每个号看它最后一条记录（跳过的也算）：今天额度满了、或要传图而它还没确认传图条款，才算用不上；
@@ -3245,6 +4115,8 @@ def _is_quota_exhausted(exc: "AiStudioFallbackError") -> bool:
     last: dict[str, str] = {}
     for a in attempts:
         if isinstance(a, dict):
+            if a.get("submission_state") == "unknown":
+                return False
             last[str(a.get("account_id") or "")] = str(a.get("reason") or "")
     if not last:
         return "quota" in exc.reason
@@ -3276,12 +4148,17 @@ def _run_gemini_web(
     fallback_reason: str = "",
     run_id: str = "",
 ) -> tuple[int, dict[str, Any]]:
-    run_id = re.sub(r"[^A-Za-z0-9_-]", "", str(run_id or "").strip())[:8] or secrets.token_hex(2)
+    _record_delegate_progress(args,"preparing","gemini-web")
+    run_id = re.sub(r"[^A-Za-z0-9_-]", "", str(run_id or "").strip())[:32] or secrets.token_hex(16)
     host = str(args.host or "127.0.0.1").strip().lower()
     host_port = _format_host_port(host, int(args.port))
     origin = f"http://{host_port}"
     base_url = origin
-    timeout_sec = max(5.0, float(args.timeout))
+    raw_timeout = float(args.timeout)
+    if not math.isfinite(raw_timeout) or raw_timeout <= 0:
+        return EXIT_ERROR, {"ok": False, "backend": "gemini-web", "error": "delegate_invalid_timeout",
+                            "message": "The review timeout must be finite and positive; no task was sent."}
+    timeout_sec = max(5.0, raw_timeout)
     poll_wait = max(1.0, min(60.0, float(args.poll_wait)))
     if getattr(args, "_test_prerun", False):
         passed, code, tail = args._test_result
@@ -3314,9 +4191,25 @@ def _run_gemini_web(
                 + "\n".join(f"- {p}" for p in rule_paths)
             )
 
+    requested_paths = [str(x) for x in (getattr(args, "path", None) or [])]
+    requested_base = str(getattr(args, "base", "") or "").strip()
+    if requested_paths or requested_base:
+        prompt_text += "\n\nRequested review scope (do not claim repository-wide completion):"
+        if requested_base:
+            prompt_text += "\n- Compare against the explicit Git base: " + requested_base
+        if requested_paths:
+            prompt_text += "\n- Requested pathspecs: " + json.dumps(requested_paths, ensure_ascii=False)
+            prompt_text += "\nInspect related callers as needed, but report the verdict for this requested scope."
+    # Keep the review prompt's original bytes and its existing input limit.
+    # The server's private control-plane token binds create and later GETs;
+    # its public task, model-facing prompt and reports never contain this token.
+    canonical_prompt = _repo_redact_secrets(prompt_text.strip()) if _repo_redact_secrets is not None else prompt_text.strip()
+    requested_prompt_hash = hashlib.sha256(canonical_prompt.encode("utf-8", errors="surrogatepass")).hexdigest()
+    control_token = secrets.token_hex(16)
     create_payload: dict[str, Any] = {
         "mode": args.mode,
         "run_id": run_id,
+        "control_request_token": control_token,
         "prompt": prompt_text,
         "cwd": cwd,
         "test_cmd": "" if getattr(args, "_test_prerun", False) else args.test_cmd,
@@ -3330,66 +4223,136 @@ def _run_gemini_web(
         create_payload["lock_model"] = lock_model
 
     def _with_meta(obj: dict[str, Any]) -> dict[str, Any]:
-        enriched = {"backend": "gemini-web", **obj}
+        enriched = {**obj, "backend": "gemini-web"}
         if fallback_reason:
             enriched["fallback_reason"] = fallback_reason
         if rule_labels:
             enriched["rules"] = rule_labels
         return enriched
 
+    scope = _run_scope(cwd)
+    task_id = ""
+    reconnect_attempts = 0
+    poll_recoveries = 0
+    observed_followups = None
+
+    def _incomplete(reason: str, message: str, **details: Any) -> tuple[int, dict[str, Any]]:
+        return EXIT_ERROR, _with_meta({
+            "ok": False, "task_id": task_id, "state": "incomplete", "error": reason,
+            "message": message, "status": "failed", "summary": message,
+            "review_complete": False, "provider_report_missing": True,
+            "unchecked": ["No confirmed final verdict for the accepted task was returned."],
+            "poll_reconnect_attempts": reconnect_attempts, "poll_recoveries": poll_recoveries,
+            "delegate_followups": observed_followups, **details,
+        })
+
+    if scope is None:
+        return _incomplete("run_scope_changed", "The requested working directory could not be verified; no task was sent.")
+    _record_delegate_progress(args,"dispatching","gemini-web")
     try:
         status_code, resp = _http_json(
-            http_opener,
-            "POST",
-            f"{base_url}/activity/delegate/tasks",
-            origin,
-            payload=create_payload,
-            timeout=100.0 if create_payload["dispatch"] else 15.0,
-            secret=secret,
+            http_opener, "POST", f"{base_url}/activity/delegate/tasks", origin,
+            payload=create_payload, timeout=100.0 if create_payload["dispatch"] else 15.0, secret=secret,
         )
-    except urllib.error.URLError as exc:
-        return EXIT_ERROR, _with_meta(
-            {
-                "ok": False,
-                "error": "connection_failed",
-                "message": f"Cannot reach local MCP server at {base_url}: {exc.reason}",
-            }
-        )
-    except Exception as exc:
-        return EXIT_ERROR, _with_meta({"ok": False, "error": "dispatch_error", "message": str(exc)})
+    except (Exception, KeyboardInterrupt):
+        # A lost create response is *not* proof the POST was never received.
+        # Never create a second task automatically.
+        return _incomplete("connection_failed", "Task dispatch acknowledgement was not received; inspect the existing run before starting another.", submission_state="unknown")
 
+    if 300 <= status_code < 400:
+        return _incomplete("local_control_redirect_blocked", "A local control-plane redirect was rejected; the original request was not repeated.", submission_state="unknown")
+    if not isinstance(resp, dict):
+        return _incomplete("poll_invalid_response", "The task creation response was invalid; no duplicate was sent.")
     task = resp.get("task") if isinstance(resp.get("task"), dict) else {}
-    task_id = str(task.get("task_id") or "")
+    identity = _gemini_task_identity(task, scope, args.mode)
+    if (identity and resp.get("control_request_token") == control_token and _run_scope(cwd) == scope and identity[3] == requested_prompt_hash
+            and identity[-1] == str(args.account or "").strip()):
+        task_id = identity[0]
+        _accept_activity_group(args, task.get("activity_group_key"))
+    else:
+        identity = None
 
-    if resp.get("needs_human") or task.get("state") == "needs_human":
-        return EXIT_NEEDS_HUMAN, _with_meta(
-            {
-                "ok": False,
-                "task_id": task_id,
-                "state": "needs_human",
-                "needs_human": True,
-                "message": resp.get("message")
-                or task.get("cancel_reason")
-                or "Gemini Web requires human sign-in or verification.",
-            }
-        )
+    if identity and task.get("state") == "needs_human" and resp.get("needs_human") is True:
+        return EXIT_NEEDS_HUMAN, _with_meta({"ok": False, "task_id": task_id, "state": "needs_human",
+            "needs_human": True, "message": task.get("cancel_reason") or "Gemini Web requires human sign-in or verification."})
 
-    if status_code not in (200, 201) or not resp.get("ok") or not task_id:
-        return EXIT_ERROR, _with_meta(
-            {
-                "ok": False,
-                "task_id": task_id,
-                "http_status": status_code,
-                "error": resp.get("error") or "create_task_failed",
-                "message": resp.get("message") or "Failed to create or dispatch delegated task.",
-            }
-        )
+    if status_code not in (200, 201) or resp.get("ok") is not True:
+        # Known pre-dispatch failures retain the existing server diagnosis. A
+        # successful but unbound acknowledgement below is never accepted.
+        return EXIT_ERROR, _with_meta({"ok": False, "task_id": task_id, "http_status": status_code,
+            "error": resp.get("error") or "create_task_failed",
+            "message": resp.get("message") or "Failed to create or dispatch delegated task."})
+    if identity is None:
+        return _incomplete("poll_task_identity_mismatch", "The created task could not be bound to this request and working directory. An older local server may lack control-token support; no duplicate was sent.")
 
+    def _same_task(candidate: Any) -> bool:
+        return _run_scope(cwd) == scope and _gemini_task_identity(candidate, scope, args.mode) == identity
+
+    def _observe_followups(candidate: dict[str, Any]) -> None:
+        nonlocal observed_followups
+        value = candidate.get("delegate_followups")
+        if _is_strict_int(value) and value >= 0:
+            observed_followups = value if observed_followups is None else max(observed_followups, value)
+
+    def _terminal(candidate: dict[str, Any]) -> tuple[int, dict[str, Any]] | None:
+        state = candidate["state"]
+        if state not in _GEMINI_TERMINAL_STATES:
+            return None
+        _record_delegate_progress(args, "processing_result", "gemini-web", observed_followups=observed_followups)
+        meta = {"task_id": task_id, "delegate_followups": observed_followups,
+                "poll_reconnect_attempts": reconnect_attempts, "poll_recoveries": poll_recoveries}
+        if state == "cancelled":
+            return EXIT_ERROR, _with_meta({**meta, "ok": False, "state": "cancelled", "error": "cancelled",
+                "message": "The local task bus confirmed cancellation; the browser model may still be running.",
+                "cancel_confirmed": True, "browser_stopped_confirmed": False, "review_complete": False})
+        report = candidate.get("report")
+        if (not isinstance(report, dict) or report.get("task_id") != task_id or report.get("status") not in ("passed", "failed", "needs_human")
+                or not isinstance(report.get("summary"), str) or not report["summary"].strip()):
+            if state == "needs_human":
+                return EXIT_NEEDS_HUMAN, _with_meta({**meta, "ok": False, "state": state, "needs_human": True,
+                    "message": "The local task requires human action; no valid final review was received.", "review_complete": False})
+            _, out = _incomplete("invalid_final", "The local task ended without a matching, valid structured report.", observed_task_state=state)
+            return EXIT_FAILED, out
+        # Do not accept a contradictory report as a pass, even before the
+        # shared report normalizer. Preserve the matching report's findings.
+        bad_list = any(k in report and report[k] is not None and (not isinstance(report[k], list)
+                       or any(not isinstance(x, str) for x in report[k])) for k in REPORT_FIELDS)
+        flag_invalid = any(k in report and report[k] is not None and type(report[k]) is not bool
+                           for k in ("review_complete", "report_complete", "tests_passed"))
+        incomplete = bool(report.get("unchecked") or report.get("review_complete") is False
+                          or report.get("report_complete") is False or bad_list or flag_invalid
+                          or report.get("provider_report_missing") is True or report.get("status") != state)
+        verified_pass = state == "passed" and not incomplete and not report.get("blockers") and report.get("tests_passed") is not False
+        report_keys = ("status", "summary", "tests_passed", *REPORT_FIELDS, "review_complete", "report_complete",
+                       "report_limit_hit", "report_original_counts", "report_omitted_counts", "report_summary_omitted",
+                       "report_counts", "report_id", "report_saved", "report_storage_error", "provider_report_missing")
+        out = {**{k: report[k] for k in report_keys if k in report}, **meta, "ok": verified_pass, "state": state}
+        if incomplete or (state == "passed" and not verified_pass):
+            out.update(review_complete=False, status="failed", state="incomplete")
+        if state == "needs_human":
+            out.update(state="needs_human", status="needs_human", needs_human=True)
+            return EXIT_NEEDS_HUMAN, _with_meta(out)
+        return (EXIT_PASSED if verified_pass else EXIT_FAILED), _with_meta(out)
+
+    _observe_followups(task)
+    _record_delegate_progress(args,"waiting_provider","gemini-web",observed_followups=observed_followups)
+    initial_terminal = _terminal(task)
+    if initial_terminal is not None:
+        return initial_terminal
     interrupted = False
+    consecutive = 0
 
     def _on_signal(_signum: int, _frame: Any) -> None:
         nonlocal interrupted
         interrupted = True
+
+    def _stop(reason: str) -> tuple[int, dict[str, Any]]:
+        # The legacy cancel route checks a short ID only, not the immutable
+        # accepted task identity in the same mutation. Do not race a restarted
+        # bus or a reused ID. Local waiting ends; only a verified observation
+        # of the original task's cancelled state can confirm cancellation.
+        return _incomplete(reason, "Local waiting ended. Automatic cancellation was not requested because the local bus cannot atomically match the original task identity; the original task may still be running. Inspect it before re-dispatching.",
+            cancel_attempted=False, cancel_confirmed=False, browser_stopped_confirmed=False)
 
     prev_sigint = signal.getsignal(signal.SIGINT)
     prev_sigterm = signal.getsignal(signal.SIGTERM)
@@ -3400,111 +4363,83 @@ def _run_gemini_web(
         prev_sigint = None
         prev_sigterm = None
 
+    # Same original post-acceptance budget for all observations and retries.
     deadline = time.monotonic() + timeout_sec
     poll_url_base = f"{base_url}/activity/delegate/tasks/{urllib.parse.quote(task_id, safe='')}"
 
     try:
         while True:
             if interrupted:
-                _cancel_task_best_effort(http_opener, base_url, origin, task_id, "cancelled by signal", secret=secret)
-                return EXIT_ERROR, _with_meta(
-                    {
-                        "ok": False,
-                        "task_id": task_id,
-                        "state": "cancelled",
-                        "error": "interrupted",
-                        "message": "Delegated task cancelled due to interrupt signal.",
-                    }
-                )
-
+                return _stop("interrupted")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                _cancel_task_best_effort(
-                    http_opener, base_url, origin, task_id, f"timed out after {int(timeout_sec)}s", secret=secret
-                )
-                return EXIT_ERROR, _with_meta(
-                    {
-                        "ok": False,
-                        "task_id": task_id,
-                        "state": "cancelled",
-                        "error": "timeout",
-                        "message": f"Delegated task timed out after {int(timeout_sec)}s.",
-                    }
-                )
+                return _stop("timeout")
+            if _run_scope(cwd) != scope:
+                return _incomplete("run_scope_changed", "The original working directory identity changed; no further task action was taken.")
 
-            wait_this = max(0.5, min(poll_wait, remaining))
+            if consecutive:
+                reconnect_attempts += 1
+            wait_this = min(poll_wait, remaining)
+            transient = False
             try:
-                poll_code, poll_resp = _http_json(
-                    http_opener,
-                    "GET",
-                    f"{poll_url_base}?wait={wait_this:.1f}",
-                    origin,
-                    timeout=wait_this + 15.0,
-                    secret=secret,
+                poll_code, poll_resp = _deadline_http_json(
+                    http_opener, "GET", f"{poll_url_base}?wait={wait_this:.1f}", origin,
+                    payload=None, timeout=min(remaining, wait_this + 15.0), secret=secret,
+                    extra_headers={"X-Delegate-Control-Request": control_token},
                 )
-            except urllib.error.URLError as exc:
-                return EXIT_ERROR, _with_meta(
-                    {
-                        "ok": False,
-                        "task_id": task_id,
-                        "error": "poll_connection_failed",
-                        "message": f"Lost connection to local MCP server: {exc.reason}",
-                    }
-                )
+            except Exception as exc:
+                if not _gemini_transient_get_error(exc):
+                    return _incomplete("poll_connection_failed", "The local task could no longer be observed; no replacement task was sent.")
+                transient = True
+            else:
+                # Do not process a reply that crossed the original deadline.
+                if time.monotonic() >= deadline:
+                    return _stop("timeout")
+                if 300 <= poll_code < 400:
+                    return _incomplete("local_control_redirect_blocked", "A local control-plane redirect was rejected; no new task was sent.")
+                if not isinstance(poll_resp, dict):
+                    return _incomplete("poll_invalid_response", "The local task response was invalid; no further task action was taken.")
+                error = poll_resp.get("error")
+                if poll_code in (401, 403) or error == "forbidden":
+                    return _incomplete("poll_authorization_lost", "Permission to observe the original task was lost. Check local authorization.")
+                if poll_code == 404 or error == "not_found":
+                    return _incomplete("poll_task_unavailable", "The original task is no longer available on the local bus. Inspect the existing session before re-dispatching.")
+                if error == "delegate_disabled":
+                    return _incomplete("poll_delegate_disabled", "Local delegation was disabled; the original task's verdict is unconfirmed.")
+                if poll_code in (502, 503, 504) and (not error or error in ("http_502", "http_503", "http_504", "service_unavailable", "gateway_timeout")):
+                    transient = True
+                elif poll_code != 200 or poll_resp.get("ok") is not True or not isinstance(poll_resp.get("task"), dict):
+                    return _incomplete("poll_invalid_response" if poll_code == 200 else "poll_failed",
+                        "The local task could not be observed; no replacement task was sent.", http_status=poll_code)
 
-            if poll_code != 200 or not isinstance(poll_resp.get("task"), dict):
-                return EXIT_ERROR, _with_meta(
-                    {
-                        "ok": False,
-                        "task_id": task_id,
-                        "http_status": poll_code,
-                        "error": poll_resp.get("error") or "poll_failed",
-                        "message": poll_resp.get("message") or "Unexpected response while polling task.",
-                    }
-                )
+            if transient:
+                if interrupted:
+                    return _stop("interrupted")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return _stop("timeout")
+                if consecutive >= _GEMINI_RECONNECT_CONSECUTIVE or reconnect_attempts >= _GEMINI_RECONNECT_TOTAL:
+                    return _incomplete("poll_reconnect_exhausted", "Bounded read-only reconnection attempts ended without a final verdict. Inspect the original task; no replacement was sent.")
+                backoff = min(2.0 ** consecutive, remaining)
+                consecutive += 1
+                _record_delegate_progress(args,"reconnecting","gemini-web",observed_followups=observed_followups)
+                time.sleep(backoff)
+                continue
 
             cur_task = poll_resp["task"]
-            state = str(cur_task.get("state") or "")
-
-            if state in ("passed", "failed"):
-                report = cur_task.get("report")
-                if not isinstance(report, dict):
-                    report = {"status": state, "summary": "Task finished without structured report."}
-                out = _with_meta(
-                    {
-                        "ok": state == "passed",
-                        "task_id": task_id,
-                        "state": state,
-                        **report,
-                    }
-                )
-                return (EXIT_PASSED if state == "passed" else EXIT_FAILED), out
-
-            if state == "needs_human":
-                report = cur_task.get("report") if isinstance(cur_task.get("report"), dict) else {}
-                return EXIT_NEEDS_HUMAN, _with_meta(
-                    {
-                        "ok": False,
-                        "task_id": task_id,
-                        "state": "needs_human",
-                        "needs_human": True,
-                        "message": cur_task.get("cancel_reason")
-                        or report.get("summary")
-                        or "Gemini Web requires human action.",
-                        **({k: v for k, v in report.items() if k not in ("ok", "task_id", "state", "needs_human", "backend")}),
-                    }
-                )
-
-            if state == "cancelled":
-                return EXIT_ERROR, _with_meta(
-                    {
-                        "ok": False,
-                        "task_id": task_id,
-                        "state": "cancelled",
-                        "error": "cancelled",
-                        "message": cur_task.get("cancel_reason") or "Delegated task was cancelled.",
-                    }
-                )
+            if poll_resp.get("control_request_token") != control_token or not _same_task(cur_task):
+                return _incomplete("poll_task_identity_mismatch", "The local response no longer matches the original task and working directory. No further task action was taken.")
+            if consecutive:
+                poll_recoveries += 1
+                consecutive = 0
+            _observe_followups(cur_task)
+            terminal = _terminal(cur_task)
+            if terminal is not None:
+                return terminal
+            # Respect an interrupt even if a nonfinal poll just returned.
+            if interrupted:
+                return _stop("interrupted")
+            _record_delegate_progress(args,"waiting_provider","gemini-web",observed_followups=observed_followups)
     finally:
         if prev_sigint is not None:
             signal.signal(signal.SIGINT, prev_sigint)
@@ -3740,9 +4675,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional local MCP secret (defaults to MCP_SECRET env var or ../.mcp_secret)",
     )
     parser.add_argument(
+        "--start", action="store_true",
+        help="Start a detached run and return an acknowledged handle without waiting for the verdict",
+    )
+    parser.add_argument(
+        "--poll", default="",
+        help="Compact local progress/outcome for a detached run ID or project-scoped 'latest'",
+    )
+    parser.add_argument(
+        "--poll-many", nargs="+", default=[], metavar="RUN_ID",
+        help="Read-only status for 1–8 explicit run IDs; optionally wait until any is terminal or unavailable",
+    )
+    parser.add_argument(
+        "--wait-seconds", type=float, default=None,
+        help="Optional bounded local --poll or --poll-many wait (0–60 seconds; default 0)",
+    )
+    parser.add_argument(
         "--resume",
         default="",
         help="Resume waiting for or fetch the final report of a detached run (<run_id> or 'latest')",
+    )
+    parser.add_argument(
+        "--report",
+        default="",
+        help="Read a locally saved report or original format evidence by its ID (no new AI request)",
     )
     parser.add_argument(
         "--status",
@@ -3782,7 +4738,7 @@ def _strip_control_flags(raw_argv: list[str], parser: argparse.ArgumentParser) -
     """Strip foreground-only control flags while preserving values of other options and tokens after `--`."""
     clean_argv: list[str] = []
     actions = getattr(parser, "_option_string_actions", {})
-    flag_only_strip = {"--detach", "--no-detach"}
+    flag_only_strip = {"--detach", "--no-detach", "--start"}
     value_strip = {"--runs-dir", "--_detached-worker"}
     i = 0
     n = len(raw_argv)
@@ -3816,53 +4772,92 @@ def _strip_control_flags(raw_argv: list[str], parser: argparse.ArgumentParser) -
     return clean_argv
 
 
+def _reserve_detached_id(runs_dir: Path) -> str:
+    """Exclusive reservation so simultaneous starts cannot overwrite a run."""
+    for _ in range(10):
+        rid=f"run-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
+        ledger=runs_dir/f"{rid}.json"
+        try:
+            fd=os.open(ledger,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+        except FileExistsError:
+            continue
+        os.close(fd)
+        if any((runs_dir/f"{rid}{suffix}").exists() or (runs_dir/f"{rid}{suffix}").is_symlink()
+               for suffix in (".req.json",".stderr.log")):
+            ledger.unlink(missing_ok=True)
+            continue
+        return rid
+    raise OSError("unique detached run reservation unavailable")
+
+
 def _run_detached_parent(
     raw_argv: list[str],
     args: argparse.Namespace,
     runs_dir: Path,
     parser: argparse.ArgumentParser,
 ) -> int:
-    run_id = f"run-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
     launch_cwd = os.getcwd()
     target_cwd = os.path.abspath(args.cwd) if args.cwd else launch_cwd
+    scope = _run_scope(target_cwd)
+    if args.start and scope is None:
+        _emit_output({"ok":False,"accepted":False,"error":"invalid_run_scope","review_passed":False},args.format)
+        return EXIT_ERROR
     stdin_prompt: str | None = None
     if str(args.task_file or "").strip() == "-":
-        stdin_prompt = sys.stdin.read()
+        try:
+            stdin_prompt = sys.stdin.read()
+        except OSError:
+            if not args.start:raise
+            _emit_output({"ok":False,"accepted":False,"error":"task_input_unavailable","review_passed":False},args.format)
+            return EXIT_ERROR
 
     clean_argv = _strip_control_flags(raw_argv, parser)
+    try:
+        run_id = _reserve_detached_id(runs_dir)
+    except OSError:
+        _emit_output({"ok":False,"accepted":False,"error":"detach_ledger_failed","review_passed":False},args.format)
+        return EXIT_ERROR
 
     req_path = runs_dir / f"{run_id}.req.json"
     ledger_path = runs_dir / f"{run_id}.json"
     stderr_path = runs_dir / f"{run_id}.stderr.log"
 
-    now = time.time()
-    _atomic_write_ledger(
-        req_path,
-        {
-            "run_id": run_id,
-            "argv": clean_argv,
-            "stdin_prompt": stdin_prompt,
-            "cwd": target_cwd,
-        },
-    )
-    _atomic_write_ledger(
-        ledger_path,
-        {
-            "run_id": run_id,
-            "state": "running",
-            "pid": None,
-            "created_at": now,
-            "updated_at": now,
-            "cwd": target_cwd,
-            "mode": str(args.mode or ""),
-            "exit_code": None,
-            "output": None,
-        },
-    )
+    try:
+        now = time.time()
+        _atomic_write_ledger(
+            req_path,
+            {
+                "run_id": run_id,
+                "argv": clean_argv,
+                "stdin_prompt": stdin_prompt,
+                "cwd": target_cwd,
+            },
+        )
+        _atomic_write_ledger(
+            ledger_path,
+            {
+                "run_id": run_id,
+                "state": "running",
+                "pid": None,
+                "created_at": now,
+                "updated_at": now,
+                "cwd": target_cwd,
+                "cwd_scope": scope,
+                "mode": str(args.mode or ""),
+                "exit_code": None,
+                "output": None,
+            },
+        )
+    except (OSError,ValueError):
+        for path in (req_path,ledger_path):
+            try:path.unlink(missing_ok=True)
+            except OSError:pass
+        _emit_output({"ok":False,"accepted":False,"error":"detach_ledger_failed","review_passed":False},args.format)
+        return EXIT_ERROR
 
     stderr_fd: int | None = None
     try:
-        stderr_fd = os.open(str(stderr_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        stderr_fd = os.open(str(stderr_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         cmd = [
             sys.executable,
             str(Path(__file__).resolve()),
@@ -3880,7 +4875,7 @@ def _run_detached_parent(
             start_new_session=True,
         )
     except OSError as exc:
-        for p in (req_path, ledger_path, stderr_path):
+        for p in (req_path, ledger_path, *([stderr_path] if stderr_fd is not None else [])):
             try:
                 p.unlink(missing_ok=True)
             except OSError:
@@ -3890,7 +4885,8 @@ def _run_detached_parent(
                 "ok": False,
                 "run_id": run_id,
                 "error": "detach_spawn_failed",
-                "message": f"Failed to start detached delegate worker: {exc}",
+                "message": "Detached worker could not be started." if args.start else f"Failed to start detached delegate worker: {exc}",
+                **({"accepted":False,"review_passed":False} if args.start else {}),
             },
             args.format,
         )
@@ -3900,6 +4896,25 @@ def _run_detached_parent(
             os.close(stderr_fd)
 
     print(f"[delegate] run_id={run_id} (detached; resume with: --resume {run_id})", file=sys.stderr)
+    if args.start:
+        # Popen alone is not a started worker acknowledgement. Require the
+        # exact child to claim its own ledger; a slow or lost ACK returns the
+        # original handle as uncertain rather than encouraging duplication.
+        deadline=time.monotonic()+_WORKER_STARTUP_GRACE_SECONDS
+        while True:
+            rec=_poll_ledger(runs_dir,run_id)
+            exited=proc.poll() is not None
+            if rec and rec.get("pid")==proc.pid and (not exited or rec.get("state") in ("done","error")):
+                _emit_output({"ok":True,"accepted":True,"start_acknowledged":True,
+                              "run_id":run_id,"state":"accepted","terminal":False,
+                              "review_passed":False,"review_complete":False,"next_action":"poll_or_resume"},args.format)
+                return EXIT_PASSED
+            if exited or time.monotonic()>=deadline:
+                _emit_output({"ok":False,"accepted":False,"terminal":False,"run_id":run_id,
+                              "error":"start_unconfirmed","review_passed":False,
+                              "retry_safe":False,"next_action":"poll_existing_run"},args.format)
+                return EXIT_ERROR
+            time.sleep(.1)
     return _wait_for_detached_run(runs_dir, run_id, args.format, child_proc=proc)
 
 
@@ -3944,6 +4959,8 @@ def _run_detached_worker(runs_dir: Path, run_id: str) -> int:
         "mode": "",
     }
     rec["pid"] = os.getpid()
+    _present,marker=_process_start_marker(os.getpid())
+    if marker:rec["worker_start_marker"]=marker
     rec["updated_at"] = time.time()
     _atomic_write_ledger(ledger_path, rec)
 
@@ -3957,6 +4974,19 @@ def _run_detached_worker(runs_dir: Path, run_id: str) -> int:
         stdin_prompt = req.get("stdin_prompt")
         parser = build_parser()
         req_args = parser.parse_args(req_argv)
+        if rec.get("cwd_scope") is not None:
+            actual_cwd=os.path.abspath(req_args.cwd) if req_args.cwd else os.getcwd()
+            if _run_scope(actual_cwd)!=rec["cwd_scope"]:
+                # The original working directory was replaced or redirected
+                # before the child could claim it. Do not inspect or submit a
+                # different project under the old handle.
+                rec.update(state="error",exit_code=EXIT_ERROR,updated_at=time.time(),
+                           output={"ok":False,"run_id":run_id,"error":"run_scope_changed",
+                                   "message":"The registered working directory changed before dispatch.",
+                                   "review_complete":False})
+                _atomic_write_ledger(ledger_path,rec)
+                return EXIT_ERROR
+        req_args._delegate_run_id = _detached_lifecycle_id(run_id)
         if stdin_prompt is not None and str(req_args.task_file or "").strip() == "-":
             req_args.task_file = ""
             combined_parts = [p for p in (str(req_args.prompt or "").strip(), str(stdin_prompt).strip()) if p]
@@ -4020,9 +5050,56 @@ def main(
     parser = build_parser()
     args = parser.parse_args(raw_argv)
 
+    old_controls = bool(args.resume or args.status or args.report or args.list_runs)
+    poll_control = bool(args.poll or args.poll_many)
     if str(args.detached_worker or "").strip():
+        if poll_control or old_controls or args.start or args.wait_seconds is not None:
+            _emit_output({"ok":False,"error":"invalid_async_control","review_passed":False},args.format)
+            return EXIT_ERROR
         runs_dir = _resolve_runs_dir(args.runs_dir)
         return _run_detached_worker(runs_dir, str(args.detached_worker))
+
+    if ((args.start and (poll_control or old_controls or args.no_detach or opener is not None
+                         or external_opener is not None or os.environ.get("DELEGATE_NO_DETACH")=="1"))
+            or (poll_control and old_controls) or (args.poll and args.poll_many)
+            or (args.wait_seconds is not None and (not poll_control or not math.isfinite(args.wait_seconds)
+                                                    or not 0<=args.wait_seconds<=60))):
+        _emit_output({"ok":False,"error":"invalid_async_control","review_passed":False},args.format)
+        return EXIT_ERROR
+    if args.poll_many:
+        try:
+            runs_dir = _resolve_runs_dir(args.runs_dir,prepare=False)
+        except (OSError,ValueError,RuntimeError):
+            _emit_output({"ok":False,"error":"run_not_found_or_scope_mismatch","review_passed":False},args.format)
+            return EXIT_ERROR
+        return _poll_many(runs_dir,args.poll_many,args.cwd,args.wait_seconds or 0.0,args.format)
+    if args.poll:
+        try:
+            runs_dir=_resolve_runs_dir(args.runs_dir,prepare=False)
+            rid=_resolve_poll_run(runs_dir,args.poll,args.cwd)
+        except (OSError,ValueError,RuntimeError):
+            rid=""
+        if not rid:
+            _emit_output({"ok":False,"error":"run_not_found_or_scope_mismatch","review_passed":False},args.format)
+            return EXIT_ERROR
+        return _poll_detached_run(runs_dir,rid,args.wait_seconds or 0.0,args.format)
+
+    if str(args.report or "").strip():
+        try:
+            requested_id = str(args.report).strip()
+            if requested_id.startswith("format-evidence-"):
+                evidence = read_format_evidence(requested_id)
+                if args.format == "text":
+                    print(evidence["text"])
+                else:
+                    _emit_output(evidence, args.format)
+                return EXIT_PASSED
+            report = read_report(requested_id)
+        except (OSError, ValueError):
+            _emit_output({"ok": False, "error": "report_unavailable"}, args.format)
+            return EXIT_ERROR
+        _emit_output(report, args.format)
+        return EXIT_PASSED
 
     if args.list_runs:
         runs_dir = _resolve_runs_dir(args.runs_dir)
@@ -4087,20 +5164,256 @@ def main(
         return EXIT_ERROR
 
     should_detach = (
-        (argv is None or bool(args.detach))
+        (argv is None or bool(args.detach) or bool(args.start))
         and opener is None
         and external_opener is None
         and not args.no_detach
         and os.environ.get("DELEGATE_NO_DETACH") != "1"
     )
     if should_detach:
-        runs_dir = _resolve_runs_dir(args.runs_dir)
+        try:
+            runs_dir = _resolve_runs_dir(args.runs_dir)
+        except (OSError,ValueError,RuntimeError):
+            if not args.start:raise
+            _emit_output({"ok":False,"accepted":False,"error":"detach_ledger_failed","review_passed":False},args.format)
+            return EXIT_ERROR
         return _run_detached_parent(raw_argv, args, runs_dir, parser)
 
     return _execute_in_process(args, opener=opener, external_opener=external_opener, emit_fn=_emit_output)
 
 
+def _detached_lifecycle_id(run_id: str) -> str:
+    return hashlib.sha256(run_id.encode("utf-8")).hexdigest()[:32]
+
+
+def _finish_dead_lifecycle(ledger_run_id: str) -> None:
+    try:
+        record = read_lifecycle(_detached_lifecycle_id(ledger_run_id))
+        if record.get("state") == "running":
+            record.update(state="error", reason="worker_died", observed_at=time.time())
+            record.pop("finished_at", None)
+            record.pop("duration_ms", None)
+            write_lifecycle(record)
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+
+
+def _record_delegate_progress(args: argparse.Namespace, phase: str, backend: str,
+                              *, confirmed_rounds: int | None = None,
+                              observed_followups: int | None = None) -> None:
+    rid=str(getattr(args,"_delegate_run_id","") or "")
+    if phase not in _PROGRESS_PHASES or backend not in VALID_BACKENDS or not re.fullmatch(r"[0-9a-f]{32}",rid):
+        return
+    try:
+        rec=read_lifecycle(rid)
+        if rec.get("state")!="running" or rec.get("pid")!=os.getpid():
+            return
+        before=(rec.get("phase"),rec.get("backend"),rec.get("confirmed_rounds"),rec.get("observed_followups"))
+        if rec.get("backend")!=backend:
+            rec.pop("confirmed_rounds",None);rec.pop("observed_followups",None)
+        rec.update(phase=phase,backend=backend)
+        for key,value in (("confirmed_rounds",confirmed_rounds),("observed_followups",observed_followups)):
+            if _is_strict_int(value) and value>=0:
+                existing=rec.get(key)
+                rec[key]=max(value,existing) if _is_strict_int(existing) else value
+        after=(rec.get("phase"),rec.get("backend"),rec.get("confirmed_rounds"),rec.get("observed_followups"))
+        if after!=before:
+            rec["progress_at"]=time.time()
+            write_lifecycle(rec)
+    except (OSError,ValueError,TypeError):
+        pass
+
+
+def _accept_activity_group(args: argparse.Namespace, raw: Any) -> None:
+    group = str(raw or "")
+    if not valid_group(group):
+        return
+    if getattr(args, "_delegate_activity_group", ""):
+        return
+    args._delegate_activity_group = group
+    try:
+        record = read_lifecycle(str(getattr(args, "_delegate_run_id", "")))
+        if record.get("state") == "running":
+            record["group_key"] = group
+            write_lifecycle(record)
+    except (OSError, ValueError):
+        pass
+
+
+def _lifecycle_group(cwd: str) -> str:
+    try:
+        from safety import get_default_workspace
+        return registered_delegate_group(get_default_workspace(), Path(cwd).resolve(strict=True), "未归属 · 独立审查")
+    except (OSError, ValueError, RuntimeError):
+        return "未归属 · 独立审查"
+
+
+def _complete_report(out: dict[str, Any], code: int) -> tuple[dict[str, Any], int]:
+    # Transport responses and configuration errors do not masquerade as reports.
+    if out.get("status") not in ("passed", "failed", "needs_human") or not isinstance(out.get("summary"), str) or not out["summary"].strip():
+        if code != EXIT_PASSED and out.get("state") != "passed" and out.get("ok") is not True:
+            return out, code
+        out = {**out, "status": "failed", "summary": "Run returned no valid structured verdict.",
+               "review_complete": False, "unchecked": ["No confirmed final report was returned."]}
+        code = EXIT_FAILED
+    core_fields = ("task_id", "status", "summary", "tests_passed", *REPORT_FIELDS,
+                   "review_complete", "report_complete", "report_limit_hit",
+                   "report_original_counts", "report_omitted_counts", "report_summary_omitted", "review_scope", "provider_report_missing")
+    core = {k: out[k] for k in core_fields if k in out}
+    # Legacy/invalid server reports need the same shape checking as AI Studio.
+    malformed_lists = any(
+        k in core and core[k] is not None and (not isinstance(core[k], list)
+        or any(not isinstance(v, str) for v in core[k]))
+        for k in REPORT_FIELDS
+    )
+    if malformed_lists or (core.get("review_complete") is not None and type(core["review_complete"]) is not bool):
+        repaired = _normalize_ai_studio_report(core, has_test_cmd=False, local_tests_passed=None,
+                                               test_cmd="", extra_secrets=[], fit=False)
+        core.update(repaired)
+        core["review_complete"] = False
+    if core.get("unchecked") or core.get("report_complete") is False:
+        core["review_complete"] = False
+    if core.get("status") == "passed" and (code != EXIT_PASSED or core.get("blockers")
+                                            or core.get("tests_passed") is False
+                                            or core.get("review_complete") is False):
+        core["status"] = "failed"
+    # The final hints/unchecked list may have been added after normalization.
+    core = bound_report(core)
+    # Avoid creating a duplicate if the modern Gemini Web task bus saved exactly
+    # this report. Verify the local file rather than trusting an unverified id.
+    if out.get("report_id") and out.get("report_saved") is True:
+        try:
+            saved = read_report(str(out["report_id"]))
+            if all(saved.get(k) == v for k, v in core.items()):
+                core = saved
+            else:
+                core = persist_report(core)
+        except (OSError, ValueError):
+            core = persist_report(core)
+    else:
+        core = persist_report(core)
+    result = {**out, **core}
+    if not core.get("report_saved"):
+        result.pop("report_id", None)
+    state = core["status"]
+    result.update(state=state, ok=state == "passed")
+    final_code = EXIT_ERROR if code == EXIT_ERROR and core.get("provider_report_missing") else (EXIT_PASSED if state == "passed" else EXIT_NEEDS_HUMAN if state == "needs_human" else EXIT_FAILED)
+    return result, final_code
+
+
 def _execute_in_process(
+    args: argparse.Namespace,
+    *,
+    opener: urllib.request.OpenerDirector | None = None,
+    external_opener: urllib.request.OpenerDirector | None = None,
+    emit_fn: Any = _emit_output,
+) -> int:
+    """One durable lifecycle for the whole CLI run, including backend fallback."""
+    rid = getattr(args, "_delegate_run_id", "") or secrets.token_hex(16)
+    args._delegate_run_id = rid
+    mode = str(getattr(args, "mode", "custom"))
+    backend_requested = str(getattr(args, "backend", "auto") or "auto")
+    cwd = os.path.abspath(args.cwd) if args.cwd else os.getcwd()
+    started = time.time()
+    clock_start = time.monotonic()
+    record = {"run_id": rid, "mode": mode if mode in VALID_MODES else "custom",
+              "group_key": _lifecycle_group(cwd), "state": "running",
+              "started_at": started, "pid": os.getpid(), "phase":"preparing", "progress_at":started,
+              "backend": backend_requested if backend_requested in VALID_BACKENDS else "auto"}
+    try:
+        write_lifecycle(record)
+    except (OSError, ValueError):
+        print("[delegate lifecycle] unable to save local start metadata", file=sys.stderr)
+    emitted: dict[str, Any] | None = None
+    def capture(out: dict[str, Any], _fmt: str) -> None:
+        nonlocal emitted
+        emitted = out
+    code = EXIT_ERROR
+    interrupted = False
+    try:
+        code = _execute_in_process_impl(args, opener=opener, external_opener=external_opener, emit_fn=capture)
+        if emitted is not None:
+            paths = [_redact_text(str(x), []) for x in (getattr(args, "path", None) or [])]
+            if emitted.get("status") in ("passed", "failed", "needs_human"):
+                scope = {"kind": "selected_paths" if paths else "requested_scope",
+                         "path_count": len(paths), "full_repository_claimed": False}
+                path_json = json.dumps(paths, ensure_ascii=False).encode("utf-8")
+                if len(path_json) <= 4096:
+                    scope["pathspecs"] = paths
+                else:
+                    scope.update(pathspecs_list_omitted=True, pathspecs_digest=hashlib.sha256(path_json).hexdigest())
+                emitted["review_scope"] = scope
+            elif emitted.get("error") == "aistudio_web_prompt_too_large":
+                emitted.update(status="failed", summary="Complete review input exceeds the local safety limit; nothing was narrowed silently.",
+                               review_complete=False, provider_report_missing=True,
+                               unchecked=["Requested scope was not reviewed; split it into explicit parts."])
+            elif emitted.get("submission_state") == "unknown":
+                emitted.update(status="failed", summary="The submitted review could not be confirmed; no duplicate request was sent.",
+                               review_complete=False, provider_report_missing=True,
+                               unchecked=["No confirmed final verdict was received."])
+            emitted, code = _complete_report(emitted, code)
+        return code
+    except KeyboardInterrupt:
+        interrupted = True
+        raise
+    finally:
+        out = emitted or {}
+        state = (
+            "cancelled" if (out.get("backend") == "gemini-web" and out.get("cancel_confirmed") is True)
+            or (out.get("backend") != "gemini-web" and backend_requested != "gemini-web"
+                and (interrupted or out.get("error") == "interrupted" or out.get("state") == "cancelled"))
+            else "needs_human" if code == EXIT_NEEDS_HUMAN or out.get("needs_human")
+            else "incomplete" if out.get("review_complete") is False or out.get("report_complete") is False
+            else "passed" if code == EXIT_PASSED and out.get("ok") is True
+            else "failed" if code == EXIT_FAILED
+            else "error"
+        )
+        rounds = (out.get("explore_rounds") or {}).get("used") if isinstance(out.get("explore_rounds"), dict) else out.get("delegate_followups")
+        if out.get("backend") == "ai-studio":
+            rounds = 0
+        raw_reason = (out.get("explore_policy") or {}).get("stop_reason") if isinstance(out.get("explore_policy"), dict) else None
+        raw_reason = raw_reason or out.get("error")
+        reason = raw_reason if isinstance(raw_reason, str) and raw_reason in {
+            "time", "rounds", "no_progress", "replay_too_large", "invalid_final", "format_recovery_incomplete",
+            "model_reported_unchecked", "unfulfilled_evidence", "format_retry_final",
+            "session_replay_final", "single_shot_final", "final_report_at_manual_limit",
+            "final_report", "report_size_limit", "interrupted", "timeout",
+            "poll_connection_failed", "poll_reconnect_exhausted", "poll_task_identity_mismatch", "poll_authorization_lost",
+            "poll_task_unavailable", "poll_delegate_disabled", "poll_invalid_response", "poll_failed", "local_control_redirect_blocked", "run_scope_changed",
+            "connection_failed", "worker_died",
+            "aistudio_web_connection_failed", "aistudio_web_timeout", "aistudio_web_prompt_too_large", "aistudio_web_local_control_redirect_blocked", "prompt_too_large",
+            "generation_internal_error", "generation_service_unavailable", "aistudio_web_generation_internal_error", "aistudio_web_generation_service_unavailable",
+        } else ("review_incomplete" if state == "incomplete" else "remote_error" if state == "error" else "")
+        confirmed_group = str(getattr(args, "_delegate_activity_group", "") or "")
+        if valid_group(confirmed_group):
+            record["group_key"] = confirmed_group
+        try:
+            latest = read_lifecycle(rid)
+            if latest.get("pid")==os.getpid() and latest.get("state")=="running":
+                for key in ("confirmed_rounds","observed_followups","progress_at","backend"):
+                    if key in latest:record[key]=latest[key]
+        except (OSError,ValueError,TypeError):
+            pass
+        record["phase"]="finalizing"
+        record.update(state=state, reason=reason, finished_at=time.time(), duration_ms=max(0, int((time.monotonic()-clock_start)*1000)),
+                      rounds=rounds if type(rounds) is int and rounds >= 0 else None,
+                      backend=out.get("backend") if out.get("backend") in VALID_BACKENDS else record["backend"],
+                      counts={k: len(out.get(k) or []) for k in REPORT_FIELDS if isinstance(out.get(k), list)},
+                      original_counts=out.get("report_original_counts") or {},
+                      report_complete=out.get("report_complete") if type(out.get("report_complete")) is bool else None,
+                      has_report=out.get("provider_report_missing") is not True and out.get("status") in ("passed","failed","needs_human") and isinstance(out.get("summary"),str),
+                      report_saved=out.get("report_saved") is True)
+        # Completion status is authoritative from the CLI, not from successful HTTP turns.
+        try:
+            write_lifecycle(record)
+        except (OSError, ValueError):
+            print("[delegate lifecycle] unable to save local final metadata", file=sys.stderr)
+        if emitted is not None:
+            emitted["review_run_id"] = rid
+            emit_fn(emitted, args.format)
+
+
+def _execute_in_process_impl(
     args: argparse.Namespace,
     *,
     opener: urllib.request.OpenerDirector | None = None,
@@ -4155,6 +5468,15 @@ def _execute_in_process(
 
     cwd = os.path.abspath(args.cwd) if args.cwd else os.getcwd()
     cwd_path = Path(cwd)
+    base_rev = str(getattr(args, "base", "") or "").strip()
+    if base_rev:
+        rc, _ = _run_git_text(cwd_path, ["rev-parse", "--verify", f"{base_rev}^{{commit}}"]) if not base_rev.startswith("-") else (1, "")
+        if rc != 0:
+            emit_fn({"ok":False,"error":"invalid_base","message":"Requested --base is not a valid commit; no review was sent.",
+                     "status":"failed","summary":"Requested review revision could not be verified.",
+                     "review_complete":False,"provider_report_missing":True,
+                     "unchecked":["Requested Git base was invalid."]}, args.format)
+            return EXIT_ERROR
     raw_attachments = [str(p).strip() for p in (args.attach or []) if str(p).strip()]
     raw_context_files = [str(p).strip() for p in (args.context_file or []) if str(p).strip()]
 
@@ -4269,7 +5591,7 @@ def _execute_in_process(
         if backend == "auto" and args.no_cdp:
             backend = "gemini-web"
 
-        run_id = secrets.token_hex(2)
+        run_id = args._delegate_run_id
         fallback_reason = ""
         if backend in ("auto", "aistudio-web"):
             try:
@@ -4288,10 +5610,11 @@ def _execute_in_process(
                 emit_fn(_finalize_output(out), args.format)
                 return code
             except AiStudioFallbackError as exc:
+                _accept_activity_group(args, exc.activity_group_key)
                 # 只有 AI Studio 各号今天都用不上（额度用完、要传图而号还没确认传图条款、或整批权限遭拒）才降到 Gemini 网页；别的失败如实报错，
                 # 不往 Gemini 网页乱发半成品任务。设 DELEGATE_GEMINI_FALLBACK=any 可放开
                 allow_any = _delegate_fallback_setting() == "any"
-                if exc.reason in {"delegate_round_policy_invalid", "delegate_invalid_timeout"} or (
+                if exc.submission_state in {"unknown", "confirmed"} or exc.reason in {"delegate_round_policy_invalid", "delegate_invalid_timeout", "aistudio_web_prompt_too_large"} or (
                     backend == "auto" and not allow_any and not _is_quota_exhausted(exc)
                 ):
                     backend = "aistudio-web"
@@ -4302,6 +5625,7 @@ def _execute_in_process(
                         "model": model,
                         "error": exc.reason,
                         "message": exc.message,
+                        "submission_state": exc.submission_state,
                     }
                     if exc.needs_human:
                         err_out["state"] = "needs_human"

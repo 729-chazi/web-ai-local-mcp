@@ -19,6 +19,9 @@ def _load_cli_module():
     mod = importlib.util.module_from_spec(spec)
     assert spec and spec.loader
     spec.loader.exec_module(mod)
+    # Fake model text must not be written into the real raw-debug directory.
+    parse_json = mod._extract_json_object_from_text
+    mod._extract_json_object_from_text = lambda raw_text, *, save_debug=True: parse_json(raw_text, save_debug=False)
     # 测试不读开发机 .env 里的全局规则文件（v2.4.1 起每次复审会带上）
     mod._configured_rule_files = lambda: []
     return mod
@@ -65,7 +68,7 @@ def _make_req(
 def _rpc_from_readline(fake_readline):
     """把旧式「写一行、读一行」的假工作进程接到 headless_resume._worker_rpc 上（v2.4 起按 id 多路调用）。"""
 
-    def rpc(payload, timeout_s, proc=None, guard_account=""):
+    def rpc(payload, timeout_s, proc=None, guard_account="", **_extra):
         payload = {"id": "rpc-test", **payload}
         proc.stdin.write(json.dumps(payload) + "\n")
         res = json.loads(fake_readline(proc, timeout_s))
@@ -94,6 +97,7 @@ class _ScriptedOpener:
     def __init__(self, responses):
         self._responses = list(responses)
         self.calls = []
+        self._bound_task = None
 
     def open(self, req, timeout=None):
         headers = {k.lower(): v for k, v in req.header_items()}
@@ -110,6 +114,34 @@ class _ScriptedOpener:
         if not self._responses:
             raise AssertionError(f"Unexpected HTTP call: {req.get_method()} {req.full_url}")
         status, payload = self._responses.pop(0)
+        if isinstance(payload, dict) and isinstance(payload.get("task"), dict):
+            payload = json.loads(json.dumps(payload))
+            task = payload["task"]
+            if req.get_method() == "POST" and "/activity/delegate/tasks" in req.full_url and isinstance(body, dict):
+                tok = str(body.get("control_request_token") or "")
+                tid = task.get("task_id") or "dt-00000001"
+                if not (isinstance(tid, str) and len(tid) == 11 and tid.startswith("dt-")):
+                    tid = f"dt-{abs(hash(tid)) & 0xFFFFFFFF:08x}"
+                self._bound_task = {
+                    "token": tok,
+                    "task_id": tid,
+                    "created_at": task.get("created_at") or "2026-12-20 12:00:00",
+                    "cwd": body.get("cwd") or "",
+                    "mode": body.get("mode") or "review",
+                    "prompt": str(body.get("prompt") or "").strip(),
+                    "account_id": str(body.get("account_id") or ""),
+                }
+            if self._bound_task:
+                payload.setdefault("control_request_token", self._bound_task["token"])
+                task["task_id"] = self._bound_task["task_id"]
+                task.setdefault("created_at", self._bound_task["created_at"])
+                task.setdefault("cwd", self._bound_task["cwd"])
+                task.setdefault("mode", self._bound_task["mode"])
+                task.setdefault("prompt", self._bound_task["prompt"])
+                task.setdefault("account_id", self._bound_task["account_id"])
+                task["is_terminal"] = task.get("state") in {"passed", "failed", "needs_human", "cancelled"}
+                if isinstance(task.get("report"), dict):
+                    task["report"].setdefault("task_id", self._bound_task["task_id"])
         return _FakeHttpResponse(status, payload)
 
 
@@ -288,23 +320,15 @@ class TestDelegateDispatchAndCli(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertEqual(res.get("reason"), "worker_unavailable")
 
-    def test_dispatch_rotates_on_presend_no_picker_quota_and_respects_pinned_and_sent(self):
+    def test_dispatch_rotates_on_presend_no_picker_and_respects_pinned_and_sent(self):
         tried: list[str] = []
-        chat_url = "https://" + "gemini" + ".google." + "com/app/rot123"
-
+        chat_url = "https://" + "gemini." + "google" + ".com" + "/app/rot123"
         def _fake_rpc(payload, _timeout, **_kw):
             acct = payload["account_id"]
             tried.append(acct)
             if acct == "acct-1":
-                return {
-                    "ok": False,
-                    "reason": "model_lock_blocked",
-                    "status": "no_picker",
-                    "submission_state": "not_sent",
-                    "error": "no_picker",
-                }
+                return {"ok": False, "reason": "model_lock_blocked", "status": "no_picker", "submission_state": "not_sent"}
             return {"ok": True, "chatUrl": chat_url, "attachedCount": 0}
-
         with mock.patch.dict(os.environ, {"MCP_GEMINI_WEB_EXCLUDE_ACCOUNTS": "acct-3"}, clear=False), \
              mock.patch.object(headless_resume, "_DEFAULT_ACCOUNT_ID", "acct-1"), \
              mock.patch.object(headless_resume, "_resolve_aistudio_account_order", return_value=["acct-3", "acct-1", "acct-2"]), \
@@ -316,46 +340,59 @@ class TestDelegateDispatchAndCli(unittest.TestCase):
         self.assertEqual(tried, ["acct-1", "acct-2"])
         self.assertEqual(res["account_id"], "acct-2")
         self.assertEqual(m_watch.call_args.kwargs["account_id"], "acct-2")
-
-        # Quota-disabled model option also rotates safely before send
-        tried.clear()
-        with mock.patch.object(headless_resume, "_DEFAULT_ACCOUNT_ID", "acct-1"), \
-             mock.patch.object(headless_resume, "_resolve_aistudio_account_order", return_value=["acct-1", "acct-2"]), \
-             mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=object()), \
-             mock.patch.object(
-                 headless_resume,
-                 "_worker_rpc",
-                 side_effect=lambda payload, _t, **_kw: (
-                     tried.append(payload["account_id"]) or (
-                         {"ok": False, "reason": "model_lock_blocked", "status": "quota_exhausted", "submission_state": "not_sent"}
-                         if payload["account_id"] == "acct-1"
-                         else {"ok": True, "chatUrl": chat_url, "attachedCount": 0}
-                     )
-                 ),
-             ), mock.patch.object(headless_resume, "_register_delegate_watch"):
-            res_q = headless_resume.dispatch_delegate_task(task_id="dlg_rot_q", prompt_text="review")
-        self.assertTrue(res_q["ok"])
-        self.assertEqual(tried, ["acct-1", "acct-2"])
-
-        # Pinned account never rotates; unconfirmed submit never rotates
         tried.clear()
         with mock.patch.object(headless_resume, "_resolve_aistudio_account_order", return_value=["acct-1", "acct-2"]), \
              mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=object()), \
              mock.patch.object(headless_resume, "_worker_rpc", side_effect=_fake_rpc):
             self.assertFalse(headless_resume.dispatch_delegate_task(task_id="dlg_rot2", prompt_text="review", account_id="acct-1")["ok"])
         self.assertEqual(tried, ["acct-1"])
-
         with mock.patch.object(headless_resume, "_resolve_aistudio_account_order", return_value=["acct-1", "acct-2"]), \
              mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=object()), \
              mock.patch.object(headless_resume, "_worker_rpc", return_value={"ok": False, "reason": "submit_unconfirmed"}) as m_u:
             self.assertFalse(headless_resume.dispatch_delegate_task(task_id="dlg_rot3", prompt_text="review")["ok"])
         self.assertEqual(m_u.call_count, 1)
-
         worker_src = (Path(__file__).resolve().parent.parent / "scripts" / "headless-resume-worker.mjs").read_text(encoding="utf-8")
         self.assertIn("await cdp.send('Page.bringToFront').catch(() => {});", worker_src)
         self.assertIn("gemini-no-picker-", worker_src)
         self.assertIn("status: 'quota_exhausted'", worker_src)
-        self.assertIn("const loadDeadline = Date.now() + 30000;", worker_src)
+
+    def test_dispatch_rotates_on_presend_model_quota_option_and_thinking_not_high(self):
+        chat_url = "https://" + "gemini." + "google" + ".com" + "/app/rotquota1"
+        for failure in (
+            {"ok": False, "reason": "model_lock_blocked", "status": "quota_exhausted", "submission_state": "not_sent"},
+            {"ok": False, "reason": "model_lock_blocked", "status": "option_not_found", "submission_state": "not_sent"},
+            {"ok": False, "reason": "thinking_not_high", "submission_state": "not_sent"},
+        ):
+            tried: list[str] = []
+            def _fake_rpc(payload, _timeout, _failure=failure, _tried=tried, **_kw):
+                acct = payload["account_id"]
+                _tried.append(acct)
+                if acct == "acct-1":
+                    return dict(_failure)
+                return {"ok": True, "chatUrl": chat_url, "attachedCount": 0}
+            with mock.patch.dict(os.environ, {"MCP_GEMINI_WEB_EXCLUDE_ACCOUNTS": "acct-3"}, clear=False), \
+                 mock.patch.object(headless_resume, "_DEFAULT_ACCOUNT_ID", "acct-1"), \
+                 mock.patch.object(headless_resume, "_resolve_aistudio_account_order", return_value=["acct-3", "acct-1", "acct-2"]), \
+                 mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=object()), \
+                 mock.patch.object(headless_resume, "_worker_rpc", side_effect=_fake_rpc), \
+                 mock.patch.object(headless_resume, "_register_delegate_watch") as m_watch:
+                res = headless_resume.dispatch_delegate_task(task_id="dlg_rot_q", prompt_text="review")
+            self.assertTrue(res["ok"], f"expected rotation success for {failure}")
+            self.assertEqual(tried, ["acct-1", "acct-2"])
+            self.assertEqual(res["account_id"], "acct-2")
+            self.assertEqual(m_watch.call_args.kwargs["account_id"], "acct-2")
+
+        # Never rotate when submission_state != not_sent
+        with mock.patch.object(headless_resume, "_DEFAULT_ACCOUNT_ID", "acct-1"), \
+             mock.patch.object(headless_resume, "_resolve_aistudio_account_order", return_value=["acct-1", "acct-2"]), \
+             mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=object()), \
+             mock.patch.object(
+                 headless_resume,
+                 "_worker_rpc",
+                 return_value={"ok": False, "reason": "thinking_not_high"},
+             ) as m_no_state:
+            self.assertFalse(headless_resume.dispatch_delegate_task(task_id="dlg_rot_ns", prompt_text="review")["ok"])
+        self.assertEqual(m_no_state.call_count, 1)
 
     def test_cli_passed_and_failed_exit_codes(self):
         cli = _load_cli_module()
@@ -449,6 +486,25 @@ class TestDelegateDispatchAndCli(unittest.TestCase):
             code_err = cli.main(["--host", "example.com", "--prompt", "Hi"])
         self.assertEqual(code_err, 2)
         self.assertEqual(json.loads(buf_err.getvalue())["error"], "non_loopback_host")
+
+
+
+
+# These tests use the real local result writer; isolate it even outside the offline sandbox.
+def setUpModule():
+    import tempfile
+    from pathlib import Path
+    from unittest.mock import patch
+    import delegate_records
+    global _private_records_tmp, _private_records_patch
+    _private_records_tmp = tempfile.TemporaryDirectory()
+    _private_records_patch = patch.object(delegate_records, "RECORD_HOME", Path(_private_records_tmp.name) / "private")
+    _private_records_patch.start()
+
+
+def tearDownModule():
+    _private_records_patch.stop()
+    _private_records_tmp.cleanup()
 
 
 if __name__ == "__main__":

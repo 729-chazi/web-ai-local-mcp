@@ -10,6 +10,7 @@ with `Emulation.setFocusEmulationEnabled(true)` and isolated profiles under
 from __future__ import annotations
 
 import atexit
+import hashlib
 import json
 import os
 import re
@@ -19,8 +20,10 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 from collections import deque
-from datetime import datetime, timezone
+from contextlib import nullcontext
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 try:
@@ -54,6 +57,21 @@ _DEFAULT_ACCOUNT_ID = "acct-1"
 _WORKER_PROC: subprocess.Popen[str] | None = None
 _WORKER_IO_LOCK = threading.Lock()
 _WATCHED_SESSIONS: dict[str, dict[str, Any]] = {}
+_RETIRED_DELEGATE_DIGESTS: dict[str, None] = {}
+_DELEGATE_VISIBLE_STALL_SECONDS = 180.0
+
+
+def _delegate_url_digest(url: str) -> str:
+    return hashlib.sha256(url.encode("utf-8")).hexdigest()
+
+
+def _retire_delegate_locked(url: str) -> None:
+    _RETIRED_DELEGATE_DIGESTS[_delegate_url_digest(url)] = None
+    while len(_RETIRED_DELEGATE_DIGESTS) > 128:
+        _RETIRED_DELEGATE_DIGESTS.pop(next(iter(_RETIRED_DELEGATE_DIGESTS)))
+    _WATCHED_SESSIONS.pop(url, None)
+    _save_watcher_config_locked()
+
 _RECENT_EVENTS: deque[dict[str, Any]] = deque(maxlen=_MAX_RECENT_EVENTS)
 _LAST_ERROR = ""
 _TOTAL_RESUMED = 0
@@ -80,7 +98,7 @@ _MODE_TAG_LABELS = {
 def format_delegate_mode_tag(mode: str = "", run_id: str = "") -> str:
     """Return a concise bracketed Chinese tag for monitor summaries when mode or run_id is provided."""
     clean = str(mode or "").strip().lower()
-    rid = re.sub(r"[^A-Za-z0-9_-]", "", str(run_id or "").strip())[:8]
+    rid = re.sub(r"[^A-Za-z0-9_-]", "", str(run_id or "").strip())[:32]
     if not clean and not rid:
         return ""
     label = _MODE_TAG_LABELS.get(clean, "复审") if clean else ""
@@ -120,6 +138,153 @@ def _emit_activity(
         pass
 
 
+_AISTUDIO_FAILURE_STAGES = frozenset({"browser_connect", "navigation", "composer", "page_settle",
+    "model_settings", "attachments", "input", "submission", "generation", "authentication", "quota", "transport"})
+_AISTUDIO_SAFE_LEGACY_UNSENT = frozenset({"ui_not_ready", "composer_lost", "model_not_set", "thinking_not_set",
+    "tools_not_set", "account_busy", "login_in_progress", "worker_unavailable", "session_gone"})
+
+
+def _aistudio_failure_meta(res: dict[str, Any]) -> dict[str, str]:
+    reason = str(res.get("reason") or "error")
+    phase = str(res.get("failure_stage") or "")
+    state = str(res.get("submission_state") or "")
+    if state not in ("not_sent", "rejected", "unknown", "confirmed"):
+        # An old worker may omit metadata. Do not infer that a timed-out or
+        # apparently unstarted submission was definitely never sent.
+        state = "not_sent" if reason in _AISTUDIO_SAFE_LEGACY_UNSENT else "unknown"
+    return {"failure_stage": phase if phase in _AISTUDIO_FAILURE_STAGES else "transport",
+            "submission_state": state}
+
+
+
+# The worker's existing error includes the current visible page notice. Inspect
+# it in memory only, never persist the notice or arbitrary model/page text.
+_AISTUDIO_QUOTA_KIND_LABELS = {
+    "daily": "网页明确每日额度",
+    "short_rate": "网页提示短时限流",
+    "unknown": "无法细分",
+}
+
+
+def _safe_aistudio_quota_kind(value: Any) -> str:
+    return value if isinstance(value, str) and value in _AISTUDIO_QUOTA_KIND_LABELS else "unknown"
+
+
+def _classify_aistudio_quota_notice(res: dict[str, Any]) -> str:
+    """Describe only the evidence in a current worker quota notice, not Google's backend counter."""
+    prefix = "AI Studio 网页端配额受限："
+    err = res.get("error")
+    if res.get("reason") != "quota_exceeded" or not isinstance(err, str) or not err.startswith(prefix):
+        return "unknown"
+    notice = " ".join(err[len(prefix):].split())
+    # Long/mixed page text is not reliable enough to classify; generic
+    # RESOURCE_EXHAUSTED, 429 and "rate limit" may refer to daily or short limits.
+    if not notice or len(notice) > 500:
+        return "unknown"
+    daily_term = (
+        r"\bdaily\s+(?:(?:usage|request|token)\s+)?(?:quota|limit)\b|"
+        r"\btoday['’]s\s+(?:quota|limit)\b|\b(?:requests?|tokens?)\s+per\s+day(?:\s+(?:quota|limit))?\b|"
+        r"\b(?:quota|limit)\s+(?:for\s+)?today\b"
+    )
+    daily_zh = r"(?:每日|今日|每天)(?:的)?(?:使用|用量|请求)?(?:额度|配额|上限|限制)"
+    short_term = (
+        r"\b(?:requests?|tokens?)\s+per\s+(?:second|minute)(?:\s+(?:quota|limit))?\b|"
+        r"\b(?:per[- ]minute|per[- ]second)\s+(?:quota|limit)\b"
+    )
+    short_zh = r"每(?:秒|分钟)(?:请求|令牌|用量|使用)?(?:配额|额度|上限|限制)"
+    rate_term = r"\brate\s+limits?\b"
+    used = r"(?:exceeded|reached|exhausted|used\s+up|depleted|hit|run\s+out\s+of)"
+    # Require an affirmative, nearby exhaustion phrase, rather than
+    # accidentally classifying documentation/reset text or a negated limit.
+    def hit(clause: str, term: str) -> bool:
+        return bool(re.search(
+            rf"(?:{term})\s+(?:(?:has\s+been|have\s+been|is|are|was|were|already)\s+)*{used}\b|"
+            rf"\b{used}\s+(?:(?:the|your|current|free|available)\s+)*(?:{term})", clause, re.I))
+
+    def hit_zh(clause: str, term: str) -> bool:
+        return bool(re.search(
+            rf"(?:{term})(?:已|已经|已被|均已)?(?:用完|耗尽|达到|超出|超过|用尽|已满|被限流)|"
+            rf"(?:已|已经)?(?:达到|超出|超过|用完|耗尽|用尽)(?:{term})", clause))
+
+    daily = short_rate = rate_exceeded = False
+    affirmative_clauses = []
+    for clause in re.split(r"[.!?。！？;；,，]+", notice):
+        if re.search(r"\b(?:not|never|no\s+longer|hasn['’]t|haven['’]t|didn['’]t|isn['’]t|wasn['’]t|"
+                     r"if|when|unless|might|could|may|avoid|prevent|example|possible)\b|"
+                     r"尚未|并未|没有|未达到|未超出|未用完|未耗尽|如果|假如|若|可能|避免|示例",
+                     clause, re.I):
+            continue
+        affirmative_clauses.append(clause)
+        daily = daily or hit(clause, daily_term) or hit_zh(clause, daily_zh)
+        short_rate = short_rate or hit(clause, short_term) or hit_zh(clause, short_zh) or "请求过于频繁" in clause
+        rate_exceeded = rate_exceeded or hit(clause, rate_term)
+    # A generic "retry in N seconds" also happens just before a daily reset.
+    # Only support the narrower interpretation on an explicit rate-limit
+    # rejection plus a short wait, and never if daily information is mixed in.
+    retry = re.search(r"\bretry\s+(?:in|after)\s+(\d{1,4})\s*(seconds?|minutes?)\b", "; ".join(affirmative_clauses), re.I)
+    if rate_exceeded and retry and not re.search(rf"(?:{daily_term})|(?:{daily_zh})", notice, re.I):
+        seconds = int(retry.group(1)) * (60 if retry.group(2).lower().startswith("minute") else 1)
+        short_rate = short_rate or 0 < seconds <= 3600
+    if daily == short_rate:
+        return "unknown"
+    return "daily" if daily else "short_rate"
+
+
+def _aistudio_quota_diagnostics(entry: Any) -> dict[str, Any]:
+    """Allowlisted fields only, backward-compatible with an old quota record."""
+    if not isinstance(entry, dict):
+        return {"quota_kind": "unknown"}
+    result: dict[str, Any] = {"quota_kind": _safe_aistudio_quota_kind(entry.get("quota_kind"))}
+    expiry = entry.get("expires_at")
+    if type(expiry) in (int, float) and 0 < expiry < 253402300799:
+        result["quota_cooldown_until"] = expiry
+    provider = entry.get("provider_reset_at")
+    if type(provider) in (int, float) and 0 < provider < 253402300799:
+        result["quota_provider_reset_at"] = provider
+    return result
+
+
+def _aistudio_quota_activity_text(meta: dict[str, Any]) -> str:
+    kind = _safe_aistudio_quota_kind(meta.get("quota_kind"))
+    now_ts = time.time()
+    parts = [f"配额信号={_AISTUDIO_QUOTA_KIND_LABELS[kind]}"]
+    expiry = meta.get("quota_cooldown_until")
+    provider = meta.get("quota_provider_reset_at")
+    has_provider = type(provider) in (int, float)
+    has_active_local = type(expiry) in (int, float) and expiry > now_ts
+    if has_active_local or not has_provider:
+        cutoff = "未知（无本地记录）"
+        try:
+            if type(expiry) in (int, float):
+                cutoff = datetime.fromtimestamp(expiry).astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
+                cutoff += "（PT换日可提前解除）"
+        except (ValueError, OSError, OverflowError):
+            pass
+        parts.append(f"本地冷却截止={cutoff}")
+    if has_provider:
+        try:
+            when = datetime.fromtimestamp(provider).astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
+            parts.append(f"Google 预计复位={when}（同一模型）")
+        except (ValueError, OSError, OverflowError):
+            pass
+    return "，".join(parts)
+
+
+def aistudio_failure_activity_suffix(res: dict[str, Any]) -> str:
+    """Non-content diagnostics: first observed page error, not alleged onset."""
+    meta = _aistudio_failure_meta(res)
+    fields = [f"阶段={meta['failure_stage']}", f"提交={meta['submission_state']}"]
+    observed = res.get("failure_observed_after_ms")
+    if type(observed) is int and 0 <= observed <= 1200000:
+        fields.append(f"本轮首次观察错误={observed/1000:.1f}s")
+    retried = res.get("retried_after")
+    if isinstance(retried,str) and retried in ("permission_denied","ui_not_ready","composer_lost","worker_unavailable"):
+        fields.append(f"同账号恢复后={retried}")
+    if res.get("reason") == "quota_exceeded" and "quota_kind" in res:
+        fields.append(_aistudio_quota_activity_text(res))
+    return "，" + "，".join(fields)
+
+
 def _aistudio_quota_cooldown_seconds() -> float:
     raw = str(os.environ.get("MCP_AISTUDIO_QUOTA_COOLDOWN_SECONDS") or "").strip()
     if raw:
@@ -139,6 +304,8 @@ _AISTUDIO_ROTATABLE_FAILURES = frozenset(
         "run_not_started",
         "ui_not_ready",
         "composer_lost",
+        "worker_unavailable",
+        "thinking_not_set",
         "worker_error",
         "timeout",
         "account_busy",
@@ -149,7 +316,7 @@ _AISTUDIO_ROTATABLE_FAILURES = frozenset(
 )
 # 浏览器层面的偶发故障：整轮换号都失败时再从头试一轮
 _AISTUDIO_TRANSIENT_FAILURES = frozenset(
-    {"ui_not_ready", "composer_lost", "worker_error", "timeout", "run_not_started", "account_busy"}
+    {"ui_not_ready", "composer_lost", "worker_unavailable", "worker_error", "timeout", "run_not_started", "account_busy"}
 )
 
 
@@ -197,6 +364,98 @@ def _is_external_aistudio_quota_exhausted(account_id: str, today_pt: str) -> boo
     return False
 
 
+def _aistudio_pt_midnight(now: float) -> float | None:
+    if ZoneInfo is None:
+        return None
+    try:
+        tz = ZoneInfo("America/Los_Angeles")
+        next_day = datetime.fromtimestamp(now, tz).date() + timedelta(days=1)
+        return datetime(next_day.year, next_day.month, next_day.day, tzinfo=tz).timestamp()
+    except (ValueError, OSError, OverflowError, KeyError):
+        return None
+
+
+def _aistudio_model_quota_key(model: str) -> str:
+    # Only scope an extended hold to an identity whose current aliases
+    # are established by the selector. Generic Pro/Flash can select several
+    # actual models, so they keep the existing local cooldown only.
+    normalized = re.sub(r"[\s_-]+", " ", str(model or "Pro").strip()[:48].casefold())
+    return "pro" if normalized in {"gemini-pro", "pro"} else ""
+
+
+def _aistudio_provider_reset(res: dict[str, Any], kind: str, now: float) -> float | None:
+    # The worker sets first-observed timing only in the actual turn after
+    # checking the model. A loading-page signal cannot prove model identity.
+    elapsed = res.get("failure_observed_after_ms")
+    if (kind != "daily" or res.get("failure_stage") != "quota"
+            or res.get("submission_state") not in {"rejected", "unknown", "confirmed"}
+            or type(elapsed) is not int or not 0 <= elapsed <= 1200000):
+        return None
+    msg = str(res.get("error") or "").partition("AI Studio 网页端配额受限：")[2]
+    # A single affirmative, bounded countdown in the same explicit notice.
+    # No inference from "tomorrow", a generic retry, or arbitrary dates.
+    matches = list(re.finditer(r"[（(]\s*resets?\s+in\s+([^()（）]{1,70})\s*[)）]", msg, re.I))
+    if len(matches) != 1:
+        return None
+    match = matches[0]
+    subject = re.split(r"[.!?。！？;；,，]+", msg[:match.start()])[-1]
+    if _classify_aistudio_quota_notice({
+        "reason":"quota_exceeded", "error":"AI Studio 网页端配额受限：" + subject,
+    }) != "daily":
+        return None
+    countdown = match.group(1).strip().casefold()
+    unit_rx = r"(\d{1,2})\s*(hours?|小时|minutes?|分钟|seconds?|秒钟|秒)"
+    tokens = re.findall(unit_rx, countdown)
+    remainder = re.sub(unit_rx, "", countdown)
+    if not tokens or re.sub(r"[\s,，]+|\band\b", "", remainder):
+        return None
+    weights = {"hour":3600,"小时":3600,"minute":60,"分钟":60,"second":1,"秒钟":1,"秒":1}
+    seen = set()
+    delay = 0
+    for raw, unit in tokens:
+        weight = weights.get(unit if unit in weights else unit.rstrip("s"))
+        value = int(raw)
+        if weight is None or weight in seen or not 0 <= value < (26 if weight == 3600 else 60):
+            return None
+        seen.add(weight)
+        delay += value * weight
+    boundary = _aistudio_pt_midnight(now)
+    # Corroborate against the documented PT reset. The page truncates minutes;
+    # protect against clock/locale ambiguity, odd timers, and long lockouts.
+    if boundary is None or not 0 < delay <= 25 * 3600 or abs((now + delay) - boundary) > 120:
+        return None
+    return boundary
+
+
+def _aistudio_valid_provider_resets(entry: dict[str, Any], now: float) -> dict[str, float]:
+    raw = entry.get("provider_resets")
+    boundary = _aistudio_pt_midnight(now)
+    if not isinstance(raw, dict) or boundary is None or not 0 < boundary - now <= 25 * 3600:
+        return {}
+    return {key: boundary for key, deadline in list(raw.items())[:32]
+            if key == "pro"
+            and type(deadline) in (int, float) and deadline == boundary}
+
+
+def _aistudio_quota_expiry(entry: dict[str, Any]) -> float:
+    try:
+        value = float(entry.get("expires_at") or 0.0)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return value if 0 < value < 253402300799 else 0.0
+
+
+def _aistudio_entry_for_model(entry: dict[str, Any], model: str, now: float) -> dict[str, Any]:
+    reset = _aistudio_valid_provider_resets(entry, now).get(_aistudio_model_quota_key(model))
+    out = {
+        "expires_at": _aistudio_quota_expiry(entry),
+        "quota_kind": "daily" if reset else _safe_aistudio_quota_kind(entry.get("quota_kind")),
+    }
+    if reset:
+        out["provider_reset_at"] = reset
+    return out
+
+
 def _aistudio_quota_file() -> Path:
     return _WATCHER_CONFIG_DIR / "aistudio_quota_exhausted.json"
 
@@ -228,12 +487,14 @@ def _load_persisted_aistudio_quota_locked(today_pt: str) -> None:
             continue
         if str(entry.get("pt_day") or "") != today_pt:
             continue
-        try:
-            expires_at = float(entry.get("expires_at") or 0.0)
-        except (TypeError, ValueError):
-            continue
-        if now_ts < expires_at:
-            _AISTUDIO_QUOTA_EXHAUSTED[acct] = {"pt_day": today_pt, "expires_at": expires_at}
+        expires_at = _aistudio_quota_expiry(entry)
+        provider = _aistudio_valid_provider_resets(entry, now_ts)
+        if now_ts < expires_at or provider:
+            _AISTUDIO_QUOTA_EXHAUSTED[acct] = {
+                "pt_day": today_pt, "expires_at": expires_at,
+                "quota_kind": _safe_aistudio_quota_kind(entry.get("quota_kind")),
+                **({"provider_resets": provider} if provider else {}),
+            }
 
 
 def _save_persisted_aistudio_quota_locked(today_pt: str) -> None:
@@ -251,7 +512,7 @@ def _save_persisted_aistudio_quota_locked(today_pt: str) -> None:
             for acct, entry in _AISTUDIO_QUOTA_EXHAUSTED.items()
             if isinstance(entry, dict)
             and str(entry.get("pt_day") or "") == today_pt
-            and now_ts < float(entry.get("expires_at") or 0.0)
+            and (now_ts < _aistudio_quota_expiry(entry) or _aistudio_valid_provider_resets(entry, now_ts))
         }
         quota_path = _aistudio_quota_file()
         tmp_path = quota_path.with_suffix(".tmp")
@@ -265,7 +526,7 @@ def _save_persisted_aistudio_quota_locked(today_pt: str) -> None:
         pass
 
 
-def _is_aistudio_account_exhausted_today(account_id: str) -> bool:
+def _aistudio_account_quota_hold(account_id: str, model: str = "") -> dict[str, Any] | None:
     today_pt = _current_pt_day()
     now_ts = time.time()
     with _LOCK:
@@ -273,21 +534,48 @@ def _is_aistudio_account_exhausted_today(account_id: str) -> bool:
             _load_persisted_aistudio_quota_locked(today_pt)
         entry = _AISTUDIO_QUOTA_EXHAUSTED.get(account_id)
         if isinstance(entry, dict):
-            if str(entry.get("pt_day") or "") == today_pt and now_ts < float(entry.get("expires_at") or 0.0):
-                return True
-            _AISTUDIO_QUOTA_EXHAUSTED.pop(account_id, None)
-            _save_persisted_aistudio_quota_locked(today_pt)
-    return _is_external_aistudio_quota_exhausted(account_id, today_pt)
+            if str(entry.get("pt_day") or "") == today_pt:
+                view = _aistudio_entry_for_model(entry, model, now_ts)
+                if now_ts < view["expires_at"] or view.get("provider_reset_at"):
+                    return _aistudio_quota_diagnostics(view)
+                # Another model may still be waiting for its confirmed reset.
+                if _aistudio_valid_provider_resets(entry, now_ts):
+                    entry = None
+            if entry is not None:
+                _AISTUDIO_QUOTA_EXHAUSTED.pop(account_id, None)
+                _save_persisted_aistudio_quota_locked(today_pt)
+    if _is_external_aistudio_quota_exhausted(account_id, today_pt):
+        return {"quota_kind": "unknown"}
+    return None
 
 
-def _mark_aistudio_account_exhausted_today(account_id: str) -> None:
+def _is_aistudio_account_exhausted_today(account_id: str, model: str = "") -> bool:
+    return _aistudio_account_quota_hold(account_id, model) is not None
+
+
+def _mark_aistudio_account_exhausted_today(
+    account_id: str, *, quota_kind: str = "unknown", model: str = "", result: dict[str, Any] | None = None
+) -> dict[str, Any]:
     today_pt = _current_pt_day()
-    expires_at = time.time() + _aistudio_quota_cooldown_seconds()
+    now = time.time()
+    expires_at = now + _aistudio_quota_cooldown_seconds()
+    model_key = _aistudio_model_quota_key(model)
+    provider_reset = _aistudio_provider_reset(result or {}, quota_kind, now) if model_key else None
     with _LOCK:
         if not _AISTUDIO_QUOTA_LOADED:
             _load_persisted_aistudio_quota_locked(today_pt)
-        _AISTUDIO_QUOTA_EXHAUSTED[account_id] = {"pt_day": today_pt, "expires_at": expires_at}
+        old = _AISTUDIO_QUOTA_EXHAUSTED.get(account_id, {})
+        provider = _aistudio_valid_provider_resets(old, now) if old.get("pt_day") == today_pt else {}
+        if provider_reset and (model_key in provider or len(provider) < 32):
+            provider[model_key] = provider_reset
+        entry = {
+            "pt_day": today_pt, "expires_at": expires_at,
+            "quota_kind": _safe_aistudio_quota_kind(quota_kind),
+            **({"provider_resets": provider} if provider else {}),
+        }
+        _AISTUDIO_QUOTA_EXHAUSTED[account_id] = entry
         _save_persisted_aistudio_quota_locked(today_pt)
+        return _aistudio_entry_for_model(entry, model, now)
 
 
 def reset_aistudio_quota_state(clear_disk: bool = False) -> None:
@@ -522,6 +810,98 @@ _RPC_PENDING_LOCK = threading.Lock()
 _RPC_PENDING: dict[str, dict[str, Any]] = {}
 _RPC_READER_FOR: subprocess.Popen[str] | None = None
 
+_RPC_RESTART_FROZEN = False
+
+
+def _worker_exited(proc: Any) -> bool:
+    try:
+        return proc.poll() is not None
+    except Exception:
+        return False
+
+
+def _resume_ack_in_delivery(slot: dict[str, Any]) -> bool:
+    return bool(slot.get("command") == "resume" and slot.get("acked")
+                and callable(slot.get("late_resume_reply")))
+
+
+def _late_resume_reconciling(slot: dict[str, Any]) -> bool:
+    return bool(_resume_ack_in_delivery(slot) and slot.get("cleanup_started"))
+
+
+def _prune_finished_worker_rpc_locked() -> None:
+    for rid, slot in list(_RPC_PENDING.items()):
+        if _worker_exited(slot.get("proc")) and not _resume_ack_in_delivery(slot):
+            slot["event"].set()
+            _RPC_PENDING.pop(rid, None)
+
+
+def worker_rpc_pending_count() -> int:
+    with _RPC_PENDING_LOCK:
+        _prune_finished_worker_rpc_locked()
+        return len(_RPC_PENDING)
+
+
+def try_freeze_worker_rpc() -> bool:
+    """Atomically block new worker writes only when all actual replies drained."""
+    global _RPC_RESTART_FROZEN
+    with _RPC_PENDING_LOCK:
+        _prune_finished_worker_rpc_locked()
+        if _RPC_PENDING:
+            return False
+        _RPC_RESTART_FROZEN = True
+        return True
+
+
+def unfreeze_worker_rpc() -> None:
+    global _RPC_RESTART_FROZEN
+    with _RPC_PENDING_LOCK:
+        _RPC_RESTART_FROZEN = False
+
+
+class _WorkerRestarting(RuntimeError):
+    """Known pre-submit rejection when a non-force restart reserved the gate."""
+
+
+
+
+def _deliver_late_resume_reply(proc: subprocess.Popen[str], rid: str, slot: dict[str, Any],
+                               reply: dict[str, Any]) -> None:
+    try:
+        callback = slot.get("late_resume_reply")
+        if callable(callback):
+            callback(reply)
+    except Exception:
+        # The session's original persisted unknown ticket remains conservative.
+        pass
+    finally:
+        with _RPC_PENDING_LOCK:
+            if _RPC_PENDING.get(rid) is slot and slot.get("proc") is proc:
+                _RPC_PENDING.pop(rid, None)
+
+
+def _start_late_resume_reply(proc: subprocess.Popen[str], rid: str, slot: dict[str, Any],
+                             reply: dict[str, Any]) -> None:
+    threading.Thread(target=_deliver_late_resume_reply, args=(proc, rid, slot, reply),
+                     daemon=True).start()
+
+
+def _resume_rpc_pending(request_id: str) -> bool:
+    if not request_id:
+        return False
+    with _RPC_PENDING_LOCK:
+        _prune_finished_worker_rpc_locked()
+        slot = _RPC_PENDING.get(request_id)
+        return bool(slot is not None and slot.get("command") == "resume")
+
+
+def _finish_resume_reply(proc: subprocess.Popen[str], request_id: str) -> None:
+    """Normal ACK remains a live local write until its matching apply exits."""
+    with _RPC_PENDING_LOCK:
+        slot = _RPC_PENDING.get(request_id)
+        if slot is not None and slot.get("proc") is proc and _resume_ack_in_delivery(slot)                 and slot.get("caller_apply_pending") and not slot.get("abandoned"):
+            _RPC_PENDING.pop(request_id, None)
+
 
 def _rpc_reader_loop(proc: subprocess.Popen[str]) -> None:
     global _RPC_READER_FOR
@@ -538,36 +918,84 @@ def _rpc_reader_loop(proc: subprocess.Popen[str]) -> None:
             if not isinstance(obj, dict):
                 continue
             rid = str(obj.get("id") or "")
+            cleanup_sid = ""
+            cleanup_rid = None
+            late_slot = None
             with _RPC_PENDING_LOCK:
                 slot = _RPC_PENDING.get(rid)
-                if slot is not None:
+                if slot is not None and slot.get("proc") is proc:
                     slot["res"] = obj
+                    slot["acked"] = True
                     slot["event"].set()
-            if slot is None and obj.get("session_id"):
-                # 调用方已经超时走了，工作进程却在之后留下了对话：没人会再用它，马上关掉放开这个号
-                threading.Thread(
-                    target=_close_orphan_session, args=(proc, str(obj["session_id"])), daemon=True
-                ).start()
+                    if slot.get("command") == "aistudio_close" and (obj.get("ok") is True or obj.get("reason") == "session_gone"):
+                        parent_rid = slot.get("cleanup_parent")
+                        parent = _RPC_PENDING.get(parent_rid)
+                        if parent is not None and parent.get("proc") is proc and parent.get("cleanup_session_id") == slot.get("session_id"):
+                            _RPC_PENDING.pop(parent_rid, None)
+                    if slot.get("abandoned") and not slot.get("cleanup_started"):
+                        if slot.get("command") == "resume" and callable(slot.get("late_resume_reply")):
+                            slot["cleanup_started"] = True
+                            late_slot = slot
+                        else:
+                            cleanup_sid = str(obj.get("session_id") or "") if slot.get("command") != "aistudio_close" else ""
+                            if cleanup_sid:
+                                # Keep this ticket until cleanup itself has an
+                                # acknowledgement (or the owning worker exits).
+                                cleanup_rid = rid
+                                slot["cleanup_started"] = True
+                                slot["cleanup_session_id"] = cleanup_sid
+                            else:
+                                _RPC_PENDING.pop(rid, None)
+                elif slot is None and obj.get("session_id"):
+                    cleanup_sid = str(obj["session_id"])
+                    # Legacy unsolicited late response: reserve cleanup
+                    # before spawning the asynchronous close.
+                    cleanup_rid = "cleanup-" + uuid.uuid4().hex
+                    _RPC_PENDING[cleanup_rid] = {"event":threading.Event(),"proc":proc,
+                        "abandoned":True,"attempted":True,"acked":False,
+                        "cleanup_started":True,"cleanup_session_id":cleanup_sid}
+            if late_slot is not None:
+                _start_late_resume_reply(proc, rid, late_slot, obj)
+            if cleanup_sid:
+                threading.Thread(target=_close_orphan_session,
+                    args=(proc, cleanup_sid, cleanup_rid), daemon=True).start()
     except Exception:
         pass
     finally:
-        # 工作进程退出：还在等它回复的调用全部当失败放行，它里面留着的追问对话也一并作废
+        # EOF/read failure is not proof that the Node process has exited.
+        # Wake waiting callers, but retain unknown sent tickets until actual
+        # process exit or matching reply.
+        dead = _worker_exited(proc)
         with _RPC_PENDING_LOCK:
-            for slot in _RPC_PENDING.values():
-                if slot.get("proc") is proc and not slot["event"].is_set():
+            for rid, slot in list(_RPC_PENDING.items()):
+                if slot.get("proc") is proc and not slot.get("acked"):
                     slot["res"] = None
                     slot["event"].set()
+                if slot.get("proc") is proc and dead and not _resume_ack_in_delivery(slot):
+                    _RPC_PENDING.pop(rid, None)
         with _LOCK:
             if _RPC_READER_FOR is proc:
                 _RPC_READER_FOR = None
             _forget_sessions_of_locked(proc)
 
 
-def _close_orphan_session(proc: subprocess.Popen[str], session_id: str) -> None:
+def _close_orphan_session(proc: subprocess.Popen[str], session_id: str, cleanup_rid: str | None = None) -> None:
+    closed = False
     try:
-        _worker_rpc({"cmd": "aistudio_close", "session_id": session_id}, 20.0, proc=proc)
+        res = _worker_rpc({"cmd": "aistudio_close", "session_id": session_id}, 20.0, proc=proc,
+                          cleanup_parent=cleanup_rid)
+        closed = res.get("ok") is True or res.get("reason") == "session_gone"
     except Exception:
         pass
+    if cleanup_rid is not None:
+        with _RPC_PENDING_LOCK:
+            # A failed/timed-out close does not prove cleanup. Retain the
+            # parent until an exact linked positive ACK (even after timeout)
+            # or the owning worker exits; an early ACK may have removed it.
+            parent = _RPC_PENDING.get(cleanup_rid)
+            if parent is not None and parent.get("proc") is proc and parent.get("cleanup_session_id") == session_id:
+                if closed or _worker_exited(proc):
+                    _RPC_PENDING.pop(cleanup_rid, None)
 
 
 def _start_rpc_reader_locked(proc: subprocess.Popen[str]) -> None:
@@ -583,11 +1011,18 @@ class _AccountBusy(RuntimeError):
     """The account's login window is being opened; nothing was sent to the worker."""
 
 
+class _ResumeBindingChanged(RuntimeError):
+    """The reserved session no longer matches at send time; nothing was written."""
+
+
 def _worker_rpc(
     payload: dict[str, Any],
     timeout_s: float,
     proc: subprocess.Popen[str] | None = None,
     guard_account: str = "",
+    cleanup_parent: str | None = None,
+    late_resume_reply: Callable[[dict[str, Any]], None] | None = None,
+    guard_resume: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Send one JSON command to the worker and wait for the reply with the same id.
 
@@ -598,6 +1033,9 @@ def _worker_rpc(
     Raises TimeoutError when no reply arrives in time (the worker keeps running: other accounts may be busy
     in it), RuntimeError when the worker is gone or the pipe is broken.
     """
+    with _RPC_PENDING_LOCK:
+        if _RPC_RESTART_FROZEN:
+            raise _WorkerRestarting("worker restart gate is frozen; nothing sent")
     with _LOCK:
         if proc is None:
             proc = _ensure_worker_locked()
@@ -607,28 +1045,75 @@ def _worker_rpc(
         _start_rpc_reader_locked(proc)
     rid = str(payload.get("id") or uuid.uuid4().hex[:10])
     payload = {**payload, "id": rid}
-    slot: dict[str, Any] = {"event": threading.Event(), "res": None, "proc": proc}
+    slot: dict[str, Any] = {"event": threading.Event(), "res": None, "proc": proc,
+        "command":payload.get("cmd"), "session_id":payload.get("session_id"),
+        "cleanup_parent":cleanup_parent, "late_resume_reply":late_resume_reply,
+        "attempted":False, "acked":False, "abandoned":False}
     with _RPC_PENDING_LOCK:
+        if _RPC_RESTART_FROZEN:
+            raise _WorkerRestarting("worker restart gate is frozen; nothing sent")
         _RPC_PENDING[rid] = slot
     try:
         if proc.poll() is not None:
             raise RuntimeError("无头浏览器工作进程意外退出")
         if proc.stdin is None:
             raise RuntimeError("无头浏览器工作进程管道不可用")
-        with _RPC_WRITE_LOCK:
-            if guard_account and _login_launching(guard_account):
+        # Serialize the final reservation check with the actual pipe write.
+        # Match the login window's write-lock -> state-lock order, and never
+        # hold the state lock while waiting for a browser reply.
+        with _RPC_WRITE_LOCK, (_LOCK if guard_resume is not None else nullcontext()):
+            if guard_account and (guard_account in _LOGIN_LAUNCHING if guard_resume is not None
+                                  else _login_launching(guard_account)):
                 raise _AccountBusy(guard_account)
+            if guard_resume is not None and not guard_resume():
+                raise _ResumeBindingChanged("resume binding changed; nothing sent")
+            with _RPC_PENDING_LOCK:
+                slot["attempted"] = True
             proc.stdin.write(json.dumps(payload) + "\n")
             proc.stdin.flush()
         if not slot["event"].wait(timeout_s):
+            # Record abandonment even if the matching ACK arrives in the
+            # tiny interval between timeout and the finally block.
+            with _RPC_PENDING_LOCK:
+                slot["abandoned"] = True
             raise TimeoutError(f"无头浏览器超过 {int(timeout_s)} 秒未响应")
         res = slot["res"]
         if not isinstance(res, dict):
             raise RuntimeError("无头浏览器工作进程意外退出")
         return res
     finally:
+        cleanup_sid = ""
+        late_result = None
         with _RPC_PENDING_LOCK:
-            _RPC_PENDING.pop(rid, None)
+            if _late_resume_reconciling(slot):
+                pass  # matching ACK callback owns local persistence
+            elif not slot["attempted"] or (_worker_exited(proc) and not _resume_ack_in_delivery(slot)):
+                _RPC_PENDING.pop(rid, None)
+            elif slot["acked"] and not slot["abandoned"]:
+                if _resume_ack_in_delivery(slot):
+                    slot["caller_apply_pending"] = True
+                else:
+                    _RPC_PENDING.pop(rid, None)
+            elif slot["acked"]:
+                # ACK raced the timeout. The caller must not accept it as
+                # progress; reserve cleanup for a late kept conversation.
+                if not slot.get("cleanup_started"):
+                    if slot.get("command") == "resume" and callable(slot.get("late_resume_reply")):
+                        slot["cleanup_started"] = True
+                        late_result = slot["res"]
+                    else:
+                        cleanup_sid = str((slot.get("res") or {}).get("session_id") or "") if slot.get("command") != "aistudio_close" else ""
+                        if cleanup_sid:
+                            slot["cleanup_started"] = True
+                            slot["cleanup_session_id"] = cleanup_sid
+                        else:
+                            _RPC_PENDING.pop(rid, None)
+            else:
+                slot["abandoned"] = True
+        if late_result is not None:
+            _start_late_resume_reply(proc, rid, slot, late_result)
+        if cleanup_sid:
+            threading.Thread(target=_close_orphan_session,args=(proc,cleanup_sid,rid),daemon=True).start()
 
 
 def _drop_dead_worker(proc: subprocess.Popen[str] | None) -> None:
@@ -681,7 +1166,142 @@ def _resolve_account_id_by_email(account_email: str) -> str:
     return ""
 
 
-def _save_watcher_config_locked() -> None:
+_UNKNOWN_PENDING_TTL_SECONDS = 180.0
+_FOREGROUND_VISIBLE_TTL_SECONDS = 75.0
+_FOREGROUND_LEASE_DEFAULT_SECONDS = 75.0
+_FOREGROUND_LEASE_MIN_SECONDS = 15.0
+_FOREGROUND_LEASE_MAX_SECONDS = 120.0
+_FOREGROUND_SEND_GRACE_SECONDS = 25.0
+_FOREGROUND_SEND_COOLDOWN_SECONDS = 15.0
+_HEADLESS_POST_RESUME_SETTLE_SECONDS = 60.0
+_HEADLESS_GENERATING_STALE_SECONDS = 300.0
+
+
+def is_watcher_enabled() -> bool:
+    """Lightweight read-only check for watcher enabled flag without scanning accounts or sorting sessions."""
+    with _LOCK:
+        return bool(_ENABLED)
+
+
+def _has_active_pending_locked(sess: dict[str, Any], now: float) -> bool:
+    """Return True only when a non-expired resume_pending ticket exists (for read-only observe_pending)."""
+    if not sess:
+        return False
+    pending = _safe_resume_pending(sess.get("resume_pending"))
+    return bool(pending and not _is_expired_unknown_pending(pending, now))
+
+
+def _headless_work_active_locked(sess: dict[str, Any], now: float) -> bool:
+    """Return True only when headless automation initiated or owns an active resume/generation cycle."""
+    if not sess:
+        return False
+    status = str(sess.get("last_status") or "")
+    if status == "resuming" and (
+        now - float(sess.get("resuming_started_at") or 0.0) < _IN_FLIGHT_STALE_SECONDS
+    ):
+        return True
+    pending = _safe_resume_pending(sess.get("resume_pending"))
+    if pending and not _is_expired_unknown_pending(pending, now):
+        if pending.get("kind") in ("sentinel", "nudge") or status in ("resuming", "submit_observation_pending"):
+            return True
+    if sess.get("headless_turn_active"):
+        if status in ("checking", "resuming") and (
+            now - float(sess.get("resuming_started_at") or 0.0) < _IN_FLIGHT_STALE_SECONDS
+        ):
+            return True
+        if status in ("generating", "still_generating", "approved_permission"):
+            last_checked = float(sess.get("last_checked_at") or 0.0)
+            if last_checked <= 0.0 or (now - last_checked) < _HEADLESS_GENERATING_STALE_SECONDS:
+                return True
+        if status == "resumed" and (now - float(sess.get("last_resumed_at") or 0.0)) < _HEADLESS_POST_RESUME_SETTLE_SECONDS:
+            return True
+    return False
+
+
+def _is_resume_rpc_in_flight_locked(sess: dict[str, Any], now: float) -> bool:
+    """Return True when a headless resume RPC is actively pending or inside its pre-RPC reservation window."""
+    if not sess:
+        return False
+    if _resume_rpc_pending(str(sess.get("resume_rpc_id") or "")):
+        return True
+    status = str(sess.get("last_status") or "")
+    return status in ("resuming", "checking") and (
+        now - float(sess.get("resuming_started_at") or 0.0) < _IN_FLIGHT_STALE_SECONDS
+    )
+
+
+def _headless_rpc_or_pending_busy_locked(sess: dict[str, Any], now: float) -> bool:
+    """Strict concurrency guard: True whenever any headless RPC, pending ticket, or active headless turn exists."""
+    if not sess:
+        return False
+    if _is_resume_rpc_in_flight_locked(sess, now):
+        return True
+    pending = _safe_resume_pending(sess.get("resume_pending"))
+    if pending and not _is_expired_unknown_pending(pending, now):
+        return True
+    return _headless_work_active_locked(sess, now)
+
+
+def _is_ordinary_foreground_owned_locked(sess: dict[str, Any], now: float) -> bool:
+    """Return True when an ordinary conversation is currently visible or leased by a foreground headed tab."""
+    if not sess or sess.get("delegate_task_id"):
+        return False
+    return (
+        float(sess.get("foreground_lease_until") or 0.0) > now
+        or float(sess.get("foreground_visible_until") or 0.0) > now
+    )
+
+
+def summarize_session_for_bridge(sess: dict[str, Any], now: float | None = None) -> dict[str, Any]:
+    """Build the minimal, PII-free session acknowledgement payload returned to the page userscript."""
+    ts = time.time() if now is None else float(now)
+    pending = _safe_resume_pending(sess.get("resume_pending"))
+    has_active_pending = bool(pending and not _is_expired_unknown_pending(pending, ts))
+    headless_active = _headless_work_active_locked(sess, ts)
+    return {
+        "registered": True,
+        "delegate_managed": bool(sess.get("delegate_task_id")),
+        "resume_pending": has_active_pending,
+        "delegate_retired": sess.get("delegate_retired") is True,
+        "headless_phase": "running" if headless_active else "idle",
+        "headless_resume_count": int(sess.get("resume_count") or 0),
+        "headless_last_resumed_at": int(sess.get("last_resumed_at") or 0),
+        "foreground_leased": float(sess.get("foreground_lease_until") or 0.0) > ts,
+        "auto_resume_paused": bool(sess.get("auto_resume_paused")),
+    }
+
+
+def _safe_resume_pending(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        return {}
+    attempt_id = str(value.get("id") or "")
+    if not re.fullmatch(r"[a-f0-9]{10}", attempt_id):
+        return {}
+    kind = value.get("kind")
+    turns = value.get("user_turns")
+    digest = str(value.get("fingerprint_hash") or "")
+    raw_ts = value.get("created_at")
+    created_at = int(raw_ts) if type(raw_ts) in (int, float) and raw_ts > 0 else 0
+    if kind in ("sentinel", "nudge") and type(turns) is int and turns > 0 and re.fullmatch(r"[a-f0-9]{64}", digest):
+        out: dict[str, Any] = {"id": attempt_id, "kind": kind, "user_turns": turns, "fingerprint_hash": digest}
+        if created_at:
+            out["created_at"] = created_at
+        return out
+    out_u: dict[str, Any] = {"id": attempt_id, "kind": "unknown"}
+    if created_at:
+        out_u["created_at"] = created_at
+    return out_u
+
+
+def _is_expired_unknown_pending(pending: dict[str, Any], now: float) -> bool:
+    """Return True when an unconfirmed kind='unknown' placeholder ticket is stale and safe to expire."""
+    if not pending or pending.get("kind") != "unknown":
+        return False
+    created_at = float(pending.get("created_at") or 0.0)
+    return created_at <= 0.0 or (now - created_at) >= _UNKNOWN_PENDING_TTL_SECONDS
+
+
+def _save_watcher_config_locked() -> bool:
     try:
         _WATCHER_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         try:
@@ -690,9 +1310,14 @@ def _save_watcher_config_locked() -> None:
             pass
         sorted_sessions = sorted(
             (s for s in _WATCHED_SESSIONS.values() if s.get("url") and not s.get("ephemeral_delegate")),
-            key=lambda x: int(x.get("last_seen") or 0),
+            key=lambda x: (bool(_safe_resume_pending(x.get("resume_pending"))), int(x.get("last_seen") or 0)),
             reverse=True,
-        )[:10]
+        )
+        # Retain every unresolved ordinary attempt within the existing watch
+        # capacity, plus the normal recent history; do not drop a safety gate
+        # merely because its page hasn't sent a recent heartbeat.
+        pending_count = sum(bool(_safe_resume_pending(s.get("resume_pending"))) for s in sorted_sessions)
+        sorted_sessions = sorted_sessions[:max(10, pending_count)]
         persisted_sessions = [
             {
                 "url": str(s.get("url") or ""),
@@ -700,8 +1325,11 @@ def _save_watcher_config_locked() -> None:
                 "account_id": str(s.get("account_id") or ""),
                 "last_seen": int(s.get("last_seen") or 0),
                 "last_fingerprint": str(s.get("last_fingerprint") or "")[:320],
+                "last_fingerprint_hash": str(s.get("last_fingerprint_hash") or "")[:64],
                 "resume_count": int(s.get("resume_count") or 0),
                 "lock_model": str(s.get("lock_model") or "")[:32],
+                "resume_pending": _safe_resume_pending(s.get("resume_pending")),
+                "auto_resume_paused": bool(s.get("auto_resume_paused")),
             }
             for s in sorted_sessions
         ]
@@ -710,6 +1338,7 @@ def _save_watcher_config_locked() -> None:
                 "enabled": bool(_ENABLED),
                 "default_account_id": str(_DEFAULT_ACCOUNT_ID),
                 "sessions": persisted_sessions,
+                "retired_delegate_digests": list(_RETIRED_DELEGATE_DIGESTS),
                 "updated_at": int(time.time()),
             },
             ensure_ascii=False,
@@ -720,6 +1349,7 @@ def _save_watcher_config_locked() -> None:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(payload)
                 f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp_path, _WATCHER_CONFIG_FILE)
         finally:
             if tmp_path.exists():
@@ -727,8 +1357,9 @@ def _save_watcher_config_locked() -> None:
                     tmp_path.unlink()
                 except OSError:
                     pass
+        return True
     except Exception:
-        pass
+        return False
 
 
 _DELEGATE_TERMINAL_STATES = frozenset({"passed", "failed", "needs_human", "cancelled"})
@@ -758,6 +1389,7 @@ def _register_delegate_watch(
     mode: str = "",
     run_id: str = "",
     project_hint: str = "",
+    group_key: str = "",
 ) -> None:
     """Register an active delegated Gemini conversation for transient permission auto-approve & nudge polling."""
     try:
@@ -772,6 +1404,7 @@ def _register_delegate_watch(
         return
     now = time.time()
     with _LOCK:
+        _RETIRED_DELEGATE_DIGESTS.pop(_delegate_url_digest(norm_url), None)
         _WATCHED_SESSIONS[norm_url] = {
             "url": norm_url,
             "title": f"Delegate {tid}",
@@ -791,6 +1424,7 @@ def _register_delegate_watch(
             "delegate_mode": str(mode or "").strip(),
             "delegate_run_id": str(run_id or "").strip(),
             "project_hint": str(project_hint or "").strip(),
+            "delegate_activity_group": group_key or "未归属 · 网页委派",
             "delegate_nudge_count": 0,
             "delegate_max_nudges": 6,
             "delegate_last_nudge_at": 0.0,
@@ -798,45 +1432,79 @@ def _register_delegate_watch(
             "next_poll_at": now + 6.0,
         }
         _ensure_poller_thread_locked()
+    from task_bus import observe_delegate_followup
+    observe_delegate_followup(tid, initial=True)
+
+
+def _next_watcher_candidate_locked(now: float, visited: set[str], slots_left: int,
+                                   ordinary_serviced: bool) -> tuple[str, bool, tuple[dict[str,Any],str,str,str]] | None:
+    """Choose due work, preserving a slot for ordinary observations if both classes are busy."""
+    stale_delegates = [
+        u for u, s in _WATCHED_SESSIONS.items()
+        if s.get("delegate_task_id") and not _is_delegate_task_active(str(s.get("delegate_task_id") or ""))
+    ]
+    for u in stale_delegates:
+        _retire_delegate_locked(u)
+
+    candidates = [
+        (max(float(s.get("last_checked_at") or 0),float(s.get("_poll_scheduled_at") or 0)),
+         -int(s.get("last_seen") or 0), str(s.get("url") or ""), bool(s.get("delegate_task_id")),s)
+        for s in _WATCHED_SESSIONS.values()
+        if s.get("url") and str(s.get("url")) not in visited
+        and (_ENABLED or bool(s.get("delegate_task_id")))
+        and (now - float(s.get("last_seen") or 0)) <= _POLL_SESSION_MAX_AGE_SECONDS
+        and now >= float(s.get("next_poll_at") or 0.0)
+        and (bool(s.get("delegate_task_id"))
+             or (
+                 _has_active_pending_locked(s, now)
+                 if bool(s.get("auto_resume_paused"))
+                 else (_headless_work_active_locked(s, now) or not _is_ordinary_foreground_owned_locked(s, now))
+             ))
+    ]
+    candidates.sort(key=lambda item:item[:4])
+    active = next((item for item in candidates if item[3]), None)
+    ordinary = next((item for item in candidates if not item[3]), None)
+    # The first due formal review goes before maintenance. If both classes
+    # remain due, reserve one of the existing slots for ordinary sessions so
+    # ongoing reviews cannot starve them indefinitely. Each class retains the
+    # previous least-recently-checked ordering.
+    if active is not None and (ordinary is None or ordinary_serviced or slots_left > 1):
+        chosen = active
+    else:
+        chosen = ordinary or active
+    if chosen is None:
+        return None
+    sess=chosen[4]
+    # Scheduling an attempt (including an early busy/login refusal) is not a
+    # successful check. Rotate it out of the head of its class without changing
+    # last_checked_at, last_seen, backoff, or any delivery/approval state.
+    sess["_poll_scheduled_at"]=now
+    binding=(sess,str(sess.get("account_id") or _DEFAULT_ACCOUNT_ID),
+             str(sess.get("lock_model") or ""),str(sess.get("delegate_task_id") or ""))
+    return chosen[2],chosen[3],binding
 
 
 def _watcher_poll_loop() -> None:
-    """Proactively poll active Gemini session URLs in headless Chrome even when desktop Chrome is hidden."""
+    """Poll active Gemini URLs fairly, without preempting an in-flight observation."""
     while not _POLLER_STOP.wait(_POLL_INTERVAL_SECONDS):
-        now = time.time()
-        with _LOCK:
-            stale_delegates = [
-                u
-                for u, s in _WATCHED_SESSIONS.items()
-                if s.get("delegate_task_id") and not _is_delegate_task_active(str(s.get("delegate_task_id") or ""))
-            ]
-            for u in stale_delegates:
-                _WATCHED_SESSIONS.pop(u, None)
-
-            candidates = [
-                (
-                    int(s.get("last_checked_at") or 0),
-                    -int(s.get("last_seen") or 0),
-                    str(s.get("url") or ""),
-                    bool(s.get("delegate_task_id")),
-                )
-                for s in _WATCHED_SESSIONS.values()
-                if s.get("url")
-                and (_ENABLED or bool(s.get("delegate_task_id")))
-                and (now - float(s.get("last_seen") or 0)) <= _POLL_SESSION_MAX_AGE_SECONDS
-                and now >= float(s.get("next_poll_at") or 0.0)
-            ]
-        if not candidates:
-            continue
-        candidates.sort()
-        for _, _, url, is_delegate_sess in candidates[:_POLL_MAX_SESSIONS_PER_TICK]:
+        visited: set[str] = set()
+        ordinary_serviced = False
+        # Re-evaluate between the existing bounded serial calls. A new formal
+        # review can take the next slot after a slow ordinary observation ends,
+        # but never interrupts it or increases the per-tick request count.
+        for slot in range(_POLL_MAX_SESSIONS_PER_TICK):
             if _POLLER_STOP.is_set():
                 break
             with _LOCK:
-                if not _ENABLED and not is_delegate_sess:
+                chosen = _next_watcher_candidate_locked(time.time(), visited,
+                    _POLL_MAX_SESSIONS_PER_TICK - slot, ordinary_serviced)
+                if chosen is None:
                     break
+                url, is_delegate_sess, binding = chosen
+                visited.add(url)
+                ordinary_serviced = ordinary_serviced or not is_delegate_sess
             try:
-                trigger_headless_resume(url, source="poll")
+                trigger_headless_resume(url, source="poll", _poll_binding=binding)
             except Exception:
                 pass
 
@@ -861,6 +1529,11 @@ def restore_watcher_config() -> None:
         saved_enabled = bool(data.get("enabled", False))
         raw_acct = str(data.get("default_account_id") or "").strip()
         acct = _validate_account_id(raw_acct) if raw_acct else _DEFAULT_ACCOUNT_ID
+        retired = data.get("retired_delegate_digests")
+        if isinstance(retired, list):
+            for item in retired[-128:]:
+                if isinstance(item, str) and re.fullmatch(r"[0-9a-f]{64}", item):
+                    _RETIRED_DELEGATE_DIGESTS[item] = None
         raw_sessions = data.get("sessions") or []
     except Exception:
         return
@@ -868,7 +1541,7 @@ def restore_watcher_config() -> None:
         _DEFAULT_ACCOUNT_ID = acct
         _ENABLED = saved_enabled
         if isinstance(raw_sessions, list):
-            for item in raw_sessions[:10]:
+            for item in raw_sessions[:_MAX_WATCHED_SESSIONS]:
                 if not isinstance(item, dict):
                     continue
                 try:
@@ -890,10 +1563,17 @@ def restore_watcher_config() -> None:
                     "last_resumed_at": 0,
                     "last_checked_at": 0,
                     "last_fingerprint": str(item.get("last_fingerprint") or "")[:320],
+                    "last_fingerprint_hash": str(item.get("last_fingerprint_hash") or "")[:64] if re.fullmatch(r"[a-f0-9]{64}",str(item.get("last_fingerprint_hash") or "")) else "",
                     "last_status": "watching",
                     "resuming_started_at": 0.0,
                     "resume_count": int(item.get("resume_count") or 0),
                     "lock_model": _restore_persisted_lock_model(item.get("lock_model")),
+                    "resume_pending": (
+                        {}
+                        if _is_expired_unknown_pending(_safe_resume_pending(item.get("resume_pending")), time.time())
+                        else _safe_resume_pending(item.get("resume_pending"))
+                    ),
+                    "auto_resume_paused": bool(item.get("auto_resume_paused")),
                 }
         if _ENABLED:
             try:
@@ -1163,6 +1843,8 @@ def register_watched_session(
     *,
     reset_backoff: bool = False,
     lock_model: str | None = None,
+    foreground_visible: bool | None = None,
+    auto_resume_enabled: bool | None = None,
 ) -> dict[str, Any]:
     norm_url = _validate_gemini_url(url)
     raw_acct = str(account_id or "").strip()
@@ -1176,8 +1858,72 @@ def register_watched_session(
     now = time.time()
     with _LOCK:
         existing = _WATCHED_SESSIONS.get(norm_url)
+        if existing and existing.get("delegate_task_id") and not _is_delegate_task_active(str(existing["delegate_task_id"])):
+            _retire_delegate_locked(norm_url)
+        if _delegate_url_digest(norm_url) in _RETIRED_DELEGATE_DIGESTS:
+            return {"delegate_retired": True}
         changed = False
         if existing:
+            # Ordinary heartbeat/extension metadata must not rebind a live
+            # delegated conversation's account, model, or frozen project.
+            if existing.get("delegate_task_id"):
+                return dict(existing)
+            if auto_resume_enabled is False:
+                if not existing.get("auto_resume_paused"):
+                    existing["auto_resume_paused"] = True
+                    changed = True
+            elif auto_resume_enabled is True:
+                if existing.get("auto_resume_paused"):
+                    existing["auto_resume_paused"] = False
+                    changed = True
+            if foreground_visible is True:
+                existing["foreground_visible_until"] = now + _FOREGROUND_VISIBLE_TTL_SECONDS
+            elif foreground_visible is False:
+                prev_visible_until = float(existing.get("foreground_visible_until") or 0.0)
+                existing["foreground_visible_until"] = 0.0
+                in_lease_or_grace = float(existing.get("foreground_lease_until") or 0.0) > now
+                if not in_lease_or_grace:
+                    existing["foreground_lease_until"] = 0.0
+                    existing["foreground_lease_id"] = ""
+                    cur_status = str(existing.get("last_status") or "")
+                    cur_p = _safe_resume_pending(existing.get("resume_pending"))
+                    has_active_p = bool(cur_p and not _is_expired_unknown_pending(cur_p, now))
+                    in_cooldown = (now - float(existing.get("last_resumed_at") or 0.0)) < _COOLDOWN_SECONDS
+                    if (
+                        prev_visible_until > now
+                        and not existing.get("auto_resume_paused")
+                        and not has_active_p
+                        and not in_cooldown
+                        and not str(existing.get("last_error") or "").strip()
+                        and cur_status in ("watching", "already_resumed", "generating", "still_generating", "resumed")
+                    ):
+                        existing["next_poll_at"] = 0.0
+            rpc_in_flight = _is_resume_rpc_in_flight_locked(existing, now)
+            cur_pending = _safe_resume_pending(existing.get("resume_pending"))
+            if cur_pending:
+                # Allow ordinary conversations to clear stale unknown placeholders or unlock
+                # when the user explicitly interacts, NEVER while an RPC or reservation is actively in flight.
+                if not rpc_in_flight and (reset_backoff or _is_expired_unknown_pending(cur_pending, now)):
+                    existing.pop("resume_pending", None)
+                    existing["last_error"] = ""
+                    existing["headless_turn_active"] = False
+                    if existing.get("last_status") in (
+                        "submit_observation_pending",
+                        "resumed",
+                        "generating",
+                        "still_generating",
+                        "approved_permission",
+                    ):
+                        existing["last_status"] = "watching"
+                    changed = True
+                else:
+                    if changed:
+                        _save_watcher_config_locked()
+                    return dict(existing)
+            elif reset_backoff and not rpc_in_flight:
+                existing["headless_turn_active"] = False
+                if existing.get("last_status") in ("resumed", "generating", "still_generating", "approved_permission"):
+                    existing["last_status"] = "watching"
             existing["last_seen"] = int(now)
             if has_lock_model and clean_lock_model != existing.get("lock_model", ""):
                 existing["lock_model"] = clean_lock_model
@@ -1197,15 +1943,25 @@ def register_watched_session(
                 existing["last_status"] = "unregistered_account"
                 existing["last_error"] = f"账号 {unregistered_email} 未配置无头账号，请先在设置面板添加并登录"
                 existing["next_poll_at"] = now + _POLL_ERROR_BACKOFF_SECONDS
-            # 仅在显式重置（新发消息/开始生成）或账号/标题变化时重置巡检退避，常规 60 秒心跳不打断空闲退避与错误退避
-            if existing.get("last_status") != "unregistered_account" and (reset_backoff or changed):
-                existing["next_poll_at"] = 0.0
+            # 仅在显式重置（新发消息/开始生成）或账号/标题变化时重置巡检退避，常规心跳不打断空闲退避、错误退避或发送宽限期；手动暂停期间不重置为立即可巡检
+            if (
+                existing.get("last_status") != "unregistered_account"
+                and not existing.get("auto_resume_paused")
+                and (reset_backoff or changed)
+            ):
+                grace_until = float(existing.get("foreground_lease_until") or 0.0)
+                existing["next_poll_at"] = grace_until if grace_until > now else 0.0
                 existing["idle_streak"] = 0
             _refresh_global_last_error_locked()
         else:
             changed = True
             if len(_WATCHED_SESSIONS) >= _MAX_WATCHED_SESSIONS:
-                oldest_key = min(_WATCHED_SESSIONS.keys(), key=lambda k: _WATCHED_SESSIONS[k].get("last_seen", 0))
+                evictable = [k for k, item in _WATCHED_SESSIONS.items()
+                             if not item.get("delegate_task_id") and not _safe_resume_pending(item.get("resume_pending"))
+                             and not item.get("resuming_started_at")]
+                if not evictable:
+                    return {"ok": False, "reason": "watcher_capacity"}
+                oldest_key = min(evictable, key=lambda k: _WATCHED_SESSIONS[k].get("last_seen", 0))
                 _WATCHED_SESSIONS.pop(oldest_key, None)
             _WATCHED_SESSIONS[norm_url] = {
                 "url": norm_url,
@@ -1223,6 +1979,8 @@ def register_watched_session(
                 "resume_count": 0,
                 "idle_streak": 0,
                 "lock_model": clean_lock_model,
+                "foreground_visible_until": (now + _FOREGROUND_VISIBLE_TTL_SECONDS) if foreground_visible is True else 0.0,
+                "auto_resume_paused": auto_resume_enabled is False,
             }
             if unregistered_email:
                 _refresh_global_last_error_locked()
@@ -1234,6 +1992,152 @@ def register_watched_session(
         return snap
 
 
+def acquire_foreground_resume_lease(
+    url: str,
+    *,
+    title: str = "",
+    account_id: str = "",
+    account_email: str = "",
+    lock_model: str | None = None,
+    lease_seconds: float = _FOREGROUND_LEASE_DEFAULT_SECONDS,
+) -> dict[str, Any]:
+    """Grant a short exclusive foreground sending lease for an ordinary dialogue tab."""
+    norm_url = _validate_gemini_url(url)
+    raw_acct = str(account_id or "").strip()
+    raw_email = str(account_email or "").strip().lower()
+    resolved_acct = raw_acct if raw_acct else _resolve_account_id_by_email(raw_email)
+    acct = _validate_account_id(resolved_acct) if resolved_acct else ""
+    norm_lock_model = _normalize_explicit_lock_model(lock_model)
+    has_lock_model = norm_lock_model is not None
+    clean_lock_model = norm_lock_model or ""
+    ttl = max(_FOREGROUND_LEASE_MIN_SECONDS, min(_FOREGROUND_LEASE_MAX_SECONDS, float(lease_seconds or _FOREGROUND_LEASE_DEFAULT_SECONDS)))
+    now = time.time()
+    with _LOCK:
+        existing = _WATCHED_SESSIONS.get(norm_url)
+        if existing and existing.get("delegate_task_id") and not _is_delegate_task_active(str(existing["delegate_task_id"])):
+            _retire_delegate_locked(norm_url)
+            existing = None
+        if _delegate_url_digest(norm_url) in _RETIRED_DELEGATE_DIGESTS:
+            return {"ok": False, "reason": "delegate_retired"}
+        if existing and existing.get("delegate_task_id"):
+            return {"ok": False, "reason": "delegate_managed", "session": summarize_session_for_bridge(existing, now)}
+        if existing is not None:
+            rpc_in_flight = _is_resume_rpc_in_flight_locked(existing, now)
+            pending = _safe_resume_pending(existing.get("resume_pending"))
+            if not rpc_in_flight and _is_expired_unknown_pending(pending, now):
+                existing.pop("resume_pending", None)
+                pending = {}
+                _save_watcher_config_locked()
+
+            if _headless_rpc_or_pending_busy_locked(existing, now):
+                return {"ok": False, "reason": "headless_in_progress", "session": summarize_session_for_bridge(existing, now)}
+            if now - float(existing.get("last_resumed_at") or 0.0) < _COOLDOWN_SECONDS:
+                return {"ok": False, "reason": "headless_cooldown", "session": summarize_session_for_bridge(existing, now)}
+            if existing.get("foreground_lease_id") and float(existing.get("foreground_lease_until") or 0.0) > now:
+                return {"ok": False, "reason": "foreground_leased", "session": summarize_session_for_bridge(existing, now)}
+            if now - float(existing.get("last_foreground_resume_at") or 0.0) < _FOREGROUND_SEND_COOLDOWN_SECONDS:
+                return {"ok": False, "reason": "cooldown", "session": summarize_session_for_bridge(existing, now)}
+
+            existing["last_seen"] = int(now)
+            if title and title.strip()[:120] != existing.get("title"):
+                existing["title"] = str(title).strip()[:120]
+            if acct and acct != existing.get("account_id"):
+                existing["account_id"] = acct
+                existing["unregistered_email"] = ""
+            if has_lock_model and clean_lock_model != existing.get("lock_model", ""):
+                existing["lock_model"] = clean_lock_model
+        else:
+            if len(_WATCHED_SESSIONS) >= _MAX_WATCHED_SESSIONS:
+                evictable = [k for k, item in _WATCHED_SESSIONS.items()
+                             if not item.get("delegate_task_id") and not _safe_resume_pending(item.get("resume_pending"))
+                             and not item.get("resuming_started_at")]
+                if not evictable:
+                    return {"ok": False, "reason": "watcher_capacity"}
+                oldest_key = min(evictable, key=lambda k: _WATCHED_SESSIONS[k].get("last_seen", 0))
+                _WATCHED_SESSIONS.pop(oldest_key, None)
+            existing = {
+                "url": norm_url,
+                "title": str(title or "").strip()[:120] or norm_url.rsplit("/", 1)[-1],
+                "account_id": acct,
+                "unregistered_email": "",
+                "last_seen": int(now),
+                "last_resumed_at": 0,
+                "last_checked_at": 0,
+                "last_fingerprint": "",
+                "last_status": "watching",
+                "last_error": "",
+                "next_poll_at": 0.0,
+                "resuming_started_at": 0.0,
+                "resume_count": 0,
+                "idle_streak": 0,
+                "lock_model": clean_lock_model,
+            }
+            _WATCHED_SESSIONS[norm_url] = existing
+            _save_watcher_config_locked()
+
+        lease_id = uuid.uuid4().hex[:10]
+        existing["foreground_lease_id"] = lease_id
+        existing["foreground_lease_until"] = now + ttl
+        existing["foreground_visible_until"] = max(float(existing.get("foreground_visible_until") or 0.0), now + ttl)
+        existing["last_foreground_resume_at"] = now
+        existing["next_poll_at"] = max(float(existing.get("next_poll_at") or 0.0), now + ttl)
+        existing["idle_streak"] = 0
+        return {
+            "ok": True,
+            "reason": "granted",
+            "lease_id": lease_id,
+            "expires_in": int(ttl),
+            "session": summarize_session_for_bridge(existing, now),
+        }
+
+
+def release_foreground_resume_lease(
+    url: str,
+    *,
+    lease_id: str = "",
+    sent: bool = False,
+) -> dict[str, Any]:
+    """Release an ordinary conversation's foreground sending lease after completion or abort."""
+    norm_url = _validate_gemini_url(url)
+    clean_id = str(lease_id or "").strip()
+    now = time.time()
+    with _LOCK:
+        sess = _WATCHED_SESSIONS.get(norm_url)
+        if not sess or sess.get("delegate_task_id"):
+            return {"ok": True, "released": False}
+        cur_id = str(sess.get("foreground_lease_id") or "")
+        if not cur_id or not clean_id or cur_id != clean_id:
+            return {"ok": True, "released": False}
+        sess["foreground_lease_id"] = ""
+        if sent:
+            grace_until = now + _FOREGROUND_SEND_GRACE_SECONDS
+            sess["foreground_lease_until"] = grace_until
+            sess["last_foreground_resume_at"] = now
+            sess["next_poll_at"] = max(float(sess.get("next_poll_at") or 0.0), grace_until)
+        else:
+            sess["foreground_lease_until"] = 0.0
+            sess["last_foreground_resume_at"] = 0.0
+            if (
+                not str(sess.get("last_error") or "").strip()
+                and sess.get("last_status") != "unregistered_account"
+                and not sess.get("auto_resume_paused")
+            ):
+                sess["next_poll_at"] = 0.0
+        return {"ok": True, "released": True, "session": summarize_session_for_bridge(sess, now)}
+
+
+def is_managed_resume_session(url: str) -> bool:
+    """Boolean only for the bridge: a registered delegate/pending watch owns sending."""
+    try:
+        normalized = _validate_gemini_url(url)
+    except ValueError:
+        return False
+    with _LOCK:
+        session = _WATCHED_SESSIONS.get(normalized) or {}
+        return bool((session and _ENABLED) or session.get("delegate_task_id") or session.get("resume_pending")
+                    or _delegate_url_digest(normalized) in _RETIRED_DELEGATE_DIGESTS)
+
+
 def trigger_headless_resume(
     url: str,
     *,
@@ -1243,6 +2147,7 @@ def trigger_headless_resume(
     fingerprint: str = "",
     source: str = "trigger",
     lock_model: str | None = None,
+    _poll_binding: tuple[dict[str,Any],str,str,str] | None = None,
 ) -> dict[str, Any]:
     global _LAST_ERROR, _TOTAL_RESUMED
     norm_url = _validate_gemini_url(url)
@@ -1258,18 +2163,46 @@ def trigger_headless_resume(
     clean_lock_model = norm_lock_model or ""
 
     with _LOCK:
+        if _delegate_url_digest(norm_url) in _RETIRED_DELEGATE_DIGESTS:
+            return {"ok": False, "reason": "delegate_retired"}
         existing_sess = _WATCHED_SESSIONS.get(norm_url)
+        if is_poll:
+            # A scheduled observation cannot create a session that has been
+            # removed, nor follow a replacement URL/account/model/task binding.
+            # Registration remains a separate action, never a side effect of poll.
+            if existing_sess is None:
+                return {"ok":False,"reason":"watcher_unregistered"}
+            effective_account=str(existing_sess.get("account_id") or _DEFAULT_ACCOUNT_ID)
+            effective_model=str(existing_sess.get("lock_model") or "")
+            effective_task=str(existing_sess.get("delegate_task_id") or "")
+            if _poll_binding is not None and (existing_sess is not _poll_binding[0]
+                    or (effective_account,effective_model,effective_task) != _poll_binding[1:]):
+                return {"ok":False,"reason":"watcher_poll_stale"}
+            if ((acct and acct != effective_account) or unregistered_email
+                    or (has_lock_model and clean_lock_model != effective_model)):
+                return {"ok":False,"reason":"watcher_poll_binding_mismatch"}
         is_delegate_sess = bool(existing_sess and existing_sess.get("delegate_task_id"))
         if not _ENABLED and not is_delegate_sess:
             return {"ok": False, "reason": "watcher_disabled", "message": "无头后台续接守护未开启"}
         if is_delegate_sess and not _is_delegate_task_active(str(existing_sess.get("delegate_task_id") or "")):
-            _WATCHED_SESSIONS.pop(norm_url, None)
+            _retire_delegate_locked(norm_url)
             return {"ok": True, "reason": "delegate_done"}
+        bound_sess = bool(existing_sess and (is_delegate_sess or existing_sess.get("resume_pending")))
+        if bound_sess:
+            if ((acct and acct != existing_sess.get("account_id")) or unregistered_email
+                    or (has_lock_model and clean_lock_model != existing_sess.get("lock_model", ""))):
+                return {"ok": False, "reason": "delegate_binding_mismatch",
+                        "error": "委派会话已绑定原账号和模型，未发送续接消息"}
         sess = existing_sess
         now = time.time()
         if sess is None:
             if len(_WATCHED_SESSIONS) >= _MAX_WATCHED_SESSIONS:
-                oldest_key = min(_WATCHED_SESSIONS.keys(), key=lambda k: _WATCHED_SESSIONS[k].get("last_seen", 0))
+                evictable = [k for k, item in _WATCHED_SESSIONS.items()
+                             if not item.get("delegate_task_id") and not _safe_resume_pending(item.get("resume_pending"))
+                             and not item.get("resuming_started_at")]
+                if not evictable:
+                    return {"ok": False, "reason": "watcher_capacity"}
+                oldest_key = min(evictable, key=lambda k: _WATCHED_SESSIONS[k].get("last_seen", 0))
                 _WATCHED_SESSIONS.pop(oldest_key, None)
             sess = {
                 "url": norm_url,
@@ -1288,10 +2221,26 @@ def trigger_headless_resume(
             }
             _WATCHED_SESSIONS[norm_url] = sess
         else:
-            if not is_poll:
+            if not is_delegate_sess and float(sess.get("foreground_lease_until") or 0.0) > now:
+                return {
+                    "ok": False,
+                    "reason": "foreground_leased",
+                    "account_id": str(sess.get("account_id") or _DEFAULT_ACCOUNT_ID),
+                }
+            if not is_delegate_sess and sess.get("auto_resume_paused") and not _has_active_pending_locked(sess, now):
+                return {
+                    "ok": False,
+                    "reason": "paused_by_user",
+                    "account_id": str(sess.get("account_id") or _DEFAULT_ACCOUNT_ID),
+                }
+            if not is_poll and not bound_sess:
                 sess["last_seen"] = int(now)
                 sess["next_poll_at"] = 0.0
                 sess["idle_streak"] = 0
+                # Explicit handoff from page (only when no active foreground lease/grace exists) yields visible flag.
+                sess["foreground_visible_until"] = 0.0
+                sess["foreground_lease_until"] = 0.0
+                sess["foreground_lease_id"] = ""
                 if title:
                     sess["title"] = str(title).strip()[:120]
                 if acct:
@@ -1322,86 +2271,283 @@ def trigger_headless_resume(
         target_account = sess.get("account_id") or _DEFAULT_ACCOUNT_ID
         if target_account in _LOGIN_LAUNCHING:
             return {"ok": False, "reason": "login_in_progress", "account_id": target_account}
-        last_fp = str(sess.get("last_fingerprint") or "")
-        if fp and last_fp == fp:
-            return {"ok": True, "reason": "already_resumed", "account_id": target_account}
-        if sess.get("last_status") in ("resuming", "checking") and (now - float(sess.get("resuming_started_at") or 0.0) < _IN_FLIGHT_STALE_SECONDS):
+        if _is_resume_rpc_in_flight_locked(sess, now):
             return {"ok": False, "reason": "in_progress", "account_id": target_account}
+        last_fp = str(sess.get("last_fingerprint") or "")
+        last_fp_hash = str(sess.get("last_fingerprint_hash") or "")
+        pending = _safe_resume_pending(sess.get("resume_pending"))
+        if _is_expired_unknown_pending(pending, now):
+            sess.pop("resume_pending", None)
+            pending = {}
+            if not is_delegate_sess:
+                _save_watcher_config_locked()
+        if not is_delegate_sess and not pending and sess.get("auto_resume_paused"):
+            return {"ok": False, "reason": "paused_by_user", "account_id": target_account}
+        if is_poll and not is_delegate_sess and not _headless_work_active_locked(sess, now) and _is_ordinary_foreground_owned_locked(sess, now):
+            return {"ok": False, "reason": "foreground_active", "account_id": target_account}
+        if is_poll and not is_delegate_sess and _AISTUDIO_BUSY.get(target_account, 0) > 0:
+            sess["next_poll_at"] = now + _POLL_LOGIN_BACKOFF_SECONDS
+            return {"ok": False, "reason": "account_busy", "account_id": target_account}
+        if fp and last_fp == fp and not pending:
+            return {"ok": True, "reason": "already_resumed", "account_id": target_account}
         if now - float(sess.get("last_resumed_at") or 0) < _COOLDOWN_SECONDS:
             return {"ok": False, "reason": "cooldown", "account_id": target_account}
 
-        effective_lock_model = _resolve_effective_lock_model(
-            norm_lock_model if has_lock_model else None,
-            str(sess.get("lock_model") or ""),
-        )
+        effective_lock_model = (str(sess.get("lock_model") or "off") if bound_sess
+            else _resolve_effective_lock_model(norm_lock_model if has_lock_model else None,
+                                              str(sess.get("lock_model") or "")))
         proc = _ensure_worker_locked()
         sess["last_status"] = "checking" if is_poll else "resuming"
         sess["resuming_started_at"] = now
+        # Reserve an attempt before RPC; if its reply is lost, conservatively
+        # retain unknown (with TTL) rather than risk submitting twice. No raw text here.
+        req_id = uuid.uuid4().hex[:10]
+        attempt_record = pending or {"id": req_id, "kind": "unknown", "created_at": int(now)}
+        sess["resume_pending"] = attempt_record
+        sess["resume_rpc_id"] = req_id
+        bound_task_id = str(sess.get("delegate_task_id") or "")
+        if not pending:
+            sess["account_id"] = target_account
+            sess["lock_model"] = effective_lock_model
+            if not is_delegate_sess and _save_watcher_config_locked() is False:
+                sess.pop("resume_pending", None)
+                sess.pop("resume_rpc_id", None)
+                sess["resuming_started_at"] = 0.0
+                sess["last_status"] = "watcher_state_write_failed"
+                sess["last_error"] = "未能保存续接防重票，未发送"
+                sess["next_poll_at"] = now + _POLL_ERROR_BACKOFF_SECONDS
+                _refresh_global_last_error_locked()
+                _record_event("error", norm_url, "未能保存续接防重票，未发送", target_account)
+                return {"ok": False, "reason": "watcher_state_write_failed", "error": "未能保存续接防重票，未发送"}
+        bound_record = sess
+
+    def owns_reservation_locked() -> bool:
+        return (_WATCHED_SESSIONS.get(norm_url) is bound_record
+                and bound_record.get("resume_rpc_id") == req_id
+                and _safe_resume_pending(bound_record.get("resume_pending")) == attempt_record
+                and bound_record.get("account_id") == target_account
+                and bound_record.get("lock_model") == effective_lock_model
+                and str(bound_record.get("delegate_task_id") or "") == bound_task_id)
+
+    def may_send_locked() -> bool:
+        return (owns_reservation_locked()
+                and _delegate_url_digest(norm_url) not in _RETIRED_DELEGATE_DIGESTS
+                and (_is_delegate_task_active(bound_task_id) if bound_task_id else (
+                    _ENABLED and (bool(pending) or not bound_record.get("auto_resume_paused"))
+                )))
+
+    def reject_unsent_locked(reason: str) -> dict[str, Any]:
+        # A pre-write rejection proves only this reservation was not sent.
+        # Never clear a replacement's ticket or an older unknown attempt.
+        if owns_reservation_locked():
+            bound_record["resuming_started_at"] = 0.0
+            bound_record["last_status"] = reason
+            bound_record.pop("resume_rpc_id", None)
+            if not pending:
+                bound_record.pop("resume_pending", None)
+                if not bound_task_id and _save_watcher_config_locked() is False:
+                    bound_record["resume_pending"] = attempt_record
+                    bound_record["last_status"] = "submit_observation_pending"
+        return {"ok": False, "reason": reason, "account_id": target_account}
 
     delegate_tid = ""
     delegate_prompt = ""
     with _LOCK:
-        sess_ref = _WATCHED_SESSIONS.get(norm_url)
-        if sess_ref and sess_ref.get("delegate_task_id"):
-            tid = str(sess_ref.get("delegate_task_id") or "").strip()
-            if tid and _is_delegate_task_active(tid):
-                nudge_count = int(sess_ref.get("delegate_nudge_count") or 0)
-                max_nudges = int(sess_ref.get("delegate_max_nudges") or 6)
-                last_touch = max(
-                    float(sess_ref.get("delegate_dispatched_at") or 0.0),
-                    float(sess_ref.get("delegate_last_nudge_at") or 0.0),
-                    float(sess_ref.get("last_resumed_at") or 0.0),
+        if not may_send_locked():
+            reason = (
+                "paused_by_user"
+                if (not bound_task_id and not pending and bound_record.get("auto_resume_paused"))
+                else "resume_binding_changed"
+            )
+            return reject_unsent_locked(reason)
+        if bound_task_id:
+            nudge_count = int(bound_record.get("delegate_nudge_count") or 0)
+            max_nudges = int(bound_record.get("delegate_max_nudges") or 6)
+            last_touch = max(
+                float(bound_record.get("delegate_dispatched_at") or 0.0),
+                float(bound_record.get("delegate_last_nudge_at") or 0.0),
+                float(bound_record.get("last_resumed_at") or 0.0),
+            )
+            if pending.get("kind") == "nudge" or (not pending and nudge_count < max_nudges and (now - last_touch) >= 35.0):
+                delegate_tid = bound_task_id
+                delegate_prompt = (
+                    f"请继续完成委派任务 {bound_task_id} 的核查；如已核查完毕请立即调用 "
+                    f"report_task_done(task_id=\"{bound_task_id}\", ...) 回传完整结构化 JSON 报告（含全部问题与未查项）；"
+                    "若本轮工具调用次数受限尚未查完，请在回复末尾单独一行输出 [NEED_MCP_RESUME]。"
                 )
-                if nudge_count < max_nudges and (now - last_touch) >= 35.0:
-                    delegate_tid = tid
-                    delegate_prompt = (
-                        f"请继续完成委派任务 {tid} 的核查；如已核查完毕请立即调用 "
-                        f"report_task_done(task_id=\"{tid}\", ...) 回传 ≤8 KiB 结构化 JSON 报告；"
-                        "若本轮工具调用次数受限尚未查完，请在回复末尾单独一行输出 [NEED_MCP_RESUME]。"
-                    )
 
-    req_id = uuid.uuid4().hex[:10]
     cmd_payload = {
         "id": req_id,
         "cmd": "resume",
         "url": norm_url,
         "account_id": target_account,
         "last_fingerprint": last_fp,
+        "last_fingerprint_hash": last_fp_hash,
         "poll_mode": is_poll,
         "lock_model": effective_lock_model,
+        "resume_attempt_id": attempt_record["id"],
+        **({"observe_pending": pending} if pending else {}),
     }
     if delegate_tid:
         cmd_payload["delegate_task_id"] = delegate_tid
         cmd_payload["delegate_prompt"] = delegate_prompt
 
+    reply_ready = threading.Event()
+    def apply_reply(response: dict[str, Any], *, late: bool = False) -> dict[str, Any]:
+        return _apply_resume_reply(norm_url=norm_url, bound_record=bound_record, target_account=target_account,
+            effective_lock_model=effective_lock_model, bound_task_id=bound_task_id, req_id=req_id,
+            pending=pending, attempt_record=attempt_record, fp=fp, is_poll=is_poll, res=response, late=late)
+
+    def late_resume_reply(response: dict[str, Any]) -> None:
+        if reply_ready.wait(5.0):
+            apply_reply(response, late=True)
+
     try:
-        res = _worker_rpc(cmd_payload, _WORKER_RPC_TIMEOUT_SECONDS, proc=proc, guard_account=target_account)
-    except _AccountBusy:
+        res = _worker_rpc(cmd_payload, _WORKER_RPC_TIMEOUT_SECONDS, proc=proc, guard_account=target_account,
+                          late_resume_reply=late_resume_reply, guard_resume=may_send_locked)
+    except (_AccountBusy, _WorkerRestarting, _ResumeBindingChanged) as exc:
         with _LOCK:
-            if norm_url in _WATCHED_SESSIONS:
-                _WATCHED_SESSIONS[norm_url]["resuming_started_at"] = 0.0
-                _WATCHED_SESSIONS[norm_url]["last_status"] = "login_in_progress"
-        return {"ok": False, "reason": "login_in_progress", "account_id": target_account}
+            if isinstance(exc, _ResumeBindingChanged):
+                reason = (
+                    "paused_by_user"
+                    if (not bound_task_id and not pending and bound_record.get("auto_resume_paused"))
+                    else "resume_binding_changed"
+                )
+            else:
+                reason = "login_in_progress"
+            return reject_unsent_locked(reason)
     except Exception as exc:
         err_text = redact_secrets(str(exc))
         with _LOCK:
             _LAST_ERROR = err_text
-            if norm_url in _WATCHED_SESSIONS:
-                _WATCHED_SESSIONS[norm_url]["last_status"] = f"error: {err_text[:80]}"
-                _WATCHED_SESSIONS[norm_url]["resuming_started_at"] = 0.0
-            _record_event("error", norm_url, f"无头续接失败：{err_text}", target_account)
+            if owns_reservation_locked():
+                bound_record["last_status"] = "submit_observation_pending"
+                bound_record["last_error"] = "续接请求回复未收到，等待确认，未重发"
+                bound_record["resuming_started_at"] = 0.0
+                bound_record["next_poll_at"] = time.time() + _POLL_ERROR_BACKOFF_SECONDS
+            _record_event("error", norm_url, "续接请求回复未收到，等待确认，未重发", target_account)
         if not isinstance(exc, TimeoutError):
             _drop_dead_worker(proc)
-        return {"ok": False, "reason": "worker_error", "error": err_text}
+        return {"ok": False, "reason": "submit_observation_pending", "error": "续接请求回复未收到，等待确认，未重发"}
+    finally:
+        reply_ready.set()
 
-    delegate_activity: tuple[str, str, str, str] | None = None
+    try:
+        return apply_reply(res)
+    finally:
+        _finish_resume_reply(proc, req_id)
+
+
+# These worker outcomes either precede the resume click or positively
+# identify an already observed user turn. Generic errors are not proof.
+_LATE_RESUME_NO_SEND = frozenset({
+    "login_in_progress", "account_busy", "auth_required", "wrong_account_or_missing",
+    "no_composer", "load_timeout", "still_generating", "idle", "no_sentinel",
+    "conversation_not_ready", "already_resumed", "draft_present", "model_lock_blocked",
+    "conversation_changed", "focus_failed", "send_button_missing", "approved_permission",
+})
+
+
+def _safe_resume_ack(res: dict[str, Any], pending: dict[str, Any],
+                          attempt_record: dict[str, Any], is_delegate: bool) -> bool:
+    reason = res.get("reason")
+    if type(res.get("ok")) is not bool or not isinstance(reason, str):
+        return False
+    attempt = _safe_resume_pending(res.get("resume_attempt"))
+    if pending:
+        return (res["ok"] is True and reason == "resume_observed" and
+                attempt == pending and pending.get("kind") in ("sentinel", "nudge", "unknown"))
+    if reason in _LATE_RESUME_NO_SEND and not res.get("resume_attempt"):
+        # A normal idle/result ACK is a completed original command, not
+        # a new attempt and not a request to send again. Reject inconsistent
+        # success flags as malformed rather than treating them as no-send.
+        if reason == "still_generating":
+            return True  # poll and direct user calls report different ok flags
+        if reason in ("idle","already_resumed","approved_permission"):
+            return res["ok"] is True
+        return res["ok"] is False
+    if (attempt.get("id") != attempt_record.get("id") or
+            attempt.get("kind") not in ("sentinel", "nudge") or
+            (attempt.get("kind") == "nudge" and not is_delegate)):
+        return False
+    return ((res["ok"] is False and reason == "submit_unconfirmed") or
+            (res["ok"] is True and
+             ((reason == "resumed" and attempt["kind"] == "sentinel") or
+              (reason == "delegate_nudged" and attempt["kind"] == "nudge"))))
+
+
+def _apply_resume_reply(*, norm_url: str, bound_record: dict[str, Any], target_account: str,
+                        effective_lock_model: str, bound_task_id: str, req_id: str,
+                        pending: dict[str, Any], attempt_record: dict[str, Any], fp: str,
+                        is_poll: bool, res: dict[str, Any], late: bool = False) -> dict[str, Any]:
+    global _LAST_ERROR, _TOTAL_RESUMED
+    delegate_activity: tuple[str, str, str, str, str] | None = None
     with _LOCK:
         sess = _WATCHED_SESSIONS.get(norm_url)
+        if (sess is not bound_record or sess.get("resume_rpc_id") != req_id
+                or _safe_resume_pending(sess.get("resume_pending")) != attempt_record
+                or sess.get("account_id") != target_account
+                or sess.get("lock_model") != effective_lock_model
+                or str(sess.get("delegate_task_id") or "") != bound_task_id):
+            return {"ok": False, "reason": "conversation_changed"}
+        if bound_task_id and not _is_delegate_task_active(bound_task_id):
+            _retire_delegate_locked(norm_url)
+            return {"ok": True, "reason": "delegate_done"}
         reason_code = str(res.get("reason") or "")
-        worker_fp = str(res.get("fingerprint") or "").strip()[:320]
+        ack_safe = _safe_resume_ack(res, pending, attempt_record, bool(bound_task_id))
+        # Timeliness isn't evidence of delivery. Even on-time generic worker
+        # errors may have occurred after the click; preserve the original
+        # pending guard unless the same attempt has a positively known result.
+        if not ack_safe:
+            reason_code = "submit_observation_pending"
+        prior_snapshot = dict(sess)
+        prior_total = _TOTAL_RESUMED
+        ordinary_resume_event = ""
+        sess.pop("resume_rpc_id", None)
+        confirmed_observation = (ack_safe and bool(pending) and res.get("ok") is True and reason_code == "resume_observed"
+                                 and _safe_resume_pending(res.get("resume_attempt")) == pending
+                                 and pending.get("kind") in ("sentinel", "nudge", "unknown"))
+        if not confirmed_observation and (pending or reason_code in ("submit_unconfirmed", "submit_observation_pending")):
+            reply_attempt = _safe_resume_pending(res.get("resume_attempt"))
+            if ack_safe and not pending and reply_attempt.get("id") == attempt_record["id"]:
+                sess["resume_pending"] = reply_attempt
+            first_unknown = not pending
+            sess["last_checked_at"] = int(time.time())
+            sess["resuming_started_at"] = 0.0
+            sess["last_status"] = "submit_observation_pending"
+            sess["last_error"] = "上次续接提交待确认，未重复发送"
+            sess["next_poll_at"] = time.time() + _POLL_ERROR_BACKOFF_SECONDS
+            _refresh_global_last_error_locked()
+            if not sess.get("delegate_task_id"):
+                _save_watcher_config_locked()
+            if first_unknown:
+                _record_event("skip", norm_url, "续接提交待确认，未重发", target_account)
+                if sess.get("delegate_task_id"):
+                    _emit_activity("delegate_task", str(sess["delegate_task_id"]), "续接提交待确认，未重发",
+                        status="error", group_key=str(sess.get("delegate_activity_group") or "未归属 · 网页委派"))
+            return {"ok": False, "reason": "submit_observation_pending", "error": "上次续接提交待确认，未重复发送"}
+        sess.pop("resume_pending", None)
+        # Pending removal and consumed fingerprint are persisted together
+        # after the result has been applied, never an intermediate empty state.
+        if confirmed_observation:
+            if pending.get("kind") == "unknown" or res.get("cleared_without_resume") is True:
+                reason_code = "idle"
+                sess["last_checked_at"] = int(time.time())
+                sess["resuming_started_at"] = 0.0
+                sess["last_status"] = "watching"
+                sess["last_error"] = ""
+                sess["headless_turn_active"] = False
+                sess["next_poll_at"] = 0.0
+                sess["idle_streak"] = 0
+                _refresh_global_last_error_locked()
+                if not sess.get("delegate_task_id"):
+                    _save_watcher_config_locked()
+                return {"ok": True, "reason": "pending_cleared", "account_id": target_account}
+            reason_code = "delegate_nudged" if pending.get("kind") == "nudge" else "resumed"
         is_delegate = bool(sess and sess.get("delegate_task_id"))
         d_tid = str((sess or {}).get("delegate_task_id") or "")
         d_proj = str((sess or {}).get("project_hint") or "")
+        d_group = str((sess or {}).get("delegate_activity_group") or "未归属 · 网页委派")
         d_tag = format_delegate_mode_tag(
             str((sess or {}).get("delegate_mode") or ""),
             str((sess or {}).get("delegate_run_id") or "") or d_tid[-4:],
@@ -1415,19 +2561,25 @@ def trigger_headless_resume(
             if sess is not None:
                 now_f = time.time()
                 sess["last_resumed_at"] = int(now_f)
-                sess["next_poll_at"] = (now_f + 35.0) if sess.get("delegate_task_id") else 0.0
+                sess["next_poll_at"] = (now_f + 35.0) if sess.get("delegate_task_id") else (now_f + _COOLDOWN_SECONDS)
                 sess["idle_streak"] = 0
-                final_fp = worker_fp or fp
-                if final_fp:
-                    sess["last_fingerprint"] = final_fp
+                # The exact attempt, not a newer visible model fingerprint,
+                # determines which sentinel was consumed.
+                original = pending if confirmed_observation else _safe_resume_pending(res.get("resume_attempt"))
+                sess["last_fingerprint_hash"] = original["fingerprint_hash"]
+                sess["last_fingerprint"] = ""
                 sess["last_status"] = reason_code
                 sess["last_error"] = ""
+                if not is_delegate:
+                    sess["headless_turn_active"] = True
                 sess["resume_count"] = int(sess.get("resume_count") or 0) + 1
+                if d_tid:
+                    from task_bus import observe_delegate_followup
+                    observe_delegate_followup(d_tid)
                 if reason_code == "delegate_nudged":
                     sess["delegate_nudge_count"] = int(sess.get("delegate_nudge_count") or 0) + 1
                     sess["delegate_last_nudge_at"] = now_f
             _refresh_global_last_error_locked()
-            _save_watcher_config_locked()
             if reason_code == "delegate_nudged":
                 _record_event("resumed", norm_url, f"委派任务未完成，已催办续查（账号 {target_account}）", target_account)
                 if d_tid:
@@ -1436,10 +2588,14 @@ def trigger_headless_resume(
                         f"{d_tag}Gemini 网页端委派任务未完成，已催办续查（账号 {target_account}）",
                         "ok",
                         d_proj,
+                        d_group,
                     )
             else:
                 mode_txt = "后台主动巡检并已自动续接" if is_poll else "无头后台已自动续接"
-                _record_event("resumed", norm_url, f"{mode_txt}（账号 {target_account}）", target_account)
+                if is_delegate:
+                    _record_event("resumed", norm_url, f"{mode_txt}（账号 {target_account}）", target_account)
+                else:
+                    ordinary_resume_event = f"{mode_txt}（账号 {target_account}）"
         elif res.get("ok") and reason_code == "approved_permission":
             if sess is not None:
                 sess["last_status"] = "approved_permission"
@@ -1455,6 +2611,7 @@ def trigger_headless_resume(
                     f"{d_tag}已自动点击 Gemini 网页端权限弹窗「{btn_lbl}」（账号 {target_account}）",
                     "ok",
                     d_proj,
+                    d_group,
                 )
         elif reason_code == "login_in_progress":
             if sess is not None:
@@ -1462,25 +2619,51 @@ def trigger_headless_resume(
                 sess["last_error"] = ""
                 sess["next_poll_at"] = time.time() + _POLL_LOGIN_BACKOFF_SECONDS
             _refresh_global_last_error_locked()
-        elif reason_code == "already_resumed" or (is_poll and reason_code in ("idle", "still_generating", "draft_present")):
+        elif reason_code in ("already_resumed", "still_generating") or (is_poll and reason_code in ("idle", "draft_present")):
             if sess is not None:
                 sess["last_error"] = ""
                 if sess.get("delegate_task_id"):
                     sess["last_status"] = reason_code
                     sess["idle_streak"] = 0
                     sess["next_poll_at"] = time.time() + 20.0
+                    meter = res.get("progress_meter")
+                    sig = ()
+                    if reason_code == "still_generating" and isinstance(meter, dict):
+                        nums = tuple(meter.get(k) for k in ("user_turns", "model_turns", "visible_chars"))
+                        digest = str(meter.get("fingerprint_hash") or "")
+                        if all(type(v) is int and v >= 0 for v in nums) and re.fullmatch(r"[0-9a-f]{64}", digest):
+                            sig = (*nums, digest)
+                    if sig:
+                        observed_at = time.time()
+                        if sess.get("visible_progress_signature") != sig:
+                            sess["visible_progress_signature"] = sig
+                            sess["last_visible_progress_at"] = observed_at
+                            if sess.pop("visible_stall_reported", False):
+                                delegate_activity = (d_tid, f"{d_tag}观察到目标会话可见进展恢复", "ok", d_proj, d_group)
+                        elif observed_at - float(sess.get("last_visible_progress_at") or observed_at) >= _DELEGATE_VISIBLE_STALL_SECONDS:
+                            age = int(observed_at - sess["last_visible_progress_at"])
+                            sess["last_status"] = "suspected_stalled"
+                            if not sess.get("visible_stall_reported"):
+                                sess["visible_stall_reported"] = True
+                                delegate_activity = (d_tid, f"{d_tag}疑似停滞：仍显示生成中，{age} 秒未观察到可见回复/轮次变化；不能排除后台工作，未停止或重发", "error", d_proj, d_group)
+                    elif reason_code != "still_generating":
+                        sess.pop("visible_progress_signature", None)
+                        sess.pop("last_visible_progress_at", None)
+                        sess.pop("visible_stall_reported", None)
                 elif reason_code == "still_generating":
                     sess["last_status"] = "generating"
                     sess["next_poll_at"] = 0.0
                     sess["idle_streak"] = 0
                 elif reason_code == "draft_present":
                     sess["last_status"] = "draft_present"
+                    sess["headless_turn_active"] = False
                     sess["next_poll_at"] = time.time() + _POLL_DRAFT_BACKOFF_SECONDS
                     sess["idle_streak"] = 0
                 else:
                     streak = int(sess.get("idle_streak") or 0) + 1
                     sess["idle_streak"] = streak
                     sess["last_status"] = "already_resumed" if reason_code == "already_resumed" else "watching"
+                    sess["headless_turn_active"] = False
                     if streak <= _POLL_IDLE_WARM_TICKS:
                         sess["next_poll_at"] = 0.0
                     elif streak <= _POLL_IDLE_MEDIUM_TICKS:
@@ -1494,6 +2677,7 @@ def trigger_headless_resume(
             if sess is not None:
                 sess["last_status"] = reason_code or "failed"
                 sess["last_error"] = reason
+                sess["headless_turn_active"] = False
                 if is_poll:
                     sess["next_poll_at"] = time.time() + _POLL_ERROR_BACKOFF_SECONDS
             _record_event("skip", norm_url, f"未续接：{reason}", target_account)
@@ -1503,11 +2687,32 @@ def trigger_headless_resume(
                     f"{d_tag}Gemini 网页端巡检未续接：{reason}",
                     "error",
                     d_proj,
+                    d_group,
                 )
 
+        if sess is not None and not sess.get("delegate_task_id"):
+            if _save_watcher_config_locked() is False:
+                # Disk still contains the reserved pending guard. Keep the
+                # same restriction in memory; if the ACK includes the exact
+                # attempt, it remains observable, never eligible for replay.
+                guard = pending or _safe_resume_pending(res.get("resume_attempt")) or attempt_record
+                sess.clear(); sess.update(prior_snapshot)
+                sess.pop("resume_rpc_id", None)
+                sess["resume_pending"] = guard
+                sess["resuming_started_at"] = 0.0
+                sess["last_status"] = "submit_observation_pending"
+                sess["last_error"] = "续接结果保存失败，未重复发送"
+                sess["next_poll_at"] = time.time() + _POLL_ERROR_BACKOFF_SECONDS
+                _TOTAL_RESUMED = prior_total
+                _refresh_global_last_error_locked()
+                _record_event("error", norm_url, "续接结果保存失败，未重复发送", target_account)
+                return {"ok": False, "reason": "submit_observation_pending", "error": "续接结果保存失败，未重复发送"}
+            if ordinary_resume_event:
+                _record_event("resumed", norm_url, ordinary_resume_event, target_account)
+
     if delegate_activity is not None:
-        dtid, dsummary, dstatus, dhint = delegate_activity
-        _emit_activity("delegate_task", dtid, dsummary, status=dstatus, category="mutation", project_hint=dhint)
+        dtid, dsummary, dstatus, dhint, dgroup = delegate_activity
+        _emit_activity("delegate_task", dtid, dsummary, status=dstatus, category="mutation", project_hint=dhint, group_key=dgroup)
 
     return res
 
@@ -1653,6 +2858,7 @@ def dispatch_delegate_task(
     mode: str = "",
     run_id: str = "",
     project_hint: str = "",
+    group_key: str = "",
 ) -> dict[str, Any]:
     """Dispatch a delegated task (with optional local file attachments) to Gemini Web via headless Chrome CDP."""
     tid_clean = str(task_id or "").strip()
@@ -1734,7 +2940,7 @@ def dispatch_delegate_task(
             }
             try:
                 res = _worker_rpc(cmd_payload, 125.0, proc=proc, guard_account=acct)
-            except _AccountBusy:
+            except (_AccountBusy, _WorkerRestarting):
                 res = {"ok": False, "reason": "account_busy", "error": "这个号正在打开登录窗口", "account_id": acct}
             except Exception as exc:
                 err_text = redact_secrets(str(exc))
@@ -1769,6 +2975,7 @@ def dispatch_delegate_task(
                 status="ok" if concrete else "error",
                 category="mutation",
                 project_hint=project_hint,
+                group_key=group_key or "未归属 · 网页委派",
             )
             _register_delegate_watch(
                 chat_url,
@@ -1778,6 +2985,7 @@ def dispatch_delegate_task(
                 mode=mode,
                 run_id=run_id or tid_clean[-4:],
                 project_hint=project_hint,
+                group_key=group_key or "未归属 · 网页委派",
             )
             return res
 
@@ -1792,6 +3000,7 @@ def dispatch_delegate_task(
                 status="error",
                 category="mutation",
                 project_hint=project_hint,
+                group_key=group_key or "未归属 · 网页委派",
             )
             continue
 
@@ -1802,6 +3011,7 @@ def dispatch_delegate_task(
             status="error",
             category="mutation",
             project_hint=project_hint,
+            group_key=group_key or "未归属 · 网页委派",
         )
         return res
     return last_res
@@ -1842,11 +3052,11 @@ def _run_aistudio_web_single(
         err_text = redact_secrets(str(exc))
         with _LOCK:
             _record_event("error", "https://aistudio.google.com/prompts/new_chat", f"AI Studio 无头浏览器启动失败：{err_text}", acct)
-        return {"ok": False, "reason": "worker_unavailable", "error": err_text, "account_id": acct}
+        return {"ok": False, "reason": "worker_unavailable", "error": err_text, "account_id": acct, "failure_stage": "browser_connect", "submission_state": "not_sent"}
 
     try:
         res = _worker_rpc(cmd_payload, clamped_timeout + 25.0, proc=proc, guard_account=acct)
-    except _AccountBusy:
+    except (_AccountBusy, _WorkerRestarting):
         return {"ok": False, "reason": "account_busy", "error": "这个号正在打开登录窗口", "account_id": acct}
     except Exception as exc:
         err_text = redact_secrets(str(exc))
@@ -1854,7 +3064,7 @@ def _run_aistudio_web_single(
             _record_event("error", "https://aistudio.google.com/prompts/new_chat", f"AI Studio 网页端调用失败：{err_text}", acct)
         if not isinstance(exc, TimeoutError):
             _drop_dead_worker(proc)
-        return {"ok": False, "reason": "worker_error", "error": err_text, "account_id": acct}
+        return {"ok": False, "reason": "worker_error", "error": err_text, "account_id": acct, "failure_stage": "transport", "submission_state": "unknown"}
     else:
         if res.get("session_id"):
             res["_proc"] = proc  # 留着的对话记在真正跑它的那个工作进程上
@@ -1880,6 +3090,50 @@ def _run_aistudio_web_single(
 _AISTUDIO_BUSY: dict[str, int] = {}
 _AISTUDIO_SESSIONS: dict[str, dict[str, Any]] = {}
 _AISTUDIO_SESSION_IDLE_SECONDS = 11 * 60  # 比工作进程的 10 分钟回收略长
+
+
+# Serialize the last pre-submit cooldown check and recording the reply on
+# the same account. The JS worker queue alone can start the next job before
+# Python has persisted the first job's quota failure.
+_AISTUDIO_TURN_LOCKS = weakref.WeakValueDictionary()
+
+
+def _aistudio_guarded_turn(
+    acct: str, model: str, timeout: float, send: Callable[[float], dict[str, Any]],
+    *, finalize: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    with _LOCK:
+        turn_lock = _AISTUDIO_TURN_LOCKS.get(acct)
+        if turn_lock is None:
+            turn_lock = threading.Lock()
+            _AISTUDIO_TURN_LOCKS[acct] = turn_lock
+    if not turn_lock.acquire(timeout=max(0.0, timeout)):
+        return {"ok": False, "reason": "account_busy", "failure_stage": "transport",
+                "submission_state": "not_sent", "_quota_guard_wait": True}
+    try:
+        hold = _aistudio_account_quota_hold(acct, model)
+        if hold is not None:
+            res = {"ok": False, "reason": "quota_exceeded", "failure_stage": "quota",
+                   "submission_state": "not_sent", "_local_quota_skip": True,
+                   "error": "AI Studio 配额冷却中，未发送请求", **hold}
+        else:
+            remaining = deadline - time.monotonic()
+            # The worker clamps to 15s. Don't restart a full minimum turn
+            # after waiting away the caller's budget (allow lock overhead).
+            if remaining < 14.95:
+                return {"ok": False, "reason": "timeout", "failure_stage": "transport",
+                        "submission_state": "not_sent", "_quota_guard_wait": True}
+            res = send(remaining)
+            if res.get("reason") == "quota_exceeded":
+                entry = _mark_aistudio_account_exhausted_today(
+                    acct, quota_kind=_classify_aistudio_quota_notice(res), model=model, result=res)
+                res.update(_aistudio_quota_diagnostics(entry))
+        if finalize is not None:
+            finalize(res)
+        return res
+    finally:
+        turn_lock.release()
 
 
 def _aistudio_busy_add(acct: str, delta: int) -> None:
@@ -1925,10 +3179,10 @@ def _reserve_next_account(candidates: list[str]) -> str:
     return pick
 
 
-def _wait_for_idle_account(candidates: list[str], deadline: float, max_wait: float = 300.0) -> None:
+def _wait_for_idle_account(candidates: list[str], deadline: float, max_wait: float = 300.0, *, model: str = "") -> None:
     """全部号都在忙时最多等 max_wait 秒，等出一个未耗尽配额的空号再开始，免得排在忙号后面干等。"""
     def _ready_or_none_usable() -> bool:
-        usable = [a for a in candidates if not _is_aistudio_account_exhausted_today(a)]
+        usable = [a for a in candidates if not _is_aistudio_account_exhausted_today(a, model)]
         if not usable:
             return True
         with _LOCK:
@@ -1961,7 +3215,7 @@ def run_aistudio_web_task(
 ) -> dict[str, Any]:
     """Execute a prompt on aistudio.google.com Web UI with multi-account rotation.
 
-    Browser-level transient failures get one more full rotation while time remains (unless fail_fast_if_busy=True).
+    Transient not-sent failures get one more full rotation while time remains (unless fail_fast_if_busy=True).
     keep_session=True keeps the chat page open and returns session_id for aistudio_followup().
     """
     mode_tag = format_delegate_mode_tag(mode, run_id)
@@ -1981,7 +3235,7 @@ def run_aistudio_web_task(
         fail_fast_if_busy=fail_fast_if_busy,
     )
     attempts = res.get("attempts") or []
-    # 额度用完的号不算：剩下的号均为可重试的临时故障时再整轮试一次
+    # 额度用完的号不算：剩下的号均为可重试的未发出故障时再整轮试一次
     tried = [a for a in attempts if a.get("status") == "failed" and a.get("reason") != "quota_exceeded"]
     remaining = deadline - time.monotonic()
     if (
@@ -1989,7 +3243,8 @@ def run_aistudio_web_task(
         and not res.get("ok")
         and not res.get("needs_human")
         and tried
-        and all(str(a.get("reason") or "") in _AISTUDIO_TRANSIENT_FAILURES for a in tried)
+        and all(str(a.get("reason") or "") in _AISTUDIO_TRANSIENT_FAILURES and
+                _aistudio_failure_meta(a)["submission_state"] == "not_sent" for a in tried)
         and remaining >= 90.0
     ):
         skipped_quota = sum(
@@ -2051,33 +3306,48 @@ def aistudio_followup(
     if owner is None or owner.poll() is not None:
         _forget_session(sid)
         return {"ok": False, "reason": "session_gone", "error": "留着对话的浏览器进程已经退出", "account_id": acct}
-    try:
-        res = _worker_rpc(
-            {
-                "cmd": "aistudio_followup",
-                "session_id": sid,
-                "prompt_text": clean_prompt,
-                "timeout_ms": int(clamped * 1000),
-                "attachments": [str(p) for p in (attachments or []) if str(p or "").strip()][:6],
-            },
-            clamped + 25.0,
-            proc=owner,
-        )
-    except TimeoutError as exc:
-        res = {"ok": False, "reason": "timeout", "error": redact_secrets(str(exc))}
-    except Exception as exc:
-        res = {"ok": False, "reason": "worker_error", "error": redact_secrets(str(exc))}
-        _drop_dead_worker(owner)
-    if res.get("reason") == "quota_exceeded":
-        _mark_aistudio_account_exhausted_today(acct)
-    if res.get("ok") or (res.get("keep_session") and res.get("reason") == "media_terms_required"):
-        # 只是图没挂上（上传条款没确认）：对话还能用，留着让调用方不带图再问
+    def send(remaining: float) -> dict[str, Any]:
         with _LOCK:
-            if sid in _AISTUDIO_SESSIONS:
-                _AISTUDIO_SESSIONS[sid]["last_used"] = time.monotonic()
-    else:
-        # 追问失败后这页对话不再可靠：让工作进程关掉它，再放开这个号
+            if _AISTUDIO_SESSIONS.get(sid) is not sess:
+                return {"ok": False, "reason": "session_gone", "submission_state": "not_sent",
+                        "error": "这个追问对话已关闭，不发送新的请求"}
+        try:
+            res = _worker_rpc(
+                {
+                    "cmd": "aistudio_followup",
+                    "session_id": sid,
+                    "prompt_text": clean_prompt,
+                    "timeout_ms": int(remaining * 1000),
+                    "attachments": [str(p) for p in (attachments or []) if str(p or "").strip()][:6],
+                },
+                remaining + 25.0,
+                proc=owner,
+            )
+        except _WorkerRestarting:
+            return {"ok":False,"reason":"runtime_restarting","submission_state":"not_sent"}
+        except TimeoutError as exc:
+            res = {"ok": False, "reason": "timeout", "error": redact_secrets(str(exc)), "failure_stage": "transport", "submission_state": "unknown"}
+        except Exception as exc:
+            res = {"ok": False, "reason": "worker_error", "error": redact_secrets(str(exc)), "failure_stage": "transport", "submission_state": "unknown"}
+            _drop_dead_worker(owner)
+        return res
+
+    def finalize(res: dict[str, Any]) -> None:
+        # Invalidate a failed/unknown session before releasing the turn lock,
+        # so a waiter with a stale session reference cannot re-submit.
+        if res.get("reason") == "runtime_restarting":
+            return
+        with _LOCK:
+            if _AISTUDIO_SESSIONS.get(sid) is not sess:
+                return
+            if res.get("ok") or (res.get("keep_session") and res.get("reason") == "media_terms_required"):
+                sess["last_used"] = time.monotonic()
+                return
         aistudio_close_session(session_id=sid)
+
+    res = _aistudio_guarded_turn(acct, str(sess.get("model") or ""), clamped, send, finalize=finalize)
+    res.pop("_quota_guard_wait", None)
+    res.pop("_local_quota_skip", None)
     if res.get("error"):
         res["error"] = redact_secrets(str(res["error"]))
     if res.get("text"):
@@ -2140,7 +3410,7 @@ def _run_aistudio_web_rotation(
     clamped_timeout = max(15.0, min(float(timeout_seconds or 180.0), 1200.0))
     total_deadline = time.monotonic() + clamped_timeout
     if len(candidates) > 1 and not fail_fast_if_busy:
-        _wait_for_idle_account(candidates, total_deadline)
+        _wait_for_idle_account(candidates, total_deadline, model=model)
 
     attempts: list[dict[str, str]] = []
     any_needs_human = False
@@ -2159,17 +3429,26 @@ def _run_aistudio_web_rotation(
                     _AISTUDIO_BUSY[idle_pick] = _AISTUDIO_BUSY.get(idle_pick, 0) + 1
             if idle_pick is None:
                 acct = remaining_accts.pop(0)
-                if multi_account and _is_aistudio_account_exhausted_today(acct):
+                quota_hold = _aistudio_account_quota_hold(acct, model)
+                if quota_hold is not None:
                     attempts.append({"account_id": acct, "status": "skipped", "reason": "quota_exhausted_today"})
                     continue
                 all_quota = False
                 last_res = {
                     "ok": False,
                     "reason": "account_busy",
+                    "failure_stage": "transport",
+                    "submission_state": "not_sent",
                     "account_id": acct,
                     "error": f"账号 {acct} 正忙，跳过阻塞等待",
                 }
-                attempts.append({"account_id": acct, "status": "failed", "reason": "account_busy"})
+                attempts.append({
+                    "account_id": acct,
+                    "status": "failed",
+                    "reason": "account_busy",
+                    "failure_stage": "transport",
+                    "submission_state": "not_sent",
+                })
                 continue
             acct = idle_pick
             remaining_accts.remove(acct)
@@ -2180,17 +3459,20 @@ def _run_aistudio_web_rotation(
             remaining_accts.remove(acct)
             reserved = multi_account
         has_next = bool(remaining_accts)
-        if multi_account and _is_aistudio_account_exhausted_today(acct):
-            _aistudio_busy_add(acct, -1)
+        def record_skip(meta: dict[str, Any]) -> None:
+            # Keep the legacy response reason for existing clients.
             attempts.append({"account_id": acct, "status": "skipped", "reason": "quota_exhausted_today"})
             _emit_activity(
-                "delegate_aistudio_web",
-                f"{acct} · {model}/{thinking}",
-                f"{mode_tag}AI Studio 账号 {acct} 处于配额冷却中，跳过",
-                status="ok",
-                project_hint=project_hint,
-                group_key=group_key,
+                "delegate_aistudio_web", f"{acct} · {model}/{thinking}",
+                f"{mode_tag}AI Studio 账号 {acct} 处于配额冷却中，跳过（{_aistudio_quota_activity_text(meta)}）",
+                status="ok", project_hint=project_hint, group_key=group_key,
             )
+
+        quota_hold = _aistudio_account_quota_hold(acct, model)
+        if quota_hold is not None:
+            if reserved:
+                _aistudio_busy_add(acct, -1)
+            record_skip(quota_hold)
             continue
 
         remaining = total_deadline - time.monotonic()
@@ -2210,34 +3492,36 @@ def _run_aistudio_web_rotation(
             per_attempt_timeout = min(clamped_timeout, max(15.0, remaining))
         if not reserved:
             _aistudio_busy_add(acct, 1)
-        _emit_activity(
-            "delegate_aistudio_web",
-            f"{acct} · {model}/{thinking}",
-            f"{mode_tag}AI Studio 网页端开始尝试账号 {acct}（附件={len(clean_attachments)}，超时={int(per_attempt_timeout)}s）",
-            status="ok",
-            project_hint=project_hint,
-            group_key=group_key,
-        )
-        kept = False
-        with _LOCK:
-            epoch_before = _LOGIN_EPOCH.get(acct, 0)
-        try:
-            res = _run_aistudio_web_single(
+        def send(available: float) -> dict[str, Any]:
+            _emit_activity(
+                "delegate_aistudio_web",
+                f"{acct} · {model}/{thinking}",
+                f"{mode_tag}AI Studio 网页端开始尝试账号 {acct}（附件={len(clean_attachments)}，超时={int(per_attempt_timeout)}s）",
+                status="ok",
+                project_hint=project_hint,
+                group_key=group_key,
+            )
+            return _run_aistudio_web_single(
                 acct=acct,
                 clean_prompt=clean_prompt,
                 attachments=clean_attachments,
                 model=model,
                 thinking=thinking,
-                timeout_seconds=per_attempt_timeout,
+                timeout_seconds=available,
                 keep_session=keep_session,
             )
+        kept = False
+        with _LOCK:
+            epoch_before = _LOGIN_EPOCH.get(acct, 0)
+        try:
+            res = _aistudio_guarded_turn(acct, model, per_attempt_timeout, send)
             owner = res.pop("_proc", None)
             sid = str(res.get("session_id") or "") if res.get("ok") else ""
             if sid and owner is not None and owner.poll() is None:
                 # 留着的对话继续占着这个号，关掉或过期时再放开；这期间号被拿去开登录窗口，对话已被关掉，不再记
                 with _LOCK:
                     if acct not in _LOGIN_LAUNCHING and _LOGIN_EPOCH.get(acct, 0) == epoch_before:
-                        _AISTUDIO_SESSIONS[sid] = {"account_id": acct, "last_used": time.monotonic(), "proc": owner}
+                        _AISTUDIO_SESSIONS[sid] = {"account_id": acct, "last_used": time.monotonic(), "proc": owner, "model": model}
                         kept = True
                 if not kept:
                     res.pop("session_id", None)
@@ -2246,6 +3530,10 @@ def _run_aistudio_web_rotation(
         finally:
             if not kept:
                 _aistudio_busy_add(acct, -1)
+        res.pop("_quota_guard_wait", None)
+        if res.pop("_local_quota_skip", False):
+            record_skip(res)
+            continue
         if res.get("ok"):
             attempts.append({"account_id": acct, "status": "ok"})
             res["account_id"] = acct
@@ -2253,16 +3541,29 @@ def _run_aistudio_web_rotation(
             return res
 
         reason = str(res.get("reason") or "error")
-        attempts.append({"account_id": acct, "status": "failed", "reason": reason})
+        failure_meta = _aistudio_failure_meta(res)
+        res.update(failure_meta)
+        observed = res.get("failure_observed_after_ms")
+        retry_reason = res.get("retried_after")
+        diagnostics = ({"failure_observed_after_ms": observed} if type(observed) is int and 0 <= observed <= 1200000 else {})
+        if isinstance(retry_reason,str) and retry_reason in ("permission_denied","ui_not_ready","composer_lost","worker_unavailable"):
+            diagnostics["retried_after"] = retry_reason
+        attempts.append({"account_id": acct, "status": "failed", "reason": reason, **failure_meta, **diagnostics})
         last_res = res
 
         if reason == "quota_exceeded":
-            _mark_aistudio_account_exhausted_today(acct)
+            quota_text = _aistudio_quota_activity_text(res)
+            if failure_meta["submission_state"] == "unknown":
+                all_quota = False
+                _emit_activity("delegate_aistudio_web", f"{acct} · {model}/{thinking}",
+                               f"{mode_tag}AI Studio 配额信号已记录，但本轮提交结果未确认，停止自动重投（{quota_text}）",
+                               status="error", project_hint=project_hint, group_key=group_key)
+                break
             _emit_activity(
                 "delegate_aistudio_web",
                 f"{acct} · {model}/{thinking}",
                 (
-                    f"{mode_tag}AI Studio 账号 {acct} 触发配额上限（冷却 {int(_aistudio_quota_cooldown_seconds() // 60)} 分钟），"
+                    f"{mode_tag}AI Studio 账号 {acct} 触发配额上限（冷却 {int(_aistudio_quota_cooldown_seconds() // 60)} 分钟，{quota_text}），"
                     + ("自动切换下一账号" if (multi_account and has_next) else "无更多账号可切")
                 ),
                 status="error",
@@ -2285,6 +3586,11 @@ def _run_aistudio_web_rotation(
             if acct not in auth_required_accounts:
                 auth_required_accounts.append(acct)
 
+        if failure_meta["submission_state"] not in ("not_sent", "rejected"):
+            _emit_activity("delegate_aistudio_web", f"{acct} · {model}/{thinking}",
+                           f"{mode_tag}AI Studio 执行状态未确认（{reason}，阶段={failure_meta['failure_stage']}），停止自动重投",
+                           status="error", project_hint=project_hint, group_key=group_key)
+            break
         if not multi_account or reason not in _AISTUDIO_ROTATABLE_FAILURES:
             break
 
@@ -2292,7 +3598,7 @@ def _run_aistudio_web_rotation(
         _emit_activity(
             "delegate_aistudio_web",
             f"{acct} · {model}/{thinking}",
-            f"{mode_tag}AI Studio 账号 {acct} 失败（{reason}），{next_desc}",
+            f"{mode_tag}AI Studio 账号 {acct} 失败（{reason}，阶段={failure_meta['failure_stage']}，提交={failure_meta['submission_state']}），{next_desc}",
             status="error",
             project_hint=project_hint,
             group_key=group_key,
@@ -2301,7 +3607,7 @@ def _run_aistudio_web_rotation(
             _record_event(
                 "account_rotate",
                 "https://aistudio.google.com/prompts/new_chat",
-                f"AI Studio 账号 {acct} 失败（{reason}），{next_desc}",
+                f"AI Studio 账号 {acct} 失败（{reason}，阶段={failure_meta['failure_stage']}），{next_desc}",
                 acct,
             )
 
@@ -2309,6 +3615,8 @@ def _run_aistudio_web_rotation(
         return {
             "ok": False,
             "reason": "quota_exceeded",
+            "submission_state": "rejected",
+            "failure_stage": "quota",
             "account_id": attempts[-1]["account_id"],
             "error": f"所有 AI Studio 账号（{', '.join(candidates)}）当前均在配额冷却中",
             "attempts": attempts,

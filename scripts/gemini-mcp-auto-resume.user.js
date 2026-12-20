@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini Web MCP 自动续接 (Web AI Local MCP Auto-Resume)
 // @namespace    https://github.com/729-chazi/web-ai-local-mcp
-// @version      1.7.7
-// @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号自动续接，支持前台有草稿时暂停续接防偷发、发送前自动附带 @Web AI Local MCP 蓝标、模型锁定（默认锁定 Pro 高，可按需修改目标模型）、自动点击 MCP 工具调用权限确认（优先「始终允许」，回退「允许一次」/「允许」），并支持后台标签页交由本机无头 Chrome 守护自动续接。
+// @version      1.7.13
+// @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号自动续接，支持普通对话前台短租约直发、前台有草稿时暂停续接防偷发、后台自动移交本机无头 Chrome 守护、无头处理中胶囊持久锁定防撞车、完成后一键刷新查看，以及自动附带 @Web AI Local MCP 蓝标、模型锁定（默认 Pro 高）与 MCP 权限弹窗自动确认。
 // @author       web-ai-local-mcp
 // @match        https://gemini.google.com/*
 // @grant        GM_xmlhttpRequest
@@ -29,6 +29,7 @@
     modelLockTargetStorageKey: 'web_ai_local_mcp_model_lock_target',
     modelLockMigratedStorageKey: 'web_ai_local_mcp_model_lock_migrated_v176',
     defaultModelLockTarget: 'Pro 高',
+    pageLoadSettleMs: 3500,
     modelLockCooldownMs: 6000,
     autoApproveCooldownMs: 650,
     autoApproveButtonRetryMs: 4000,
@@ -66,6 +67,17 @@
   let passiveNotFoundCount = 0;
   let blockedModelLockKey = '';
   let wasGenerating = false;
+  let lastHeadlessSyncPollAt = 0;
+  let pageLoadCompleteAt = document.readyState === 'complete' ? Date.now() : 0;
+  if (!pageLoadCompleteAt && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener(
+      'load',
+      () => {
+        if (!pageLoadCompleteAt) pageLoadCompleteAt = Date.now();
+      },
+      { once: true }
+    );
+  }
   let mutationTimer = null;
   let approveMutationTimer = null;
   let approveCooldownTimer = null;
@@ -133,19 +145,228 @@
     return '';
   }
 
-  function reportCurrentSession(opts = {}) {
-    if (!/^\/(?:u\/\d+\/)?app\/[A-Za-z0-9_-]+/.test(location.pathname)) return;
-    localBridgePost(
-      '/activity/watcher/register',
-      {
-        url: location.href,
-        title: document.title || '',
-        account_email: detectCurrentGoogleEmail(),
-        reset_backoff: Boolean(opts && opts.resetBackoff),
-        lock_model: modelLockEnabled ? modelLockTarget : '',
-      },
-      3500
+  // A fresh acknowledgement from the local bridge decides who can send
+  // automatic continuations. An old/missing bridge is not permission to
+  // duplicate a running delegate. Scope the cache to this exact route.
+  let bridgeOwnership = {
+    route: '',
+    mode: 'unknown',
+    delegateKnown: false,
+    pending: false,
+    headlessPhase: 'idle',
+    headlessResumeCount: 0,
+    headlessLastResumedAt: 0,
+  };
+  let ownershipEpoch = 0;
+  let foregroundLease = { route: '', id: '', expiresAt: 0 };
+  let headlessSync = {
+    route: '',
+    phase: 'idle',
+    baselineCount: null,
+    baselineResumedAt: null,
+    lockedFingerprint: '',
+    lockedTurnCount: 0,
+    sawServerRunning: false,
+    markedRunningAt: 0,
+  };
+  function currentResumeRoute() {
+    return location.origin === 'https://gemini.google.com'
+      && /^\/(?:u\/\d+\/)?app\/[A-Za-z0-9_-]+(?:\/)?$/.test(location.pathname)
+      ? location.origin + location.pathname : '';
+  }
+  function hasActiveForegroundLease(route = currentResumeRoute()) {
+    return Boolean(
+      route && route === currentResumeRoute()
+      && foregroundLease.route === route
+      && foregroundLease.id
+      && Date.now() < foregroundLease.expiresAt
     );
+  }
+  function clearForegroundLease(route = '') {
+    if (!route || foregroundLease.route === route) {
+      foregroundLease = { route: '', id: '', expiresAt: 0 };
+    }
+  }
+  function resetHeadlessSyncState(route = currentResumeRoute()) {
+    headlessSync = {
+      route,
+      phase: 'idle',
+      baselineCount: null,
+      baselineResumedAt: null,
+      lockedFingerprint: '',
+      lockedTurnCount: 0,
+      sawServerRunning: false,
+      markedRunningAt: 0,
+    };
+  }
+  function markHeadlessRunning(route, fingerprint = '', turnCount = 0) {
+    if (!route) return;
+    if (headlessSync.route !== route) resetHeadlessSyncState(route);
+    if (headlessSync.phase !== 'running') {
+      headlessSync.sawServerRunning = false;
+    }
+    headlessSync.phase = 'running';
+    headlessSync.markedRunningAt = Date.now();
+    if (fingerprint) headlessSync.lockedFingerprint = fingerprint;
+    if (turnCount > 0) headlessSync.lockedTurnCount = turnCount;
+    if (typeof updatePill === 'function') updatePill();
+  }
+  function markHeadlessReadyRefresh(route, fingerprint = '', turnCount = 0) {
+    if (!route) return;
+    if (headlessSync.route !== route) resetHeadlessSyncState(route);
+    headlessSync.phase = 'ready_refresh';
+    if (fingerprint) headlessSync.lockedFingerprint = fingerprint;
+    if (turnCount > 0) headlessSync.lockedTurnCount = turnCount;
+    if (typeof updatePill === 'function') updatePill();
+  }
+  function syncHeadlessProgressFromSession(route, sess) {
+    if (!route || !sess || typeof sess !== 'object') return;
+    if (headlessSync.route !== route) resetHeadlessSyncState(route);
+    const serverPhase = sess.headless_phase === 'running' ? 'running' : 'idle';
+    const serverCount = Number.isFinite(Number(sess.headless_resume_count)) ? Number(sess.headless_resume_count) : 0;
+    const serverLastAt = Number.isFinite(Number(sess.headless_last_resumed_at)) ? Number(sess.headless_last_resumed_at) : 0;
+    if (headlessSync.baselineCount === null) {
+      headlessSync.baselineCount = serverCount;
+      headlessSync.baselineResumedAt = serverLastAt;
+    }
+    const headlessAdvanced =
+      serverCount > headlessSync.baselineCount
+      || (serverLastAt > 0 && serverLastAt > (headlessSync.baselineResumedAt || 0));
+    if (serverPhase === 'running') {
+      headlessSync.sawServerRunning = true;
+      headlessSync.phase = 'running';
+    } else if (headlessAdvanced) {
+      headlessSync.phase = 'ready_refresh';
+    } else if (headlessSync.sawServerRunning) {
+      headlessSync.sawServerRunning = false;
+      headlessSync.phase = 'idle';
+      headlessSync.markedRunningAt = 0;
+    } else if (
+      headlessSync.phase === 'running'
+      && headlessSync.markedRunningAt > 0
+      && Date.now() - headlessSync.markedRunningAt > 12000
+    ) {
+      headlessSync.phase = 'idle';
+      headlessSync.markedRunningAt = 0;
+    }
+    if (typeof updatePill === 'function') updatePill();
+  }
+  function canLocallyAutoResume(route = currentResumeRoute()) {
+    if (!route || route !== currentResumeRoute() || bridgeOwnership.route !== route) return false;
+    if (bridgeOwnership.mode === 'local') return true;
+    return bridgeOwnership.mode === 'managed' && !bridgeOwnership.delegateKnown && hasActiveForegroundLease(route);
+  }
+  function isDelegateOwnedRoute(route = currentResumeRoute()) {
+    return Boolean(route && bridgeOwnership.route === route && bridgeOwnership.delegateKnown);
+  }
+  function canManualPageAutomation() {
+    if (location.origin !== 'https://gemini.google.com') return false;
+    const route = currentResumeRoute();
+    if (!route) return true;
+    return !isDelegateOwnedRoute(route);
+  }
+  async function acquireForegroundLease(route = currentResumeRoute()) {
+    if (!route || route !== currentResumeRoute()) return { ok: false, reason: 'route_changed' };
+    const reply = await localBridgePost('/activity/watcher/lease', {
+      action: 'acquire',
+      url: location.href,
+      title: (typeof document !== 'undefined' && document.title) || '',
+      account_email: detectCurrentGoogleEmail(),
+      lock_model: modelLockEnabled ? modelLockTarget : '',
+      lease_seconds: 75,
+    }, 5000);
+    if (currentResumeRoute() !== route) {
+      if (reply?.ok && reply.lease_id) {
+        localBridgePost('/activity/watcher/lease', { action: 'release', url: route, lease_id: reply.lease_id, sent: false }, 3000);
+      }
+      return { ok: false, reason: 'route_changed' };
+    }
+    if (reply?.session) {
+      syncHeadlessProgressFromSession(route, reply.session);
+    }
+    if (reply?.ok && reply.lease_id) {
+      const ttlMs = Math.max(15000, Math.min(120000, Number(reply.expires_in || 75) * 1000));
+      foregroundLease = { route, id: String(reply.lease_id), expiresAt: Date.now() + ttlMs };
+      return { ok: true, leaseId: String(reply.lease_id) };
+    }
+    clearForegroundLease(route);
+    return { ok: false, reason: String(reply?.reason || 'denied') };
+  }
+  async function releaseForegroundLease(route, leaseId, sent = false) {
+    clearForegroundLease(route);
+    if (!route) return;
+    await localBridgePost('/activity/watcher/lease', {
+      action: 'release',
+      url: route,
+      lease_id: leaseId || '',
+      sent: Boolean(sent),
+    }, 3000);
+  }
+  async function reportCurrentSession(opts = {}) {
+    const route = currentResumeRoute();
+    if (!route) return 'unknown';
+    const epoch = ++ownershipEpoch;
+    const isVisiblePage = typeof document !== 'undefined' ? !document.hidden : true;
+    const fgVisible = typeof opts.foregroundVisible === 'boolean' ? opts.foregroundVisible : isVisiblePage;
+    const reply = await localBridgePost('/activity/watcher/register', {
+      url: location.href,
+      title: (typeof document !== 'undefined' && document.title) || '',
+      account_email: detectCurrentGoogleEmail(),
+      reset_backoff: Boolean(opts && opts.resetBackoff),
+      lock_model: modelLockEnabled ? modelLockTarget : '',
+      foreground_visible: fgVisible,
+      auto_resume_enabled: typeof enabled === 'boolean' ? enabled : true,
+    }, 3500);
+    if (currentResumeRoute() !== route || epoch !== ownershipEpoch) return 'changed';
+    const previous = bridgeOwnership.route === route
+      ? bridgeOwnership
+      : { mode: 'unknown', delegateKnown: false, pending: false, headlessPhase: 'idle', headlessResumeCount: 0, headlessLastResumedAt: 0 };
+    if (reply?.ok && typeof reply.session?.delegate_managed === 'boolean' && typeof reply.watcher_enabled === 'boolean') {
+      const isRetired = Boolean(reply.session.delegate_retired) || (previous.delegateKnown && !reply.session.delegate_managed);
+      const delegateKnown = Boolean(reply.session.delegate_managed) || isRetired;
+      const pending = Boolean(reply.session.resume_pending);
+      const headlessPhase = reply.session.headless_phase === 'running' ? 'running' : 'idle';
+      const headlessResumeCount = Number.isFinite(Number(reply.session.headless_resume_count))
+        ? Number(reply.session.headless_resume_count) : 0;
+      const headlessLastResumedAt = Number.isFinite(Number(reply.session.headless_last_resumed_at))
+        ? Number(reply.session.headless_last_resumed_at) : 0;
+      // The enabled daemon owns ALL registered conversations, not just
+      // delegations. Ordinary foreground tabs acquire a short lease before
+      // sending locally so foreground and headless never race.
+      bridgeOwnership = {
+        route,
+        delegateKnown,
+        pending,
+        headlessPhase,
+        headlessResumeCount,
+        headlessLastResumedAt,
+        mode: isRetired ? 'retired' : reply.watcher_enabled || delegateKnown || pending ? 'managed' : 'local',
+      };
+      if (!delegateKnown) {
+        if (opts && opts.resetBackoff) {
+          resetHeadlessSyncState(route);
+          headlessSync.baselineCount = headlessResumeCount;
+          headlessSync.baselineResumedAt = headlessLastResumedAt;
+          if (typeof updatePill === 'function') updatePill();
+        } else {
+          syncHeadlessProgressFromSession(route, reply.session);
+        }
+      }
+    } else {
+      bridgeOwnership = {
+        route,
+        delegateKnown: previous.delegateKnown,
+        pending: previous.pending,
+        headlessPhase: previous.headlessPhase,
+        headlessResumeCount: previous.headlessResumeCount,
+        headlessLastResumedAt: previous.headlessLastResumedAt,
+        mode: ['managed', 'retired'].includes(previous.mode) ? previous.mode : 'unknown',
+      };
+    }
+    if (autoApproveEnabled && canManualPageAutomation()) {
+      scheduleApproveCheck();
+    }
+    return bridgeOwnership.mode;
   }
 
   function isVisible(el) {
@@ -754,8 +975,41 @@
     }, 6500);
   }
 
+  function hasPageLoadingIndicator() {
+    const controlBar = document.getElementById('web-ai-local-mcp-control-bar');
+    const sels = 'mat-progress-bar, mat-spinner, mat-progress-spinner, [role="progressbar"]';
+    for (const el of document.querySelectorAll(sels)) {
+      if (!el || (controlBar && controlBar.contains(el))) continue;
+      if (el.closest('model-response, user-query, nav, aside, mat-sidenav, [role="navigation"], mat-dialog-container, [role="dialog"]')) {
+        continue;
+      }
+      if (isVisible(el)) return true;
+    }
+    return false;
+  }
+
+  function isPageReadyForAutoResume() {
+    if (document.readyState !== 'complete') return { ok: false, reason: 'page_loading' };
+    if (!pageLoadCompleteAt) pageLoadCompleteAt = Date.now();
+    if (Date.now() - pageLoadCompleteAt < CONFIG.pageLoadSettleMs) {
+      return { ok: false, reason: 'page_settling' };
+    }
+    if (hasPageLoadingIndicator()) return { ok: false, reason: 'page_loading' };
+    if (!findComposer()) return { ok: false, reason: 'no_composer' };
+    if (modelLockEnabled && modelLockTarget && !getCurrentModelPickerLabel()) {
+      return { ok: false, reason: 'picker_loading' };
+    }
+    return { ok: true, reason: 'ready' };
+  }
+
+  function isModelHydratingGrace(status) {
+    if (status === 'no_picker') return true;
+    return status === 'option_not_found' && (!pageLoadCompleteAt || Date.now() - pageLoadCompleteAt < 20000);
+  }
+
   async function ensureLockedModel(opts = {}) {
     const force = Boolean(opts && opts.force);
+    const skipPageReady = Boolean(opts && opts.skipPageReady);
     if (!modelLockEnabled || !modelLockTarget) return { ok: true, status: 'disabled' };
     while (inFlightModelLockPromise) {
       if (!force) return { ok: false, status: 'busy' };
@@ -763,6 +1017,24 @@
         await inFlightModelLockPromise;
       } catch (_) {}
       if (!modelLockEnabled || !modelLockTarget) return { ok: true, status: 'disabled' };
+    }
+
+    const prePicker = findModelPickerButton();
+    if (prePicker) {
+      const preLabel = `${getCleanButtonText(prePicker)} ${prePicker.getAttribute('aria-label') || ''}`.trim();
+      if (matchesModelName(preLabel, modelLockTarget)) {
+        resetPassiveNotFoundBackoff();
+        return { ok: true, status: 'already_locked' };
+      }
+    }
+    if (document.readyState !== 'complete') {
+      return { ok: false, status: 'page_loading' };
+    }
+    if (!skipPageReady && !document.hidden) {
+      const ready = isPageReadyForAutoResume();
+      if (!ready.ok && (ready.reason === 'page_loading' || ready.reason === 'page_settling' || ready.reason === 'picker_loading')) {
+        return { ok: false, status: 'page_loading' };
+      }
     }
 
     const now = Date.now();
@@ -832,16 +1104,19 @@
               }
             }
             let subTrigger = null;
-            const subDeadline = Date.now() + 1200;
+            const subDeadline = Date.now() + 1800;
             while (Date.now() < subDeadline) {
               subTrigger = findThinkingSubmenuTrigger();
               if (subTrigger) break;
               await sleep(90);
             }
             if (subTrigger) {
+              try {
+                subTrigger.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+              } catch (_) {}
               clickApproveElement(subTrigger);
-              await sleep(160);
-              picked = await waitForMenuOption(parsedTarget.levelAliases, 1500);
+              await sleep(180);
+              picked = await waitForMenuOption(parsedTarget.levelAliases, 1800);
             }
           }
         }
@@ -907,6 +1182,8 @@
   }
 
   async function triggerAutoResume() {
+    const route = currentResumeRoute();
+    if (!canLocallyAutoResume(route)) return { ok: false, reason: 'bridge_owned' };
     const composer = findComposer();
     if (!composer) return { ok: false, reason: 'no_composer' };
     if (getComposerText(composer).length > 0) {
@@ -915,11 +1192,16 @@
 
     const lockRes = await ensureLockedModel({ force: true });
     if (modelLockEnabled && lockRes && !lockRes.ok) {
-      showModelLockBlockedWarning(lockRes.status);
+      if (lockRes.status === 'page_loading') {
+        return { ok: false, reason: 'page_loading', status: 'page_loading' };
+      }
       return { ok: false, reason: 'model_lock_blocked', status: lockRes.status };
     }
+    if (!canLocallyAutoResume(route) || !composer.isConnected) return { ok: false, reason: 'conversation_changed' };
+    if (getComposerText(composer).length > 0) return { ok: false, reason: 'draft_present' };
     clearComposer(composer);
     await sleep(120);
+    if (!canLocallyAutoResume(route) || !composer.isConnected) return { ok: false, reason: 'conversation_changed' };
 
     // 先输入 @Web AI Local MCP 触发官方连接器联想菜单
     insertTextIntoComposer(composer, `@${CONFIG.appMentionName}`);
@@ -928,6 +1210,7 @@
     const mentionWaitMs = document.hidden ? 4500 : 1800;
     const deadline = Date.now() + mentionWaitMs;
     while (Date.now() < deadline) {
+      if (!canLocallyAutoResume(route) || !composer.isConnected) return { ok: false, reason: 'conversation_changed' };
       const option = findMentionOption(CONFIG.appMentionName);
       if (option) {
         option.click();
@@ -938,11 +1221,17 @@
     }
 
     await sleep(pickedMention ? 240 : 160);
+    if (!canLocallyAutoResume(route) || !composer.isConnected) return { ok: false, reason: 'conversation_changed' };
     insertTextIntoComposer(composer, ` ${CONFIG.resumeSuffix}`);
     await sleep(260);
+    if (modelLockEnabled && !isCurrentModelLocked()) {
+      clearComposer(composer);
+      return { ok: false, reason: 'model_lock_blocked', status: 'drifted_before_send' };
+    }
 
     const sendDeadline = Date.now() + (document.hidden ? 2500 : 1200);
     while (Date.now() < sendDeadline) {
+      if (!canLocallyAutoResume(route) || !composer.isConnected) return { ok: false, reason: 'conversation_changed' };
       const sendBtn = findSendButton();
       if (sendBtn) {
         sendBtn.click();
@@ -951,11 +1240,7 @@
       await sleep(120);
     }
 
-    // 兜底模拟 Enter 发送
-    composer.dispatchEvent(
-      new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true })
-    );
-    return { ok: true, reason: 'sent' };
+    return { ok: false, reason: 'send_button_missing' };
   }
 
   function isMentionMenuOpen() {
@@ -1019,7 +1304,7 @@
     }
     try {
       if (modelLockEnabled) {
-        const lockRes = await ensureLockedModel({ force: true });
+        const lockRes = await ensureLockedModel({ force: true, skipPageReady: true });
         if (lockRes && !lockRes.ok) {
           showModelLockBlockedWarning(lockRes.status);
           return;
@@ -1079,7 +1364,7 @@
     document.addEventListener(
       'keydown',
       (ev) => {
-        if (!ev.isTrusted) return;
+        if (!ev.isTrusted || !canManualPageAutomation()) return;
         if (ev.key !== 'Enter' || ev.shiftKey || ev.ctrlKey || ev.metaKey || ev.altKey) return;
         if (ev.isComposing || ev.keyCode === 229) return;
         const composer = findComposer();
@@ -1110,7 +1395,7 @@
     document.addEventListener(
       'click',
       (ev) => {
-        if (!ev.isTrusted) return;
+        if (!ev.isTrusted || !canManualPageAutomation()) return;
         const btn =
           ev.target && ev.target.closest
             ? ev.target.closest(
@@ -1386,7 +1671,7 @@
   }
 
   function tryAutoApprovePermission() {
-    if (!autoApproveEnabled) return false;
+    if (!autoApproveEnabled || !canManualPageAutomation()) return false;
     const now = Date.now();
     const elapsed = now - lastAutoApproveAt;
     if (elapsed < CONFIG.autoApproveCooldownMs) {
@@ -1539,16 +1824,38 @@
       ev.preventDefault();
     });
     pill.addEventListener('click', (ev) => {
+      const curRoute = currentResumeRoute();
+      if (enabled && !ev.shiftKey && curRoute && headlessSync.route === curRoute && headlessSync.phase === 'ready_refresh') {
+        location.reload();
+        return;
+      }
       if (ev.shiftKey) {
         consecutiveCount = 0;
+        if (curRoute && headlessSync.route === curRoute && headlessSync.phase !== 'running') {
+          resetHeadlessSyncState(curRoute);
+        }
         updatePill();
         pill.blur();
         return;
       }
       enabled = !enabled;
       localStorage.setItem(CONFIG.storageKey, String(enabled));
-      if (enabled) consecutiveCount = 0;
+      let leaseIdToRelease = '';
+      if (enabled) {
+        consecutiveCount = 0;
+      } else {
+        pendingStableFingerprint = '';
+        pendingStableTicks = 0;
+        if (curRoute && !isTriggering && hasActiveForegroundLease(curRoute)) {
+          leaseIdToRelease = foregroundLease.id;
+          clearForegroundLease(curRoute);
+        }
+      }
       updatePill();
+      const reportPromise = reportCurrentSession();
+      if (leaseIdToRelease) {
+        reportPromise.finally(() => releaseForegroundLease(curRoute, leaseIdToRelease, false));
+      }
       pill.blur();
     });
 
@@ -1687,9 +1994,13 @@
   function updatePill(extra = '') {
     const pill = document.getElementById('web-ai-local-mcp-resume-pill');
     if (!pill) return;
+    const curRoute = currentResumeRoute();
+    const syncActive = Boolean(curRoute && headlessSync.route === curRoute);
     if (!enabled) {
       pill.textContent = `MCP 续接：已暂停 (${consecutiveCount})`;
       pill.style.opacity = '0.62';
+      pill.style.borderColor = 'rgba(255,255,255,0.16)';
+      pill.title = '点击切换 MCP 自动续接开关；按住 Shift 点击清零计数';
       return;
     }
     pill.style.opacity = '0.96';
@@ -1697,6 +2008,20 @@
       pill.textContent = `MCP 续接：${extra}`;
       return;
     }
+    if (syncActive && headlessSync.phase === 'ready_refresh') {
+      pill.textContent = 'MCP 续接：无头已完成 · 点此刷新';
+      pill.style.borderColor = 'rgba(52,211,153,0.95)';
+      pill.title = '后台无头续接已完成，点击此处刷新页面查看最新回复';
+      return;
+    }
+    if (syncActive && headlessSync.phase === 'running') {
+      pill.textContent = 'MCP 续接：无头处理中 · 勿手发';
+      pill.style.borderColor = 'rgba(251,191,36,0.92)';
+      pill.title = '后台无头 Chrome 正在处理本对话，请勿手动发送以免冲突；完成后将提示刷新';
+      return;
+    }
+    pill.style.borderColor = 'rgba(255,255,255,0.16)';
+    pill.title = '点击切换 MCP 自动续接开关；按住 Shift 点击清零计数';
     if (consecutiveCount >= CONFIG.maxConsecutive) {
       pill.textContent = `MCP 续接：已达上限 (${consecutiveCount})`;
       return;
@@ -1710,10 +2035,13 @@
     tryAutoApprovePermission();
     if (location.pathname !== lastPathname) {
       lastPathname = location.pathname;
+      pageLoadCompleteAt = document.readyState === 'complete' ? Date.now() : 0;
       consecutiveCount = 0;
       pendingStableFingerprint = '';
       pendingStableTicks = 0;
       blockedModelLockKey = '';
+      clearForegroundLease();
+      resetHeadlessSyncState(currentResumeRoute());
       const switchedResp = getLatestModelResponse();
       if (switchedResp && switchedResp.text) {
         awaitingPostSwitchSnapshot = false;
@@ -1758,11 +2086,32 @@
     }
     wasGenerating = false;
 
-    if (modelLockEnabled && !document.hidden && !isMentionMenuOpen() && !inFlightModelLockPromise) {
+    if (
+      canManualPageAutomation() &&
+      modelLockEnabled &&
+      !document.hidden &&
+      !isMentionMenuOpen() &&
+      !inFlightModelLockPromise &&
+      isPageReadyForAutoResume().ok
+    ) {
       ensureLockedModel({ force: false });
     }
 
+    const curRoute = currentResumeRoute();
     const latest = getLatestModelResponse();
+    if (curRoute && headlessSync.route === curRoute && headlessSync.phase !== 'idle') {
+      if (latest && headlessSync.lockedTurnCount > 0 && latest.count > headlessSync.lockedTurnCount) {
+        resetHeadlessSyncState(curRoute);
+        updatePill();
+      } else {
+        if (headlessSync.phase === 'running' && Date.now() - lastHeadlessSyncPollAt >= 6000) {
+          lastHeadlessSyncPollAt = Date.now();
+          reportCurrentSession();
+        }
+        updatePill();
+        return;
+      }
+    }
     if (!latest || !latest.text) return;
 
     // 仅当末尾 3 行包含独立 [NEED_MCP_RESUME] 或兼容旧会话显式续接提示时触发
@@ -1778,6 +2127,17 @@
     const lockBlockKey = `${fingerprint}::${modelLockTarget.toLowerCase()}`;
     if (modelLockEnabled && blockedModelLockKey === lockBlockKey) return;
 
+    // 慢刷新或页面尚未完成水合时暂不触发自动续接，避免思考等级菜单未加载就提前按默认低思考发出
+    if (!document.hidden) {
+      const pageReady = isPageReadyForAutoResume();
+      if (!pageReady.ok) {
+        pendingStableFingerprint = '';
+        pendingStableTicks = 0;
+        updatePill('等待页面加载完成...');
+        return;
+      }
+    }
+
     // 连续两次检查均未在生成中且末尾指纹一致，避免流式间隙提前触发
     if (fingerprint !== pendingStableFingerprint) {
       pendingStableFingerprint = fingerprint;
@@ -1787,8 +2147,8 @@
     pendingStableTicks += 1;
     if (pendingStableTicks < 2) return;
 
-    // 前台输入框已有用户草稿时直接暂停自动续接，绝不静默移交无头后台代发，避免胶囊闪烁
-    if (!document.hidden) {
+    // 已知非委派普通对话在前台有草稿时直接暂停，避免每次冷却到期先闪「正在续接...」并冗余请求桥接
+    if (!document.hidden && bridgeOwnership.route === curRoute && !bridgeOwnership.delegateKnown) {
       const preComposer = findComposer();
       if (preComposer && getComposerText(preComposer).length > 0) {
         updatePill('输入中已暂停续接');
@@ -1800,10 +2160,81 @@
     pendingStableFingerprint = '';
     pendingStableTicks = 0;
     updatePill(document.hidden ? '后台移交无头续接...' : '正在续接...');
+    let acquiredLeaseId = '';
+    let localResumeSent = false;
+    const activeRoute = currentResumeRoute();
     try {
-      // 当标签页处于后台时，Chrome 会冻结焦点与 Angular 浮层渲染；
-      // 优先通知本机 MCP 无头 Chrome 守护进程代发 @Web AI Local MCP 继续，不抢占桌面焦点。
-      if (document.hidden) {
+      const route = activeRoute;
+      const ownership = await reportCurrentSession();
+      const current = getLatestModelResponse();
+      if (!route || route !== currentResumeRoute() || isGenerating() || !current?.text
+          || !hasStandaloneSentinel(current.text)
+          || fingerprint !== `${location.pathname}::${current.count}::${current.text.slice(-260)}`) {
+        return;
+      }
+      if (ownership !== 'managed' && ownership !== 'local') {
+        updatePill('等待确认续接归属，未发送');
+        lastTriggerAt = Date.now();
+        return;
+      }
+      if (!bridgeOwnership.delegateKnown && headlessSync.route === route && headlessSync.phase !== 'idle') {
+        lastHandledFingerprint = fingerprint;
+        headlessSync.lockedTurnCount = current.count;
+        lastTriggerAt = Date.now();
+        updatePill();
+        return;
+      }
+
+      // 普通对话在前台可见且输入框无草稿时，优先申请本机短租约在本页直发；用户正在输入框打字时暂停自动续接，绝不悄悄转交无头后台代发。
+      let useHeadless = ownership === 'managed' && (bridgeOwnership.delegateKnown || document.hidden);
+      if (ownership === 'managed' && !useHeadless) {
+        const curComposer = findComposer();
+        const hasDraft = Boolean(curComposer && getComposerText(curComposer).length > 0);
+        if (hasDraft) {
+          lastTriggerAt = Date.now();
+          updatePill('输入中已暂停续接');
+          return;
+        } else {
+          const leaseRes = await acquireForegroundLease(route);
+          if (leaseRes.ok) {
+            acquiredLeaseId = leaseRes.leaseId;
+          } else if (leaseRes.reason === 'headless_in_progress' || leaseRes.reason === 'headless_cooldown') {
+            lastHandledFingerprint = fingerprint;
+            lastTriggerAt = Date.now();
+            if (headlessSync.route === route && headlessSync.phase === 'ready_refresh') {
+              headlessSync.lockedFingerprint = fingerprint;
+              headlessSync.lockedTurnCount = current.count;
+              updatePill();
+            } else {
+              markHeadlessRunning(route, fingerprint, current.count);
+            }
+            return;
+          } else if (leaseRes.reason === 'foreground_leased' || leaseRes.reason === 'cooldown') {
+            lastTriggerAt = Date.now();
+            updatePill('同会话其他窗口续接中...');
+            return;
+          } else if (leaseRes.reason === 'delegate_retired') {
+            bridgeOwnership = { ...bridgeOwnership, route, mode: 'retired', delegateKnown: true };
+            lastHandledFingerprint = fingerprint;
+            lastTriggerAt = Date.now();
+            updatePill('委派已结束');
+            return;
+          } else if (leaseRes.reason === 'delegate_managed') {
+            useHeadless = true;
+          } else {
+            lastTriggerAt = Date.now();
+            updatePill('守护待确认，未重复发送');
+            return;
+          }
+        }
+      }
+
+      // 委派会话或后台标签页交由本机无头 Chrome 守护代发 @Web AI Local MCP 继续。
+      if (useHeadless || document.hidden) {
+        if (acquiredLeaseId) {
+          await releaseForegroundLease(route, acquiredLeaseId, false);
+          acquiredLeaseId = '';
+        }
         const remote = await localBridgePost(
           '/activity/watcher/trigger',
           {
@@ -1819,7 +2250,11 @@
           lastHandledFingerprint = fingerprint;
           consecutiveCount += 1;
           lastTriggerAt = Date.now();
-          updatePill(`无头已续接 (${consecutiveCount})`);
+          if (remote.reason === 'already_resumed') {
+            markHeadlessReadyRefresh(route, fingerprint, current.count);
+          } else {
+            markHeadlessRunning(route, fingerprint, current.count);
+          }
           return;
         }
         if (remote && remote.reason === 'model_lock_blocked') {
@@ -1830,24 +2265,55 @@
           return;
         }
         if (remote && (remote.reason === 'in_progress' || remote.reason === 'timeout' || remote.reason === 'cooldown')) {
-          // 无头端已在处理或冷却中，避免回退到页面内造成双重发送
-          updatePill(remote.reason === 'timeout' ? '无头处理超时' : '无头处理中...');
+          // 无头端已在处理或冷却中，持久锁定胶囊避免 2.5 秒后回跳监听中并诱发手发撞车
+          lastHandledFingerprint = fingerprint;
+          lastTriggerAt = Date.now();
+          markHeadlessRunning(route, fingerprint, current.count);
           return;
         }
-        // 若无头守护未开启或本机桥不可达，回退到页面内发送逻辑（或等切回前台自动重试）
+        // A managed conversation never falls back to the page. For an
+        // ordinary conversation, only an explicit disabled watcher proves
+        // no headless submission was attempted; transport errors do not.
+        if (ownership === 'managed' || remote?.reason !== 'watcher_disabled') {
+          updatePill('守护待确认，未重复发送');
+          lastTriggerAt = Date.now();
+          return;
+        }
       }
+      if (!canLocallyAutoResume(route)) return;
 
       const outcome = await triggerAutoResume();
       if (outcome.ok) {
+        localResumeSent = true;
         lastHandledFingerprint = fingerprint;
         consecutiveCount += 1;
         lastTriggerAt = Date.now();
         updatePill(`已续接 (${consecutiveCount})`);
+      } else if (outcome.reason === 'page_loading') {
+        if (acquiredLeaseId) {
+          await releaseForegroundLease(route, acquiredLeaseId, false);
+          acquiredLeaseId = '';
+        }
+        updatePill('等待页面加载完成...');
       } else if (outcome.reason === 'model_lock_blocked') {
-        blockedModelLockKey = lockBlockKey;
-        lastTriggerAt = Date.now();
-        updatePill(`已拦截·非${modelLockTarget}`);
+        if (isModelHydratingGrace(outcome.status)) {
+          if (acquiredLeaseId) {
+            await releaseForegroundLease(route, acquiredLeaseId, false);
+            acquiredLeaseId = '';
+          }
+          lastTriggerAt = Date.now() - Math.max(0, CONFIG.cooldownMs - 2500);
+          updatePill('等待模型加载...');
+        } else {
+          showModelLockBlockedWarning(outcome.status);
+          blockedModelLockKey = lockBlockKey;
+          lastTriggerAt = Date.now();
+          updatePill(`已拦截·非${modelLockTarget}`);
+        }
       } else if (outcome.reason === 'draft_present') {
+        if (acquiredLeaseId) {
+          await releaseForegroundLease(route, acquiredLeaseId, false);
+          acquiredLeaseId = '';
+        }
         // 前台输入框已有用户草稿时直接暂停自动续接，绝不静默移交无头代发，也不写入 lastHandledFingerprint 以便清空草稿后可恢复
         lastTriggerAt = Date.now();
         updatePill('输入中已暂停续接');
@@ -1858,7 +2324,13 @@
       console.error('[web-ai-local-mcp auto-resume]', err);
       updatePill('触发失败');
     } finally {
+      if (acquiredLeaseId) {
+        await releaseForegroundLease(activeRoute, acquiredLeaseId, localResumeSent);
+      }
       isTriggering = false;
+      if (document.hidden) {
+        reportCurrentSession({ foregroundVisible: false });
+      }
       setTimeout(() => updatePill(), 2500);
     }
   }
@@ -1904,7 +2376,7 @@
     installAutoMentionInterceptors();
     startBackgroundHeartbeat();
     reportCurrentSession();
-    setInterval(() => reportCurrentSession(), 60000);
+    setInterval(() => reportCurrentSession(), 45000);
     if (document.body) {
       const observer = new MutationObserver(() => {
         if (autoApproveEnabled) scheduleApproveCheck();
@@ -1912,7 +2384,19 @@
       });
       observer.observe(document.body, { childList: true, subtree: true, characterData: true });
     }
+    window.addEventListener('pagehide', () => {
+      reportCurrentSession({ foregroundVisible: false });
+    });
     document.addEventListener('visibilitychange', () => {
+      const route = currentResumeRoute();
+      if (document.hidden) {
+        if (!isTriggering && hasActiveForegroundLease(route)) {
+          releaseForegroundLease(route, foregroundLease.id, false);
+        }
+        reportCurrentSession({ foregroundVisible: false });
+      } else {
+        reportCurrentSession({ foregroundVisible: true });
+      }
       if (autoApproveEnabled) scheduleApproveCheck();
       if (enabled && !isTriggering && !isAutoMentionSending) scheduleMutationCheck();
     });
@@ -1935,7 +2419,21 @@
         reportCurrentSession();
       } else if (ev.key === CONFIG.storageKey) {
         enabled = ev.newValue !== 'false';
+        const curRoute = currentResumeRoute();
+        let leaseIdToRelease = '';
+        if (!enabled) {
+          pendingStableFingerprint = '';
+          pendingStableTicks = 0;
+          if (curRoute && !isTriggering && hasActiveForegroundLease(curRoute)) {
+            leaseIdToRelease = foregroundLease.id;
+            clearForegroundLease(curRoute);
+          }
+        }
         updatePill();
+        const reportPromise = reportCurrentSession();
+        if (leaseIdToRelease) {
+          reportPromise.finally(() => releaseForegroundLease(curRoute, leaseIdToRelease, false));
+        }
       }
     });
   }, 1500);

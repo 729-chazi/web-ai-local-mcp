@@ -48,7 +48,7 @@ def _make_watcher_req(path: str, body_obj: dict):
 def _rpc_from_readline(fake_readline):
     """把旧式「写一行、读一行」的假工作进程接到 headless_resume._worker_rpc 上（v2.4 起按 id 多路调用）。"""
 
-    def rpc(payload, timeout_s, proc=None, guard_account=""):
+    def rpc(payload, timeout_s, proc=None, guard_account="", **_extra):
         payload = {"id": "rpc-test", **payload}
         proc.stdin.write(json.dumps(payload) + "\n")
         res = json.loads(fake_readline(proc, timeout_s))
@@ -90,7 +90,18 @@ class TestModelLockV222(unittest.TestCase):
 
         def _fake_readline(_proc, _timeout):
             sent = json.loads(fake_stdin.getvalue().strip().splitlines()[-1])
-            return json.dumps({"id": sent["id"], "ok": True, "reason": "resumed", "fingerprint": "fp1"})
+            return json.dumps({
+                "id": sent["id"],
+                "ok": True,
+                "reason": "resumed",
+                "fingerprint": "fp1",
+                "resume_attempt": {
+                    "id": sent["resume_attempt_id"],
+                    "kind": "sentinel",
+                    "user_turns": 1,
+                    "fingerprint_hash": "a" * 64,
+                },
+            })
 
         headless_resume._ENABLED = True
         with mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=fake_proc), mock.patch.object(
@@ -258,7 +269,7 @@ class TestModelLockV222(unittest.TestCase):
         self.assertIn("matchesPickerLabel", worker_src)
 
         userscript_src = (repo_root / "scripts" / "gemini-mcp-auto-resume.user.js").read_text(encoding="utf-8")
-        self.assertIn("// @version      1.7.7", userscript_src)
+        self.assertIn("// @version      1.7.13", userscript_src)
         self.assertIn("defaultModelLockTarget: 'Pro 高'", userscript_src)
         self.assertIn('gem-menu-item[value="thinking_level"]', userscript_src)
         self.assertIn("parseModelTarget", userscript_src)

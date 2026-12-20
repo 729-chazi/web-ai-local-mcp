@@ -72,6 +72,7 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Re
 from activity_monitor import (
     MAX_ROLLBACK_BYTES,
     activity_group_key,
+    get_delegate_lifecycle_view,
     activity_scope_identity,
     combine_activity_groups,
     build_live_summary,
@@ -111,13 +112,22 @@ from code_outline import (
     summarize_diff_symbols,
 )
 from headless_resume import (
+    acquire_foreground_resume_lease,
     dispatch_delegate_task,
     format_delegate_mode_tag,
     get_watcher_snapshot,
     launch_watcher_login,
     aistudio_close_session,
     aistudio_followup,
+    aistudio_failure_activity_suffix,
     register_watched_session,
+    release_foreground_resume_lease,
+    is_managed_resume_session,
+    is_watcher_enabled,
+    summarize_session_for_bridge,
+    worker_rpc_pending_count,
+    try_freeze_worker_rpc,
+    unfreeze_worker_rpc,
     restore_watcher_config,
     run_aistudio_web_task,
     set_activity_hook,
@@ -220,8 +230,9 @@ from skills_scanner import (
     discover_global_rule_files,
     find_project_rule_files,
 )
+from activity_scope import registered_delegate_group
+
 from task_bus import (
-    MAX_REPORT_BYTES as DELEGATE_MAX_REPORT_BYTES,
     TaskGateContext,
     abort_undispatched_task as bus_abort_undispatched_task,
     cancel_task as bus_cancel_task,
@@ -229,7 +240,9 @@ from task_bus import (
     create_task as bus_create_task,
     format_task_for_agent as bus_format_task_for_agent,
     get_task as bus_get_task,
+    get_control_task as bus_get_control_task,
     get_task_gate_context as bus_get_task_gate_context,
+    get_task_activity_group as bus_get_task_activity_group,
     list_tasks as bus_list_tasks,
     mark_task_dispatched as bus_mark_task_dispatched,
     mark_task_needs_human as bus_mark_task_needs_human,
@@ -1211,9 +1224,24 @@ async def activity_events(request: Request) -> JSONResponse:
     only_err = request.query_params.get("only_errors", "0") == "1"
     session_id = request.query_params.get("session_id", "all")
 
+    review_events, review_groups, delegate_runs = await asyncio.to_thread(
+        get_delegate_lifecycle_view, session_id, only_err
+    )
     events, sessions, stats = await asyncio.to_thread(
         get_activity_snapshot, only_mut, session_id, only_err
     )
+    # Lifecycle rows are view-only additions from the local durable receipts.
+    # Keep the original activity journal/metrics intact.
+    if review_events:
+        events = sorted([*events, *review_events], key=lambda e: (e.get("iso_time", ""), e.get("delegate_phase_order", 0), e.get("id", 0)), reverse=True)
+    if review_groups:
+        by_group = {g["session_id"]: dict(g) for g in sessions}
+        for g in review_groups:
+            if g["session_id"] in by_group:
+                by_group[g["session_id"]]["count"] += g["count"]
+            else:
+                by_group[g["session_id"]] = g
+        sessions = list(by_group.values())
     if not can_edit:
         events = [dict(ev, can_rollback=False) for ev in events]
     running_jobs = _get_running_bg_jobs_summary()
@@ -1234,6 +1262,9 @@ async def activity_events(request: Request) -> JSONResponse:
             "events": events,
             "sessions": sessions,
             "stats": stats,
+            "delegate_runs": delegate_runs,
+            "delegate_io_active": _delegate_io_active(),
+            "delegate_worker_rpc_pending": worker_rpc_pending_count(),
             "running_jobs": running_jobs if session_id in ("", "all") else [
                 j for j in running_jobs if j.get("session_id") == session_id
             ],
@@ -1359,6 +1390,10 @@ async def activity_watcher_register(request: Request) -> JSONResponse:
     acct_email = payload.get("account_email") if isinstance(payload.get("account_email"), str) else ""
     reset_backoff = bool(payload.get("reset_backoff", False))
     lock_model = payload.get("lock_model") if isinstance(payload.get("lock_model"), str) else None
+    fg_raw = payload.get("foreground_visible")
+    foreground_visible = fg_raw if isinstance(fg_raw, bool) else None
+    auto_resume_raw = payload.get("auto_resume_enabled")
+    auto_resume_enabled = auto_resume_raw if isinstance(auto_resume_raw, bool) else None
     try:
         sess = await asyncio.to_thread(
             register_watched_session,
@@ -1368,10 +1403,65 @@ async def activity_watcher_register(request: Request) -> JSONResponse:
             acct_email,
             reset_backoff=reset_backoff,
             lock_model=lock_model,
+            foreground_visible=foreground_visible,
+            auto_resume_enabled=auto_resume_enabled,
         )
     except ValueError as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
-    return JSONResponse({"ok": True, "session": sess, "watcher_enabled": get_watcher_snapshot()["enabled"]})
+    if sess.get("ok") is False and sess.get("reason") == "watcher_capacity":
+        return JSONResponse({"ok": False, "reason": "watcher_capacity"}, status_code=409)
+    # The page bridge needs only acknowledgement and minimal headless phase,
+    # never local workspace names, account identities, errors, paths, or raw text.
+    return JSONResponse({
+        "ok": True,
+        "session": summarize_session_for_bridge(sess),
+        "watcher_enabled": is_watcher_enabled(),
+    })
+
+
+@mcp.custom_route("/activity/watcher/lease", methods=["POST"])
+async def activity_watcher_lease(request: Request) -> JSONResponse:
+    if not _is_allowed_watcher_bridge_request(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    url = payload.get("url") if isinstance(payload.get("url"), str) else ""
+    action = str(payload.get("action") or "acquire").strip().lower()
+    try:
+        if action == "release":
+            lease_id = payload.get("lease_id") if isinstance(payload.get("lease_id"), str) else ""
+            sent = bool(payload.get("sent", False))
+            res = await asyncio.to_thread(
+                release_foreground_resume_lease,
+                url,
+                lease_id=lease_id,
+                sent=sent,
+            )
+            return JSONResponse({k: res[k] for k in ("ok", "released", "session") if k in res})
+        if action != "acquire":
+            return JSONResponse({"ok": False, "reason": "invalid_action"}, status_code=400)
+        title = payload.get("title") if isinstance(payload.get("title"), str) else ""
+        acct = payload.get("account_id") if isinstance(payload.get("account_id"), str) else ""
+        acct_email = payload.get("account_email") if isinstance(payload.get("account_email"), str) else ""
+        lock_model = payload.get("lock_model") if isinstance(payload.get("lock_model"), str) else None
+        raw_sec = payload.get("lease_seconds")
+        lease_seconds = float(raw_sec) if isinstance(raw_sec, (int, float)) and not isinstance(raw_sec, bool) else 75.0
+        res = await asyncio.to_thread(
+            acquire_foreground_resume_lease,
+            url,
+            title=title,
+            account_id=acct,
+            account_email=acct_email,
+            lock_model=lock_model,
+            lease_seconds=lease_seconds,
+        )
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+    return JSONResponse({k: res[k] for k in ("ok", "reason", "lease_id", "expires_in", "session") if k in res})
 
 
 @mcp.custom_route("/activity/watcher/trigger", methods=["POST"])
@@ -1390,6 +1480,7 @@ async def activity_watcher_trigger(request: Request) -> JSONResponse:
     acct_email = payload.get("account_email") if isinstance(payload.get("account_email"), str) else ""
     fp = payload.get("fingerprint") if isinstance(payload.get("fingerprint"), str) else ""
     lock_model = payload.get("lock_model") if isinstance(payload.get("lock_model"), str) else None
+    managed = is_managed_resume_session(url)
     try:
         res = await asyncio.to_thread(
             trigger_headless_resume,
@@ -1402,7 +1493,15 @@ async def activity_watcher_trigger(request: Request) -> JSONResponse:
         )
     except ValueError as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
-    return JSONResponse(res)
+    # Older hidden-tab userscripts already treat in_progress as a hard stop
+    # (never fall back to local Enter). Do not expose internal attempt hashes.
+    reason = res.get("reason")
+    if (reason in ("submit_observation_pending", "delegate_binding_mismatch", "conversation_changed",
+                   "still_generating", "approved_permission") or
+            ((managed or is_managed_resume_session(url)) and reason not in
+             ("resumed", "delegate_nudged", "resume_observed", "already_resumed", "model_lock_blocked"))):
+        return JSONResponse({"ok": False, "reason": "in_progress"})
+    return JSONResponse({k: res[k] for k in ("ok", "reason", "status") if k in res})
 
 
 @mcp.custom_route("/activity/confirm-mode", methods=["POST"])
@@ -1793,6 +1892,28 @@ async def activity_artifact_preview(request: Request) -> Response:
 _RESTART_LOCK = threading.Lock()
 _RESTART_PENDING = False
 
+_DELEGATE_IO_ACTIVE = 0
+
+
+def _delegate_io_active() -> int:
+    with _RESTART_LOCK:
+        return _DELEGATE_IO_ACTIVE
+
+
+def _tracked_delegate_io(fn, **kwargs):
+    """Count the actual worker even if an HTTP client gives up or disconnects."""
+    global _DELEGATE_IO_ACTIVE
+    with _RESTART_LOCK:
+        if _RESTART_PENDING:
+            return {"ok": False, "reason": "runtime_restarting", "submission_state": "not_sent"}
+        _DELEGATE_IO_ACTIVE += 1
+    try:
+        return fn(**kwargs)
+    finally:
+        with _RESTART_LOCK:
+            _DELEGATE_IO_ACTIVE -= 1
+
+
 
 def _perform_hot_restart() -> None:
     """Cleanly terminate tracked child processes and exec-replace the current Python server in-place."""
@@ -1815,6 +1936,7 @@ def _perform_hot_restart() -> None:
     except Exception as exc:
         with _RESTART_LOCK:
             _RESTART_PENDING = False
+            unfreeze_worker_rpc()
         try:
             sys.stderr.write(f"[hot_restart] os.execv 失败：{exc}\n")
             sys.stderr.flush()
@@ -1847,6 +1969,10 @@ async def activity_restart_server(request: Request) -> JSONResponse:
             status_code=409,
         )
 
+    if not force and (_delegate_io_active() or worker_rpc_pending_count()):
+        return JSONResponse({"ok": False, "error": "delegate_io_active",
+            "running_count": max(_delegate_io_active(),worker_rpc_pending_count()), "message": "网页委派仍在执行或收尾，暂不能安全热重启。"}, status_code=409)
+
     # Syntax preflight across core modules before execv so a broken file never kills the live server
     try:
         import py_compile
@@ -1854,6 +1980,9 @@ async def activity_restart_server(request: Request) -> JSONResponse:
         for mod_path in (
             _START_SCRIPT,
             str(BASE_DIR / "activity_monitor.py"),
+            str(BASE_DIR / "activity_scope.py"),
+            str(BASE_DIR / "delegate_records.py"),
+            str(BASE_DIR / "task_bus.py"),
             str(BASE_DIR / "skills_scanner.py"),
             str(BASE_DIR / "safety.py"),
             str(BASE_DIR / "secrets_guard.py"),
@@ -1873,10 +2002,17 @@ async def activity_restart_server(request: Request) -> JSONResponse:
         )
 
     with _RESTART_LOCK:
+        if _DELEGATE_IO_ACTIVE and not force:
+            return JSONResponse({"ok": False, "error": "delegate_io_active",
+                "running_count": _DELEGATE_IO_ACTIVE,
+                "message": "网页委派仍在执行或收尾，暂不能安全热重启。"}, status_code=409)
         if _RESTART_PENDING:
             return JSONResponse(
                 {"ok": True, "previous_boot_id": _SERVER_BOOT_ID, "message": "服务已在重启中"}
             )
+        if not force and not try_freeze_worker_rpc():
+            return JSONResponse({"ok": False, "error": "delegate_io_active", "running_count": worker_rpc_pending_count(),
+                "message": "无头工作进程尚有未回执请求，暂不能安全热重启。"}, status_code=409)
         _RESTART_PENDING = True
 
     record_activity(
@@ -1899,7 +2035,7 @@ async def activity_restart_server(request: Request) -> JSONResponse:
 
 def _run_environment_doctor() -> dict[str, Any]:
     """Run fast, zero-shell deterministic environment health checks for /activity Doctor."""
-    return run_environment_doctor(
+    report = run_environment_doctor(
         base_dir=BASE_DIR,
         server_version=SERVER_VERSION,
         bind_host=_SERVER_BIND_HOST,
@@ -1913,6 +2049,17 @@ def _run_environment_doctor() -> dict[str, Any]:
         get_permission_mode_fn=get_permission_mode,
         get_watcher_snapshot_fn=get_watcher_snapshot,
     )
+    pending_delegate_io = _delegate_io_active()
+    report["delegate_io_active"] = pending_delegate_io
+    pending_worker_rpc = worker_rpc_pending_count()
+    report["delegate_worker_rpc_pending"] = pending_worker_rpc
+    if pending_delegate_io or pending_worker_rpc:
+        report["can_hot_switch"] = False
+        for check in report.get("checks", []):
+            if check.get("id") == "runtime_state":
+                check["status"] = "warn"
+                check["summary"] = "网页委派仍在执行或收尾，不能安全热切换"
+    return report
 
 
 @mcp.custom_route("/activity/doctor", methods=["GET"])
@@ -2123,7 +2270,7 @@ _AISTUDIO_SESSION_META: dict[str, dict[str, str]] = {}
 
 
 def _sanitize_delegate_run_id(raw: Any) -> str:
-    return re.sub(r"[^A-Za-z0-9_-]", "", str(raw or "").strip())[:8]
+    return re.sub(r"[^A-Za-z0-9_-]", "", str(raw or "").strip())[:32]
 
 
 def _remember_bounded_meta(store: dict[str, dict[str, str]], key: str, value: dict[str, str], cap: int = 200) -> None:
@@ -2161,6 +2308,9 @@ async def activity_delegate_create_task(request: Request) -> JSONResponse:
     if not isinstance(payload, dict):
         return JSONResponse({"ok": False, "error": "invalid_json", "message": "请求体必须是 JSON 对象。"}, status_code=400)
 
+    control_token = payload.get("control_request_token", "")
+    if not isinstance(control_token, str) or (control_token and not re.fullmatch(r"[0-9a-f]{32}", control_token)):
+        return JSONResponse({"ok": False, "error": "invalid_control_request_token"}, status_code=400)
     do_dispatch = _parse_bool_flag(payload.get("dispatch", False))
 
     def _create() -> dict[str, Any]:
@@ -2174,6 +2324,7 @@ async def activity_delegate_create_task(request: Request) -> JSONResponse:
             mention=str(payload.get("mention") or "Web AI Local MCP"),
             initial_state="dispatching" if do_dispatch else "pending",
             gate_context_factory=_capture_delegate_task_gate,
+            control_request_token=control_token,
         )
 
     try:
@@ -2187,6 +2338,7 @@ async def activity_delegate_create_task(request: Request) -> JSONResponse:
         task["task_id"],
         {"mode": task["mode"], "run_id": run_id, "project_hint": task["cwd"]},
     )
+    activity_group = bus_get_task_activity_group(task["task_id"])
     mode_tag = format_delegate_mode_tag(task["mode"], run_id)
     record_activity(
         "delegate_task",
@@ -2194,13 +2346,24 @@ async def activity_delegate_create_task(request: Request) -> JSONResponse:
         f"{mode_tag}外部 Agent 派发委派任务（附件={len(task['attachments'])}）",
         category="mutation",
         project_hint=task["cwd"],
+        group_key=activity_group,
     )
+
+    def _control_envelope(current: dict[str, Any], *, group: bool = False) -> dict[str, Any]:
+        # Legacy callers see their unchanged old envelope. New callers receive
+        # a private sideband only if the same registry record still matches.
+        if control_token:
+            bound = bus_get_control_task(current["task_id"], expected_token=control_token)
+            if bound is None:
+                return {"task": {}}
+            return {**bound, "task": {**bound["task"], **({"activity_group_key": activity_group} if group else {})}}
+        return {"task": {**current, **({"activity_group_key": activity_group} if group else {})}}
 
     dispatch_res: dict[str, Any] | None = None
     if do_dispatch:
         kick_prompt = (
             f"请调用 get_pending_task(task_id=\"{task['task_id']}\") 领取委派任务并严格按要求执行，"
-            f"完成后调用 report_task_done 回传 ≤8 KiB 结构化 JSON 报告。"
+            f"完成后调用 report_task_done 回传完整结构化 JSON 报告，包含所有问题和未查项；不得为精简而省略。"
         )
         raw_dispatch = await asyncio.to_thread(
             dispatch_delegate_task,
@@ -2213,6 +2376,7 @@ async def activity_delegate_create_task(request: Request) -> JSONResponse:
             mode=task["mode"],
             run_id=run_id,
             project_hint=task["cwd"],
+            group_key=activity_group,
         )
         dispatch_res = _redact_dispatch_result(raw_dispatch)
         if not (dispatch_res and dispatch_res.get("ok")):
@@ -2234,7 +2398,7 @@ async def activity_delegate_create_task(request: Request) -> JSONResponse:
             # If Gemini already claimed or finished the task despite CDP timeout/unconfirmed, do NOT report 502!
             if updated["state"] in ("running", "passed", "failed"):
                 return JSONResponse(
-                    {"ok": True, "task": updated, "dispatch": dispatch_res},
+                    {"ok": True, **_control_envelope(updated, group=True), "dispatch": dispatch_res},
                     status_code=201,
                     headers={"Cache-Control": "no-store"},
                 )
@@ -2245,12 +2409,12 @@ async def activity_delegate_create_task(request: Request) -> JSONResponse:
                     or err_msg
                 )
                 return JSONResponse(
-                    {"ok": False, "needs_human": True, "task": updated, "dispatch": dispatch_res, "message": human_msg},
+                    {"ok": False, "needs_human": True, **_control_envelope(updated), "dispatch": dispatch_res, "message": human_msg},
                     status_code=200,
                     headers={"Cache-Control": "no-store"},
                 )
             return JSONResponse(
-                {"ok": False, "error": "dispatch_failed", "task": updated, "dispatch": dispatch_res, "message": err_msg},
+                {"ok": False, "error": "dispatch_failed", **_control_envelope(updated), "dispatch": dispatch_res, "message": err_msg},
                 status_code=502,
                 headers={"Cache-Control": "no-store"},
             )
@@ -2258,7 +2422,7 @@ async def activity_delegate_create_task(request: Request) -> JSONResponse:
 
     latest_task = bus_get_task(task["task_id"]) or task
     return JSONResponse(
-        {"ok": True, "task": latest_task, "dispatch": dispatch_res},
+        {"ok": True, **_control_envelope(latest_task, group=True), "dispatch": dispatch_res},
         status_code=201,
         headers={"Cache-Control": "no-store"},
     )
@@ -2279,6 +2443,12 @@ async def activity_delegate_get_task(request: Request) -> JSONResponse:
         wait_sec = max(0.0, min(float(raw_wait), 60.0))
     except ValueError:
         wait_sec = 0.0
+    control_token = request.headers.get("x-delegate-control-request", "")
+    if control_token:
+        bound = await asyncio.to_thread(bus_get_control_task, task_id, wait_sec, expected_token=control_token)
+        if bound is None:
+            return JSONResponse({"ok": False, "error": "not_found"}, status_code=404)
+        return JSONResponse({"ok": True, **bound}, headers={"Cache-Control": "no-store"})
     if wait_sec > 0.0:
         task = await asyncio.to_thread(bus_wait_for_task, task_id, wait_sec)
     else:
@@ -2370,7 +2540,7 @@ async def activity_delegate_aistudio_web(request: Request) -> JSONResponse:
     mode_raw = str(payload.get("mode") or "").strip()
     run_id = _sanitize_delegate_run_id(payload.get("run_id"))
     mode_tag = format_delegate_mode_tag(mode_raw, run_id)
-    activity_group = activity_group_key("delegate_aistudio_web", project_hint=str(cwd_path))
+    activity_group = registered_delegate_group(get_default_workspace(), cwd_path, "未归属 · AI Studio")
     record_activity(
         "delegate_aistudio_web",
         f"{model}/{thinking}",
@@ -2382,7 +2552,7 @@ async def activity_delegate_aistudio_web(request: Request) -> JSONResponse:
     )
     t0 = time.monotonic()
     res = await asyncio.to_thread(
-        run_aistudio_web_task,
+        _tracked_delegate_io, run_aistudio_web_task,
         prompt_text=prompt_text,
         attachments=validated_attachments,
         account_id=account_id,
@@ -2406,14 +2576,14 @@ async def activity_delegate_aistudio_web(request: Request) -> JSONResponse:
         )
     attempts_list = res.get("attempts") or []
     attempts_brief = ", ".join(
-        f"{a.get('account_id')}:{a.get('reason') or a.get('status')}"
+        f"{a.get('account_id')}:{'quota_cooldown' if a.get('reason') == 'quota_exhausted_today' else (a.get('reason') or a.get('status'))}"
         for a in attempts_list
         if isinstance(a, dict)
     )
     summary_text = (
         f"{mode_tag}AI Studio 网页端完成（账号={res.get('account_id') or '-'}，耗时={dur_ms // 1000}s）"
         if ok
-        else f"{mode_tag}AI Studio 网页端失败（原因={res.get('reason') or 'error'}，尝试={attempts_brief or '-'}）"
+        else f"{mode_tag}AI Studio 网页端失败（原因={res.get('reason') or 'error'}，尝试={attempts_brief or '-'}{aistudio_failure_activity_suffix(res)}）"
     )
     record_activity(
         "delegate_aistudio_web",
@@ -2426,6 +2596,7 @@ async def activity_delegate_aistudio_web(request: Request) -> JSONResponse:
         duration_ms=dur_ms,
     )
     status_code = 200 if ok else (200 if res.get("needs_human") else 502)
+    res["activity_group_key"] = activity_group
     return JSONResponse(res, status_code=status_code, headers={"Cache-Control": "no-store"})
 
 
@@ -2515,7 +2686,7 @@ async def activity_delegate_aistudio_followup(request: Request) -> JSONResponse:
     )
     t0 = time.monotonic()
     res = await asyncio.to_thread(
-        aistudio_followup,
+        _tracked_delegate_io, aistudio_followup,
         session_id=sid,
         prompt_text=prompt_text,
         timeout_seconds=timeout_seconds,
@@ -2527,13 +2698,14 @@ async def activity_delegate_aistudio_followup(request: Request) -> JSONResponse:
     record_activity(
         "delegate_aistudio_followup",
         sid or "aistudio",
-        f"{mode_tag}AI Studio 追问{'完成' if ok_f else '失败'}（{detail_prefix}耗时={dur_ms // 1000}s，状态={res.get('reason') or ('ok' if ok_f else 'error')}）",
+        f"{mode_tag}AI Studio 追问{'完成' if ok_f else '失败'}（{detail_prefix}耗时={dur_ms // 1000}s，状态={res.get('reason') or ('ok' if ok_f else 'error')}{'' if ok_f else aistudio_failure_activity_suffix(res)}）",
         status="ok" if ok_f else "error",
         category="mutation",
         project_hint=hint_cwd,
         group_key=activity_group,
         duration_ms=dur_ms,
     )
+    res["activity_group_key"] = activity_group
     return JSONResponse(res, status_code=200 if ok_f else 502, headers={"Cache-Control": "no-store"})
 
 
@@ -2543,7 +2715,7 @@ async def activity_delegate_aistudio_close(request: Request) -> JSONResponse:
     if err is not None:
         return err
     assert payload is not None
-    res = await asyncio.to_thread(aistudio_close_session, session_id=str(payload.get("session_id") or ""))
+    res = await asyncio.to_thread(_tracked_delegate_io, aistudio_close_session, session_id=str(payload.get("session_id") or ""))
     return JSONResponse(res, status_code=200, headers={"Cache-Control": "no-store"})
 
 
@@ -2579,6 +2751,7 @@ async def activity_delegate_cancel_task(request: Request) -> JSONResponse:
         f"取消委派任务（状态={task['state']}，原因={task.get('cancel_reason') or reason}）",
         category="mutation",
         project_hint=task["cwd"],
+        group_key=bus_get_task_activity_group(task["task_id"]),
     )
     return JSONResponse({"ok": True, "task": task}, headers={"Cache-Control": "no-store"})
 
@@ -9787,6 +9960,7 @@ def _get_pending_task_impl(task_id: str = "", ctx: Context | None = None) -> str
         session_id=sid,
         client_name=cname,
         project_hint=task["cwd"],
+        group_key=bus_get_task_activity_group(task["task_id"]),
     )
     return bus_format_task_for_agent(task) + _delegate_task_notifications(sid, task)
 
@@ -9802,6 +9976,8 @@ def _report_task_done_impl(
     next_actions: list[str] | None = None,
     artifacts: list[str] | None = None,
     ctx: Context | None = None,
+    unchecked: list[str] | None = None,
+    review_complete: bool | None = None,
 ) -> str:
     sid, cname = _extract_session_info(ctx)
     try:
@@ -9815,6 +9991,8 @@ def _report_task_done_impl(
             minors=minors,
             next_actions=next_actions,
             artifacts=artifacts,
+            unchecked=unchecked,
+            review_complete=review_complete,
         )
     except (KeyError, ValueError) as exc:
         return f"回传委派报告失败：{exc}" + _collect_bg_job_notifications(sid, include_heartbeat=False)
@@ -9823,18 +10001,23 @@ def _report_task_done_impl(
         task.get("mode") or meta.get("mode", ""),
         meta.get("run_id", "") or task["task_id"][-4:],
     )
+    report = task.get("report") or {}
+    result_status = "error" if task["state"] != "passed" else "ok"
     record_activity(
         "report_task_done",
         task["task_id"],
         f"{mode_tag}回传委派报告（status={task['state']}，{task['report_bytes']} B）",
-        category="mutation",
+        category="mutation", status=result_status,
         session_id=sid,
         client_name=cname,
         project_hint=task["cwd"],
+        group_key=bus_get_task_activity_group(task["task_id"]),
     )
     return (
         f"已成功回传委派任务 `{task['task_id']}` 报告（status={task['state']}，"
-        f"{task['report_bytes']} / {DELEGATE_MAX_REPORT_BYTES} 字节），已唤醒本地调用方。"
+        f"{task['report_bytes']} 字节），已唤醒本地调用方。"
+        + (" 报告不完整，不能放行。" if report.get("review_complete") is False else "")
+        + (f" 本机报告编号：{report['report_id']}。" if report.get("report_id") else "")
         + _delegate_task_notifications(sid, task)
     )
 
@@ -9861,8 +10044,10 @@ if ENABLE_DELEGATE:
         next_actions: list[str] | None = None,
         artifacts: list[str] | None = None,
         ctx: Context | None = None,
+        unchecked: list[str] | None = None,
+        review_complete: bool | None = None,
     ) -> str:
-        """Report completion of a delegated task with a compact <= 8 KiB structured JSON summary to wake up the waiting local agent (opt-in via MCP_ENABLE_DELEGATE=1)."""
+        """Return every finding and unchecked item in a locally bounded structured report; incomplete reports cannot pass."""
         return _report_task_done_impl(
             task_id=task_id,
             status=status,
@@ -9874,6 +10059,8 @@ if ENABLE_DELEGATE:
             next_actions=next_actions,
             artifacts=artifacts,
             ctx=ctx,
+            unchecked=unchecked,
+            review_complete=review_complete,
         )
 
 

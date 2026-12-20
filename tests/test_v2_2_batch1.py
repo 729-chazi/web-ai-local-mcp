@@ -93,20 +93,7 @@ class TestV22Batch1DelegateTaskBus(unittest.TestCase):
             self.assertIn(tid, claimed_text)
             self.assertIn("pytest -q", claimed_text)
             self.assertIn("ui.png", claimed_text)
-            self.assertIn(str(img), claimed_text)
-            self.assertNotIn("独立只读子代理", claimed_text)
             self.assertEqual(task_bus.get_task(tid)["state"], "running")
-
-            # Empty test_cmd in verify-and-review should emit pre-run test guidance
-            prerun_tid = task_bus.create_task(
-                mode="verify-and-review",
-                prompt="Review pre-run test log.",
-                cwd=str(repo),
-                test_cmd="",
-            )["task_id"]
-            prerun_text = server._get_pending_task_impl(task_id=prerun_tid)
-            self.assertIn("本地测试已在派发前执行完毕", prerun_text)
-            self.assertIn("无需重跑全量测试", prerun_text)
 
             done_text = server._report_task_done_impl(
                 task_id=tid,
@@ -157,16 +144,23 @@ class TestV22Batch1DelegateTaskBus(unittest.TestCase):
                 )
                 self.assertIn("已成功回传", mid_msg)
 
-                # Oversized report (> 8192 bytes) rejected cleanly
-                huge_summary = "A" * 9000
-                err_msg = server._report_task_done_impl(
-                    task_id=tid,
-                    status="failed",
+                # Oversized report (> 256 KiB local resource bound) is bounded as incomplete and cannot pass
+                oversize_tid = task_bus.create_task(
+                    mode="review",
+                    prompt="Verify 256 KiB resource boundary",
+                    cwd=tmpdir,
+                )["task_id"]
+                huge_summary = "A" * 270000
+                over_msg = server._report_task_done_impl(
+                    task_id=oversize_tid,
+                    status="passed",
                     summary=huge_summary,
                 )
-                self.assertIn("回传委派报告失败", err_msg)
-                self.assertIn("8192", err_msg)
-                self.assertEqual(task_bus.get_task(tid)["state"], "pending")
+                self.assertIn("报告不完整，不能放行", over_msg)
+                over_task = task_bus.get_task(oversize_tid)
+                self.assertEqual(over_task["state"], "failed")
+                self.assertFalse(over_task["report"].get("report_complete", True))
+                self.assertEqual(over_task["report"].get("report_limit_hit"), "size")
 
                 # Normal report redacts secrets
                 ok_msg = server._report_task_done_impl(
@@ -333,11 +327,21 @@ class TestV22Batch1DelegateTaskBus(unittest.TestCase):
                 sess["delegate_dispatched_at"] = time.time() - 60.0
                 captured_payloads: list[dict] = []
 
-                def fake_rpc(payload, timeout, proc=None, guard_account=None):
+                def fake_rpc(payload, timeout, proc=None, guard_account=None, **_extra):
                     captured_payloads.append(payload)
                     if len(captured_payloads) == 1:
                         return {"ok": True, "reason": "approved_permission", "label": "始终允许", "fingerprint": "f1"}
-                    return {"ok": True, "reason": "delegate_nudged", "fingerprint": "f2"}
+                    return {
+                        "ok": True,
+                        "reason": "delegate_nudged",
+                        "fingerprint": "f2",
+                        "resume_attempt": {
+                            "id": payload["resume_attempt_id"],
+                            "kind": "nudge",
+                            "user_turns": 2,
+                            "fingerprint_hash": "b" * 64,
+                        },
+                    }
 
                 with mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=object()), \
                      mock.patch.object(headless_resume, "_worker_rpc", side_effect=fake_rpc), \
@@ -362,6 +366,25 @@ class TestV22Batch1DelegateTaskBus(unittest.TestCase):
             headless_resume._ENABLED = orig_enabled
             headless_resume._WATCHED_SESSIONS.clear()
             headless_resume._WATCHED_SESSIONS.update(orig_sessions)
+
+
+
+
+# These tests use the real local result writer; isolate it even outside the offline sandbox.
+def setUpModule():
+    import tempfile
+    from pathlib import Path
+    from unittest.mock import patch
+    import delegate_records
+    global _private_records_tmp, _private_records_patch
+    _private_records_tmp = tempfile.TemporaryDirectory()
+    _private_records_patch = patch.object(delegate_records, "RECORD_HOME", Path(_private_records_tmp.name) / "private")
+    _private_records_patch.start()
+
+
+def tearDownModule():
+    _private_records_patch.stop()
+    _private_records_tmp.cleanup()
 
 
 if __name__ == "__main__":

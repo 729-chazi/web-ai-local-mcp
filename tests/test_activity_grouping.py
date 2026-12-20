@@ -176,7 +176,7 @@ class TestActivityGrouping(unittest.TestCase):
         import headless_resume
         records=[]
         def fake_single(**kwargs):
-            return ({"ok":False,"reason":"quota_exceeded"} if kwargs["acct"]=="acct-1"
+            return ({"ok":False,"reason":"quota_exceeded","submission_state":"rejected"} if kwargs["acct"]=="acct-1"
                     else {"ok":True,"text":"offline result"})
         with mock.patch.object(headless_resume,"_ACTIVITY_HOOK",lambda action,target,summary,**kw: records.append((action,summary,kw))), mock.patch.object(
             headless_resume,"_resolve_aistudio_account_order",return_value=["acct-1","acct-2"]

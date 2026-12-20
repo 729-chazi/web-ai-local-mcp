@@ -15,7 +15,7 @@ class TestDelegateRoundPolicy(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("delegate_round_policy", ROOT / "scripts/delegate-to-gemini.py")
         self.cli = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.cli)
-        # 防止离线单测向真实 ~/.gemini-local-mcp/debug 与 delegate-round-audit.jsonl 写入假记录
+        # Fake model text must not be written into the real raw-debug directory.
         parse_json = self.cli._extract_json_object_from_text
         self.cli._extract_json_object_from_text = lambda raw_text, *, save_debug=True: parse_json(raw_text, save_debug=False)
         tmp = tempfile.TemporaryDirectory()
@@ -124,7 +124,7 @@ class TestDelegateRoundPolicy(unittest.TestCase):
         def fake(opener, method, url, origin, payload, timeout, secret):
             self.assertTrue(url.endswith("/aistudio-web"))
             self.assertFalse(payload["keep_session"])
-            return 200, {"ok": True, "text": json.dumps({"status": "passed"})}
+            return 200, {"ok": True, "text": json.dumps({"status": "passed", "summary": "single shot ok"})}
         with patch.object(self.cli, "_http_json", side_effect=fake):
             code, out = self.cli._run_aistudio_web(
                 args=self.args, prompt_text="offline", cwd=self.root, validated_attachments=[],
@@ -186,7 +186,7 @@ class TestDelegateRoundPolicy(unittest.TestCase):
 
     def test_model_reported_unchecked_never_becomes_passed(self):
         def fake(*args, **kwargs):
-            return 200, {"ok": True, "text": json.dumps({"status": "passed", "unchecked": ["Real-device interaction"]})}
+            return 200, {"ok": True, "text": json.dumps({"status": "passed", "summary": "partial review", "unchecked": ["Real-device interaction"]})}
         with patch.object(self.cli, "_http_json", side_effect=fake):
             code, out = self.cli._run_aistudio_web(
                 args=self.args, prompt_text="offline", cwd=self.root, validated_attachments=[],
@@ -232,7 +232,7 @@ class TestDelegateRoundPolicy(unittest.TestCase):
             if len(sent) == 1:
                 now[0] = 140.0
                 return 200, {"ok": True, "text": "Not JSON yet"}
-            return 200, {"ok": True, "text": '{"status":"passed"}'}
+            return 200, {"ok": True, "text": '{"status":"passed","summary":"format retry ok"}'}
         stdout = io.StringIO()
         with patch.object(self.cli, "_http_json", side_effect=fake), patch.object(
             self.cli, "_round_audit_path", return_value=self.audit
@@ -325,7 +325,7 @@ class TestDelegateRoundPolicy(unittest.TestCase):
                 if n == 1:
                     (self.root/"missing.py").write_text("verified = 1\n")
                     return 200, {"ok": True, "text": request}
-                return 200, {"ok": True, "text": '{"status":"passed","unchecked":[]}'}
+                return 200, {"ok": True, "text": '{"status":"passed","summary":"verified missing.py","unchecked":[]}'}
             return 200, {"ok": True}
         with patch.object(self.cli, "_http_json", side_effect=fake):
             code, out = self.cli._run_aistudio_web(
@@ -418,3 +418,22 @@ class TestDelegateRoundPolicy(unittest.TestCase):
             self.assertTrue(checker(self.root / "secrets" / "Tokens.swift"))
             self.assertTrue(checker(self.root / "api_token.swift"))
             self.assertTrue(checker(self.root / "token.txt"))
+
+
+# These tests use the real local result writer; isolate it even outside the offline sandbox.
+def setUpModule():
+    import tempfile
+    from pathlib import Path
+    from unittest.mock import patch
+    import delegate_records
+    global _private_records_tmp, _private_records_patch
+    _private_records_tmp = tempfile.TemporaryDirectory()
+    _private_records_patch = patch.object(delegate_records, "RECORD_HOME", Path(_private_records_tmp.name) / "private")
+    _private_records_patch.start()
+
+
+def tearDownModule():
+    _private_records_patch.stop()
+    _private_records_tmp.cleanup()
+
+

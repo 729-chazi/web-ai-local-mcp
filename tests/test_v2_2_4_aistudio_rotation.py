@@ -69,7 +69,7 @@ class TestAiStudioMultiAccountRotation(unittest.TestCase):
         def _fake_single(*, acct, clean_prompt, attachments, model, thinking, timeout_seconds, keep_session=False):
             calls.append(acct)
             if acct == "acct-3":
-                return {"ok": False, "reason": "quota_exceeded", "error": "quota limit", "account_id": acct}
+                return {"ok": False, "reason": "quota_exceeded", "error": "quota limit", "account_id": acct, "submission_state": "rejected"}
             return {"ok": True, "text": f"ok from {acct}", "model": model, "thinking": thinking, "account_id": acct}
 
         with mock.patch.dict(os.environ, {"MCP_AISTUDIO_ACCOUNTS": "acct-3,acct-1,acct-2"}, clear=False), mock.patch.object(
@@ -126,8 +126,8 @@ class TestAiStudioMultiAccountRotation(unittest.TestCase):
     def test_auth_and_run_not_started_failover_preserves_needs_human(self):
         def _fake_fail(*, acct, clean_prompt, attachments, model, thinking, timeout_seconds, keep_session=False):
             if acct == "acct-3":
-                return {"ok": False, "needs_human": True, "reason": "auth_required", "error": "not logged in", "account_id": acct}
-            return {"ok": False, "reason": "run_not_started", "error": "did not start", "account_id": acct}
+                return {"ok": False, "needs_human": True, "reason": "auth_required", "error": "not logged in", "account_id": acct, "submission_state": "not_sent"}
+            return {"ok": False, "reason": "run_not_started", "error": "did not start", "account_id": acct, "submission_state": "not_sent"}
 
         with mock.patch.dict(os.environ, {"MCP_AISTUDIO_ACCOUNTS": "acct-3,acct-1"}, clear=False), mock.patch.object(
             headless_resume, "_run_aistudio_web_single", side_effect=_fake_fail
@@ -156,7 +156,7 @@ class TestAiStudioMultiAccountRotation(unittest.TestCase):
     def test_generation_failed_rotates_to_next_account(self):
         def _fake(*, acct, clean_prompt, attachments, model, thinking, timeout_seconds, keep_session=False):
             if acct == "acct-3":
-                return {"ok": False, "reason": "generation_failed", "error": "Failed to generate content", "account_id": acct}
+                return {"ok": False, "reason": "generation_failed", "error": "Failed to generate content", "account_id": acct, "submission_state": "rejected"}
             return {"ok": True, "text": "acct-1 ok", "account_id": acct}
 
         with mock.patch.dict(os.environ, {"MCP_AISTUDIO_ACCOUNTS": "acct-3,acct-1"}, clear=False), mock.patch.object(
@@ -173,7 +173,7 @@ class TestAiStudioMultiAccountRotation(unittest.TestCase):
         def _fake_perm(*, acct, clean_prompt, attachments, model, thinking, timeout_seconds, keep_session=False):
             seen.append((acct, timeout_seconds))
             if acct == "acct-3":
-                return {"ok": False, "reason": "permission_denied", "error": "permission denied", "account_id": acct}
+                return {"ok": False, "reason": "permission_denied", "error": "permission denied", "account_id": acct, "submission_state": "rejected"}
             return {"ok": True, "text": "acct-1 ok", "account_id": acct}
 
         with mock.patch.dict(os.environ, {"MCP_AISTUDIO_ACCOUNTS": "acct-3,acct-1"}, clear=False), mock.patch.object(
@@ -192,7 +192,7 @@ class TestAiStudioMultiAccountRotation(unittest.TestCase):
         ), mock.patch.object(
             headless_resume,
             "_run_aistudio_web_single",
-            return_value={"ok": False, "reason": "timeout", "error": "timed out", "account_id": "acct-3"},
+            return_value={"ok": False, "reason": "timeout", "error": "timed out", "account_id": "acct-3", "submission_state": "not_sent"},
         ):
             res_b = headless_resume.run_aistudio_web_task(prompt_text="review", timeout_seconds=60.0)
         self.assertFalse(res_b["ok"])
@@ -773,11 +773,11 @@ class TestAiStudioMultiAccountRotation(unittest.TestCase):
         emitted: list[str] = []
         with mock.patch.dict(os.environ, {"MCP_AISTUDIO_ACCOUNTS": "acct-1,acct-3,acct-2"}, clear=False), \
              mock.patch.object(headless_resume, "_current_pt_day", return_value="2026-12-19"), \
-             mock.patch.object(headless_resume, "_is_aistudio_account_exhausted_today", side_effect=lambda acct: acct in ("acct-1", "acct-3")), \
+             mock.patch.object(headless_resume, "_aistudio_account_quota_hold", side_effect=lambda acct, *_a: {"quota_kind": "daily"} if acct in ("acct-1", "acct-3") else None), \
              mock.patch.object(
                  headless_resume,
                  "_run_aistudio_web_single",
-                 return_value={"ok": False, "reason": "account_busy", "account_id": "acct-2", "error": "busy"},
+                 return_value={"ok": False, "reason": "account_busy", "account_id": "acct-2", "error": "busy", "submission_state": "not_sent"},
              ), mock.patch.object(
                  headless_resume,
                  "_emit_activity",
@@ -792,7 +792,7 @@ class TestAiStudioMultiAccountRotation(unittest.TestCase):
         self.assertIn("本轮已无其他可切账号", joined)
 
         with mock.patch.dict(os.environ, {"MCP_AISTUDIO_ACCOUNTS": "acct-1,acct-2"}, clear=False), \
-             mock.patch.object(headless_resume, "_is_aistudio_account_exhausted_today", side_effect=lambda acct: acct == "acct-1"), \
+             mock.patch.object(headless_resume, "_aistudio_account_quota_hold", side_effect=lambda acct, *_a: {"quota_kind": "daily"} if acct == "acct-1" else None), \
              mock.patch.object(headless_resume, "_run_aistudio_web_single") as m_single:
             headless_resume._aistudio_busy_add("acct-2", 1)
             try:

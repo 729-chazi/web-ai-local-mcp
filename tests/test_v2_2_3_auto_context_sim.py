@@ -24,10 +24,13 @@ def _load_delegate_cli():
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    # 测试不读开发机 .env 里的全局规则文件（v2.4.1 起每次复审会带上）
-    mod._configured_rule_files = lambda: []
+    # Fake model text must not be written into the real raw-debug directory.
+    parse_json = mod._extract_json_object_from_text
+    mod._extract_json_object_from_text = lambda raw_text, *, save_debug=True: parse_json(raw_text, save_debug=False)
     mod._read_manual_round_limit = lambda: None
     mod._append_round_audit = lambda *a, **k: None
+    # 测试不读开发机 .env 里的全局规则文件（v2.4.1 起每次复审会带上）
+    mod._configured_rule_files = lambda: []
     return mod
 
 
@@ -251,7 +254,7 @@ class TestSimulatorAutoCapture(unittest.TestCase):
             png_path, is_temp = delegate_cli._capture_ios_simulator(
                 cwd=self.cwd,
                 device="booted",
-                bundle_id="com.example.MyApp",
+                bundle_id="com.example.DemoApp",
                 launch_args=["-ui-screen", "badges"],
                 wait_seconds=45.0,
             )
@@ -266,7 +269,7 @@ class TestSimulatorAutoCapture(unittest.TestCase):
                         "launch",
                         "--terminate-running-process",
                         "booted",
-                        "com.example.MyApp",
+                        "com.example.DemoApp",
                         "-ui-screen",
                         "badges",
                     ],
@@ -331,23 +334,53 @@ class TestSimulatorAutoCapture(unittest.TestCase):
                 created_tmp.append(p)
             return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
 
+        bound = {}
+
         def fake_http_json(_opener, method, url, origin, payload=None, **_kwargs):
             if url.endswith("/activity/delegate/aistudio-web"):
-                return 429, {"ok": False, "reason": "quota_exceeded", "error": "daily quota reached"}
+                return 429, {"ok": False, "reason": "quota_exceeded", "error": "daily quota reached", "submission_state": "rejected"}
             if url.endswith("/activity/delegate/tasks") and method == "POST":
                 atts = payload.get("attachments") or []
                 gemini_web_attachments.extend(atts)
                 # File must still exist during fallback dispatch
                 self.assertEqual(len(atts), 1)
                 self.assertTrue(Path(atts[0]).is_file())
-                return 201, {"ok": True, "task": {"task_id": "t_fb_1", "state": "pending"}}
-            if "/activity/delegate/tasks/t_fb_1" in url and method == "GET":
+                bound.update(
+                    token=str(payload.get("control_request_token") or ""),
+                    cwd=payload.get("cwd") or "",
+                    mode=payload.get("mode") or "visual-acceptance",
+                    prompt=str(payload.get("prompt") or "").strip(),
+                    account_id=str(payload.get("account_id") or ""),
+                )
+                return 201, {
+                    "ok": True,
+                    "control_request_token": bound["token"],
+                    "task": {
+                        "task_id": "dt-0000fb01",
+                        "created_at": "2026-12-20 12:00:00",
+                        "cwd": bound["cwd"],
+                        "mode": bound["mode"],
+                        "prompt": bound["prompt"],
+                        "account_id": bound["account_id"],
+                        "state": "pending",
+                        "is_terminal": False,
+                    },
+                }
+            if "/activity/delegate/tasks/dt-0000fb01" in url and method == "GET":
                 return 200, {
                     "ok": True,
+                    "control_request_token": bound["token"],
                     "task": {
-                        "task_id": "t_fb_1",
+                        "task_id": "dt-0000fb01",
+                        "created_at": "2026-12-20 12:00:00",
+                        "cwd": bound["cwd"],
+                        "mode": bound["mode"],
+                        "prompt": bound["prompt"],
+                        "account_id": bound["account_id"],
                         "state": "passed",
+                        "is_terminal": True,
                         "report": {
+                            "task_id": "dt-0000fb01",
                             "status": "passed",
                             "summary": "Gemini Web fallback verified screenshot.",
                             "tests_passed": True,
@@ -475,6 +508,25 @@ class TestServerAiStudioPromptCeiling(unittest.TestCase):
                 self.assertIn("prompt_too_large", resp_big.body.decode("utf-8"))
         finally:
             server.ENABLE_DELEGATE = orig_enable
+
+
+
+
+# These tests use the real local result writer; isolate it even outside the offline sandbox.
+def setUpModule():
+    import tempfile
+    from pathlib import Path
+    from unittest.mock import patch
+    import delegate_records
+    global _private_records_tmp, _private_records_patch
+    _private_records_tmp = tempfile.TemporaryDirectory()
+    _private_records_patch = patch.object(delegate_records, "RECORD_HOME", Path(_private_records_tmp.name) / "private")
+    _private_records_patch.start()
+
+
+def tearDownModule():
+    _private_records_patch.stop()
+    _private_records_tmp.cleanup()
 
 
 if __name__ == "__main__":

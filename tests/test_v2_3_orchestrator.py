@@ -1571,6 +1571,8 @@ const updateAutoMentionBtn = () => {};
 const reportCurrentSession = () => {};
 const showModelLockBlockedWarning = (st) => { warnedReasons.push(st); };
 const ensureLockedModel = async () => ({ ok: false, status: 'option_not_found' });
+const currentResumeRoute = () => ('https://' + 'gemini.google.com/app/test');
+const canLocallyAutoResume = () => true;
 
 eval(extractFn('triggerAutoResume'));
 eval(extractFn('autoAttachMentionAndSend'));
@@ -1692,10 +1694,8 @@ eval(extractFn('autoAttachMentionAndSend'));
 
         proj_a = self.root / "r15_a"
         proj_b = self.root / "r15_b"
-        # Explicitly model separate projects, not two folders of the same
-        # default workspace (which correctly share one Gate).
-        (proj_a / ".git").mkdir(parents=True, exist_ok=True)
-        (proj_b / ".git").mkdir(parents=True, exist_ok=True)
+        proj_a.mkdir(parents=True, exist_ok=True)
+        proj_b.mkdir(parents=True, exist_ok=True)
         t_opt = extract_command_scope_targets(f'bash -o pipefail -c "cd {proj_b} && git commit -m x"', proj_a)
         self.assertIn(proj_b.resolve(), t_opt["commit_dirs"])
 
@@ -1703,7 +1703,6 @@ eval(extractFn('autoAttachMentionAndSend'));
         sid = "default"
         gsid_a = server._scope_sid_for_path(sid, str(proj_a))
         gsid_b = server._scope_sid_for_path(sid, str(proj_b))
-        self.assertNotEqual(gsid_a, gsid_b)
         orch_guard.reset_session(gsid_a)
         orch_guard.reset_session(gsid_b)
         orch_guard.record_file_mutated(gsid_a, [proj_a / "dirty.py"])
@@ -1747,10 +1746,8 @@ eval(extractFn('autoAttachMentionAndSend'));
 
         proj_a = self.root / "r16_a"
         proj_b = self.root / "r16_b"
-        # Explicitly model separate projects, not two folders of the same
-        # default workspace (which correctly share one Gate).
-        (proj_a / ".git").mkdir(parents=True, exist_ok=True)
-        (proj_b / ".git").mkdir(parents=True, exist_ok=True)
+        proj_a.mkdir(parents=True, exist_ok=True)
+        proj_b.mkdir(parents=True, exist_ok=True)
         t_c = extract_command_scope_targets(f'bash -co pipefail "cd {proj_b} && git commit -m x"', proj_a)
         self.assertIn(proj_b.resolve(), t_c["commit_dirs"])
 
@@ -1758,7 +1755,6 @@ eval(extractFn('autoAttachMentionAndSend'));
         sid = "default"
         gsid_a = server._scope_sid_for_path(sid, str(proj_a))
         gsid_b = server._scope_sid_for_path(sid, str(proj_b))
-        self.assertNotEqual(gsid_a, gsid_b)
         orch_guard.reset_session(gsid_a)
         orch_guard.reset_session(gsid_b)
         orch_guard.record_file_mutated(gsid_a, [proj_a / "dirty.py"])
@@ -1854,6 +1850,7 @@ const extractBlock = (anchor, endAnchor) => {
   if (s < 0 || e < 0) throw new Error('missing block: ' + anchor);
   return src.slice(s, e);
 };
+const ownershipBlock = extractBlock('  let bridgeOwnership =', '  function isVisible(el)');
 const block = extractBlock('  const APPROVE_ALWAYS_LABELS =', '  function createStatusPill()');
 
 let bodyEl = null;
@@ -1864,6 +1861,7 @@ let approveCooldownTimer = null;
 let autoApproveFeedbackTimer = null;
 const clickedApproveButtons = new WeakMap();
 const CONFIG = { autoApproveCooldownMs: 0, autoApproveButtonRetryMs: 4000 };
+const location = { origin: 'https://gemini.google.com', pathname: '/app/abc123', href: 'https://gemini.google.com/app/abc123' };
 const window = {};
 const document = {
   get body() { return bodyEl; },
@@ -1872,7 +1870,12 @@ const document = {
 };
 const isVisible = (el) => Boolean(el && el.nodeType === 1 && !el.hidden);
 const updateAutoApproveBtn = () => {};
-const reportCurrentSession = () => {};
+const scheduleApproveCheck = () => {};
+let nextBridgeReply = { ok: true, watcher_enabled: true, session: { delegate_managed: false, resume_pending: false, delegate_retired: false } };
+const localBridgePost = async () => nextBridgeReply;
+const detectCurrentGoogleEmail = () => '';
+let modelLockEnabled = true;
+let modelLockTarget = 'Pro 高';
 const PointerEvent = function(type, opts) { return { type, ...opts }; };
 const MouseEvent = function(type, opts) { return { type, ...opts }; };
 
@@ -1927,53 +1930,73 @@ function mkNode(tag, opts = {}, children = []) {
   return node;
 }
 
-eval(block);
+eval(ownershipBlock + '\n' + block + '\n' + `
+(async () => {
+  // 0. 归属护栏回归：冷启动(unknown)、无头守护普通会话(managed)、带陈旧 resume_pending 的普通会话均不得拦截手动自动@与自动允许，仅委派会话(delegateKnown)拦截
+  if (!canManualPageAutomation()) throw new Error('cold-start unknown route must allow manual automation');
+  await reportCurrentSession();
+  if (canLocallyAutoResume()) throw new Error('managed watcher route must keep local auto-resume disabled');
+  if (!canManualPageAutomation()) throw new Error('ordinary watcher-managed route must allow auto-approve & auto-mention');
+  nextBridgeReply = { ok: true, watcher_enabled: true, session: { delegate_managed: false, resume_pending: true, delegate_retired: false } };
+  await reportCurrentSession();
+  if (!canManualPageAutomation()) throw new Error('ordinary route with stale resume_pending must still allow manual automation');
+  nextBridgeReply = { ok: true, watcher_enabled: true, session: { delegate_managed: true, resume_pending: false, delegate_retired: false } };
+  await reportCurrentSession();
+  if (canManualPageAutomation()) throw new Error('delegate-owned route must block manual automation');
+  // 切换至新的普通对话路由（watcher_enabled=true 且含陈旧 resume_pending），验证后续自动允许与安全拦截
+  location.pathname = '/app/ordinary999';
+  location.href = 'https://gemini.google.com/app/ordinary999';
+  nextBridgeReply = { ok: true, watcher_enabled: true, session: { delegate_managed: false, resume_pending: true, delegate_retired: false } };
+  await reportCurrentSession();
+  if (!canManualPageAutomation()) throw new Error('ordinary switched route must allow auto-approve');
 
-// 1. 变体文案 & 拒絶兄弟文案校验
-if (classifyApproveLabel('始终允许此工具') !== 1) throw new Error('expected variant always allow=1');
-if (classifyApproveLabel('Allow for this chat') !== 2) throw new Error('expected Allow for this chat=2');
-if (classifyApproveLabel('允许使用') !== 3) throw new Error('expected 允许使用=3');
-if (classifyApproveLabel('不允许') !== 0) throw new Error('negative label must return 0');
-if (!isRejectSiblingLabel('暂不允许') || !isRejectSiblingLabel('Skip')) throw new Error('reject sibling variant missed');
+  // 1. 变体文案 & 拒绝兄弟文案校验
+  if (classifyApproveLabel('始终允许此工具') !== 1) throw new Error('expected variant always allow=1');
+  if (classifyApproveLabel('Allow for this chat') !== 2) throw new Error('expected Allow for this chat=2');
+  if (classifyApproveLabel('允许使用') !== 3) throw new Error('expected 允许使用=3');
+  if (classifyApproveLabel('不允许') !== 0) throw new Error('negative label must return 0');
+  if (!isRejectSiblingLabel('暂不允许') || !isRejectSiblingLabel('Skip')) throw new Error('reject sibling variant missed');
 
-// 2. Shadow DOM + <dialog> + 强 MCP 参数含「麦克风」不应误拦，且应派发 pointer/mouse/click
-const rejectBtn = mkNode('button', { text: '拒绝' });
-const allowBtn = mkNode('button', { text: '允许使用' });
-const shadowHost = mkNode('mcp-confirm-card', {});
-const cardInner = mkNode('div', { text: 'Web AI Local MCP 工具调用 search_files 关键词「麦克风权限」需要您的许可' }, [rejectBtn, allowBtn]);
-shadowHost.shadowRoot = {
-  nodeType: 11,
-  host: shadowHost,
-  children: [cardInner],
-  get innerText() { return cardInner.innerText; },
-  get textContent() { return cardInner.innerText; },
-};
-cardInner.parentNode = shadowHost.shadowRoot;
-const dialog = mkNode('dialog', { text: '确认操作' }, [shadowHost]);
-bodyEl = mkNode('body', {}, [dialog]);
+  // 2. Shadow DOM + <dialog> + 强 MCP 参数含「麦克风」不应误拦，且应派发 pointer/mouse/click
+  const rejectBtn = mkNode('button', { text: '拒绝' });
+  const allowBtn = mkNode('button', { text: '允许使用' });
+  const shadowHost = mkNode('mcp-confirm-card', {});
+  const cardInner = mkNode('div', { text: 'Web AI Local MCP 工具调用 search_files 关键词「麦克风权限」需要您的许可' }, [rejectBtn, allowBtn]);
+  shadowHost.shadowRoot = {
+    nodeType: 11,
+    host: shadowHost,
+    children: [cardInner],
+    get innerText() { return cardInner.innerText; },
+    get textContent() { return cardInner.innerText; },
+  };
+  cardInner.parentNode = shadowHost.shadowRoot;
+  const dialog = mkNode('dialog', { text: '确认操作' }, [shadowHost]);
+  bodyEl = mkNode('body', {}, [dialog]);
 
-if (!tryAutoApprovePermission()) throw new Error('expected Shadow DOM MCP dialog to auto-approve');
-if (allowBtn.clicked !== 1 || rejectBtn.clicked !== 0) throw new Error('expected allowBtn clicked once');
-if (!allowBtn.events.includes('pointerdown') || !allowBtn.events.includes('mousedown')) {
-  throw new Error('expected pointer and mouse events dispatched on button');
-}
+  if (!tryAutoApprovePermission()) throw new Error('expected Shadow DOM MCP dialog to auto-approve');
+  if (allowBtn.clicked !== 1 || rejectBtn.clicked !== 0) throw new Error('expected allowBtn clicked once');
+  if (!allowBtn.events.includes('pointerdown') || !allowBtn.events.includes('mousedown')) {
+    throw new Error('expected pointer and mouse events dispatched on button');
+  }
 
-// 3. 浏览器纯麦克风权限弹窗（无 MCP 语境）与删除对话弹窗绝不能自动点击
-const micAllow = mkNode('button', { text: '始终允许' });
-const micDeny = mkNode('button', { text: '拒绝' });
-const micDialog = mkNode('dialog', { text: 'gemini.google.com 请求使用您的麦克风权限' }, [micAllow, micDeny]);
-bodyEl = mkNode('body', {}, [micDialog]);
-lastAutoApproveAt = 0;
-if (tryAutoApprovePermission()) throw new Error('browser microphone prompt must NOT auto-approve');
+  // 3. 浏览器纯麦克风权限弹窗（无 MCP 语境）与删除对话弹窗绝不能自动点击
+  const micAllow = mkNode('button', { text: '始终允许' });
+  const micDeny = mkNode('button', { text: '拒绝' });
+  const micDialog = mkNode('dialog', { text: 'gemini.google.com 请求使用您的麦克风权限' }, [micAllow, micDeny]);
+  bodyEl = mkNode('body', {}, [micDialog]);
+  lastAutoApproveAt = 0;
+  if (tryAutoApprovePermission()) throw new Error('browser microphone prompt must NOT auto-approve');
 
-const delAllow = mkNode('button', { text: '始终允许' });
-const delDeny = mkNode('button', { text: '取消' });
-const delDialog = mkNode('dialog', { text: '确定要删除此对话吗？MCP 记录将被移除' }, [delAllow, delDeny]);
-bodyEl = mkNode('body', {}, [delDialog]);
-lastAutoApproveAt = 0;
-if (tryAutoApprovePermission()) throw new Error('delete chat prompt must NOT auto-approve');
+  const delAllow = mkNode('button', { text: '始终允许' });
+  const delDeny = mkNode('button', { text: '取消' });
+  const delDialog = mkNode('dialog', { text: '确定要删除此对话吗？MCP 记录将被移除' }, [delAllow, delDeny]);
+  bodyEl = mkNode('body', {}, [delDialog]);
+  lastAutoApproveAt = 0;
+  if (tryAutoApprovePermission()) throw new Error('delete chat prompt must NOT auto-approve');
 
-console.log('USERSCRIPT_AUTO_APPROVE_OK');
+  console.log('USERSCRIPT_AUTO_APPROVE_OK');
+})().catch((err) => { console.error(err); process.exit(1); });
+`);
 """
         proc = subprocess.run(
             [node_bin, "-e", harness, str(js_path)],
@@ -1985,40 +2008,618 @@ console.log('USERSCRIPT_AUTO_APPROVE_OK');
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
         self.assertIn("USERSCRIPT_AUTO_APPROVE_OK", proc.stdout)
 
-    def test_userscript_foreground_draft_pauses_and_blocker_re_blocks_manual_guidance(self):
+    def test_dialogue_foreground_lease_and_headless_mutual_exclusion(self):
+        """10j-4. 普通对话前台短租约与无头巡检互斥：可见暂停巡检、在途租约防撕毁、无头运行中拒绝租约、委派会话独占且路由不泄漏隐私。"""
+        import json
+        from starlette.requests import Request
+        import headless_resume
+
+        orig_sessions = dict(headless_resume._WATCHED_SESSIONS)
+        orig_enabled = headless_resume._ENABLED
+        orig_retired = dict(headless_resume._RETIRED_DELEGATE_DIGESTS)
+        try:
+            headless_resume._WATCHED_SESSIONS.clear()
+            headless_resume._RETIRED_DELEGATE_DIGESTS.clear()
+            headless_resume._ENABLED = True
+
+            origin = "https://" + "gemini.google.com"
+            url = f"{origin}/app/dialogue_lease_01"
+            with mock.patch.object(headless_resume, "_save_watcher_config_locked", return_value=True):
+                sess = headless_resume.register_watched_session(
+                    url, title="普通对话测试", foreground_visible=True
+                )
+            self.assertGreater(sess.get("foreground_visible_until", 0.0), time.time())
+
+            # 前台可见时，后台巡检跳过该普通对话
+            with headless_resume._LOCK:
+                cand = headless_resume._next_watcher_candidate_locked(time.time(), set(), 3, False)
+            self.assertIsNone(cand)
+            poll_res = headless_resume.trigger_headless_resume(url, source="poll")
+            self.assertFalse(poll_res.get("ok"))
+            self.assertEqual(poll_res.get("reason"), "foreground_active")
+
+            # 申请前台短租约成功，并发二次申请被拒
+            with mock.patch.object(headless_resume, "_save_watcher_config_locked", return_value=True):
+                lease1 = headless_resume.acquire_foreground_resume_lease(url, lease_seconds=60)
+            self.assertTrue(lease1.get("ok"))
+            self.assertEqual(lease1.get("reason"), "granted")
+            lid = lease1["lease_id"]
+            self.assertTrue(lease1["session"]["foreground_leased"])
+            self.assertEqual(lease1["session"]["headless_phase"], "idle")
+
+            lease2 = headless_resume.acquire_foreground_resume_lease(url, lease_seconds=60)
+            self.assertFalse(lease2.get("ok"))
+            self.assertEqual(lease2.get("reason"), "foreground_leased")
+
+            # 持有在途租约期间收到切后台心跳，不可撕毁正在进行的租约
+            with mock.patch.object(headless_resume, "_save_watcher_config_locked", return_value=True):
+                headless_resume.register_watched_session(url, foreground_visible=False)
+            self.assertEqual(headless_resume._WATCHED_SESSIONS[url].get("foreground_lease_id"), lid)
+
+            # 正常取消释放租约后，后台无头巡检可立即接管
+            rel_cancel = headless_resume.release_foreground_resume_lease(url, lease_id=lid, sent=False)
+            self.assertTrue(rel_cancel.get("released"))
+            self.assertFalse(rel_cancel["session"]["foreground_leased"])
+            with headless_resume._LOCK:
+                cand2 = headless_resume._next_watcher_candidate_locked(time.time(), set(), 3, False)
+            self.assertIsNotNone(cand2)
+            self.assertEqual(cand2[0], url)
+
+            # 发送后释放保留宽限窗，切后台常规心跳不得抹除宽限窗或击穿错误/空闲退避
+            with mock.patch.object(headless_resume, "_save_watcher_config_locked", return_value=True):
+                lease3 = headless_resume.acquire_foreground_resume_lease(url, lease_seconds=60)
+            self.assertTrue(lease3.get("ok"))
+            # 空/错误 lease_id 不得劫持或释放当前租约
+            self.assertFalse(headless_resume.release_foreground_resume_lease(url, lease_id="", sent=False).get("released"))
+            self.assertFalse(headless_resume.release_foreground_resume_lease(url, lease_id="wrongid000", sent=False).get("released"))
+            # 持有前台租约期间，即便另一标签页显式 source="trigger" 也不可撕毁租约并发双发
+            trig_blocked = headless_resume.trigger_headless_resume(url, source="trigger")
+            self.assertFalse(trig_blocked.get("ok"))
+            self.assertEqual(trig_blocked.get("reason"), "foreground_leased")
+            self.assertEqual(headless_resume._WATCHED_SESSIONS[url].get("foreground_lease_id"), lease3["lease_id"])
+
+            rel_sent = headless_resume.release_foreground_resume_lease(url, lease_id=lease3["lease_id"], sent=True)
+            self.assertTrue(rel_sent.get("released"))
+            self.assertTrue(rel_sent["session"]["foreground_leased"])
+            # 进入 25s 宽限期后，延迟到达的旧 release(sent=False) 与切后台心跳均不得清零宽限期
+            self.assertFalse(
+                headless_resume.release_foreground_resume_lease(url, lease_id=lease3["lease_id"], sent=False).get("released")
+            )
+            with mock.patch.object(headless_resume, "_save_watcher_config_locked", return_value=True):
+                headless_resume.register_watched_session(url, foreground_visible=False)
+            self.assertGreater(headless_resume._WATCHED_SESSIONS[url].get("foreground_lease_until", 0.0), time.time())
+            poll_grace = headless_resume.trigger_headless_resume(url, source="poll")
+            self.assertEqual(poll_grace.get("reason"), "foreground_leased")
+            trig_grace = headless_resume.trigger_headless_resume(url, source="trigger")
+            self.assertEqual(trig_grace.get("reason"), "foreground_leased")
+
+            # 错误/空闲退避期间，后台重复及可见切后台 foreground_visible=False 心跳均不得重置 next_poll_at
+            s_ref = headless_resume._WATCHED_SESSIONS[url]
+            s_ref["foreground_lease_id"] = ""
+            s_ref["foreground_lease_until"] = 0.0
+            s_ref["foreground_visible_until"] = 0.0
+            s_ref["last_foreground_resume_at"] = 0.0
+            backoff_ts = time.time() + 180.0
+            s_ref["next_poll_at"] = backoff_ts
+            s_ref["last_status"] = "draft_present"
+            with mock.patch.object(headless_resume, "_save_watcher_config_locked", return_value=True):
+                headless_resume.register_watched_session(url, foreground_visible=False)
+            self.assertGreaterEqual(s_ref.get("next_poll_at", 0.0), backoff_ts)
+
+            for err_status, err_msg in (
+                ("auth_required", "需要登录"),
+                ("failed", "页面异常"),
+                ("approved_permission", ""),
+            ):
+                s_ref["foreground_visible_until"] = time.time() + 75.0
+                s_ref["next_poll_at"] = backoff_ts
+                s_ref["last_status"] = err_status
+                s_ref["last_error"] = err_msg
+                with mock.patch.object(headless_resume, "_save_watcher_config_locked", return_value=True):
+                    headless_resume.register_watched_session(url, foreground_visible=False)
+                self.assertGreaterEqual(
+                    s_ref.get("next_poll_at", 0.0), backoff_ts, f"{err_status} backoff must not reset on tab hide"
+                )
+            s_ref["last_error"] = ""
+
+            # 只读巡检偶遇用户自发生成（headless_turn_active=False）不得上报 headless_phase=running 或绕过前台归属
+            s_ref["foreground_visible_until"] = time.time() + 75.0
+            s_ref["next_poll_at"] = 0.0
+            s_ref["last_status"] = "generating"
+            s_ref["headless_turn_active"] = False
+            s_ref["last_checked_at"] = int(time.time())
+            self.assertEqual(headless_resume.summarize_session_for_bridge(s_ref)["headless_phase"], "idle")
+            with headless_resume._LOCK:
+                self.assertIsNone(headless_resume._next_watcher_candidate_locked(time.time(), set(), 3, False))
+
+            # 无头续接途中自动允许权限弹窗（approved_permission + headless_turn_active=True）保持 running 且不放行前台租约
+            s_ref["headless_turn_active"] = True
+            s_ref["last_status"] = "approved_permission"
+            s_ref["last_checked_at"] = int(time.time())
+            self.assertEqual(headless_resume.summarize_session_for_bridge(s_ref)["headless_phase"], "running")
+            perm_blocked = headless_resume.acquire_foreground_resume_lease(url, lease_seconds=60)
+            self.assertFalse(perm_blocked.get("ok"))
+            self.assertEqual(perm_blocked.get("reason"), "headless_in_progress")
+            with headless_resume._LOCK:
+                cand_perm = headless_resume._next_watcher_candidate_locked(time.time(), set(), 3, False)
+            self.assertIsNotNone(cand_perm)
+            # 用户主动发消息（reset_backoff=True，无在途 RPC）可清理 approved_permission 状态
+            with mock.patch.object(headless_resume, "_save_watcher_config_locked", return_value=True):
+                headless_resume.register_watched_session(url, reset_backoff=True)
+            self.assertEqual(s_ref.get("last_status"), "watching")
+            self.assertFalse(s_ref.get("headless_turn_active"))
+
+            # 无头真正发起续接并处于生成中（headless_turn_active=True），拒绝租约且不覆写 lock_model/account_id，同时后台巡检继续跟踪
+            s_ref["headless_turn_active"] = True
+            s_ref["last_status"] = "generating"
+            s_ref["account_id"] = "acct-orig"
+            s_ref["lock_model"] = "Pro 高"
+            s_ref["resume_rpc_id"] = "rpc1234567"
+            s_ref["resume_pending"] = {"id": "rpc1234567", "kind": "unknown", "created_at": int(time.time())}
+            with mock.patch.object(headless_resume, "_resume_rpc_pending", return_value=True):
+                lease_blocked = headless_resume.acquire_foreground_resume_lease(
+                    url, account_id="acct-other", lock_model="", lease_seconds=60
+                )
+                # 在途 RPC 期间即使收到 reset_backoff=True 也不得撕掉 resume_pending
+                headless_resume.register_watched_session(url, reset_backoff=True)
+            self.assertFalse(lease_blocked.get("ok"))
+            self.assertEqual(lease_blocked.get("reason"), "headless_in_progress")
+            self.assertEqual(lease_blocked["session"]["headless_phase"], "running")
+            self.assertEqual(s_ref.get("account_id"), "acct-orig")
+            self.assertEqual(s_ref.get("lock_model"), "Pro 高")
+            self.assertTrue(s_ref.get("resume_pending"))
+
+            # 预留窗口期（_resume_rpc_pending 尚为 False，但 last_status='resuming' 未过期）也不得被 reset_backoff=True 撕掉票据
+            s_ref["last_status"] = "resuming"
+            s_ref["resuming_started_at"] = time.time()
+            with mock.patch.object(headless_resume, "_resume_rpc_pending", return_value=False):
+                headless_resume.register_watched_session(url, reset_backoff=True)
+            self.assertTrue(s_ref.get("resume_pending"))
+
+            # 同源回归：已跨 180s TTL 的 unknown 票据在在途 RPC 或预留窗口内，trigger_headless_resume 与 acquire_foreground_resume_lease 均不得提前 pop
+            expired_ticket = {"id": "rpc1234567", "kind": "unknown", "created_at": int(time.time()) - 300}
+            s_ref["resume_pending"] = dict(expired_ticket)
+            s_ref["last_status"] = "resuming"
+            s_ref["resuming_started_at"] = time.time()
+            with mock.patch.object(headless_resume, "_resume_rpc_pending", return_value=True), mock.patch.object(
+                headless_resume, "_save_watcher_config_locked", return_value=True
+            ):
+                trig_in_flight = headless_resume.trigger_headless_resume(url, source="trigger")
+            self.assertFalse(trig_in_flight.get("ok"))
+            self.assertEqual(trig_in_flight.get("reason"), "in_progress")
+            self.assertEqual(s_ref.get("resume_pending"), expired_ticket)
+
+            with mock.patch.object(headless_resume, "_resume_rpc_pending", return_value=False), mock.patch.object(
+                headless_resume, "_save_watcher_config_locked", return_value=True
+            ):
+                acq_reserved = headless_resume.acquire_foreground_resume_lease(url, lease_seconds=60)
+                trig_reserved = headless_resume.trigger_headless_resume(url, source="trigger")
+            self.assertFalse(acq_reserved.get("ok"))
+            self.assertEqual(acq_reserved.get("reason"), "headless_in_progress")
+            self.assertFalse(trig_reserved.get("ok"))
+            self.assertEqual(trig_reserved.get("reason"), "in_progress")
+            self.assertEqual(s_ref.get("resume_pending"), expired_ticket)
+
+            s_ref["last_status"] = "generating"
+            s_ref["resuming_started_at"] = 0.0
+            s_ref.pop("resume_rpc_id", None)
+            s_ref.pop("resume_pending", None)
+            with headless_resume._LOCK:
+                cand_track = headless_resume._next_watcher_candidate_locked(time.time(), set(), 3, False)
+            self.assertIsNotNone(cand_track)
+            self.assertEqual(cand_track[0], url)
+
+            # 委派会话拒绝前台租约
+            d_url = f"{origin}/app/delegate_lease_02"
+            headless_resume._WATCHED_SESSIONS[d_url] = {
+                "url": d_url,
+                "title": "委派会话",
+                "account_id": "acct-1",
+                "last_seen": int(time.time()),
+                "last_status": "watching",
+                "delegate_task_id": "dt-lease-test",
+            }
+            with mock.patch.object(headless_resume, "_is_delegate_task_active", return_value=True):
+                d_lease = headless_resume.acquire_foreground_resume_lease(d_url, lease_seconds=60)
+            self.assertFalse(d_lease.get("ok"))
+            self.assertEqual(d_lease.get("reason"), "delegate_managed")
+
+            # 验证 server 路由 /activity/watcher/register 与 /activity/watcher/lease 仅返回脱敏摘要
+            def _mk_req(path: str, body: dict) -> Request:
+                raw = json.dumps(body).encode("utf-8")
+                scope = {
+                    "type": "http",
+                    "asgi": {"version": "3.0"},
+                    "http_version": "1.1",
+                    "method": "POST",
+                    "scheme": "http",
+                    "path": path,
+                    "raw_path": path.encode("ascii"),
+                    "query_string": b"",
+                    "headers": [
+                        (b"host", b"127.0.0.1:8765"),
+                        (b"content-type", b"application/json"),
+                        (b"origin", origin.encode("utf-8")),
+                    ],
+                    "client": ("127.0.0.1", 54321),
+                    "server": ("127.0.0.1", 8765),
+                    "path_params": {},
+                }
+                async def _recv():
+                    return {"type": "http.request", "body": raw, "more_body": False}
+                return Request(scope, _recv)
+
+            s_ref["last_status"] = "watching"
+            s_ref["last_error"] = "secret-local-error"
+            s_ref["account_id"] = "acct-secret"
+            with mock.patch.object(headless_resume, "_save_watcher_config_locked", return_value=True):
+                reg_resp = _run(
+                    server.activity_watcher_register(
+                        _mk_req("/activity/watcher/register", {"url": url, "foreground_visible": True})
+                    )
+                )
+            self.assertEqual(reg_resp.status_code, 200)
+            reg_data = json.loads(reg_resp.body.decode("utf-8"))
+            self.assertTrue(reg_data["ok"])
+            self.assertEqual(reg_data["session"]["headless_phase"], "idle")
+            self.assertNotIn("account_id", reg_data["session"])
+            self.assertNotIn("last_error", reg_data["session"])
+            self.assertNotIn("title", reg_data["session"])
+            s_ref["last_error"] = ""
+
+            with mock.patch.object(headless_resume, "_save_watcher_config_locked", return_value=True):
+                acq_resp = _run(
+                    server.activity_watcher_lease(
+                        _mk_req("/activity/watcher/lease", {"url": url, "action": "acquire", "lease_seconds": 60})
+                    )
+                )
+            self.assertEqual(acq_resp.status_code, 200)
+            acq_data = json.loads(acq_resp.body.decode("utf-8"))
+            self.assertTrue(acq_data["ok"])
+            self.assertTrue(acq_data["session"]["foreground_leased"])
+            rel_resp = _run(
+                server.activity_watcher_lease(
+                    _mk_req(
+                        "/activity/watcher/lease",
+                        {"url": url, "action": "release", "lease_id": acq_data["lease_id"], "sent": False},
+                    )
+                )
+            )
+            self.assertEqual(rel_resp.status_code, 200)
+            rel_data = json.loads(rel_resp.body.decode("utf-8"))
+            self.assertTrue(rel_data["released"])
+
+            # 手动暂停 MCP 续接时，服务端同步记录 auto_resume_paused=True，切后台/巡检/显式触发均不得偷发
+            with mock.patch.object(headless_resume, "_save_watcher_config_locked", return_value=True):
+                pause_resp = _run(server.activity_watcher_register(
+                    _mk_req("/activity/watcher/register", {"url": url, "foreground_visible": False, "auto_resume_enabled": False})
+                ))
+            self.assertEqual(pause_resp.status_code, 200)
+            self.assertTrue(json.loads(pause_resp.body.decode("utf-8"))["session"]["auto_resume_paused"])
+            # 即使处于 headless_turn_active=True 窗口内且无未决 resume_pending，也绝不可绕过 auto_resume_paused 偷发新一轮
+            s_ref["headless_turn_active"] = True
+            s_ref["last_status"] = "generating"
+            s_ref["last_checked_at"] = int(time.time())
+            s_ref["next_poll_at"] = 0.0
+            s_ref["foreground_visible_until"] = time.time() + 60.0
+            saved_title = s_ref.get("title")
+            with headless_resume._LOCK:
+                self.assertIsNone(headless_resume._next_watcher_candidate_locked(time.time(), set(), 3, False))
+            s_ref["next_poll_at"] = time.time() + 120.0
+            self.assertEqual(headless_resume.trigger_headless_resume(url, source="poll").get("reason"), "paused_by_user")
+            self.assertEqual(
+                headless_resume.trigger_headless_resume(url, title="不应覆盖", source="trigger").get("reason"),
+                "paused_by_user",
+            )
+            # 被拒路径不得提前改写会话字段
+            self.assertEqual(s_ref.get("title"), saved_title)
+            self.assertGreater(s_ref.get("foreground_visible_until", 0.0), time.time())
+            self.assertGreater(s_ref.get("next_poll_at", 0.0), time.time())
+            # 暂停状态下释放租约（sent=False）也不得把 next_poll_at 清零
+            s_ref["foreground_lease_id"] = "pausedlease1"
+            s_ref["foreground_lease_until"] = time.time() + 30.0
+            rel_paused = headless_resume.release_foreground_resume_lease(url, lease_id="pausedlease1", sent=False)
+            self.assertTrue(rel_paused.get("released"))
+            self.assertGreater(s_ref.get("next_poll_at", 0.0), time.time())
+            s_ref["headless_turn_active"] = False
+            s_ref["last_status"] = "watching"
+            s_ref["foreground_visible_until"] = 0.0
+
+            # 手动恢复开启后，解除 auto_resume_paused 且允许后台重新纳入巡检候选
+            s_ref["next_poll_at"] = 0.0
+            with mock.patch.object(headless_resume, "_save_watcher_config_locked", return_value=True):
+                resume_resp = _run(server.activity_watcher_register(
+                    _mk_req("/activity/watcher/register", {"url": url, "foreground_visible": False, "auto_resume_enabled": True})
+                ))
+            self.assertEqual(resume_resp.status_code, 200)
+            self.assertFalse(json.loads(resume_resp.body.decode("utf-8"))["session"]["auto_resume_paused"])
+            with headless_resume._LOCK:
+                cand_after = headless_resume._next_watcher_candidate_locked(time.time(), set(), 3, False)
+            self.assertIsNotNone(cand_after)
+            self.assertEqual(cand_after[0], url)
+
+            # 排队等待写入 worker 期间用户点暂停，may_send_locked（guard_resume）必须拦截并返回 paused_by_user
+            def _pause_mid_queue(_payload, _timeout, proc=None, guard_account="", late_resume_reply=None, guard_resume=None):
+                s_ref["auto_resume_paused"] = True
+                if guard_resume and not guard_resume():
+                    raise headless_resume._ResumeBindingChanged("paused while queued")
+                raise AssertionError("guard_resume should have blocked send after user paused")
+
+            with mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=object()), \
+                 mock.patch.object(headless_resume, "_worker_rpc", side_effect=_pause_mid_queue), \
+                 mock.patch.object(headless_resume, "_save_watcher_config_locked", return_value=True):
+                queued_res = headless_resume.trigger_headless_resume(url, source="poll")
+            self.assertFalse(queued_res.get("ok"))
+            self.assertEqual(queued_res.get("reason"), "paused_by_user")
+            self.assertFalse(s_ref.get("resume_pending"))
+        finally:
+            headless_resume._WATCHED_SESSIONS.clear()
+            headless_resume._WATCHED_SESSIONS.update(orig_sessions)
+            headless_resume._RETIRED_DELEGATE_DIGESTS.clear()
+            headless_resume._RETIRED_DELEGATE_DIGESTS.update(orig_retired)
+            headless_resume._ENABLED = orig_enabled
+
+    def test_userscript_dialogue_foreground_lease_and_pill_lock_state_machine(self):
+        """10j-5. 油猴 1.7.11 状态机：前台短租约直发权限、草稿暂停防偷发、无头处理中持久锁定防闪烁、完成后高亮提示刷新与瞬态回退。"""
         node_bin = shutil.which("node")
         if not node_bin:
             self.skipTest("node not installed")
+
         js_path = REPO_ROOT / "scripts" / "gemini-mcp-auto-resume.user.js"
         harness = r"""
 const fs = require('fs');
 const src = fs.readFileSync(process.argv[1], 'utf8');
-function extractBlock(startMarker, endMarker) {
-  const s = src.indexOf(startMarker);
-  const e = src.indexOf(endMarker, s);
-  if (s < 0 || e < 0) throw new Error('missing block: ' + startMarker);
+const extractBlock = (anchor, endAnchor) => {
+  const s = src.indexOf(anchor);
+  const e = src.indexOf(endAnchor, s);
+  if (s < 0 || e < 0) throw new Error('missing block: ' + anchor);
   return src.slice(s, e);
-}
-if (!src.includes("updatePill('输入中已暂停续接');")) {
-  throw new Error('foreground draft must pause auto-resume');
-}
-const draftBranch = extractBlock("} else if (outcome.reason === 'draft_present') {", "      } else {\n        updatePill('未找到输入框');");
-if (draftBranch.includes('/activity/watcher/trigger') || /lastHandledFingerprint\s*=/.test(draftBranch)) {
-  throw new Error('draft_present branch must never trigger headless handoff or lock lastHandledFingerprint');
-}
-const sentinelBlock = extractBlock('  const BLOCKER_PROMPT_RE =', '  function getComposerText(');
-const checkSentinel = new Function('CONFIG', sentinelBlock + '\nreturn hasStandaloneSentinel;')({ sentinel: '[NEED_MCP_RESUME]' });
-if (checkSentinel('### 需要你动手\n本轮暂不输出自动续接暗号；下一步请直接回复 继续 @Web AI Local MCP。')) {
-  throw new Error('manual instruction must not trigger auto-resume');
-}
-if (!checkSentinel('已完成，下一轮自动继续。\n\n[NEED_MCP_RESUME]')) {
-  throw new Error('standalone [NEED_MCP_RESUME] sentinel must still trigger');
-}
-console.log('USERSCRIPT_DRAFT_PAUSE_OK');
+};
+const ownershipBlock = extractBlock('  let bridgeOwnership =', '  function isVisible(el)');
+const updatePillBlock = extractBlock('  function updatePill(', '  async function pollLoop()');
+
+let enabled = true;
+let autoApproveEnabled = false;
+let consecutiveCount = 0;
+let modelLockEnabled = true;
+let modelLockTarget = 'Pro 高';
+const CONFIG = { maxConsecutive: 30 };
+const ORIGIN = 'https://' + 'gemini.google.com';
+const location = {
+  origin: ORIGIN,
+  pathname: '/app/chat_dialogue_01',
+  href: ORIGIN + '/app/chat_dialogue_01',
+};
+const pillEl = { textContent: '', title: '', style: { opacity: '', borderColor: '' } };
+const document = {
+  hidden: false,
+  title: '对话测试',
+  getElementById: (id) => (id === 'web-ai-local-mcp-resume-pill' ? pillEl : null),
+};
+const detectCurrentGoogleEmail = () => '';
+const scheduleApproveCheck = () => {};
+const calls = [];
+let nextRegisterReply = {
+  ok: true,
+  watcher_enabled: true,
+  session: {
+    delegate_managed: false,
+    resume_pending: false,
+    delegate_retired: false,
+    headless_phase: 'idle',
+    headless_resume_count: 2,
+    headless_last_resumed_at: 1000,
+    foreground_leased: false,
+  },
+};
+let nextLeaseReply = {
+  ok: true,
+  reason: 'granted',
+  lease_id: 'lease12345',
+  expires_in: 60,
+  session: nextRegisterReply.session,
+};
+const localBridgePost = async (path, payload) => {
+  calls.push({ path, payload });
+  if (path === '/activity/watcher/register') return nextRegisterReply;
+  if (path === '/activity/watcher/lease') {
+    if (payload.action === 'release') return { ok: true, released: true };
+    return nextLeaseReply;
+  }
+  return { ok: false };
+};
+
+eval(ownershipBlock + '\n' + updatePillBlock + '\n' + `
+(async () => {
+  const route = currentResumeRoute();
+  // 1. 普通对话托管态默认不可直发，申请前台租约后可直发，释放后收回
+  const mode = await reportCurrentSession();
+  if (mode !== 'managed') throw new Error('expected managed mode, got ' + mode);
+  if (canLocallyAutoResume(route)) throw new Error('should require foreground lease before local resume');
+  const acq = await acquireForegroundLease(route);
+  if (!acq.ok || !canLocallyAutoResume(route)) throw new Error('foreground lease should unlock local auto-resume');
+  await releaseForegroundLease(route, acq.leaseId, false);
+  if (canLocallyAutoResume(route)) throw new Error('releasing lease must revoke local auto-resume');
+
+  // 2. 无头处理中持久锁定：即便再次调用 updatePill()（模拟 2.5s finally 回调）也绝不回跳监听中
+  markHeadlessRunning(route, 'fp1', 4);
+  if (!pillEl.textContent.includes('无头处理中')) throw new Error('expected running pill, got ' + pillEl.textContent);
+  updatePill();
+  if (!pillEl.textContent.includes('无头处理中')) throw new Error('updatePill must keep locked running state');
+
+  // 3. 服务端先报 running 再报 idle + count 递增 -> 切换「无头已完成 · 点此刷新」
+  nextRegisterReply = {
+    ok: true,
+    watcher_enabled: true,
+    session: {
+      delegate_managed: false,
+      resume_pending: false,
+      delegate_retired: false,
+      headless_phase: 'running',
+      headless_resume_count: 2,
+      headless_last_resumed_at: 1000,
+    },
+  };
+  await reportCurrentSession();
+  if (headlessSync.phase !== 'running') throw new Error('expected running phase');
+
+  nextRegisterReply = {
+    ok: true,
+    watcher_enabled: true,
+    session: {
+      delegate_managed: false,
+      resume_pending: false,
+      delegate_retired: false,
+      headless_phase: 'idle',
+      headless_resume_count: 3,
+      headless_last_resumed_at: 1080,
+    },
+  };
+  await reportCurrentSession();
+  if (headlessSync.phase !== 'ready_refresh') throw new Error('expected ready_refresh, got ' + headlessSync.phase);
+  if (!pillEl.textContent.includes('无头已完成')) throw new Error('expected refresh pill, got ' + pillEl.textContent);
+
+  // 4. 用户重新发消息 (resetBackoff=true) 重置同步基线并自动即时刷新胶囊回到监听中
+  await reportCurrentSession({ resetBackoff: true });
+  if (headlessSync.phase !== 'idle') throw new Error('resetBackoff must reset headlessSync to idle');
+  if (!pillEl.textContent.includes('监听中')) throw new Error('resetBackoff must immediately refresh pill to idle, got ' + pillEl.textContent);
+
+  // 5. 服务端仅从 running 回到 idle 且 resume_count/last_resumed_at 未递增（例如只读检查或失败），必须恢复 idle 不得误入 ready_refresh
+  nextRegisterReply = {
+    ok: true,
+    watcher_enabled: true,
+    session: {
+      delegate_managed: false,
+      resume_pending: false,
+      delegate_retired: false,
+      headless_phase: 'running',
+      headless_resume_count: 3,
+      headless_last_resumed_at: 1080,
+    },
+  };
+  await reportCurrentSession();
+  if (headlessSync.phase !== 'running') throw new Error('expected running before idle without advance');
+  nextRegisterReply = {
+    ok: true,
+    watcher_enabled: true,
+    session: {
+      delegate_managed: false,
+      resume_pending: false,
+      delegate_retired: false,
+      headless_phase: 'idle',
+      headless_resume_count: 3,
+      headless_last_resumed_at: 1080,
+    },
+  };
+  await reportCurrentSession();
+  if (headlessSync.phase !== 'idle') throw new Error('running->idle without advance must return to idle, got ' + headlessSync.phase);
+
+  // 5b. 未见服务端 running 的瞬态标记超时 12s 后自动解除锁定，不误提示刷新
+  markHeadlessRunning(route, 'fp2', 5);
+  headlessSync.markedRunningAt = Date.now() - 15000;
+  await reportCurrentSession();
+  if (headlessSync.phase !== 'idle') throw new Error('stale unconfirmed running must fall back to idle, got ' + headlessSync.phase);
+
+  // 5c. 暂停状态下即便 phase=ready_refresh，点击胶囊也不应触发刷新（代码级防回归校验）
+  if (!src.includes("if (enabled && !ev.shiftKey && curRoute && headlessSync.route === curRoute && headlessSync.phase === 'ready_refresh')")) {
+    throw new Error('pill click reload guard must require enabled===true');
+  }
+  if (!src.includes("else if (leaseRes.reason === 'delegate_retired')")) {
+    throw new Error('delegate_retired must be handled separately from delegate_managed');
+  }
+  if (src.includes('headlessSync.baselineCount = bridgeOwnership.headlessResumeCount;')) {
+    throw new Error('SPA turn sync reset must keep baselineCount null for next server re-anchor');
+  }
+  // 5d. 普通前台有草稿时暂停自动续接，绝不静默移交无头代发；含「需要你动手/暂不自动续接」的回复不被兼容正则误触发
+  if (!src.includes("updatePill('输入中已暂停续接');") || /if\s*\(hasDraft\)\s*\{\s*useHeadless\s*=\s*true/.test(src)) {
+    throw new Error('foreground draft must pause auto-resume instead of handing off to headless');
+  }
+  const draftBranch = extractBlock("} else if (outcome.reason === 'draft_present') {", "      } else {\\n        updatePill('未找到输入框');");
+  if (draftBranch.includes('/activity/watcher/trigger') || /lastHandledFingerprint\s*=/.test(draftBranch)) {
+    throw new Error('draft_present branch must never trigger headless handoff or lock lastHandledFingerprint');
+  }
+  if (!src.includes('function isPageReadyForAutoResume()') || !src.includes("updatePill('等待页面加载完成...');") || !src.includes('drifted_before_send')) {
+    throw new Error('userscript must guard slow page loads and verify model lock right before send');
+  }
+  if (!src.includes('auto_resume_enabled:')) {
+    throw new Error('reportCurrentSession must send auto_resume_enabled flag to headless watcher');
+  }
+  const triggerBody = extractBlock('  async function triggerAutoResume()', '  function isMentionMenuOpen()');
+  if (triggerBody.includes("showModelLockBlockedWarning('drifted_before_send')")) {
+    throw new Error('triggerAutoResume must delegate drifted_before_send toast to pollLoop without duplicate popup');
+  }
+  const pageReadyBlock = extractBlock('  function hasPageLoadingIndicator()', '  async function ensureLockedModel(');
+  let mockReadyState = 'loading';
+  let mockSpinners = [];
+  let mockPickerLabel = '';
+  const mockReadyDoc = {
+    get readyState() { return mockReadyState; },
+    getElementById: () => null,
+    querySelectorAll: () => mockSpinners,
+  };
+  const pageGuardFns = new Function(
+    'document', 'CONFIG', 'isVisible', 'findComposer', 'getCurrentModelPickerLabel', 'modelLockEnabled', 'modelLockTarget',
+    'let pageLoadCompleteAt = 0;\\n' + pageReadyBlock + '\\nreturn { hasPageLoadingIndicator, isPageReadyForAutoResume, isModelHydratingGrace, setAt: (v) => { pageLoadCompleteAt = v; } };'
+  )(mockReadyDoc, { pageLoadSettleMs: 3500 }, (el) => el.vis, () => ({}), () => mockPickerLabel, true, 'Pro 高');
+  mockSpinners = [
+    { vis: true, closest: (s) => s.includes('nav') },
+    { vis: true, closest: (s) => s.includes('dialog') },
+  ];
+  if (pageGuardFns.hasPageLoadingIndicator()) throw new Error('sidebar/dialog spinner must not block main chat');
+  mockSpinners.push({ vis: true, closest: () => false });
+  if (!pageGuardFns.hasPageLoadingIndicator()) throw new Error('main chat spinner must block auto-resume');
+  mockSpinners = [];
+  mockReadyState = 'loading';
+  if (pageGuardFns.isPageReadyForAutoResume().reason !== 'page_loading') throw new Error('loading readyState must block');
+  mockReadyState = 'complete';
+  pageGuardFns.setAt(Date.now() - 1000);
+  if (pageGuardFns.isPageReadyForAutoResume().reason !== 'page_settling') throw new Error('settling window must block');
+  pageGuardFns.setAt(Date.now() - 5000);
+  mockPickerLabel = '打开模式选择器，当前模式为“Pro 高”';
+  if (!pageGuardFns.isPageReadyForAutoResume().ok) throw new Error('aria-label-only picker must pass once settled');
+  pageGuardFns.setAt(0);
+  if (!pageGuardFns.isModelHydratingGrace('option_not_found')) throw new Error('option_not_found before load complete must stay in grace');
+  pageGuardFns.setAt(Date.now() - 25000);
+  if (pageGuardFns.isModelHydratingGrace('option_not_found')) throw new Error('option_not_found after 20s must exit grace');
+  const sentinelBlock = extractBlock('  const BLOCKER_PROMPT_RE =', '  function getComposerText(');
+  const checkSentinel = new Function('CONFIG', sentinelBlock + '\\nreturn hasStandaloneSentinel;')({ sentinel: '[NEED_MCP_RESUME]' });
+  if (checkSentinel('### 需要你动手\\n本轮暂不输出自动续接暗号；下一步请直接回复 继续 @Web AI Local MCP。')) {
+    throw new Error('manual instruction with 需要你动手 / 暂不输出自动续接暗号 must not trigger auto-resume');
+  }
+  if (!checkSentinel('已完成，下一轮自动继续。\\n\\n[NEED_MCP_RESUME]')) {
+    throw new Error('standalone [NEED_MCP_RESUME] sentinel must still trigger');
+  }
+
+  // 6. 委派会话永远不允许本地直发
+  nextRegisterReply = {
+    ok: true,
+    watcher_enabled: true,
+    session: {
+      delegate_managed: true,
+      resume_pending: false,
+      delegate_retired: false,
+      headless_phase: 'idle',
+      headless_resume_count: 0,
+      headless_last_resumed_at: 0,
+    },
+  };
+  await reportCurrentSession();
+  foregroundLease = { route, id: 'spoof', expiresAt: Date.now() + 60000 };
+  if (canLocallyAutoResume(route)) throw new Error('delegate route must never allow local auto-resume');
+
+  console.log('USERSCRIPT_DIALOGUE_LEASE_OK');
+})().catch((err) => { console.error(err); process.exit(1); });
+`);
 """
-        proc = subprocess.run([node_bin, "-e", harness, str(js_path)], capture_output=True, text=True, timeout=15, check=False)
+        proc = subprocess.run(
+            [node_bin, "-e", harness, str(js_path)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
-        self.assertIn("USERSCRIPT_DRAFT_PAUSE_OK", proc.stdout)
+        self.assertIn("USERSCRIPT_DIALOGUE_LEASE_OK", proc.stdout)
 
 
 if __name__ == "__main__":

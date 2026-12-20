@@ -189,10 +189,6 @@ BLOCKED_REGEXES: list[tuple[re.Pattern[str], str]] = [
         "不允许从网络直接下载脚本并通过 PowerShell Invoke-Expression 执行。",
     ),
     (
-        re.compile(r"\b(?:shutdown|reboot|halt|poweroff)\b"),
-        "不允许执行关机或重启命令。",
-    ),
-    (
         re.compile(r"\b(?:csrutil|nvram)\b"),
         "不允许修改系统安全策略或 NVRAM。",
     ),
@@ -382,6 +378,12 @@ def _split_top_level_segments(command: str) -> list[str]:
             buf.append(command[i:j])
             i = j
             continue
+        if ch in {"<", ">"} and i + 1 < n and command[i + 1] == "(":
+            inner, j = _scan_cmd_sub(i)
+            segments.extend(_split_top_level_segments(inner))
+            buf.append(command[i:j])
+            i = j
+            continue
         if ch == "`":
             j = i + 1
             while j < n and command[j] != "`":
@@ -415,6 +417,262 @@ def _split_top_level_segments(command: str) -> list[str]:
         i += 1
     _flush()
     return segments
+
+
+_POWER_CMDS = {"shutdown", "reboot", "halt", "poweroff"}
+_SYSTEMCTL_POWER_ACTIONS = {"poweroff", "reboot", "halt", "kexec"}
+_SYSTEMCTL_VALUE_FLAGS = {"-H", "--host", "-M", "--machine", "--root", "-t", "--type", "--state", "-n", "--lines", "-o", "--output"}
+_SHELL_INTERPRETERS = {"sh", "bash", "zsh", "dash", "ksh"}
+_SHELL_LONG_VALUE_FLAGS = {"--rcfile", "--init-file"}
+_REDIR_OP_ONLY_RE = re.compile(r"^(?:\d*)(?:>>?|<<?<?|<>|>&|<&|&>>?)$")
+_REDIR_WITH_TARGET_RE = re.compile(r"^(?:\d*)(?:>>?|<<?<?|<>|>&|<&|&>>?)\S+$")
+_WRAPPER_VALUE_FLAGS: dict[str, set[str]] = {
+    "env": {"-u", "--unset", "-C", "--chdir"},
+    "sudo": {"-u", "--user", "-g", "--group", "-C", "-h", "-p", "-r", "-t", "-T"},
+    "doas": {"-u"},
+    "nice": {"-n", "--adjustment"},
+    "timeout": {"-k", "--kill-after", "-s", "--signal"},
+    "xargs": {
+        "-I",
+        "-J",
+        "-L",
+        "-n",
+        "-P",
+        "-R",
+        "-S",
+        "-s",
+        "-E",
+        "-d",
+        "-a",
+        "--max-args",
+        "--max-procs",
+        "--max-chars",
+        "--delimiter",
+        "--arg-file",
+        "--process-slot-var",
+    },
+    "exec": {"-a"},
+}
+
+
+def _split_standalone_amp(seg: str) -> list[str]:
+    """Split a top-level segment on unquoted standalone '&' background operators (preserving '>&', '<&', '&>', '&&')."""
+    out: list[str] = []
+    buf: list[str] = []
+    in_sq = False
+    in_dq = False
+    i = 0
+    n = len(seg)
+    while i < n:
+        ch = seg[i]
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            buf.append(ch)
+            buf.append(seg[i + 1])
+            i += 2
+            continue
+        if in_dq:
+            if ch == '"':
+                in_dq = False
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "&":
+            prev_ch = seg[i - 1] if i > 0 else ""
+            next_ch = seg[i + 1] if i + 1 < n else ""
+            if prev_ch not in {">", "<", "&"} and next_ch not in {">", "&"}:
+                part = "".join(buf).strip()
+                if part:
+                    out.append(part)
+                buf.clear()
+                i += 1
+                continue
+        buf.append(ch)
+        i += 1
+    part = "".join(buf).strip()
+    if part:
+        out.append(part)
+    return out
+
+
+def _check_power_segments(command: str, _depth: int = 0) -> str | None:
+    """Command-position check for host shutdown/reboot/halt/poweroff (allows e.g. `xcrun simctl shutdown`)."""
+    if _depth > 6:
+        return "安全拦截：命令嵌套层数过深，无法确认是否包含关机或重启命令。"
+    segments: list[str] = []
+    for raw_seg in _split_top_level_segments(command):
+        segments.extend(_split_standalone_amp(raw_seg))
+    for seg in segments:
+        seg = seg.strip().lstrip("({$`! ").rstrip(")}` ")
+        if not seg:
+            continue
+        try:
+            tokens = shlex.split(seg)
+        except ValueError:
+            tokens = seg.split()
+        if not tokens:
+            continue
+
+        idx = 0
+        n = len(tokens)
+        while idx < n:
+            tok = tokens[idx]
+            if tok in {"{", "(", "!", "then", "do", "else", "elif", "if", "while", "until"}:
+                idx += 1
+                continue
+            if _REDIR_OP_ONLY_RE.match(tok):
+                idx += 2 if idx + 1 < n else 1
+                continue
+            if _REDIR_WITH_TARGET_RE.match(tok):
+                idx += 1
+                continue
+            if "=" in tok and not tok.startswith("-") and not tok.startswith("/"):
+                idx += 1
+                continue
+            base = Path(tok.strip("'\"").lstrip("\\")).name.lower()
+            if base in {"command", "builtin", "nohup", "time"}:
+                idx += 1
+                while idx < n and tokens[idx].startswith("-") and tokens[idx] != "-":
+                    is_dd = tokens[idx] == "--"
+                    idx += 1
+                    if is_dd:
+                        break
+                continue
+            if base in _WRAPPER_VALUE_FLAGS:
+                val_flags = _WRAPPER_VALUE_FLAGS[base]
+                idx += 1
+                while idx < n:
+                    t = tokens[idx]
+                    if t == "--":
+                        idx += 1
+                        break
+                    if base == "env":
+                        if t in {"-S", "--split-string"} and idx + 1 < n:
+                            nested = _check_power_segments(tokens[idx + 1], _depth + 1)
+                            if nested:
+                                return nested
+                            idx += 2
+                            continue
+                        if t.startswith("--split-string="):
+                            nested = _check_power_segments(t.split("=", 1)[1], _depth + 1)
+                            if nested:
+                                return nested
+                            idx += 1
+                            continue
+                        if t.startswith("-S") and len(t) > 2:
+                            nested = _check_power_segments(t[2:], _depth + 1)
+                            if nested:
+                                return nested
+                            idx += 1
+                            continue
+                        if t.startswith("-") and not t.startswith("--") and "S" in t[1:]:
+                            s_pos = t.find("S", 1)
+                            if s_pos + 1 < len(t):
+                                nested = _check_power_segments(t[s_pos + 1 :], _depth + 1)
+                                if nested:
+                                    return nested
+                                idx += 1
+                                continue
+                            if idx + 1 < n:
+                                nested = _check_power_segments(tokens[idx + 1], _depth + 1)
+                                if nested:
+                                    return nested
+                                idx += 2
+                                continue
+                        if "=" in t and not t.startswith("-") and not t.startswith("/"):
+                            idx += 1
+                            continue
+                    if t.startswith("-") and t != "-":
+                        idx += 2 if (t in val_flags and idx + 1 < n) else 1
+                        continue
+                    break
+                if base == "timeout" and idx < n:
+                    idx += 1  # skip duration positional argument
+                continue
+            break
+
+        if idx >= n:
+            continue
+        cmd_name = Path(tokens[idx].strip("'\"").lstrip("\\")).name.lower()
+        if cmd_name.endswith(".exe"):
+            cmd_name = cmd_name[:-4]
+        if cmd_name in _POWER_CMDS:
+            return "安全拦截：不允许执行关机或重启命令。"
+        args = tokens[idx + 1 :]
+        if cmd_name == "systemctl":
+            si = 0
+            first_pos = ""
+            while si < len(args):
+                a = args[si]
+                if a == "--":
+                    if si + 1 < len(args):
+                        first_pos = args[si + 1].lower()
+                    break
+                if a in _SYSTEMCTL_VALUE_FLAGS:
+                    si += 2
+                    continue
+                if a.startswith("-"):
+                    si += 1
+                    continue
+                first_pos = a.lower()
+                break
+            if first_pos in _SYSTEMCTL_POWER_ACTIONS:
+                return "安全拦截：不允许执行关机或重启命令。"
+        elif cmd_name in {"init", "telinit"}:
+            first_pos = next((a for a in args if a and not a.startswith("-")), "")
+            if first_pos in {"0", "6"}:
+                return "安全拦截：不允许执行关机或重启命令。"
+        elif cmd_name == "eval" and args:
+            eval_args = args[1:] if args[0] == "--" else args
+            if eval_args:
+                nested = _check_power_segments(" ".join(eval_args), _depth + 1)
+                if nested:
+                    return nested
+        elif cmd_name in _SHELL_INTERPRETERS:
+            ai = 0
+            saw_c = False
+            while ai < len(args):
+                a = args[ai]
+                if a in {"--", "-"}:
+                    ai += 1
+                    break
+                if a in _SHELL_LONG_VALUE_FLAGS:
+                    ai += 2
+                    continue
+                if a.startswith("--"):
+                    ai += 1
+                    continue
+                if a.startswith("-") and len(a) > 1:
+                    flags = a[1:]
+                    if "c" in flags:
+                        saw_c = True
+                    ai += 1 + sum(1 for ch in flags if ch in {"o", "O"})
+                    continue
+                if a.startswith("+") and len(a) > 1:
+                    flags = a[1:]
+                    ai += 1 + sum(1 for ch in flags if ch in {"o", "O"})
+                    continue
+                break
+            if saw_c and ai < len(args):
+                nested = _check_power_segments(args[ai], _depth + 1)
+                if nested:
+                    return nested
+    return None
 
 
 def _check_rm_segments(command: str, cwd: Path) -> str | None:
@@ -780,6 +1038,10 @@ def validate_command(command: str, cwd: Path, *, allow_sudo: bool = False) -> st
             continue
         if pattern.search(stripped):
             return f"安全拦截：{reason}"
+
+    power_error = _check_power_segments(stripped)
+    if power_error:
+        return power_error
 
     rm_error = _check_rm_segments(stripped, cwd)
     if rm_error:

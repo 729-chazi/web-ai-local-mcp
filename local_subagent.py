@@ -86,9 +86,12 @@ _BACKEND_ALIASES = {
 }
 
 _MODEL_ALIASES = {
-    "pro": "gemini-2.5-pro",
-    "gemini-2.5-pro": "gemini-2.5-pro",
+    "pro": "gemini-pro",
+    "pro-high": "gemini-pro",
+    "gemini-pro": "gemini-pro",
+    "pro": "gemini-3.1-pro-preview",
     "gemini-3.1-pro-preview": "gemini-3.1-pro-preview",
+    "gemini-2.5-pro": "gemini-2.5-pro",
 }
 
 
@@ -505,6 +508,7 @@ async def run_parallel_web_subagents(
                         thinking_level,
                         allow_web_display_name=True,
                     )
+                    web_model = "Pro" if resolved_model.lower() in {"pro", "pro-high", "gemini-pro"} else resolved_model
                     cdp_acct = "" if web_account == "auto" else web_account
                     async with web_lock:
                         if callable(on_task_update):
@@ -513,7 +517,7 @@ async def run_parallel_web_subagents(
                                     tid,
                                     role,
                                     "in_progress",
-                                    f"正在通过内置无头 AI Studio 网页端执行（{resolved_model}/{resolved_level}，附件 {len(attachments)} 个）",
+                                    f"正在通过内置无头 AI Studio 网页端执行（{web_model}/{resolved_level}，附件 {len(attachments)} 个）",
                                 )
                             except Exception:
                                 pass
@@ -522,7 +526,7 @@ async def run_parallel_web_subagents(
                             prompt_text=full_prompt,
                             attachments=attachments,
                             account_id=cdp_acct,
-                            model=resolved_model,
+                            model=web_model,
                             thinking=resolved_level.lower(),
                             timeout_seconds=float(per_task_timeout),
                         )

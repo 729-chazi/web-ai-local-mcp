@@ -57,7 +57,7 @@ class TestDelegateProgressDelivery(unittest.TestCase):
                 return 200, {"ok":True}
             if payload["attachments"]:
                 uploaded.extend(payload["attachments"])
-                return 502, {"ok":False,"reason":"media_terms_required","keep_session":True}
+                return 502, {"ok":False,"reason":"media_terms_required","keep_session":True,"submission_state":"not_sent"}
             retained.append(payload["prompt"])
             if len(retained)==1:
                 return 200, {"ok":True,"text":self._ask("view", "2.png")}

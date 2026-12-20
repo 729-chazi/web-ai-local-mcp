@@ -18,6 +18,9 @@ def _load_cli():
     mod = importlib.util.module_from_spec(spec)
     assert spec and spec.loader
     spec.loader.exec_module(mod)
+    # Fake model text must not be written into the real raw-debug directory.
+    parse_json = mod._extract_json_object_from_text
+    mod._extract_json_object_from_text = lambda raw_text, *, save_debug=True: parse_json(raw_text, save_debug=False)
     mod._read_manual_round_limit = lambda: None
     mod._append_round_audit = lambda *a, **k: None
     # 测试不读开发机 .env 里的全局规则文件（v2.4.1 起每次复审会带上）
@@ -44,6 +47,7 @@ class _ScriptedOpener:
     def __init__(self, responses):
         self._responses = list(responses)
         self.calls = []
+        self._bound_task = None
 
     def open(self, req, timeout=None):
         headers = {k.lower(): v for k, v in req.header_items()}
@@ -63,6 +67,34 @@ class _ScriptedOpener:
         if isinstance(item, Exception):
             raise item
         status, payload = item
+        if isinstance(payload, dict) and isinstance(payload.get("task"), dict):
+            payload = json.loads(json.dumps(payload))
+            task = payload["task"]
+            if req.get_method() == "POST" and "/activity/delegate/tasks" in req.full_url and isinstance(body, dict):
+                tok = str(body.get("control_request_token") or "")
+                tid = task.get("task_id") or "dt-00000001"
+                if not (isinstance(tid, str) and len(tid) == 11 and tid.startswith("dt-")):
+                    tid = f"dt-{abs(hash(tid)) & 0xFFFFFFFF:08x}"
+                self._bound_task = {
+                    "token": tok,
+                    "task_id": tid,
+                    "created_at": task.get("created_at") or "2026-12-20 12:00:00",
+                    "cwd": body.get("cwd") or "",
+                    "mode": body.get("mode") or "review",
+                    "prompt": str(body.get("prompt") or "").strip(),
+                    "account_id": str(body.get("account_id") or ""),
+                }
+            if self._bound_task:
+                payload.setdefault("control_request_token", self._bound_task["token"])
+                task["task_id"] = self._bound_task["task_id"]
+                task.setdefault("created_at", self._bound_task["created_at"])
+                task.setdefault("cwd", self._bound_task["cwd"])
+                task.setdefault("mode", self._bound_task["mode"])
+                task.setdefault("prompt", self._bound_task["prompt"])
+                task.setdefault("account_id", self._bound_task["account_id"])
+                task["is_terminal"] = task.get("state") in {"passed", "failed", "needs_human", "cancelled"}
+                if isinstance(task.get("report"), dict):
+                    task["report"].setdefault("task_id", self._bound_task["task_id"])
         return _FakeHttpResponse(status, payload)
 
 
@@ -231,7 +263,7 @@ class TestDelegateAiStudioPriority(unittest.TestCase):
         self.assertTrue(len(out["blockers"]) >= 1)
 
     def test_auto_uses_aistudio_web_and_falls_back_to_gemini_web_on_quota(self):
-        # 1) Auto mode prioritizes aistudio-web (aistudio.google.com Pro daily free Pro High quota, no API key needed)
+        # 1) Auto mode prioritizes aistudio-web (aistudio.google.com Pro daily free pro-high quota, no API key needed)
         local_ok = _ScriptedOpener(
             [
                 (
@@ -243,7 +275,7 @@ class TestDelegateAiStudioPriority(unittest.TestCase):
                         "text": json.dumps(
                             {
                                 "status": "passed",
-                                "summary": "AI Studio Web Pro High review passed.",
+                                "summary": "AI Studio Web pro-high review passed.",
                                 "tests_passed": True,
                                 "blockers": [],
                                 "mediums": [],
@@ -273,7 +305,7 @@ class TestDelegateAiStudioPriority(unittest.TestCase):
         # 2) Quota exceeded on aistudio-web -> auto-fallback to gemini-web
         local_fb = _ScriptedOpener(
             [
-                (502, {"ok": False, "reason": "quota_exceeded", "error": "Daily quota reached"}),
+                (502, {"ok": False, "reason": "quota_exceeded", "error": "Daily quota reached", "submission_state": "rejected"}),
                 (201, {"ok": True, "task": {"task_id": "dlg_fb1", "state": "pending"}}),
                 (
                     200,
@@ -303,7 +335,7 @@ class TestDelegateAiStudioPriority(unittest.TestCase):
 
         local_fb2 = _ScriptedOpener(
             [
-                urllib.error.URLError("temp error"),
+                urllib.error.URLError(ConnectionRefusedError("temp error")),
                 (201, {"ok": True, "task": {"task_id": "dlg_fb2", "state": "pending"}}),
                 (
                     200,
@@ -525,8 +557,28 @@ class TestDelegateAiStudioPriority(unittest.TestCase):
         fitted = self.cli._fit_report_to_budget(huge, max_bytes=512)
         encoded = json.dumps(fitted, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         self.assertLessEqual(len(encoded), 512)
-        self.assertEqual(len(fitted["blockers"]), 1)
-        self.assertTrue(fitted["blockers"][0].endswith("..."))
+        self.assertFalse(fitted.get("report_complete", True))
+        self.assertEqual(fitted.get("report_limit_hit"), "size")
+        self.assertEqual((fitted.get("report_omitted_counts") or {}).get("blockers"), 1)
+
+
+
+
+# These tests use the real local result writer; isolate it even outside the offline sandbox.
+def setUpModule():
+    import tempfile
+    from pathlib import Path
+    from unittest.mock import patch
+    import delegate_records
+    global _private_records_tmp, _private_records_patch
+    _private_records_tmp = tempfile.TemporaryDirectory()
+    _private_records_patch = patch.object(delegate_records, "RECORD_HOME", Path(_private_records_tmp.name) / "private")
+    _private_records_patch.start()
+
+
+def tearDownModule():
+    _private_records_patch.stop()
+    _private_records_tmp.cleanup()
 
 
 if __name__ == "__main__":

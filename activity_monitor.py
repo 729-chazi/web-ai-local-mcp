@@ -20,6 +20,7 @@ from typing import Any
 from starlette.requests import Request
 
 from safety import get_default_workspace
+from activity_scope import infer_project_identity, project_activity_key, _scope_digest
 from secrets_guard import redact_secrets
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -290,117 +291,7 @@ def _extract_cwd_from_detail(detail: str) -> str:
 
 
 def _infer_project_identity(*paths: str) -> tuple[str, str] | None:
-    """Infer a stable project/repo group key from file paths or working directory.
-
-    Gemini Web uses stateless per-call MCP connections, so grouping by inferred
-    project/repository keeps parallel chats cleanly separated without creating a
-    new tab on every tool call.
-    """
-    ws = get_default_workspace()
-    try:
-        ws = ws.resolve()
-    except (OSError, RuntimeError):
-        return None
-    workspace_hint = None
-    # A project explicitly selected as the workspace is still a project. A
-    # general parent of many projects remains the common workspace group.
-    try:
-        root_project = (ws.name, os.path.normcase(str(ws))) if (ws / ".git").exists() else None
-    except OSError:
-        root_project = None
-    for raw in paths:
-        if not raw:
-            continue
-        try:
-            p = Path(raw)
-            if not p.is_absolute():
-                continue
-            # Resolve aliases before testing ancestry so a symlink under one
-            # project never causes another project's event to be misclassified.
-            try:
-                p = p.resolve()
-            except (OSError, RuntimeError):
-                continue
-            if not p.is_relative_to(ws):
-                continue
-
-            rel = p.relative_to(ws)
-            if not rel.parts or (len(rel.parts) == 1 and not p.is_dir()):
-                workspace_hint = root_project or ("工作区通用", os.path.normcase(str(ws)))
-                continue
-
-            # Trim internal build/worktree subpaths (e.g. Project/.build/wt/branch -> Project)
-            clean_parts: list[str] = []
-            for part in rel.parts:
-                if part in {".build", ".worktrees", "DerivedData", "node_modules", ".git"}:
-                    break
-                clean_parts.append(part)
-            if not clean_parts:
-                clean_parts = [rel.parts[0]]
-
-            # Walk TOP-DOWN inside DEFAULT_WORKSPACE with strict priority:
-            # 1) outermost .git (true repo boundary, avoids category-folder rule files shadowing sub-repos)
-            # 2) outermost rule file (AGENTS.md / GEMINI.md / CLAUDE.md)
-            # 3) outermost package/Xcode marker (package.json / pyproject.toml / *.xcodeproj)
-            # Stop before descending into dependency/build dirs or symlinks.
-            skip_dirs = {
-                "node_modules",
-                ".venv",
-                "venv",
-                "Pods",
-                "DerivedData",
-                "build",
-                "dist",
-                ".git",
-            }
-            rule_markers = ("AGENTS.md", "GEMINI.md", "CLAUDE.md")
-            secondary_markers = ("package.json", "pyproject.toml")
-
-            cur = ws
-            rule_hit: Path | None = None
-            secondary_hit: Path | None = None
-            for part in clean_parts:
-                if part in skip_dirs:
-                    break
-                nxt = cur / part
-                try:
-                    if nxt.is_symlink() or not nxt.is_dir():
-                        break
-                except OSError:
-                    break
-                cur = nxt
-                try:
-                    if (cur / ".git").exists():
-                        return cur.name, os.path.normcase(str(cur))
-                    if not rule_hit and any((cur / m).exists() for m in rule_markers):
-                        rule_hit = cur
-                    if not secondary_hit and (
-                        any((cur / m).exists() for m in secondary_markers)
-                        or any(cur.glob("*.xcodeproj"))
-                    ):
-                        secondary_hit = cur
-                except OSError:
-                    break
-
-            if rule_hit:
-                return rule_hit.name, os.path.normcase(str(rule_hit))
-            if secondary_hit:
-                return secondary_hit.name, os.path.normcase(str(secondary_hit))
-
-            if root_project is not None:
-                return root_project
-
-            top = clean_parts[0]
-            if top and not top.startswith("."):
-                return top, os.path.normcase(str(ws / top))
-        except Exception:
-            continue
-
-    return workspace_hint
-
-
-def _scope_digest(canonical: str) -> str:
-    return hashlib.sha256(canonical.encode("utf-8", errors="surrogatepass")).hexdigest()
+    return infer_project_identity(get_default_workspace(), *paths)
 
 
 def activity_scope_identity(path: str) -> str:
@@ -410,13 +301,7 @@ def activity_scope_identity(path: str) -> str:
 
 
 def _project_activity_key(identity: tuple[str, str]) -> str:
-    label, canonical = identity
-    if label == "工作区通用":
-        return label
-    safe_label = re.sub(r"[\x00-\x1f\x7f/\\]", " ", redact_secrets(label)).strip()[:100] or "项目"
-    # Deterministic canonical root, no basename collision, no secret/local path
-    # in the key. Unlike in-memory counters this works across restart/hot switch.
-    return f"project:{_scope_digest(canonical)}:{safe_label}"
+    return project_activity_key(identity)
 
 
 def _project_key_parts(key: str) -> tuple[str, str] | None:
@@ -803,6 +688,100 @@ def record_activity(
                 pass
 
     return event
+
+
+def get_delegate_lifecycle_view(session_id: str = "all", only_errors: bool = False) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Project-scoped view of durable CLI start/end metadata (not HTTP turn success)."""
+    from delegate_records import recent_lifecycles
+    records = recent_lifecycles()
+    rows: list[dict[str, Any]] = []
+    groups: dict[str, dict[str, Any]] = {}
+    visible: list[dict[str, Any]] = []
+    labels = {"review": "独立代码审查", "verify-and-review": "独立代码审查",
+              "visual-acceptance": "独立视觉验收", "verify": "独立测试核验", "custom": "独立委派"}
+    statuses = {"running": "进行中", "passed": "通过", "failed": "发现问题",
+                "incomplete": "未查完 / 报告不完整", "needs_human": "需要人工",
+                "cancelled": "已取消", "error": "执行失败"}
+    with _LOCK:
+        old_groups = len(_GROUP_REGISTRY)
+        for record in records:
+            group = str(record["group_key"])
+            _register_group_locked(group)
+        if len(_GROUP_REGISTRY) != old_groups:
+            _bump_state_version_locked()
+        infos = {k: dict(v) for k, v in _GROUP_REGISTRY.items()}
+    for r in records:
+        group = str(r["group_key"])
+        state = str(r["state"])
+        started = r.get("started_at")
+        ended = r.get("finished_at")
+        if type(started) not in (int, float) or started <= 0:
+            continue
+        if state == "running":
+            # A killed process may never submit a terminal event. Do not infer
+            # success; leave an explicit incomplete/unknown end when it is gone.
+            pid = r.get("pid")
+            if type(pid) is int and pid > 0:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    state = "incomplete"
+                except (PermissionError, OSError, OverflowError):
+                    pass
+        if only_errors and state in ("running", "passed"):
+            continue
+        title = labels.get(r.get("mode"), "独立委派")
+        info = infos.get(group) or {"group_label": _plain_group_label(group), "group_color": GROUP_COLORS[0], "custom_name": ""}
+        phase_list = [("start", started, "开始", "ok")]
+        if state != "running" and type(ended) in (int, float):
+            phase_list.append(("finish", ended, statuses[state], "ok" if state == "passed" else "error"))
+        elif state != "running":
+            phase_list.append(("finish_unknown", started, "进程退出，缺少结案回执（结束时刻未知）", "error"))
+        for phase, ts, result, status in phase_list:
+            if only_errors and status == "ok":
+                continue
+            try:
+                dt = datetime.fromtimestamp(ts)
+            except (OverflowError, OSError, ValueError):
+                continue
+            # JS-safe, stable namespace outside the ordinary activity sequence.
+            eid = 10**12 + int(hashlib.sha256((r["run_id"] + phase).encode()).hexdigest()[:12], 16)
+            rounds = r.get("rounds")
+            duration = r.get("duration_ms")
+            suffix = "" if phase == "start" else (" · 追问 " + str(rounds) + " 轮" if type(rounds) is int else " · 追问次数未记录")
+            ev = {"id": eid, "time": dt.strftime("%H:%M:%S"), "iso_time": dt.isoformat(timespec="seconds"),
+                  "action": "delegate_review", "label": title, "category": "mutation",
+                  "target": "委派 #" + r["run_id"][:12], "summary": title + " · " + result + suffix,
+                  "detail": "", "status": status, "session_id": group,
+                  "session_label": info["group_label"], "session_color": info["group_color"],
+                  "activity_phase": "running" if phase == "start" else ("finished" if state == "passed" else "partial" if state == "incomplete" else "failed")}
+            if phase == "finish_unknown":
+                ev["time"] = "—"
+            ev["delegate_phase_order"] = 0 if phase == "start" else 1
+            if phase == "finish" and type(duration) is int:
+                ev["duration_ms"] = duration
+            if session_id in ("", "all", group):
+                rows.append(ev)
+            g = groups.setdefault(group, {"session_id": group, "session_label": info["group_label"],
+                                          "custom_name": info.get("custom_name", ""), "session_color": info["group_color"],
+                                          "count": 0, "last_id": 0})
+            g["count"] += 1
+        if session_id in ("", "all", group):
+            # Only bounded, known metadata: no report id, prompt, filesystem paths, PID or raw errors.
+            visible.append({"run_id": r["run_id"][:12], "title": title,
+                            "session_label": info["group_label"], "session_color": info["group_color"],
+                            "state": state, "status_label": statuses[state],
+                            "started_at": started, "finished_at": ended if type(ended) in (int, float) else None,
+                            "duration_ms": r.get("duration_ms") if type(r.get("duration_ms")) is int else None,
+                            "rounds": r.get("rounds") if type(r.get("rounds")) is int else None,
+                            "backend": r.get("backend") if r.get("backend") in ("auto","aistudio-web","ai-studio","gemini-web") else "",
+                            "has_report": r.get("has_report") is True,
+                            "report_complete": r.get("report_complete") if type(r.get("report_complete")) is bool else None,
+                            "original_counts": {k:v for k,v in (r.get("original_counts") or {}).items() if k in ("blockers","mediums","minors") and type(v) is int and v >= 0} if isinstance(r.get("original_counts"), dict) else {},
+                            "counts": {k: v for k,v in (r.get("counts") or {}).items()
+                                       if k in ("blockers","mediums","minors","unchecked") and type(v) is int and v >= 0}
+                            if isinstance(r.get("counts"), dict) else {}})
+    return rows, list(groups.values()), visible
 
 
 def get_recent_events(

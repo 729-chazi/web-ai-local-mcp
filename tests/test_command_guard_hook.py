@@ -470,6 +470,78 @@ exit 2
                 self.assertIsNone(res)
                 self.assertGreaterEqual(ticks, 3, f"事件循环疑似被阻塞，仅滴答 {ticks} 次")
 
+    def test_power_command_position_allows_simctl_shutdown_and_blocks_host_power(self) -> None:
+        with mock.patch.dict(os.environ, {"LOCAL_MCP_COMMAND_GUARD": ""}, clear=False):
+            allowed_cmds = [
+                "xcrun simctl shutdown 3E0CBEF1-79A4-46EE-A9C7-5A899D92EF57",
+                "xcrun simctl shutdown all",
+                'echo "shutdown now"',
+                'git commit -m "fix simctl shutdown and reboot log"',
+                "grep -rn shutdown safety.py",
+                "python3 -c 'print(\"reboot\")'",
+            ]
+            for cmd in allowed_cmds:
+                self.assertIsNone(safety.validate_command(cmd, Path.cwd()), f"不应误拦：{cmd}")
+
+            blocked_cmds = [
+                "shutdown -h now",
+                "/sbin/shutdown -r now",
+                "env shutdown -h now",
+                'env -S "shutdown -h now"',
+                "reboot",
+                "halt",
+                "poweroff",
+                "echo ok && reboot",
+                "systemctl poweroff",
+                "systemctl --no-wall reboot",
+                "init 0",
+                "telinit 6",
+                "bash -c 'reboot'",
+                'eval "shutdown -h now"',
+                "echo a | xargs shutdown",
+                "echo $(reboot)",
+                "echo ok & reboot",
+                "2>/dev/null reboot",
+                "> /dev/null shutdown -h now",
+                "exec -a fake reboot",
+                "systemctl -H host poweroff",
+                "bash -o errexit -c 'reboot'",
+                "bash -c -- 'shutdown -r now'",
+                "bash -c 'echo ok; reboot'",
+                "sh -c 'true && shutdown -h now'",
+                "bash -c 'env reboot'",
+                "eval 'echo ok; reboot'",
+                "eval -- reboot",
+                'eval -- "shutdown -h now"',
+                "env -S 'true && reboot'",
+                'env -iS "shutdown -h now"',
+                'env -0S "reboot"',
+                'bash --norc -c "reboot"',
+                'bash --noprofile -c "shutdown -h now"',
+                'bash --rcfile /dev/null -c "reboot"',
+                'bash --init-file /dev/null -c "reboot"',
+                "cat <(reboot)",
+                "echo ok > >(shutdown -h now)",
+                "echo a | xargs --max-args 1 shutdown",
+                "echo a | xargs -R 2 reboot",
+                "echo a | xargs --replace shutdown",
+                "echo a | xargs --eof reboot",
+                "echo a | xargs --max-lines shutdown",
+                "echo a | xargs -I {} -S 255 shutdown",
+                "bash -O extglob -c 'reboot'",
+                "bash -co errexit 'reboot'",
+                "bash -cO extglob 'shutdown -h now'",
+                "bash -oc errexit 'reboot'",
+                "sh -co errexit 'true && shutdown -h now'",
+                "bash -coO errexit extglob 'reboot'",
+                "bash -c - 'reboot'",
+            ]
+            for cmd in blocked_cmds:
+                err = safety.validate_command(cmd, Path.cwd())
+                self.assertIsNotNone(err, f"必须拦截宿主机关机/重启：{cmd}")
+                assert err is not None
+                self.assertIn("关机或重启", err)
+
 
 if __name__ == "__main__":
     unittest.main()
