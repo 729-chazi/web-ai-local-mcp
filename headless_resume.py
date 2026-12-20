@@ -1657,97 +1657,144 @@ def dispatch_delegate_task(
     """Dispatch a delegated task (with optional local file attachments) to Gemini Web via headless Chrome CDP."""
     tid_clean = str(task_id or "").strip()
     mode_tag = format_delegate_mode_tag(mode, run_id or tid_clean[-4:])
+    explicit_req = str(account_id or "").strip()
+    explicit_pinned = bool(explicit_req and explicit_req.lower() != "auto")
     try:
-        acct = _validate_account_id(account_id or _DEFAULT_ACCOUNT_ID)
+        first_acct = _validate_account_id(explicit_req if explicit_pinned else _DEFAULT_ACCOUNT_ID)
     except ValueError as exc:
         return {"ok": False, "reason": "invalid_account", "error": redact_secrets(str(exc))}
     # 有的账号只许用在 AI Studio、不许用 Gemini 网页（例如没装本机 MCP 扩展或主人不让碰）：
-    # 显式点名就拒绝，没点名就换成第一个允许的账号
+    # 显式点名就拒绝，没点名就按默认号优先并允许在发前受阻时自动切到下一个允许账号
     excluded = _gemini_web_excluded_accounts()
-    if acct in excluded:
-        if str(account_id or "").strip():
+    if explicit_pinned:
+        if first_acct in excluded:
             return {
                 "ok": False,
                 "reason": "account_excluded",
-                "error": f"账号 {acct} 已设为不用于 Gemini 网页（MCP_GEMINI_WEB_EXCLUDE_ACCOUNTS）",
+                "error": f"账号 {first_acct} 已设为不用于 Gemini 网页（MCP_GEMINI_WEB_EXCLUDE_ACCOUNTS）",
             }
-        allowed = [a for a in _resolve_aistudio_account_order() if a not in excluded]
-        if not allowed:
+        candidates = [first_acct]
+    else:
+        candidates: list[str] = []
+        if first_acct not in excluded:
+            candidates.append(first_acct)
+        for cand in _resolve_aistudio_account_order():
+            if cand not in excluded and cand not in candidates:
+                candidates.append(cand)
+        if not candidates:
             return {"ok": False, "reason": "account_excluded", "error": "没有可用于 Gemini 网页的账号"}
-        acct = allowed[0]
 
     effective_lock_model = _resolve_effective_lock_model(_normalize_explicit_lock_model(lock_model))
-    req_id = uuid.uuid4().hex[:10]
-    cmd_payload = {
-        "id": req_id,
-        "cmd": "dispatch",
-        "task_id": str(task_id or "").strip(),
-        "prompt_text": str(prompt_text or "").strip(),
-        "mention": str(mention or "Web AI Local MCP").strip() or "Web AI Local MCP",
-        "attachments": [str(p) for p in (attachments or []) if str(p or "").strip()],
-        "account_id": acct,
-        "lock_model": effective_lock_model,
-    }
-    if _login_launching(acct):
-        return {"ok": False, "reason": "account_busy", "error": "这个号正在打开登录窗口", "account_id": acct}
-    proc = None
-    try:
-        with _LOCK:
-            proc = _ensure_worker_locked()
-    except Exception as exc:
-        err_text = redact_secrets(str(exc))
-        with _LOCK:
-            _record_event("error", "https://gemini.google.com/app", f"无头浏览器启动失败：{err_text}", acct)
-        return {"ok": False, "reason": "worker_unavailable", "error": err_text}
+    clean_attachments = [str(p) for p in (attachments or []) if str(p or "").strip()]
+    clean_mention = str(mention or "Web AI Local MCP").strip() or "Web AI Local MCP"
+    clean_prompt = str(prompt_text or "").strip()
 
-    try:
-        res = _worker_rpc(cmd_payload, 125.0, proc=proc, guard_account=acct)
-    except _AccountBusy:
-        return {"ok": False, "reason": "account_busy", "error": "这个号正在打开登录窗口", "account_id": acct}
-    except Exception as exc:
-        err_text = redact_secrets(str(exc))
-        with _LOCK:
-            _record_event("error", "https://gemini.google.com/app", f"委派投递失败：{err_text}", acct)
-        if not isinstance(exc, TimeoutError):
-            _drop_dead_worker(proc)
-        return {"ok": False, "reason": "worker_error", "error": err_text}
+    def _is_presend_rotatable(result: dict[str, Any]) -> bool:
+        reason = str(result.get("reason") or "")
+        if reason in ("account_busy", "auth_required", "login_in_progress", "no_composer"):
+            return True
+        if (
+            reason == "model_lock_blocked"
+            and str(result.get("status") or "") in ("no_picker", "quota_exhausted", "option_not_found")
+            and str(result.get("submission_state") or "") == "not_sent"
+        ):
+            return True
+        if (
+            reason == "thinking_not_high"
+            and str(result.get("submission_state") or "") == "not_sent"
+        ):
+            return True
+        return False
 
-    if res.get("error"):
-        res["error"] = redact_secrets(str(res["error"]))
-    if res.get("ok"):
-        chat_url = str(res.get("chatUrl") or "https://gemini.google.com/app")
-        concrete = bool(_GEMINI_URL_RE.match(chat_url))
-        with _LOCK:
-            _record_event(
-                "dispatched",
-                chat_url,
-                f"已通过 CDP 投递委派任务 {task_id}（账号 {acct}，附件 {res.get('attachedCount', 0)}）",
-                acct,
+    last_res: dict[str, Any] = {}
+    for idx, acct in enumerate(candidates):
+        has_next = idx + 1 < len(candidates)
+        if _login_launching(acct):
+            res: dict[str, Any] = {"ok": False, "reason": "account_busy", "error": "这个号正在打开登录窗口", "account_id": acct}
+        else:
+            proc = None
+            try:
+                with _LOCK:
+                    proc = _ensure_worker_locked()
+            except Exception as exc:
+                err_text = redact_secrets(str(exc))
+                with _LOCK:
+                    _record_event("error", "https://gemini.google.com/app", f"无头浏览器启动失败：{err_text}", acct)
+                return {"ok": False, "reason": "worker_unavailable", "error": err_text}
+
+            cmd_payload = {
+                "id": uuid.uuid4().hex[:10],
+                "cmd": "dispatch",
+                "task_id": tid_clean,
+                "prompt_text": clean_prompt,
+                "mention": clean_mention,
+                "attachments": clean_attachments,
+                "account_id": acct,
+                "lock_model": effective_lock_model,
+            }
+            try:
+                res = _worker_rpc(cmd_payload, 125.0, proc=proc, guard_account=acct)
+            except _AccountBusy:
+                res = {"ok": False, "reason": "account_busy", "error": "这个号正在打开登录窗口", "account_id": acct}
+            except Exception as exc:
+                err_text = redact_secrets(str(exc))
+                with _LOCK:
+                    _record_event("error", "https://gemini.google.com/app", f"委派投递失败：{err_text}", acct)
+                if not isinstance(exc, TimeoutError):
+                    _drop_dead_worker(proc)
+                return {"ok": False, "reason": "worker_error", "error": err_text}
+
+        if res.get("error"):
+            res["error"] = redact_secrets(str(res["error"]))
+        res["account_id"] = acct
+        if res.get("ok"):
+            chat_url = str(res.get("chatUrl") or "https://gemini.google.com/app")
+            concrete = bool(_GEMINI_URL_RE.match(chat_url))
+            with _LOCK:
+                _record_event(
+                    "dispatched",
+                    chat_url,
+                    f"已通过 CDP 投递委派任务 {task_id}（账号 {acct}，附件 {res.get('attachedCount', 0)}）",
+                    acct,
+                )
+            model_desc = f"，锁定 {effective_lock_model}" if effective_lock_model and effective_lock_model != "off" else ""
+            _emit_activity(
+                "delegate_task",
+                tid_clean,
+                (
+                    f"{mode_tag}CDP 已投递到 {acct}{model_desc}（会话={chat_url}，已挂接轮询）"
+                    if concrete
+                    else f"{mode_tag}CDP 投递完成但未取得具体会话链接（url={chat_url}，账号={acct}）"
+                ),
+                status="ok" if concrete else "error",
+                category="mutation",
+                project_hint=project_hint,
             )
-        model_desc = f"，锁定 {effective_lock_model}" if effective_lock_model and effective_lock_model != "off" else ""
-        _emit_activity(
-            "delegate_task",
-            tid_clean,
-            (
-                f"{mode_tag}CDP 已投递到 {acct}{model_desc}（会话={chat_url}，已挂接轮询）"
-                if concrete
-                else f"{mode_tag}CDP 投递完成但未取得具体会话链接（url={chat_url}，账号={acct}）"
-            ),
-            status="ok" if concrete else "error",
-            category="mutation",
-            project_hint=project_hint,
-        )
-        _register_delegate_watch(
-            chat_url,
-            task_id=tid_clean,
-            account_id=acct,
-            lock_model=effective_lock_model,
-            mode=mode,
-            run_id=run_id or tid_clean[-4:],
-            project_hint=project_hint,
-        )
-    else:
+            _register_delegate_watch(
+                chat_url,
+                task_id=tid_clean,
+                account_id=acct,
+                lock_model=effective_lock_model,
+                mode=mode,
+                run_id=run_id or tid_clean[-4:],
+                project_hint=project_hint,
+            )
+            return res
+
+        last_res = res
         err_brief = str(res.get("error") or res.get("reason") or "error")[:120]
+        if has_next and _is_presend_rotatable(res):
+            next_acct = candidates[idx + 1]
+            _emit_activity(
+                "delegate_task",
+                tid_clean,
+                f"{mode_tag}CDP 投递前受阻（账号={acct}，原因={err_brief}），自动切换账号 {next_acct} 重试",
+                status="error",
+                category="mutation",
+                project_hint=project_hint,
+            )
+            continue
+
         _emit_activity(
             "delegate_task",
             tid_clean,
@@ -1756,7 +1803,8 @@ def dispatch_delegate_task(
             category="mutation",
             project_hint=project_hint,
         )
-    return res
+        return res
+    return last_res
 
 
 def _run_aistudio_web_single(
@@ -1878,22 +1926,21 @@ def _reserve_next_account(candidates: list[str]) -> str:
 
 
 def _wait_for_idle_account(candidates: list[str], deadline: float, max_wait: float = 300.0) -> None:
-    """全部号都在忙时最多等 max_wait 秒，等出一个空号再开始，免得排在忙号后面干等。"""
-    usable = [a for a in candidates if not _is_aistudio_account_exhausted_today(a)]
-    if not usable:
-        return
-
-    def _has_idle() -> bool:
+    """全部号都在忙时最多等 max_wait 秒，等出一个未耗尽配额的空号再开始，免得排在忙号后面干等。"""
+    def _ready_or_none_usable() -> bool:
+        usable = [a for a in candidates if not _is_aistudio_account_exhausted_today(a)]
+        if not usable:
+            return True
         with _LOCK:
             _expire_stale_sessions_locked()
             return any(_AISTUDIO_BUSY.get(a, 0) <= 0 for a in usable)
 
-    if _has_idle():
+    if _ready_or_none_usable():
         return
     stop = min(deadline - 30.0, time.monotonic() + max_wait)
     while time.monotonic() < stop:
         time.sleep(1.0)
-        if _has_idle():
+        if _ready_or_none_usable():
             return
 
 
@@ -1910,10 +1957,11 @@ def run_aistudio_web_task(
     group_key: str = "",
     mode: str = "",
     run_id: str = "",
+    fail_fast_if_busy: bool = False,
 ) -> dict[str, Any]:
     """Execute a prompt on aistudio.google.com Web UI with multi-account rotation.
 
-    Browser-level transient failures on every account get one more full rotation while time remains.
+    Browser-level transient failures get one more full rotation while time remains (unless fail_fast_if_busy=True).
     keep_session=True keeps the chat page open and returns session_id for aistudio_followup().
     """
     mode_tag = format_delegate_mode_tag(mode, run_id)
@@ -1930,29 +1978,37 @@ def run_aistudio_web_task(
         group_key=group_key,
         mode=mode,
         run_id=run_id,
+        fail_fast_if_busy=fail_fast_if_busy,
     )
     attempts = res.get("attempts") or []
-    # 额度用完的号不算：剩下的号全是浏览器偶发故障时再整轮试一次
+    # 额度用完的号不算：剩下的号均为可重试的临时故障时再整轮试一次
     tried = [a for a in attempts if a.get("status") == "failed" and a.get("reason") != "quota_exceeded"]
     remaining = deadline - time.monotonic()
     if (
-        not res.get("ok")
+        not fail_fast_if_busy
+        and not res.get("ok")
         and not res.get("needs_human")
         and tried
         and all(str(a.get("reason") or "") in _AISTUDIO_TRANSIENT_FAILURES for a in tried)
         and remaining >= 90.0
     ):
+        skipped_quota = sum(
+            1 for a in attempts if a.get("status") == "skipped" and a.get("reason") == "quota_exhausted_today"
+        )
+        tried_desc = ", ".join(f"{a.get('account_id') or '?'}:{a.get('reason') or 'error'}" for a in tried)
+        skip_part = f"；配额冷却跳过 {skipped_quota} 个号" if skipped_quota else ""
+        retry_msg = f"AI Studio 首轮未发出（{tried_desc}{skip_part}），发起第二轮重试"
         with _LOCK:
             _record_event(
                 "account_rotate",
                 "https://aistudio.google.com/prompts/new_chat",
-                "AI Studio 各号都碰到浏览器偶发故障，整轮再试一次",
+                retry_msg,
                 "",
             )
         _emit_activity(
             "delegate_aistudio_web",
             f"{model}/{thinking}",
-            f"{mode_tag}AI Studio 各号均遇浏览器偶发故障，发起第二轮重试",
+            f"{mode_tag}{retry_msg}",
             status="ok",
             project_hint=project_hint,
             group_key=group_key,
@@ -1969,6 +2025,7 @@ def run_aistudio_web_task(
             group_key=group_key,
             mode=mode,
             run_id=run_id,
+            fail_fast_if_busy=fail_fast_if_busy,
         )
         retry["attempts"] = attempts + list(retry.get("attempts") or [])
         return retry
@@ -2066,6 +2123,7 @@ def _run_aistudio_web_rotation(
     group_key: str = "",
     mode: str = "",
     run_id: str = "",
+    fail_fast_if_busy: bool = False,
 ) -> dict[str, Any]:
     """One pass over the accounts (idle ones first)."""
     mode_tag = format_delegate_mode_tag(mode, run_id)
@@ -2081,7 +2139,7 @@ def _run_aistudio_web_rotation(
     clean_attachments = [str(p) for p in (attachments or []) if str(p or "").strip()]
     clamped_timeout = max(15.0, min(float(timeout_seconds or 180.0), 1200.0))
     total_deadline = time.monotonic() + clamped_timeout
-    if len(candidates) > 1:
+    if len(candidates) > 1 and not fail_fast_if_busy:
         _wait_for_idle_account(candidates, total_deadline)
 
     attempts: list[dict[str, str]] = []
@@ -2093,11 +2151,35 @@ def _run_aistudio_web_rotation(
     remaining_accts = list(candidates)
 
     while remaining_accts:
-        # 选号和占号在同一把锁里做完：同时起的几个任务不会挑中同一个空号
-        acct = _reserve_next_account(remaining_accts) if multi_account else remaining_accts[0]
-        remaining_accts.remove(acct)
+        if fail_fast_if_busy:
+            with _LOCK:
+                _expire_stale_sessions_locked()
+                idle_pick = next((a for a in remaining_accts if _AISTUDIO_BUSY.get(a, 0) <= 0), None)
+                if idle_pick is not None:
+                    _AISTUDIO_BUSY[idle_pick] = _AISTUDIO_BUSY.get(idle_pick, 0) + 1
+            if idle_pick is None:
+                acct = remaining_accts.pop(0)
+                if multi_account and _is_aistudio_account_exhausted_today(acct):
+                    attempts.append({"account_id": acct, "status": "skipped", "reason": "quota_exhausted_today"})
+                    continue
+                all_quota = False
+                last_res = {
+                    "ok": False,
+                    "reason": "account_busy",
+                    "account_id": acct,
+                    "error": f"账号 {acct} 正忙，跳过阻塞等待",
+                }
+                attempts.append({"account_id": acct, "status": "failed", "reason": "account_busy"})
+                continue
+            acct = idle_pick
+            remaining_accts.remove(acct)
+            reserved = True
+        else:
+            # 选号和占号在同一把锁里做完：同时起的几个任务不会挑中同一个空号
+            acct = _reserve_next_account(remaining_accts) if multi_account else remaining_accts[0]
+            remaining_accts.remove(acct)
+            reserved = multi_account
         has_next = bool(remaining_accts)
-        reserved = multi_account
         if multi_account and _is_aistudio_account_exhausted_today(acct):
             _aistudio_busy_add(acct, -1)
             attempts.append({"account_id": acct, "status": "skipped", "reason": "quota_exhausted_today"})
@@ -2206,22 +2288,22 @@ def _run_aistudio_web_rotation(
         if not multi_account or reason not in _AISTUDIO_ROTATABLE_FAILURES:
             break
 
-        if has_next:
-            _emit_activity(
-                "delegate_aistudio_web",
-                f"{acct} · {model}/{thinking}",
-                f"{mode_tag}AI Studio 账号 {acct} 失败（{reason}），自动切换下一账号",
-                status="error",
-                project_hint=project_hint,
-                group_key=group_key,
+        next_desc = "自动切换下一账号" if has_next else "本轮已无其他可切账号"
+        _emit_activity(
+            "delegate_aistudio_web",
+            f"{acct} · {model}/{thinking}",
+            f"{mode_tag}AI Studio 账号 {acct} 失败（{reason}），{next_desc}",
+            status="error",
+            project_hint=project_hint,
+            group_key=group_key,
+        )
+        with _LOCK:
+            _record_event(
+                "account_rotate",
+                "https://aistudio.google.com/prompts/new_chat",
+                f"AI Studio 账号 {acct} 失败（{reason}），{next_desc}",
+                acct,
             )
-            with _LOCK:
-                _record_event(
-                    "account_rotate",
-                    "https://aistudio.google.com/prompts/new_chat",
-                    f"AI Studio 账号 {acct} 失败（{reason}），尝试切换下一账号",
-                    acct,
-                )
 
     if attempts and all_quota:
         return {

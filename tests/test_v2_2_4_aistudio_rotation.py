@@ -769,6 +769,42 @@ class TestAiStudioMultiAccountRotation(unittest.TestCase):
             self.assertEqual(m_run.call_args.kwargs["model"], "default")
             self.assertEqual(captured_perm[-1], "api · 1 路 (gemini-3.1-pro-preview/HIGH)")
 
+    def test_accurate_retry_log_last_account_log_and_fail_fast_if_busy(self):
+        emitted: list[str] = []
+        with mock.patch.dict(os.environ, {"MCP_AISTUDIO_ACCOUNTS": "acct-1,acct-3,acct-2"}, clear=False), \
+             mock.patch.object(headless_resume, "_current_pt_day", return_value="2026-12-19"), \
+             mock.patch.object(headless_resume, "_is_aistudio_account_exhausted_today", side_effect=lambda acct: acct in ("acct-1", "acct-3")), \
+             mock.patch.object(
+                 headless_resume,
+                 "_run_aistudio_web_single",
+                 return_value={"ok": False, "reason": "account_busy", "account_id": "acct-2", "error": "busy"},
+             ), mock.patch.object(
+                 headless_resume,
+                 "_emit_activity",
+                 side_effect=lambda _t, _tg, summary, **_kw: emitted.append(summary),
+             ):
+            res = headless_resume.run_aistudio_web_task(prompt_text="review", timeout_seconds=180.0, model="Pro")
+        self.assertFalse(res["ok"])
+        joined = "\n".join(emitted)
+        self.assertNotIn("各号均遇浏览器偶发故障", joined)
+        self.assertIn("acct-2:account_busy", joined)
+        self.assertIn("配额冷却跳过 2 个号", joined)
+        self.assertIn("本轮已无其他可切账号", joined)
+
+        with mock.patch.dict(os.environ, {"MCP_AISTUDIO_ACCOUNTS": "acct-1,acct-2"}, clear=False), \
+             mock.patch.object(headless_resume, "_is_aistudio_account_exhausted_today", side_effect=lambda acct: acct == "acct-1"), \
+             mock.patch.object(headless_resume, "_run_aistudio_web_single") as m_single:
+            headless_resume._aistudio_busy_add("acct-2", 1)
+            try:
+                res_ff = headless_resume.run_aistudio_web_task(
+                    prompt_text="redteam", timeout_seconds=55.0, model="Pro", fail_fast_if_busy=True
+                )
+            finally:
+                headless_resume._aistudio_busy_add("acct-2", -1)
+        self.assertFalse(res_ff["ok"])
+        self.assertEqual(res_ff["reason"], "account_busy")
+        self.assertEqual(m_single.call_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

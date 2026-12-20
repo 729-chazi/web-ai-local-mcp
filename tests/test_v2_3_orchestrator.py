@@ -243,7 +243,8 @@ class TestV23OrchestratorGuard(unittest.TestCase):
         with mock.patch(
             "headless_resume.run_aistudio_web_task",
             return_value={"ok": False, "reason": "quota_exceeded", "error": "配额已满"},
-        ):
+        ) as m_rt, mock.patch.dict(os.environ, {"MCP_REDTEAM_TIMEOUT": ""}, clear=False):
+            self.assertEqual(orch_redteam.get_redteam_timeout(), 55.0)
             res = _run(
                 server.work_gate(
                     action="submit_plan",
@@ -255,6 +256,7 @@ class TestV23OrchestratorGuard(unittest.TestCase):
                     verify_plan="单测",
                 )
             )
+        self.assertTrue(m_rt.call_args.kwargs.get("fail_fast_if_busy"))
         self.assertIn("自动解锁 EXECUTE", res)
         self.assertIn("红队质询降级", res)
 
@@ -1982,6 +1984,41 @@ console.log('USERSCRIPT_AUTO_APPROVE_OK');
         )
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
         self.assertIn("USERSCRIPT_AUTO_APPROVE_OK", proc.stdout)
+
+    def test_userscript_foreground_draft_pauses_and_blocker_re_blocks_manual_guidance(self):
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node not installed")
+        js_path = REPO_ROOT / "scripts" / "gemini-mcp-auto-resume.user.js"
+        harness = r"""
+const fs = require('fs');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+function extractBlock(startMarker, endMarker) {
+  const s = src.indexOf(startMarker);
+  const e = src.indexOf(endMarker, s);
+  if (s < 0 || e < 0) throw new Error('missing block: ' + startMarker);
+  return src.slice(s, e);
+}
+if (!src.includes("updatePill('输入中已暂停续接');")) {
+  throw new Error('foreground draft must pause auto-resume');
+}
+const draftBranch = extractBlock("} else if (outcome.reason === 'draft_present') {", "      } else {\n        updatePill('未找到输入框');");
+if (draftBranch.includes('/activity/watcher/trigger') || /lastHandledFingerprint\s*=/.test(draftBranch)) {
+  throw new Error('draft_present branch must never trigger headless handoff or lock lastHandledFingerprint');
+}
+const sentinelBlock = extractBlock('  const BLOCKER_PROMPT_RE =', '  function getComposerText(');
+const checkSentinel = new Function('CONFIG', sentinelBlock + '\nreturn hasStandaloneSentinel;')({ sentinel: '[NEED_MCP_RESUME]' });
+if (checkSentinel('### 需要你动手\n本轮暂不输出自动续接暗号；下一步请直接回复 继续 @Web AI Local MCP。')) {
+  throw new Error('manual instruction must not trigger auto-resume');
+}
+if (!checkSentinel('已完成，下一轮自动继续。\n\n[NEED_MCP_RESUME]')) {
+  throw new Error('standalone [NEED_MCP_RESUME] sentinel must still trigger');
+}
+console.log('USERSCRIPT_DRAFT_PAUSE_OK');
+"""
+        proc = subprocess.run([node_bin, "-e", harness, str(js_path)], capture_output=True, text=True, timeout=15, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn("USERSCRIPT_DRAFT_PAUSE_OK", proc.stdout)
 
 
 if __name__ == "__main__":

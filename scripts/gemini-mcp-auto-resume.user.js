@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini Web MCP 自动续接 (Web AI Local MCP Auto-Resume)
 // @namespace    https://github.com/729-chazi/web-ai-local-mcp
-// @version      1.7.6
-// @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号自动续接，支持发送前自动附带 @Web AI Local MCP 蓝标、模型锁定（默认锁定 Pro 高，可按需修改目标模型）、自动点击 MCP 工具调用权限确认（优先「始终允许」，回退「允许一次」/「允许」），并支持后台标签页交由本机无头 Chrome 守护自动续接。
+// @version      1.7.7
+// @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号自动续接，支持前台有草稿时暂停续接防偷发、发送前自动附带 @Web AI Local MCP 蓝标、模型锁定（默认锁定 Pro 高，可按需修改目标模型）、自动点击 MCP 工具调用权限确认（优先「始终允许」，回退「允许一次」/「允许」），并支持后台标签页交由本机无头 Chrome 守护自动续接。
 // @author       web-ai-local-mcp
 // @match        https://gemini.google.com/*
 // @grant        GM_xmlhttpRequest
@@ -310,7 +310,7 @@
     }
   }
 
-  const BLOCKER_PROMPT_RE = /(?:请先登录|请提供|请告诉我|需要你手动|请手动|请确认后再|请先在设置面板)/;
+  const BLOCKER_PROMPT_RE = /(?:请先登录|请提供|请告诉我|需要你手动|需要你动手|请手动|请确认后再|请先在设置面板|暂不[^。！？!?]{0,12}自动续接|不要自动续接)/;
   const EXPLICIT_RESUME_PROMPT_RE =
     /(?:请|麻烦|直接|回复|发送|输入|等待|切回|未挂载|没有挂载|无法调用)[^。！？!?]{0,40}(?:(?:继续|续接|重新挂载|唤醒)[^。！？!?]{0,24}@?Web AI Local MCP|@?Web AI Local MCP[^。！？!?]{0,24}(?:继续|续接|重新挂载|唤醒))/i;
   const UNMOUNTED_MCP_RE =
@@ -1787,6 +1787,15 @@
     pendingStableTicks += 1;
     if (pendingStableTicks < 2) return;
 
+    // 前台输入框已有用户草稿时直接暂停自动续接，绝不静默移交无头后台代发，避免胶囊闪烁
+    if (!document.hidden) {
+      const preComposer = findComposer();
+      if (preComposer && getComposerText(preComposer).length > 0) {
+        updatePill('输入中已暂停续接');
+        return;
+      }
+    }
+
     isTriggering = true;
     pendingStableFingerprint = '';
     pendingStableTicks = 0;
@@ -1839,35 +1848,9 @@
         lastTriggerAt = Date.now();
         updatePill(`已拦截·非${modelLockTarget}`);
       } else if (outcome.reason === 'draft_present') {
-        // 前台输入框已有用户草稿时，不覆盖草稿，改为移交无头 Chrome 独立配置代发续接
-        updatePill('保留草稿 · 移交无头续接...');
-        const remote = await localBridgePost(
-          '/activity/watcher/trigger',
-          {
-            url: location.href,
-            title: document.title || '',
-            account_email: detectCurrentGoogleEmail(),
-            fingerprint,
-            lock_model: modelLockEnabled ? modelLockTarget : '',
-          },
-          50000
-        );
-        if (remote && remote.ok) {
-          lastHandledFingerprint = fingerprint;
-          consecutiveCount += 1;
-          lastTriggerAt = Date.now();
-          updatePill(`无头已续接 · 草稿已保留 (${consecutiveCount})`);
-        } else if (remote && remote.reason === 'model_lock_blocked') {
-          blockedModelLockKey = lockBlockKey;
-          showModelLockBlockedWarning(remote.status || 'headless_blocked');
-          lastTriggerAt = Date.now();
-          updatePill(`已拦截·非${modelLockTarget}`);
-        } else if (remote && (remote.reason === 'in_progress' || remote.reason === 'cooldown')) {
-          updatePill('无头处理中 · 草稿已保留');
-        } else {
-          lastHandledFingerprint = fingerprint;
-          updatePill('有草稿已跳过');
-        }
+        // 前台输入框已有用户草稿时直接暂停自动续接，绝不静默移交无头代发，也不写入 lastHandledFingerprint 以便清空草稿后可恢复
+        lastTriggerAt = Date.now();
+        updatePill('输入中已暂停续接');
       } else {
         updatePill('未找到输入框');
       }

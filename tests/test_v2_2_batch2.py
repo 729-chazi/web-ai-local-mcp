@@ -2,6 +2,7 @@ import asyncio
 import importlib.util
 import io
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -286,6 +287,75 @@ class TestDelegateDispatchAndCli(unittest.TestCase):
             res = headless_resume.dispatch_delegate_task(task_id="dlg_456", prompt_text="hello")
         self.assertFalse(res["ok"])
         self.assertEqual(res.get("reason"), "worker_unavailable")
+
+    def test_dispatch_rotates_on_presend_no_picker_quota_and_respects_pinned_and_sent(self):
+        tried: list[str] = []
+        chat_url = "https://" + "gemini" + ".google." + "com/app/rot123"
+
+        def _fake_rpc(payload, _timeout, **_kw):
+            acct = payload["account_id"]
+            tried.append(acct)
+            if acct == "acct-1":
+                return {
+                    "ok": False,
+                    "reason": "model_lock_blocked",
+                    "status": "no_picker",
+                    "submission_state": "not_sent",
+                    "error": "no_picker",
+                }
+            return {"ok": True, "chatUrl": chat_url, "attachedCount": 0}
+
+        with mock.patch.dict(os.environ, {"MCP_GEMINI_WEB_EXCLUDE_ACCOUNTS": "acct-3"}, clear=False), \
+             mock.patch.object(headless_resume, "_DEFAULT_ACCOUNT_ID", "acct-1"), \
+             mock.patch.object(headless_resume, "_resolve_aistudio_account_order", return_value=["acct-3", "acct-1", "acct-2"]), \
+             mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=object()), \
+             mock.patch.object(headless_resume, "_worker_rpc", side_effect=_fake_rpc), \
+             mock.patch.object(headless_resume, "_register_delegate_watch") as m_watch:
+            res = headless_resume.dispatch_delegate_task(task_id="dlg_rot1", prompt_text="review")
+        self.assertTrue(res["ok"])
+        self.assertEqual(tried, ["acct-1", "acct-2"])
+        self.assertEqual(res["account_id"], "acct-2")
+        self.assertEqual(m_watch.call_args.kwargs["account_id"], "acct-2")
+
+        # Quota-disabled model option also rotates safely before send
+        tried.clear()
+        with mock.patch.object(headless_resume, "_DEFAULT_ACCOUNT_ID", "acct-1"), \
+             mock.patch.object(headless_resume, "_resolve_aistudio_account_order", return_value=["acct-1", "acct-2"]), \
+             mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=object()), \
+             mock.patch.object(
+                 headless_resume,
+                 "_worker_rpc",
+                 side_effect=lambda payload, _t, **_kw: (
+                     tried.append(payload["account_id"]) or (
+                         {"ok": False, "reason": "model_lock_blocked", "status": "quota_exhausted", "submission_state": "not_sent"}
+                         if payload["account_id"] == "acct-1"
+                         else {"ok": True, "chatUrl": chat_url, "attachedCount": 0}
+                     )
+                 ),
+             ), mock.patch.object(headless_resume, "_register_delegate_watch"):
+            res_q = headless_resume.dispatch_delegate_task(task_id="dlg_rot_q", prompt_text="review")
+        self.assertTrue(res_q["ok"])
+        self.assertEqual(tried, ["acct-1", "acct-2"])
+
+        # Pinned account never rotates; unconfirmed submit never rotates
+        tried.clear()
+        with mock.patch.object(headless_resume, "_resolve_aistudio_account_order", return_value=["acct-1", "acct-2"]), \
+             mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=object()), \
+             mock.patch.object(headless_resume, "_worker_rpc", side_effect=_fake_rpc):
+            self.assertFalse(headless_resume.dispatch_delegate_task(task_id="dlg_rot2", prompt_text="review", account_id="acct-1")["ok"])
+        self.assertEqual(tried, ["acct-1"])
+
+        with mock.patch.object(headless_resume, "_resolve_aistudio_account_order", return_value=["acct-1", "acct-2"]), \
+             mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=object()), \
+             mock.patch.object(headless_resume, "_worker_rpc", return_value={"ok": False, "reason": "submit_unconfirmed"}) as m_u:
+            self.assertFalse(headless_resume.dispatch_delegate_task(task_id="dlg_rot3", prompt_text="review")["ok"])
+        self.assertEqual(m_u.call_count, 1)
+
+        worker_src = (Path(__file__).resolve().parent.parent / "scripts" / "headless-resume-worker.mjs").read_text(encoding="utf-8")
+        self.assertIn("await cdp.send('Page.bringToFront').catch(() => {});", worker_src)
+        self.assertIn("gemini-no-picker-", worker_src)
+        self.assertIn("status: 'quota_exhausted'", worker_src)
+        self.assertIn("const loadDeadline = Date.now() + 30000;", worker_src)
 
     def test_cli_passed_and_failed_exit_codes(self):
         cli = _load_cli_module()

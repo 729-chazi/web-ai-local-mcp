@@ -9,7 +9,7 @@ from typing import Any
 
 from secrets_guard import redact_secrets
 
-_DEFAULT_REDTEAM_TIMEOUT = 30.0
+_DEFAULT_REDTEAM_TIMEOUT = 55.0
 _MIN_REDTEAM_TIMEOUT = 15.0
 _MAX_REDTEAM_TIMEOUT = 120.0
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
@@ -132,6 +132,7 @@ def run_plan_redteam(
             model=os.environ.get("AI_STUDIO_MODEL", "").strip() or "Pro",
             thinking="high",
             timeout_seconds=eff_timeout,
+            fail_fast_if_busy=True,
         )
     except Exception as exc:
         return {

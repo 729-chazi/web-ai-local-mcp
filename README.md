@@ -22,7 +22,7 @@ Please install and set up https://github.com/729-chazi/web-ai-local-mcp on my Ma
 5. Test launching it and walk me through:
    - pasting the generated https://...trycloudflare.com/mcp/<secret> URL into Gemini Web (+ Custom) and setting permissions to "Always allow";
    - opening http://127.0.0.1:8765/activity in my browser;
-   - optionally installing the v1.7.6 Tampermonkey auto-resume & auto-approve script via http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js and turning on macOS Seatbelt sandbox / Headless Multi-Account Auto-Resume in the /activity Settings panel.
+   - optionally installing the v1.7.7 Tampermonkey auto-resume & auto-approve script via http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js and turning on macOS Seatbelt sandbox / Headless Multi-Account Auto-Resume in the /activity Settings panel.
 ```
 
 ### Option B — Upgrade Existing Setup & Enable Multi-Account Headless Auto-Resume
@@ -30,9 +30,9 @@ Please install and set up https://github.com/729-chazi/web-ai-local-mcp on my Ma
 ```text
 Please upgrade my local web-ai-local-mcp installation to the latest v2.4.15 release and help me enable the new features:
 1. Pull the latest main branch (or sync my runtime directory), verify Python dependencies, and restart the local server cleanly once no delegated AI requests, background jobs, or writes are running.
-2. Confirm http://127.0.0.1:8765/activity shows v2.4.15 and http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js serves v1.7.6.
+2. Confirm http://127.0.0.1:8765/activity shows v2.4.15 and http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js serves v1.7.7.
 3. Walk me step-by-step through:
-   - opening http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js in EACH Chrome profile window I use for Gemini Web to update Tampermonkey to v1.7.6 (auto-routes by Google email + auto-approves MCP tool permission prompts);
+   - opening http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js in EACH Chrome profile window I use for Gemini Web to update Tampermonkey to v1.7.7 (auto-routes by Google email + auto-approves MCP tool permission prompts);
    - logging into each headless watcher account one by one in /activity Settings and pressing Cmd+Q to fully quit each dedicated login Chrome window on macOS;
    - optionally enabling the macOS Seatbelt sandbox toggle and generating a mobile read-only monitor link / QR code in /activity Settings.
 ```

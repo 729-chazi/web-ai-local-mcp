@@ -1186,11 +1186,11 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
       const openSubmenuExpr = `(() => {
         const isVis = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && !el.disabled && el.getAttribute('aria-disabled') !== 'true'; };
         const explicit = document.querySelector('gem-menu-item[value="thinking_level"]');
-        if (isVis(explicit)) { explicit.click(); return true; }
+        if (isVis(explicit)) { explicit.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true })); explicit.click(); return true; }
         for (const el of document.querySelectorAll('gem-menu gem-menu-item[aria-haspopup="true"], .cdk-overlay-container [role="menuitem"][aria-haspopup="true"]')) {
           if (!isVis(el)) continue;
           const txt = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
-          if (/(?:思考等级|thinking\\s*level)/i.test(txt)) { el.click(); return true; }
+          if (/(?:思考等级|thinking\\s*level)/i.test(txt)) { el.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true })); el.click(); return true; }
         }
         return false;
       })()`;
@@ -1250,8 +1250,37 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
   };
 
   if (!picked) {
+    const quotaHint = await cdp
+      .evalJs(`(() => {
+        const quotaRe = /(?:用量限额|限额重置|额度已满|已达上限|usage\\s*limit|limit\\s*resets|quota\\s*(?:exceeded|reached)|resets\\s*(?:at|in))/i;
+        const sels = [
+          'gem-menu gem-menu-item',
+          'gem-menu [role="menuitemradio"]',
+          'gem-menu [role="menuitem"]',
+          '.cdk-overlay-container [role="menuitemradio"]',
+          '.cdk-overlay-container [role="menuitem"]',
+        ];
+        const seen = new Set();
+        for (const sel of sels) {
+          for (const item of document.querySelectorAll(sel)) {
+            if (!item || seen.has(item)) continue;
+            seen.add(item);
+            const r = item.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) continue;
+            const isDisabled = Boolean(item.disabled || item.getAttribute('aria-disabled') === 'true');
+            if (!isDisabled) continue;
+            const txt = (item.innerText || item.textContent || item.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+            if (txt && quotaRe.test(txt)) return txt.slice(0, 120);
+          }
+        }
+        return '';
+      })()`)
+      .catch(() => '');
     await dismissMenu();
     await sleep(120);
+    if (quotaHint) {
+      return { ok: false, status: 'quota_exhausted', target, quotaHint };
+    }
     return { ok: false, status: 'option_not_found', target };
   }
   if (picked === 'already') {
@@ -1542,7 +1571,7 @@ async function performResumeInHeadless({
       // 等待目标会话内容与输入框完成水合，并立即识别未登录/跳回首页/账号不匹配
       let state = null;
       let bareHomeTicks = 0;
-      const loadDeadline = Date.now() + 20000;
+      const loadDeadline = Date.now() + 30000;
       while (Date.now() < loadDeadline) {
         await sleep(800);
         try {
@@ -1880,6 +1909,7 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
         })
         .catch(() => {});
       await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
+      await cdp.send('Page.bringToFront').catch(() => {});
       const geminiNavAt = Date.now();
       await cdp.send('Page.navigate', { url: 'https://gemini.google.com/app' }, Math.min(20000, Math.max(3000, totalDeadline - Date.now())));
 
@@ -1955,17 +1985,75 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
       // 输入框出现后页面还在加载模型列表与扩展：像人一样等到模型名出来、且导航后满 10 秒再操作
       await waitForGeminiSettled(cdp, geminiNavAt, Math.min(totalDeadline - 30000, Date.now() + 20000));
 
-      const modelLock = await ensureLockedModelInHeadless(cdp, lockModel).catch(() => ({
+      let modelLock = await ensureLockedModelInHeadless(cdp, lockModel).catch(() => ({
         ok: false,
         status: 'error',
       }));
+      // Only the never-submitted new conversation may recover a missing picker via a single reload.
+      const isFreshHome = (v) => Boolean(
+        v && /^https:\/\/gemini\.google\.com\/(?:u\/\d+\/)?app\/?(?:[?#].*)?$/.test(String(v.href || ''))
+          && !v.isLogin && !v.generating && !v.uploading && !v.composerText
+      );
+      if (!modelLock.ok && modelLock.status === 'no_picker' && Date.now() + 18000 < totalDeadline) {
+        const preReload = await cdp.evalJs(inspectHomeExpr).catch(() => null);
+        if (preReload?.isLogin) {
+          return { ok: false, needs_human: true, reason: 'auth_required', failure_stage: 'authentication', submission_state: 'not_sent', error: 'Gemini 登录态需要确认' };
+        }
+        if (isFreshHome(preReload)) {
+          const reloadAt = Date.now();
+          await cdp.send('Page.bringToFront').catch(() => {});
+          await cdp.send('Page.navigate', { url: 'https://gemini.google.com/app' }, Math.min(15000, Math.max(3000, totalDeadline - Date.now()))).catch(() => {});
+          const reloadWaitDeadline = Math.min(totalDeadline - 12000, Date.now() + 22000);
+          let reloaded = null;
+          while (Date.now() < reloadWaitDeadline) {
+            await sleep(700);
+            reloaded = await cdp.evalJs(inspectHomeExpr).catch(() => null);
+            if (reloaded?.isLogin) {
+              return { ok: false, needs_human: true, reason: 'auth_required', failure_stage: 'authentication', submission_state: 'not_sent', error: 'Gemini 登录态需要确认' };
+            }
+            if (reloaded?.composerFound) break;
+          }
+          if (reloaded?.composerFound && Date.now() < totalDeadline - 8000) {
+            await waitForGeminiSettled(cdp, reloadAt, Math.min(totalDeadline - 8000, Date.now() + 15000));
+            const fresh = await cdp.evalJs(inspectHomeExpr).catch(() => null);
+            if (isFreshHome(fresh) && fresh.composerFound && Date.now() < totalDeadline - 3000) {
+              modelLock = await ensureLockedModelInHeadless(cdp, lockModel).catch(() => ({ ok: false, status: 'error' }));
+            }
+          }
+        }
+      }
       if (!modelLock.ok) {
+        let diagNote = '';
+        if (modelLock.status === 'no_picker') {
+          try {
+            const dir = path.join(os.homedir(), '.gemini-local-mcp', 'debug');
+            fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+            try { fs.chmodSync(dir, 0o700); } catch {}
+            const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }, 8000);
+            const file = path.join(dir, `gemini-no-picker-${accountId}-${Date.now()}.png`);
+            fs.writeFileSync(file, Buffer.from(shot.data, 'base64'), { mode: 0o600 });
+            diagNote = `；截图 ${file}`;
+            const old = fs
+              .readdirSync(dir)
+              .filter((n) => /^gemini-no-picker-.*\.png$/.test(n))
+              .map((n) => {
+                try { return { n, t: fs.statSync(path.join(dir, n)).mtimeMs }; } catch { return null; }
+              })
+              .filter(Boolean)
+              .sort((a, b) => b.t - a.t)
+              .slice(20);
+            for (const { n } of old) fs.rmSync(path.join(dir, n), { force: true });
+          } catch {}
+        }
+        const quotaNote = modelLock.quotaHint ? `；${modelLock.quotaHint}` : '';
         return {
           ok: false,
           reason: 'model_lock_blocked',
+          failure_stage: 'model_settings',
+          submission_state: 'not_sent',
           status: modelLock.status || 'failed',
           modelLock,
-          error: `无法切回锁定模型「${modelLock.target || lockModel || process.env.MCP_HEADLESS_LOCK_MODEL || ''}」，已拦截派发（${modelLock.status || 'failed'}）`,
+          error: `无法切回锁定模型「${modelLock.target || lockModel || process.env.MCP_HEADLESS_LOCK_MODEL || ''}」，已拦截派发（${modelLock.status || 'failed'}${quotaNote}${diagNote}）`,
         };
       }
       // 思考等级必须是「高」；选不上或核对不了就不发，免得用低思考出一份半成品
@@ -1974,6 +2062,8 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
         return {
           ok: false,
           reason: 'thinking_not_high',
+          failure_stage: 'model_settings',
+          submission_state: 'not_sent',
           error: `Gemini 网页端没能把思考等级设成「高」，已停止发送（${thinking.error || thinking.state || '未知'}）`,
         };
       }
