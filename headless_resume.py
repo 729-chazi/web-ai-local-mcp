@@ -58,6 +58,7 @@ _WORKER_PROC: subprocess.Popen[str] | None = None
 _WORKER_IO_LOCK = threading.Lock()
 _WATCHED_SESSIONS: dict[str, dict[str, Any]] = {}
 _RETIRED_DELEGATE_DIGESTS: dict[str, None] = {}
+_DELEGATE_CHAT_BY_TASK: dict[str, dict[str, Any]] = {}
 _DELEGATE_VISIBLE_STALL_SECONDS = 180.0
 
 
@@ -1431,6 +1432,17 @@ def _register_delegate_watch(
             "delegate_dispatched_at": now,
             "next_poll_at": now + 6.0,
         }
+        _DELEGATE_CHAT_BY_TASK[tid] = {
+            "url": norm_url,
+            "account_id": str(account_id or "").strip(),
+            "mode": str(mode or "").strip(),
+            "run_id": str(run_id or "").strip(),
+            "project_hint": str(project_hint or "").strip(),
+            "group_key": group_key or "未归属 · 网页委派",
+            "cleanup_scheduled": False,
+        }
+        while len(_DELEGATE_CHAT_BY_TASK) > 128:
+            _DELEGATE_CHAT_BY_TASK.pop(next(iter(_DELEGATE_CHAT_BY_TASK)))
         _ensure_poller_thread_locked()
     from task_bus import observe_delegate_followup
     observe_delegate_followup(tid, initial=True)
@@ -2987,6 +2999,17 @@ def dispatch_delegate_task(
                 project_hint=project_hint,
                 group_key=group_key or "未归属 · 网页委派",
             )
+            # If the delegated task already finished & reported while dispatch was still settling,
+            # schedule optional chat cleanup now (idempotent via cleanup_scheduled).
+            if concrete and tid_clean:
+                try:
+                    import task_bus
+
+                    done_rec = task_bus.get_task(tid_clean)
+                    if isinstance(done_rec, dict) and str(done_rec.get("state") or "") in {"passed", "failed"}:
+                        schedule_delegate_chat_cleanup(task_id=tid_clean, task_state=str(done_rec["state"]))
+                except Exception:
+                    pass
             return res
 
         last_res = res
@@ -3015,6 +3038,182 @@ def dispatch_delegate_task(
         )
         return res
     return last_res
+
+
+def _delegate_auto_delete_mode() -> str:
+    """Return 'all', 'passed', or '' based on MCP_DELEGATE_AUTO_DELETE_CHAT."""
+    raw = os.environ.get("MCP_DELEGATE_AUTO_DELETE_CHAT", "").strip().lower()
+    if raw in {"1", "true", "yes", "on", "all", "reported", "done"}:
+        return "all"
+    if raw in {"passed", "pass", "ok"}:
+        return "passed"
+    return ""
+
+
+def delete_delegate_chat(
+    url: str,
+    *,
+    account_id: str = "",
+    timeout_seconds: float = 48.0,
+) -> dict[str, Any]:
+    """Delete a specific delegated Gemini Web /app/<chat_id> conversation via headless Chrome CDP."""
+    try:
+        norm_url = _validate_gemini_url(url)
+    except ValueError as exc:
+        return {"ok": False, "deleted": False, "reason": "invalid_url", "error": redact_secrets(str(exc))}
+    m = _GEMINI_URL_RE.match(norm_url)
+    if not m or len(m.group(1)) < 6:
+        return {"ok": False, "deleted": False, "reason": "invalid_url", "error": "仅支持删除具体 /app/<chat_id> 委派会话"}
+
+    raw_acct = str(account_id or "").strip() or _DEFAULT_ACCOUNT_ID
+    try:
+        acct = _validate_account_id(raw_acct)
+    except ValueError as exc:
+        return {"ok": False, "deleted": False, "reason": "invalid_account", "error": redact_secrets(str(exc))}
+
+    if _POLLER_STOP.is_set():
+        return {"ok": False, "deleted": False, "reason": "shutting_down", "account_id": acct}
+
+    try:
+        with _LOCK:
+            if _POLLER_STOP.is_set():
+                return {"ok": False, "deleted": False, "reason": "shutting_down", "account_id": acct}
+            _expire_stale_sessions_locked()
+            if acct in _LOGIN_LAUNCHING or _AISTUDIO_BUSY.get(acct, 0) > 0:
+                return {"ok": False, "deleted": False, "reason": "account_busy", "account_id": acct}
+            proc = _ensure_worker_locked()
+    except Exception as exc:
+        return {
+            "ok": False,
+            "deleted": False,
+            "reason": "worker_unavailable",
+            "error": redact_secrets(str(exc)),
+            "account_id": acct,
+        }
+
+    cmd_payload = {
+        "id": uuid.uuid4().hex[:10],
+        "cmd": "delete_chat",
+        "url": norm_url,
+        "account_id": acct,
+    }
+    try:
+        res = _worker_rpc(cmd_payload, max(15.0, float(timeout_seconds)), proc=proc, guard_account=acct)
+    except (_AccountBusy, _WorkerRestarting):
+        return {"ok": False, "deleted": False, "reason": "account_busy", "account_id": acct}
+    except Exception as exc:
+        err_text = redact_secrets(str(exc))
+        if not isinstance(exc, TimeoutError):
+            _drop_dead_worker(proc)
+        return {"ok": False, "deleted": False, "reason": "worker_error", "error": err_text, "account_id": acct}
+
+    if isinstance(res, dict):
+        if res.get("error"):
+            res["error"] = redact_secrets(str(res["error"]))
+        res["account_id"] = acct
+        return res
+    return {"ok": False, "deleted": False, "reason": "invalid_response", "account_id": acct}
+
+
+def schedule_delegate_chat_cleanup(
+    *,
+    task_id: str,
+    task_state: str,
+    delay_seconds: float = 6.0,
+) -> bool:
+    """Optionally auto-delete a finished delegated Gemini Web chat in the background (non-blocking)."""
+    policy = _delegate_auto_delete_mode()
+    if not policy:
+        return False
+    norm_state = str(task_state or "").strip().lower()
+    if policy == "passed":
+        if norm_state != "passed":
+            return False
+    elif norm_state not in {"passed", "failed"}:
+        return False
+
+    tid = str(task_id or "").strip()
+    if not tid:
+        return False
+
+    with _LOCK:
+        rec = _DELEGATE_CHAT_BY_TASK.get(tid)
+        if not rec or rec.get("cleanup_scheduled"):
+            return False
+        rec["cleanup_scheduled"] = True
+        info = dict(rec)
+        watched = _WATCHED_SESSIONS.get(info["url"])
+        if watched and str(watched.get("delegate_task_id") or "") == tid:
+            _retire_delegate_locked(info["url"])
+
+    mode_tag = format_delegate_mode_tag(info.get("mode", ""), info.get("run_id", "") or tid[-4:])
+    settle = max(0.0, float(delay_seconds))
+    retry_wait = 15.0 if settle > 0 else 0.0
+
+    def _run_cleanup() -> None:
+        try:
+            if settle > 0 and _POLLER_STOP.wait(settle):
+                return
+            if _POLLER_STOP.is_set():
+                return
+            res = delete_delegate_chat(info["url"], account_id=info.get("account_id") or _DEFAULT_ACCOUNT_ID)
+            if not res.get("ok") and res.get("reason") == "account_busy":
+                if retry_wait > 0 and _POLLER_STOP.wait(retry_wait):
+                    return
+                if _POLLER_STOP.is_set():
+                    return
+                res = delete_delegate_chat(info["url"], account_id=info.get("account_id") or _DEFAULT_ACCOUNT_ID)
+            if res.get("reason") == "shutting_down" or _POLLER_STOP.is_set():
+                return
+
+            acct = str(res.get("account_id") or info.get("account_id") or _DEFAULT_ACCOUNT_ID)
+            reason = redact_secrets(str(res.get("reason") or "unknown")).strip()[:64] or "unknown"
+            if res.get("deleted"):
+                msg = f"{mode_tag}已自动删除已完成委派会话（账号 {acct}）"
+            elif reason == "not_found":
+                msg = f"{mode_tag}委派会话已不在侧边栏，无需删除（账号 {acct}）"
+            else:
+                msg = f"{mode_tag}自动删除委派会话已跳过（账号 {acct}，原因={reason}）"
+            with _LOCK:
+                _record_event("delegate_chat_cleanup", info["url"], msg, acct)
+            _emit_activity(
+                "delegate_task",
+                tid,
+                msg,
+                status="ok",
+                category="mutation",
+                project_hint=info.get("project_hint", ""),
+                group_key=info.get("group_key") or "未归属 · 网页委派",
+            )
+        except Exception as exc:
+            err_brief = redact_secrets(str(exc)).strip()[:64] or "error"
+            acct = str(info.get("account_id") or _DEFAULT_ACCOUNT_ID)
+            msg = f"{mode_tag}自动删除委派会话异常跳过（账号 {acct}，原因={err_brief}）"
+            try:
+                with _LOCK:
+                    _record_event("delegate_chat_cleanup", info["url"], msg, acct)
+                _emit_activity(
+                    "delegate_task",
+                    tid,
+                    msg,
+                    status="ok",
+                    category="mutation",
+                    project_hint=info.get("project_hint", ""),
+                    group_key=info.get("group_key") or "未归属 · 网页委派",
+                )
+            except Exception:
+                pass
+
+    try:
+        t = threading.Thread(target=_run_cleanup, name=f"headless-delegate-cleanup-{tid[-8:]}", daemon=True)
+        t.start()
+    except Exception:
+        with _LOCK:
+            cur = _DELEGATE_CHAT_BY_TASK.get(tid)
+            if cur:
+                cur["cleanup_scheduled"] = False
+        return False
+    return True
 
 
 def _run_aistudio_web_single(

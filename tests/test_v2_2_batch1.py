@@ -367,6 +367,750 @@ class TestV22Batch1DelegateTaskBus(unittest.TestCase):
             headless_resume._WATCHED_SESSIONS.clear()
             headless_resume._WATCHED_SESSIONS.update(orig_sessions)
 
+    def test_delegate_auto_delete_chat_policy_safety_and_hooks(self) -> None:
+        import os
+        import threading
+        import time
+        import headless_resume
+
+        gem_base = "https://" + "gemini.google.com"
+        other_base = "https://" + "other.invalid"
+        orig_sessions = dict(headless_resume._WATCHED_SESSIONS)
+        orig_by_task = dict(headless_resume._DELEGATE_CHAT_BY_TASK)
+        orig_retired = dict(headless_resume._RETIRED_DELEGATE_DIGESTS)
+        orig_events = list(headless_resume._RECENT_EVENTS)
+        orig_busy = dict(headless_resume._AISTUDIO_BUSY)
+        orig_stop = headless_resume._POLLER_STOP.is_set()
+        orig_thread_cls = headless_resume.threading.Thread
+        try:
+            headless_resume._WATCHED_SESSIONS.clear()
+            headless_resume._DELEGATE_CHAT_BY_TASK.clear()
+            headless_resume._RECENT_EVENTS.clear()
+            headless_resume._AISTUDIO_BUSY.clear()
+            headless_resume._POLLER_STOP.clear()
+
+            # 1. Policy parsing
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("MCP_DELEGATE_AUTO_DELETE_CHAT", None)
+                self.assertEqual(headless_resume._delegate_auto_delete_mode(), "")
+            with mock.patch.dict(os.environ, {"MCP_DELEGATE_AUTO_DELETE_CHAT": "0"}):
+                self.assertEqual(headless_resume._delegate_auto_delete_mode(), "")
+            with mock.patch.dict(os.environ, {"MCP_DELEGATE_AUTO_DELETE_CHAT": "1"}):
+                self.assertEqual(headless_resume._delegate_auto_delete_mode(), "all")
+            with mock.patch.dict(os.environ, {"MCP_DELEGATE_AUTO_DELETE_CHAT": "passed"}):
+                self.assertEqual(headless_resume._delegate_auto_delete_mode(), "passed")
+
+            # 2. delete_delegate_chat rejects non-concrete/invalid URLs/accounts, AI Studio busy, and shutdown
+            with mock.patch.object(headless_resume, "_ensure_worker_locked") as m_worker, \
+                 mock.patch.object(headless_resume, "_worker_rpc") as m_rpc:
+                bad1 = headless_resume.delete_delegate_chat(f"{gem_base}/app", account_id="acct-1")
+                bad2 = headless_resume.delete_delegate_chat(f"{gem_base}/app/abc", account_id="acct-1")
+                bad3 = headless_resume.delete_delegate_chat(f"{other_base}/app/abcdef12", account_id="acct-1")
+                bad4 = headless_resume.delete_delegate_chat(f"{gem_base}/app/abcdef12", account_id="bad/acct")
+                self.assertFalse(bad1["ok"])
+                self.assertFalse(bad2["ok"])
+                self.assertFalse(bad3["ok"])
+                self.assertFalse(bad4["ok"])
+                self.assertEqual(bad1["reason"], "invalid_url")
+                self.assertEqual(bad2["reason"], "invalid_url")
+                self.assertEqual(bad3["reason"], "invalid_url")
+                self.assertEqual(bad4["reason"], "invalid_account")
+
+                headless_resume._AISTUDIO_BUSY["acct-1"] = 1
+                busy_res = headless_resume.delete_delegate_chat(f"{gem_base}/app/abcdef12", account_id="acct-1")
+                headless_resume._AISTUDIO_BUSY.clear()
+                self.assertFalse(busy_res["ok"])
+                self.assertEqual(busy_res["reason"], "account_busy")
+
+                # Active AI Studio session stays busy; stale session is expired before checking _AISTUDIO_BUSY
+                orig_ai_sessions = dict(headless_resume._AISTUDIO_SESSIONS)
+                try:
+                    headless_resume._AISTUDIO_SESSIONS["fresh-sid"] = {
+                        "account_id": "acct-1",
+                        "proc": None,
+                        "last_used": time.monotonic(),
+                    }
+                    headless_resume._AISTUDIO_BUSY["acct-1"] = 1
+                    still_busy = headless_resume.delete_delegate_chat(f"{gem_base}/app/abcdef12", account_id="acct-1")
+                    self.assertFalse(still_busy["ok"])
+                    self.assertEqual(still_busy["reason"], "account_busy")
+                    self.assertIn("fresh-sid", headless_resume._AISTUDIO_SESSIONS)
+                    m_worker.assert_not_called()
+                    m_rpc.assert_not_called()
+
+                    headless_resume._AISTUDIO_SESSIONS.clear()
+                    headless_resume._AISTUDIO_SESSIONS["stale-sid"] = {
+                        "account_id": "acct-1",
+                        "proc": None,
+                        "last_used": time.monotonic() - headless_resume._AISTUDIO_SESSION_IDLE_SECONDS - 10.0,
+                    }
+                    headless_resume._AISTUDIO_BUSY["acct-1"] = 1
+                    m_worker.return_value = object()
+                    m_rpc.return_value = {"ok": True, "deleted": True, "reason": "deleted"}
+                    unblocked_res = headless_resume.delete_delegate_chat(f"{gem_base}/app/abcdef12", account_id="acct-1")
+                    self.assertTrue(unblocked_res["ok"])
+                    self.assertTrue(unblocked_res["deleted"])
+                    self.assertNotIn("stale-sid", headless_resume._AISTUDIO_SESSIONS)
+                    m_worker.reset_mock()
+                    m_rpc.reset_mock()
+                finally:
+                    headless_resume._AISTUDIO_SESSIONS.clear()
+                    headless_resume._AISTUDIO_SESSIONS.update(orig_ai_sessions)
+                    headless_resume._AISTUDIO_BUSY.clear()
+
+                headless_resume._POLLER_STOP.set()
+                stop_res = headless_resume.delete_delegate_chat(f"{gem_base}/app/abcdef12", account_id="acct-1")
+                headless_resume._POLLER_STOP.clear()
+                self.assertFalse(stop_res["ok"])
+                self.assertEqual(stop_res["reason"], "shutting_down")
+
+                m_worker.assert_not_called()
+                m_rpc.assert_not_called()
+
+            # 3. Normal user sessions registered via register_watched_session are NEVER targeted
+            user_url = f"{gem_base}/app/userchat9999"
+            with mock.patch.object(headless_resume, "_save_watcher_config_locked", return_value=True):
+                headless_resume.register_watched_session(user_url, title="My normal chat", account_id="acct-1")
+            with mock.patch.dict(os.environ, {"MCP_DELEGATE_AUTO_DELETE_CHAT": "1"}):
+                self.assertFalse(
+                    headless_resume.schedule_delegate_chat_cleanup(task_id="dt-nonexist", task_state="passed", delay_seconds=0.0)
+                )
+            self.assertIn(user_url, headless_resume._WATCHED_SESSIONS)
+
+            def _track_threads(bucket: list[threading.Thread]):
+                def _factory(*a, **kw):
+                    t = orig_thread_cls(*a, **kw)
+                    bucket.append(t)
+                    return t
+                return _factory
+
+            # 4. End-to-end report_task_done -> schedule_delegate_chat_cleanup (busy retry, idempotency, activity logging)
+            with tempfile.TemporaryDirectory() as tmpdir:
+                created = task_bus.create_task(mode="review", prompt="Review clean", cwd=tmpdir)
+                tid = created["task_id"]
+                del_url = f"{gem_base}/app/delchat12345"
+                with mock.patch.object(headless_resume, "_ensure_poller_thread_locked"):
+                    headless_resume._register_delegate_watch(
+                        del_url, task_id=tid, account_id="acct-2", lock_model="Pro 高"
+                    )
+
+                # Under policy='passed', failed state must NOT schedule cleanup
+                with mock.patch.dict(os.environ, {"MCP_DELEGATE_AUTO_DELETE_CHAT": "passed"}):
+                    self.assertFalse(
+                        headless_resume.schedule_delegate_chat_cleanup(task_id=tid, task_state="failed", delay_seconds=0.0)
+                    )
+                # Under policy='1', cancelled / needs_human must NOT schedule cleanup
+                with mock.patch.dict(os.environ, {"MCP_DELEGATE_AUTO_DELETE_CHAT": "1"}):
+                    self.assertFalse(
+                        headless_resume.schedule_delegate_chat_cleanup(task_id=tid, task_state="cancelled", delay_seconds=0.0)
+                    )
+                    self.assertFalse(
+                        headless_resume.schedule_delegate_chat_cleanup(task_id=tid, task_state="needs_human", delay_seconds=0.0)
+                    )
+
+                rpc_calls: list[dict] = []
+                emitted: list[tuple] = []
+                threads: list[threading.Thread] = []
+
+                def fake_delete_rpc(payload, timeout_s, proc=None, guard_account=""):
+                    rpc_calls.append(payload)
+                    if len(rpc_calls) == 1:
+                        return {"ok": False, "deleted": False, "reason": "account_busy"}
+                    return {"ok": True, "deleted": True, "reason": "deleted", "chatId": "delchat12345"}
+
+                with mock.patch.dict(os.environ, {"MCP_DELEGATE_AUTO_DELETE_CHAT": "passed"}), \
+                     mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=object()), \
+                     mock.patch.object(headless_resume, "_worker_rpc", side_effect=fake_delete_rpc), \
+                     mock.patch.object(headless_resume, "_save_watcher_config_locked", return_value=True), \
+                     mock.patch.object(headless_resume, "_emit_activity", side_effect=lambda *a, **k: emitted.append((a, k))), \
+                     mock.patch.object(headless_resume._POLLER_STOP, "wait", return_value=False), \
+                     mock.patch.object(headless_resume.threading, "Thread", side_effect=_track_threads(threads)):
+                    # policy='passed' + status='passed' MUST trigger cleanup
+                    msg = server._report_task_done_impl(task_id=tid, status="passed", summary="All clean")
+                    self.assertIn("已成功回传", msg)
+                    self.assertEqual(len(threads), 1)
+                    for t in threads:
+                        t.join(timeout=3.0)
+                        self.assertFalse(t.is_alive(), "cleanup thread did not finish")
+                    # Idempotent: calling again must not schedule a second deletion
+                    self.assertFalse(
+                        headless_resume.schedule_delegate_chat_cleanup(task_id=tid, task_state="passed", delay_seconds=0.0)
+                    )
+
+                self.assertEqual(len(rpc_calls), 2)
+                self.assertEqual(rpc_calls[0]["cmd"], "delete_chat")
+                self.assertEqual(rpc_calls[0]["url"], del_url)
+                self.assertEqual(rpc_calls[0]["account_id"], "acct-2")
+                self.assertNotIn(del_url, headless_resume._WATCHED_SESSIONS)
+                self.assertTrue(any("已自动删除已完成委派会话" in ev.get("message", "") for ev in headless_resume._RECENT_EVENTS))
+                self.assertTrue(any("已自动删除已完成委派会话" in a[2] for a, _k in emitted))
+
+                # 4b. Secret redaction + length bounding in skip reason & shutdown abort via _POLLER_STOP.wait
+                sec_task = task_bus.create_task(mode="review", prompt="Secret reason test", cwd=tmpdir)
+                sec_tid = sec_task["task_id"]
+                sec_url = f"{gem_base}/app/secchat55555"
+                with mock.patch.object(headless_resume, "_ensure_poller_thread_locked"):
+                    headless_resume._register_delegate_watch(sec_url, task_id=sec_tid, account_id="acct-1", lock_model="Pro 高")
+                sec_file = Path(tmpdir) / "test.secrets"
+                sec_file.write_text("MY_TEST_SECRET=SuperSecretVal99887766\n", encoding="utf-8")
+                sec_emitted: list[tuple] = []
+                sec_threads: list[threading.Thread] = []
+                long_raw_reason = "err_SuperSecretVal99887766_" + ("x" * 90)
+                with mock.patch.dict(os.environ, {"MCP_DELEGATE_AUTO_DELETE_CHAT": "1", "LOCAL_MCP_SECRETS_FILE": str(sec_file)}), \
+                     mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=object()), \
+                     mock.patch.object(headless_resume, "_worker_rpc", return_value={"ok": False, "deleted": False, "reason": long_raw_reason}), \
+                     mock.patch.object(headless_resume, "_save_watcher_config_locked", return_value=True), \
+                     mock.patch.object(headless_resume, "_emit_activity", side_effect=lambda *a, **k: sec_emitted.append((a, k))), \
+                     mock.patch.object(headless_resume._POLLER_STOP, "wait", return_value=False), \
+                     mock.patch.object(headless_resume.threading, "Thread", side_effect=_track_threads(sec_threads)):
+                    self.assertTrue(headless_resume.schedule_delegate_chat_cleanup(task_id=sec_tid, task_state="failed", delay_seconds=1.0))
+                    for t in sec_threads:
+                        t.join(timeout=3.0)
+                        self.assertFalse(t.is_alive())
+                self.assertEqual(len(sec_emitted), 1)
+                sec_msg = sec_emitted[0][0][2]
+                self.assertNotIn("SuperSecretVal99887766", sec_msg)
+                self.assertIn("[" + "REDACTED:MY_TEST_SECRET]", sec_msg)
+                self.assertLessEqual(len(sec_msg.split("原因=", 1)[1].rstrip("）")), 64)
+
+                stop_task = task_bus.create_task(mode="review", prompt="Stop wait test", cwd=tmpdir)
+                stop_tid = stop_task["task_id"]
+                stop_url = f"{gem_base}/app/stopchat6666"
+                with mock.patch.object(headless_resume, "_ensure_poller_thread_locked"):
+                    headless_resume._register_delegate_watch(stop_url, task_id=stop_tid, account_id="acct-1", lock_model="Pro 高")
+                stop_threads: list[threading.Thread] = []
+                with mock.patch.dict(os.environ, {"MCP_DELEGATE_AUTO_DELETE_CHAT": "1"}), \
+                     mock.patch.object(headless_resume, "delete_delegate_chat") as m_del, \
+                     mock.patch.object(headless_resume, "_save_watcher_config_locked", return_value=True), \
+                     mock.patch.object(headless_resume._POLLER_STOP, "wait", return_value=True), \
+                     mock.patch.object(headless_resume.threading, "Thread", side_effect=_track_threads(stop_threads)):
+                    self.assertTrue(headless_resume.schedule_delegate_chat_cleanup(task_id=stop_tid, task_state="passed", delay_seconds=6.0))
+                    for t in stop_threads:
+                        t.join(timeout=3.0)
+                        self.assertFalse(t.is_alive())
+                    m_del.assert_not_called()
+
+                # 5. Fast-finish race: report_task_done completes BEFORE dispatch_delegate_task finishes settling
+                fast_task = task_bus.create_task(mode="review", prompt="Fast review", cwd=tmpdir)
+                fast_tid = fast_task["task_id"]
+                fast_url = f"{gem_base}/app/fastchat9876"
+                fast_deleted: list[tuple[str, str]] = []
+                fast_threads: list[threading.Thread] = []
+
+                def fake_dispatch_rpc(payload, timeout_s, proc=None, guard_account=""):
+                    if payload.get("cmd") == "dispatch":
+                        task_bus.report_task_done(task_id=fast_tid, status="passed", summary="Fast pass")
+                        return {"ok": True, "chatUrl": fast_url, "attachedCount": 0}
+                    if payload.get("cmd") == "delete_chat":
+                        fast_deleted.append((payload["url"], payload["account_id"]))
+                        return {"ok": True, "deleted": True, "reason": "deleted"}
+                    return {"ok": True}
+
+                with mock.patch.dict(os.environ, {"MCP_DELEGATE_AUTO_DELETE_CHAT": "1"}), \
+                     mock.patch.object(headless_resume, "_DEFAULT_ACCOUNT_ID", "acct-1"), \
+                     mock.patch.object(headless_resume, "_gemini_web_excluded_accounts", return_value=set()), \
+                     mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=object()), \
+                     mock.patch.object(headless_resume, "_worker_rpc", side_effect=fake_dispatch_rpc), \
+                     mock.patch.object(headless_resume, "_ensure_poller_thread_locked"), \
+                     mock.patch.object(headless_resume, "_save_watcher_config_locked", return_value=True), \
+                     mock.patch.object(headless_resume, "_emit_activity"), \
+                     mock.patch.object(headless_resume._POLLER_STOP, "wait", return_value=False), \
+                     mock.patch.object(headless_resume.threading, "Thread", side_effect=_track_threads(fast_threads)):
+                    res_fast = headless_resume.dispatch_delegate_task(task_id=fast_tid, prompt_text="Fast review")
+                    self.assertTrue(res_fast["ok"])
+                    self.assertEqual(len(fast_threads), 1)
+                    for t in fast_threads:
+                        t.join(timeout=3.0)
+                        self.assertFalse(t.is_alive())
+                self.assertEqual(fast_deleted, [(fast_url, "acct-1")])
+        finally:
+            headless_resume._WATCHED_SESSIONS.clear()
+            headless_resume._WATCHED_SESSIONS.update(orig_sessions)
+            headless_resume._DELEGATE_CHAT_BY_TASK.clear()
+            headless_resume._DELEGATE_CHAT_BY_TASK.update(orig_by_task)
+            headless_resume._RETIRED_DELEGATE_DIGESTS.clear()
+            headless_resume._RETIRED_DELEGATE_DIGESTS.update(orig_retired)
+            headless_resume._RECENT_EVENTS.clear()
+            headless_resume._RECENT_EVENTS.extend(orig_events)
+            headless_resume._AISTUDIO_BUSY.clear()
+            headless_resume._AISTUDIO_BUSY.update(orig_busy)
+            if orig_stop:
+                headless_resume._POLLER_STOP.set()
+            else:
+                headless_resume._POLLER_STOP.clear()
+
+    def test_worker_delete_chat_dom_guards_executable(self) -> None:
+        import shutil
+        import subprocess
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node not available in PATH")
+
+        worker_path = Path(__file__).resolve().parent.parent / "scripts" / "headless-resume-worker.mjs"
+        js_harness = r"""
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+
+function extractFn(source, header) {
+  const start = source.indexOf(header);
+  assert.ok(start >= 0, 'Missing function: ' + header);
+  const braceStart = source.indexOf('{', start);
+  let depth = 0, inStr = '', esc = false;
+  for (let i = braceStart; i < source.length; i++) {
+    const ch = source[i];
+    if (inStr) {
+      if (esc) { esc = false; continue; }
+      if (ch === '\\') { esc = true; continue; }
+      if (ch === inStr) inStr = '';
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') { inStr = ch; continue; }
+    if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) return source.slice(start, i + 1);
+    }
+  }
+  throw new Error('Unclosed function: ' + header);
+}
+
+const fnCode = [
+  extractFn(src, 'function inspectGeminiSidebarStateInPage('),
+  extractFn(src, 'async function runDeleteGeminiChatInPage('),
+  'return { inspectGeminiSidebarStateInPage, runDeleteGeminiChatInPage };',
+].join('\n\n');
+const { inspectGeminiSidebarStateInPage, runDeleteGeminiChatInPage } = new Function(fnCode)();
+
+// Minimal realistic DOM engine with shadowRoot, cloneNode, remove, closest, CSS selector matching
+function matchSimple(el, part) {
+  const s = part.trim();
+  if (!s || s === '*') return true;
+  if (s.includes(' ')) {
+    const tokens = s.split(/\s+/);
+    if (!matchSimple(el, tokens[tokens.length - 1])) return false;
+    let cur = el.parentElement;
+    for (let ti = tokens.length - 2; ti >= 0; ti--) {
+      let found = false;
+      while (cur) {
+        if (matchSimple(cur, tokens[ti])) { found = true; cur = cur.parentElement; break; }
+        cur = cur.parentElement;
+      }
+      if (!found) return false;
+    }
+    return true;
+  }
+  let rest = s;
+  const tagM = rest.match(/^([A-Za-z0-9_-]+)/);
+  if (tagM) {
+    if (el.tagName.toUpperCase() !== tagM[1].toUpperCase()) return false;
+    rest = rest.slice(tagM[0].length);
+  }
+  while (rest) {
+    if (rest.startsWith('.')) {
+      const m = rest.match(/^\.([A-Za-z0-9_-]+)/);
+      if (!m) return false;
+      const cls = String(el.className || '').split(/\s+/);
+      if (!cls.includes(m[1])) return false;
+      rest = rest.slice(m[0].length);
+    } else if (rest.startsWith('[')) {
+      const m = rest.match(/^\[([A-Za-z0-9_-]+)(?:(\*?=)"([^"]*)"(\s+i)?)?\]/);
+      if (!m) return false;
+      const [, attr, op, val, ci] = m;
+      const actual = el.getAttribute(attr);
+      if (actual === null) return false;
+      if (op === '=') {
+        if (ci ? actual.toLowerCase() !== val.toLowerCase() : actual !== val) return false;
+      } else if (op === '*=') {
+        if (ci ? !actual.toLowerCase().includes(val.toLowerCase()) : !actual.includes(val)) return false;
+      }
+      rest = rest.slice(m[0].length);
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+function matchesSelector(el, sel) {
+  return sel.split(',').some((part) => matchSimple(el, part));
+}
+
+class El {
+  constructor(tag, opts = {}) {
+    this.tagName = tag.toUpperCase();
+    this.attrs = { ...(opts.attrs || {}) };
+    this.className = opts.className || '';
+    this._text = opts.text || '';
+    this.rect = opts.rect || { left: 10, top: 10, width: 100, height: 30 };
+    this.disabled = Boolean(opts.disabled);
+    this.style = opts.style || {};
+    this.children = [];
+    this.parentElement = null;
+    this.shadowRoot = null;
+    this.onclick = opts.onclick || null;
+    this.clicked = 0;
+    for (const c of (opts.children || [])) this.append(c);
+  }
+  append(c) { c.parentElement = this; this.children.push(c); return c; }
+  remove() {
+    if (!this.parentElement) return;
+    this.parentElement.children = this.parentElement.children.filter((x) => x !== this);
+    this.parentElement = null;
+  }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? String(this.attrs[k]) : null; }
+  getBoundingClientRect() { return this.rect; }
+  click() { this.clicked++; if (this.onclick) this.onclick(this); }
+  scrollIntoView() {}
+  dispatchEvent() {}
+  getRootNode() {
+    let cur = this;
+    while (cur.parentElement) cur = cur.parentElement;
+    return cur._root || cur;
+  }
+  get textContent() { return this._text + this.children.map((c) => c.textContent).join('\n'); }
+  get innerText() { return this.textContent; }
+  cloneNode(deep = false) {
+    const c = new El(this.tagName, { attrs: this.attrs, className: this.className, text: this._text, rect: this.rect, disabled: this.disabled, style: this.style });
+    if (deep) for (const ch of this.children) c.append(ch.cloneNode(true));
+    return c;
+  }
+  closest(sel) {
+    let cur = this;
+    while (cur) {
+      if (matchesSelector(cur, sel)) return cur;
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (n) => {
+      for (const ch of n.children) {
+        if (matchesSelector(ch, sel)) out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+function attachShadow(host, children) {
+  const sr = new El('SHADOW-ROOT', { children });
+  sr.host = host;
+  sr._root = sr;
+  for (const c of children) c._root = sr;
+  host.shadowRoot = sr;
+  return sr;
+}
+
+const origin = 'https://' + 'gemini.google.com';
+const makeWin = () => ({
+  location: { origin },
+  getComputedStyle: (el) => el.style || {},
+  MouseEvent: function MouseEvent(t) { this.type = t; },
+});
+
+(async () => {
+  // Case 1: Already-expanded sidebar (width=280, linkCount=0) MUST NOT be clicked/collapsed
+  {
+    const doc = new El('DOCUMENT');
+    const toggle = new El('BUTTON', { attrs: { 'data-test-id': 'side-nav-menu-button', 'aria-expanded': 'true' } });
+    const nav = new El('BARD-SIDENAV', { rect: { left: 0, top: 0, width: 280, height: 900 }, children: [toggle] });
+    doc.append(nav);
+    const st = inspectGeminiSidebarStateInPage(doc, makeWin(), true);
+    assert.equal(st.expanded, true);
+    assert.equal(st.clicked, false);
+    assert.equal(toggle.clicked, 0);
+  }
+
+  // Case 2: Collapsed sidebar (width=52, linkCount=0) MUST click toggle once
+  {
+    const doc = new El('DOCUMENT');
+    const toggle = new El('BUTTON', { attrs: { 'data-test-id': 'side-nav-sparkle-button', 'aria-label': '打开边栏' } });
+    const nav = new El('BARD-SIDENAV', { rect: { left: 0, top: 0, width: 52, height: 900 }, children: [toggle] });
+    doc.append(nav);
+    const st = inspectGeminiSidebarStateInPage(doc, makeWin(), true);
+    assert.equal(st.expanded, false);
+    assert.equal(st.clicked, true);
+    assert.equal(toggle.clicked, 1);
+  }
+
+  // Case 3: Pinned chat with Angular Material <mat-icon>keep_off</mat-icon><span>取消固定</span> and NO unpin-button test-id
+  for (const pinLabel of ['取消固定', '取消置顶', '取消釘選', 'Unpin']) {
+    const doc = new El('DOCUMENT');
+    const overlay = new El('DIV', { className: 'cdk-overlay-container' });
+    const backdrop = new El('DIV', { className: 'cdk-overlay-backdrop' });
+    overlay.append(backdrop);
+    doc.append(overlay);
+    let delClicked = 0;
+    const moreBtn = new El('BUTTON', {
+      attrs: { 'aria-label': '更多选项' },
+      onclick: () => {
+        const pane = new El('DIV', { className: 'cdk-overlay-pane', attrs: { role: 'menu' } });
+        const unpinBtn = new El('BUTTON', {
+          attrs: { role: 'menuitem', 'data-test-id': 'pin-button' },
+          children: [new El('MAT-ICON', { text: 'keep_off' }), new El('SPAN', { text: pinLabel })],
+        });
+        const delBtn = new El('BUTTON', {
+          attrs: { role: 'menuitem', 'data-test-id': 'delete-button' },
+          children: [new El('MAT-ICON', { text: 'delete' }), new El('SPAN', { text: '删除' })],
+          onclick: () => { delClicked++; },
+        });
+        pane.append(unpinBtn);
+        pane.append(delBtn);
+        overlay.append(pane);
+      },
+    });
+    const row = new El('GEM-NAV-LIST-ITEM', {
+      attrs: { 'data-test-id': 'conversation' },
+      children: [new El('A', { attrs: { href: '/app/pinned123456' }, text: 'Pinned chat' }), moreBtn],
+    });
+    doc.append(row);
+    const res = await runDeleteGeminiChatInPage(doc, makeWin(), 'pinned123456', 3000, 1);
+    assert.equal(res.ok, false, 'Expected blocked for ' + pinLabel);
+    assert.equal(res.deleted, false);
+    assert.equal(res.reason, 'chat_pinned', 'Must detect chat_pinned for ' + pinLabel);
+    assert.equal(delClicked, 0, 'Must NEVER click delete on pinned chat ' + pinLabel);
+    assert.ok(backdrop.clicked >= 1, 'Must dismiss overlay');
+  }
+
+  // Case 4: Row-level visible pin icon (<mat-icon>push_pin</mat-icon>) blocks BEFORE opening menu
+  {
+    const doc = new El('DOCUMENT');
+    const moreBtn = new El('BUTTON', { attrs: { 'data-test-id': 'actions-menu-button' } });
+    const row = new El('GEM-NAV-LIST-ITEM', {
+      attrs: { 'data-test-id': 'conversation' },
+      children: [
+        new El('A', { attrs: { href: '/app/rowpin123456' }, text: 'Row pinned' }),
+        new El('MAT-ICON', { text: 'push_pin' }),
+        moreBtn,
+      ],
+    });
+    doc.append(row);
+    const res = await runDeleteGeminiChatInPage(doc, makeWin(), 'rowpin123456', 3000, 1);
+    assert.equal(res.reason, 'chat_pinned');
+    assert.equal(moreBtn.clicked, 0);
+  }
+
+  // Case 5: Shadow DOM ambiguous_row (second link hidden inside shadowRoot) MUST block
+  {
+    const doc = new El('DOCUMENT');
+    const shadowHost = new El('DIV');
+    attachShadow(shadowHost, [new El('A', { attrs: { href: '/app/otherchat999' }, text: 'Other' })]);
+    const moreBtn = new El('BUTTON', { attrs: { 'data-test-id': 'actions-menu-button' } });
+    const row = new El('GEM-NAV-LIST-ITEM', {
+      attrs: { 'data-test-id': 'conversation' },
+      children: [new El('A', { attrs: { href: '/app/target123456' }, text: 'Target' }), shadowHost, moreBtn],
+    });
+    doc.append(row);
+    const res = await runDeleteGeminiChatInPage(doc, makeWin(), 'target123456', 3000, 1);
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'ambiguous_row');
+    assert.equal(moreBtn.clicked, 0);
+  }
+
+  // Case 6: Link inside <main> or cross-origin MUST be ignored (not_found)
+  {
+    const doc = new El('DOCUMENT');
+    const mainEl = new El('MAIN', { children: [new El('A', { attrs: { href: '/app/mainlink1234' }, text: 'In main' })] });
+    const evilLink = new El('A', { attrs: { href: 'https://' + 'evil.invalid/app/mainlink1234' }, text: 'Evil' });
+    doc.append(mainEl);
+    doc.append(evilLink);
+    const res = await runDeleteGeminiChatInPage(doc, makeWin(), 'mainlink1234', 3000, 1);
+    assert.equal(res.reason, 'not_found');
+  }
+
+  // Case 7: Normal exact-match deletion succeeds & confirms link disappeared
+  {
+    const doc = new El('DOCUMENT');
+    const overlay = new El('DIV', { className: 'cdk-overlay-container' });
+    doc.append(overlay);
+    const row = new El('GEM-NAV-LIST-ITEM', { attrs: { 'data-test-id': 'conversation' } });
+    const link = new El('A', { attrs: { href: '/app/cleanme12345' }, text: 'Delegate review' });
+    const moreBtn = new El('BUTTON', {
+      attrs: { 'aria-label': '更多选项' },
+      onclick: () => {
+        const pane = new El('DIV', { className: 'cdk-overlay-pane', attrs: { role: 'menu' } });
+        const pinBtn = new El('BUTTON', {
+          attrs: { role: 'menuitem', 'data-test-id': 'pin-button' },
+          children: [new El('MAT-ICON', { text: 'keep' }), new El('SPAN', { text: '固定' })],
+        });
+        const delBtn = new El('BUTTON', {
+          attrs: { role: 'menuitem', 'data-test-id': 'delete-button' },
+          children: [new El('MAT-ICON', { text: 'delete' }), new El('SPAN', { text: '删除' })],
+          onclick: () => {
+            const dlg = new El('MAT-DIALOG-CONTAINER', {
+              text: '要删除对话吗？ 此操作将从 Gemini 历史记录中删除提示词',
+              children: [
+                new El('BUTTON', { text: '取消' }),
+                new El('BUTTON', { text: '删除', onclick: () => { row.remove(); } }),
+              ],
+            });
+            overlay.append(dlg);
+          },
+        });
+        pane.append(pinBtn);
+        pane.append(delBtn);
+        overlay.append(pane);
+      },
+    });
+    row.append(link);
+    row.append(moreBtn);
+    doc.append(row);
+    const res = await runDeleteGeminiChatInPage(doc, makeWin(), 'cleanme12345', 3000, 1);
+    assert.equal(res.ok, true);
+    assert.equal(res.deleted, true);
+    assert.equal(res.reason, 'deleted');
+  }
+
+  // Case 8: If link remains after clicking confirm, returns ok=false & reason='delete_unconfirmed'
+  {
+    const doc = new El('DOCUMENT');
+    const overlay = new El('DIV', { className: 'cdk-overlay-container' });
+    doc.append(overlay);
+    const row = new El('GEM-NAV-LIST-ITEM', { attrs: { 'data-test-id': 'conversation' } });
+    const link = new El('A', { attrs: { href: '/app/sticky123456' }, text: 'Stuck row' });
+    const moreBtn = new El('BUTTON', {
+      attrs: { 'aria-label': '更多选项' },
+      onclick: () => {
+        const pane = new El('DIV', { className: 'cdk-overlay-pane', attrs: { role: 'menu' } });
+        const delBtn = new El('BUTTON', {
+          attrs: { role: 'menuitem', 'data-test-id': 'delete-button' },
+          text: 'Delete',
+          onclick: () => {
+            const dlg = new El('MAT-DIALOG-CONTAINER', {
+              text: 'Delete chat?',
+              children: [new El('BUTTON', { text: 'Delete' })],
+            });
+            overlay.append(dlg);
+          },
+        });
+        pane.append(delBtn);
+        overlay.append(pane);
+      },
+    });
+    row.append(link);
+    row.append(moreBtn);
+    doc.append(row);
+    const res = await runDeleteGeminiChatInPage(doc, makeWin(), 'sticky123456', 3000, 1);
+    assert.equal(res.ok, false);
+    assert.equal(res.deleted, false);
+    assert.equal(res.reason, 'delete_unconfirmed');
+  }
+
+  // Case 9: <a data-test-id="conversation"> inside .conversation-items-container (link itself has data-test-id)
+  {
+    const doc = new El('DOCUMENT');
+    const overlay = new El('DIV', { className: 'cdk-overlay-container' });
+    doc.append(overlay);
+    const row = new El('DIV', { className: 'conversation-items-container' });
+    const link = new El('A', { attrs: { 'data-test-id': 'conversation', href: '/app/convlink1234' }, text: 'Delegate item' });
+    const actionsBox = new El('DIV', { className: 'conversation-actions-container' });
+    const moreBtn = new El('BUTTON', {
+      attrs: { 'data-test-id': 'actions-menu-button', 'aria-label': 'More options' },
+      onclick: () => {
+        const pane = new El('DIV', { className: 'cdk-overlay-pane', attrs: { role: 'menu' } });
+        const delBtn = new El('BUTTON', {
+          attrs: { role: 'menuitem', 'data-test-id': 'delete-button' },
+          children: [new El('MAT-ICON', { text: 'delete' }), new El('SPAN', { text: 'Delete' })],
+          onclick: () => {
+            const dlg = new El('MAT-DIALOG-CONTAINER', {
+              text: 'Delete chat?',
+              children: [new El('BUTTON', { text: 'Delete', onclick: () => { row.remove(); } })],
+            });
+            overlay.append(dlg);
+          },
+        });
+        pane.append(delBtn);
+        overlay.append(pane);
+      },
+    });
+    actionsBox.append(moreBtn);
+    row.append(link);
+    row.append(actionsBox);
+    doc.append(row);
+    const res = await runDeleteGeminiChatInPage(doc, makeWin(), 'convlink1234', 3000, 1);
+    assert.equal(res.ok, true);
+    assert.equal(res.deleted, true);
+    assert.equal(res.reason, 'deleted');
+  }
+
+  // Case 10: <a data-test-id="conversation"> inside .conversation-items-container with attribute-based mat-icon pin
+  for (const iconAttrs of [{ fonticon: 'keep' }, { 'data-mat-icon-name': 'push_pin' }]) {
+    const doc = new El('DOCUMENT');
+    const row = new El('DIV', { className: 'conversation-items-container' });
+    const link = new El('A', { attrs: { 'data-test-id': 'conversation', href: '/app/attrpin12345' }, text: 'Pinned item' });
+    const pinIcon = new El('MAT-ICON', { attrs: iconAttrs });
+    const moreBtn = new El('BUTTON', { attrs: { 'data-test-id': 'actions-menu-button' } });
+    row.append(link);
+    row.append(pinIcon);
+    row.append(moreBtn);
+    doc.append(row);
+    const res = await runDeleteGeminiChatInPage(doc, makeWin(), 'attrpin12345', 3000, 1);
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'chat_pinned');
+    assert.equal(moreBtn.clicked, 0);
+  }
+
+  // Case 11: Icon-only button (<button><mat-icon>delete</mat-icon></button>) must NOT leak icon ligature into cleanBtnText
+  {
+    const doc = new El('DOCUMENT');
+    const overlay = new El('DIV', { className: 'cdk-overlay-container' });
+    overlay.append(new El('DIV', { className: 'cdk-overlay-backdrop' }));
+    doc.append(overlay);
+    let iconOnlyClicked = 0;
+    const row = new El('GEM-NAV-LIST-ITEM', { attrs: { 'data-test-id': 'conversation' } });
+    const link = new El('A', { attrs: { href: '/app/icononly1234' }, text: 'Icon test' });
+    const moreBtn = new El('BUTTON', {
+      attrs: { 'data-test-id': 'actions-menu-button' },
+      onclick: () => {
+        const pane = new El('DIV', { className: 'cdk-overlay-pane', attrs: { role: 'menu' } });
+        const delBtn = new El('BUTTON', {
+          attrs: { role: 'menuitem', 'data-test-id': 'delete-button' },
+          text: 'Delete',
+          onclick: () => {
+            const dlg = new El('MAT-DIALOG-CONTAINER', {
+              text: 'Delete chat?',
+              children: [
+                new El('BUTTON', {
+                  attrs: { 'aria-label': 'Close icon' },
+                  children: [new El('MAT-ICON', { text: 'delete' })],
+                  onclick: () => { iconOnlyClicked++; },
+                }),
+              ],
+            });
+            overlay.append(dlg);
+          },
+        });
+        pane.append(delBtn);
+        overlay.append(pane);
+      },
+    });
+    row.append(link);
+    row.append(moreBtn);
+    doc.append(row);
+    const res = await runDeleteGeminiChatInPage(doc, makeWin(), 'icononly1234', 3000, 1);
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'confirm_button_missing');
+    assert.equal(iconOnlyClicked, 0);
+  }
+  console.log('ALL_DELETE_DOM_TESTS_PASSED');
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", js_harness, str(worker_path)],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn("ALL_DELETE_DOM_TESTS_PASSED", proc.stdout)
+
 
 
 

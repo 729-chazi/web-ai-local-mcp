@@ -130,6 +130,7 @@ from headless_resume import (
     unfreeze_worker_rpc,
     restore_watcher_config,
     run_aistudio_web_task,
+    schedule_delegate_chat_cleanup,
     set_activity_hook,
     toggle_watcher,
     trigger_headless_resume,
@@ -10012,6 +10013,10 @@ def _report_task_done_impl(
         project_hint=task["cwd"],
         group_key=bus_get_task_activity_group(task["task_id"]),
     )
+    try:
+        schedule_delegate_chat_cleanup(task_id=task["task_id"], task_state=task["state"])
+    except Exception:
+        pass
     return (
         f"已成功回传委派任务 `{task['task_id']}` 报告（status={task['state']}，"
         f"{task['report_bytes']} 字节），已唤醒本地调用方。"

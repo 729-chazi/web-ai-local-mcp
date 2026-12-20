@@ -2479,6 +2479,463 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
   return first;
 }
 
+const GEMINI_CONCRETE_CHAT_ID_RE = /^https:\/\/gemini\.google\.com\/(?:u\/\d+\/)?app\/([A-Za-z0-9_-]{6,})(?:[?#].*)?$/;
+
+function inspectGeminiSidebarStateInPage(doc, win, clickIfCollapsed = false) {
+  function isVis(el) {
+    if (!el || typeof el.getBoundingClientRect !== 'function') return false;
+    const r = el.getBoundingClientRect();
+    if (!(r.width > 0 && r.height > 0)) return false;
+    if (typeof win.getComputedStyle === 'function') {
+      try {
+        const st = win.getComputedStyle(el);
+        if (st && (st.display === 'none' || st.visibility === 'hidden')) return false;
+      } catch {}
+    }
+    return true;
+  }
+  function isInMain(el) {
+    let cur = el;
+    while (cur) {
+      const tag = String(cur.tagName || '').toUpperCase();
+      const role = typeof cur.getAttribute === 'function' ? String(cur.getAttribute('role') || '').toLowerCase() : '';
+      if (tag === 'MAIN' || role === 'main') return true;
+      if (cur.parentElement) cur = cur.parentElement;
+      else {
+        const root = typeof cur.getRootNode === 'function' ? cur.getRootNode() : null;
+        cur = root && root.host ? root.host : null;
+      }
+    }
+    return false;
+  }
+  function queryAllDeep(root, selector) {
+    const out = [];
+    const seen = new Set();
+    const visit = (node) => {
+      if (!node || typeof node.querySelectorAll !== 'function') return;
+      for (const el of node.querySelectorAll(selector)) {
+        if (!seen.has(el)) {
+          seen.add(el);
+          out.push(el);
+        }
+      }
+      for (const el of node.querySelectorAll('*')) {
+        if (el.shadowRoot) visit(el.shadowRoot);
+      }
+    };
+    visit(root);
+    return out;
+  }
+
+  let linkCount = 0;
+  for (const a of queryAllDeep(doc, 'a[href*="/app/"]')) {
+    if (!isVis(a) || isInMain(a)) continue;
+    if (a.getBoundingClientRect().left < 360) linkCount++;
+  }
+
+  const toggleBtn = queryAllDeep(
+    doc,
+    'button[data-test-id="side-nav-sparkle-button"], button[data-test-id="side-nav-menu-button"], button[aria-label*="边栏"], button[aria-label*="侧边"], button[aria-label*="Main menu" i]'
+  ).find((b) => isVis(b)) || null;
+
+  const navBox = queryAllDeep(
+    doc,
+    'bard-sidenav, mat-sidenav, [data-test-id="overflow-container"], nav[aria-label]'
+  ).find((el) => isVis(el) && el.getBoundingClientRect().left < 40) || null;
+  const navWidth = navBox ? Math.round(navBox.getBoundingClientRect().width) : 0;
+  const toggleAriaExpanded = toggleBtn ? String(toggleBtn.getAttribute('aria-expanded') || '').toLowerCase() : '';
+  const toggleAriaLabel = toggleBtn ? String(toggleBtn.getAttribute('aria-label') || '') : '';
+  const labelSaysCollapse = /收起|折叠|关闭|Collapse|Close|Hide/i.test(toggleAriaLabel);
+  const labelSaysOpen = /打开|展开|显示|Open|Expand|Show/i.test(toggleAriaLabel);
+
+  const expanded =
+    linkCount > 0 ||
+    toggleAriaExpanded === 'true' ||
+    labelSaysCollapse ||
+    (navWidth > 120 && toggleAriaExpanded !== 'false' && !labelSaysOpen);
+
+  let clicked = false;
+  if (clickIfCollapsed && !expanded && toggleBtn) {
+    toggleBtn.click();
+    clicked = true;
+  }
+  return { linkCount, expanded, navWidth, clicked, hasToggle: !!toggleBtn };
+}
+
+async function runDeleteGeminiChatInPage(doc, win, targetId, budgetMs = 12000, stepMs = 250) {
+  const deadline = Date.now() + Math.max(2500, Number(budgetMs) || 12000);
+  const baseStep = Math.max(1, Number(stepMs) || 250);
+  const sleep = (ms) => {
+    const rem = deadline - Date.now();
+    if (rem <= 0) return Promise.resolve();
+    return new Promise((r) => setTimeout(r, Math.min(ms, rem)));
+  };
+  const exactPathRe = new RegExp(
+    '^(?:/u/\\d+)?/app/' + String(targetId || '').replace(/[.*+?^$()|[\]\\]/g, '\\$&') + '$'
+  );
+
+  function isVis(el, checkEnabled = false) {
+    if (!el || typeof el.getBoundingClientRect !== 'function') return false;
+    const r = el.getBoundingClientRect();
+    if (!(r.width > 0 && r.height > 0)) return false;
+    if (typeof win.getComputedStyle === 'function') {
+      try {
+        const st = win.getComputedStyle(el);
+        if (st && (st.display === 'none' || st.visibility === 'hidden')) return false;
+      } catch {}
+    }
+    if (checkEnabled && (el.disabled || el.getAttribute?.('aria-disabled') === 'true')) return false;
+    return true;
+  }
+
+  function cleanBtnText(el) {
+    if (!el) return '';
+    if (!el.shadowRoot && typeof el.cloneNode === 'function') {
+      try {
+        const clone = el.cloneNode(true);
+        if (typeof clone.querySelectorAll === 'function') {
+          clone.querySelectorAll('mat-icon, svg, [aria-hidden="true"]').forEach((n) => n.remove());
+        }
+        return String(clone.innerText || clone.textContent || '').replace(/\s+/g, ' ').trim();
+      } catch {}
+    }
+    return String(el.innerText || el.textContent || el.getAttribute?.('aria-label') || '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function matchesLabel(el, re) {
+    const txt = cleanBtnText(el);
+    const aria = String(el.getAttribute?.('aria-label') || '').replace(/\s+/g, ' ').trim();
+    return re.test(txt) || (aria ? re.test(aria) : false);
+  }
+
+  function queryAllDeep(root, selector) {
+    const out = [];
+    const seen = new Set();
+    const visit = (node) => {
+      if (!node || typeof node.querySelectorAll !== 'function') return;
+      for (const el of node.querySelectorAll(selector)) {
+        if (!seen.has(el)) {
+          seen.add(el);
+          out.push(el);
+        }
+      }
+      for (const el of node.querySelectorAll('*')) {
+        if (el.shadowRoot) visit(el.shadowRoot);
+      }
+    };
+    visit(root);
+    return out;
+  }
+
+  function isInMainContent(el) {
+    let cur = el;
+    while (cur) {
+      const tag = String(cur.tagName || '').toUpperCase();
+      const role = typeof cur.getAttribute === 'function' ? String(cur.getAttribute('role') || '').toLowerCase() : '';
+      if (tag === 'MAIN' || role === 'main') return true;
+      if (cur.parentElement) cur = cur.parentElement;
+      else {
+        const root = typeof cur.getRootNode === 'function' ? cur.getRootNode() : null;
+        cur = root && root.host ? root.host : null;
+      }
+    }
+    return false;
+  }
+
+  function matchesTarget(a) {
+    try {
+      const rawHref = a.getAttribute('href') || '';
+      if (!rawHref) return false;
+      const u = new URL(rawHref, win.location.origin);
+      return u.origin === win.location.origin && exactPathRe.test(u.pathname);
+    } catch {
+      return false;
+    }
+  }
+
+  function findTargetLink(root) {
+    for (const a of queryAllDeep(root, 'a[href*="/app/"]')) {
+      if (!isVis(a) || isInMainContent(a)) continue;
+      if (a.getBoundingClientRect().left < 360 && matchesTarget(a)) return a;
+    }
+    return null;
+  }
+
+  function isRowPinned(row) {
+    for (const el of queryAllDeep(row, 'mat-icon, [data-test-id*="pin" i], [aria-label]')) {
+      if (!isVis(el)) continue;
+      const tag = String(el.tagName || '').toUpperCase();
+      const dtid = String(el.getAttribute?.('data-test-id') || '').toLowerCase();
+      const aria = String(el.getAttribute?.('aria-label') || '').trim();
+      if (dtid && (dtid.includes('pinned') || dtid === 'pin-icon')) return true;
+      if (aria && /^(已固定|已置顶|已置頂|已釘選|Pinned)$/i.test(aria)) return true;
+      if (tag === 'MAT-ICON') {
+        const iconTxt = String(el.innerText || el.textContent || '').trim().toLowerCase();
+        const fontIcon = String(el.getAttribute?.('fonticon') || '').trim().toLowerCase();
+        const matName = String(el.getAttribute?.('data-mat-icon-name') || '').trim().toLowerCase();
+        if (
+          iconTxt === 'push_pin' || iconTxt === 'keep' ||
+          fontIcon === 'push_pin' || fontIcon === 'keep' ||
+          matName === 'push_pin' || matName === 'keep'
+        ) return true;
+      }
+    }
+    return false;
+  }
+
+  function dismissOverlay() {
+    const backdrop = queryAllDeep(doc, '.cdk-overlay-backdrop').find((el) => isVis(el))
+      || doc.querySelector('.cdk-overlay-backdrop');
+    backdrop?.click?.();
+  }
+
+  let link = findTargetLink(doc);
+  for (let scrollStep = 0; !link && scrollStep < 3 && Date.now() < deadline; scrollStep++) {
+    const scroller = queryAllDeep(
+      doc,
+      'bard-sidenav infinite-scroller, bard-sidenav .overflow-container, [data-test-id="overflow-container"]'
+    ).find((el) => isVis(el));
+    if (scroller) scroller.scrollTop = (scroller.scrollTop || 0) + 600;
+    await sleep(Math.min(550, baseStep * 2 + 50));
+    link = findTargetLink(doc);
+  }
+  if (!link) return { ok: true, deleted: false, reason: 'not_found' };
+
+  const rowStart = link.parentElement || (typeof link.getRootNode === 'function' ? link.getRootNode()?.host : null);
+  const row = rowStart?.closest?.('gem-nav-list-item, .conversation-items-container, [data-test-id="conversation"]')
+    || rowStart;
+  if (!row) return { ok: false, deleted: false, reason: 'row_missing' };
+
+  const rowLinks = queryAllDeep(row, 'a[href*="/app/"]');
+  if (!rowLinks.length || rowLinks.some((a) => !matchesTarget(a))) {
+    return { ok: false, deleted: false, reason: 'ambiguous_row' };
+  }
+  if (isRowPinned(row)) {
+    return { ok: false, deleted: false, reason: 'chat_pinned' };
+  }
+
+  row.scrollIntoView?.({ block: 'center' });
+  if (typeof win.MouseEvent === 'function') {
+    row.dispatchEvent?.(new win.MouseEvent('mouseenter', { bubbles: true }));
+    row.dispatchEvent?.(new win.MouseEvent('mouseover', { bubbles: true }));
+  }
+  await sleep(Math.min(350, baseStep + 100));
+
+  const moreBtn = queryAllDeep(
+    row,
+    'button[data-test-id="actions-menu-button"], button.conversation-actions-menu-button, button[aria-label*="更多"], button[aria-label*="More" i], button[aria-label*="选项"], button[aria-label*="options" i]'
+  ).find((b) => isVis(b, true));
+  if (!moreBtn) return { ok: false, deleted: false, reason: 'more_button_missing' };
+  moreBtn.click();
+
+  const UNPIN_RE = /^(取消固定|取消置顶|取消置頂|取消釘選|Unpin)$/i;
+  const DELETE_RE = /^(删除|刪除|Delete)$/i;
+  const CANCEL_RE = /^(取消|Cancel)$/i;
+
+  let delBtn = null;
+  let pinned = false;
+  for (let i = 0; i < 8 && Date.now() < deadline; i++) {
+    await sleep(baseStep);
+    const panes = queryAllDeep(doc, '.cdk-overlay-container [role="menu"], .cdk-overlay-container .mat-mdc-menu-panel, .cdk-overlay-container .cdk-overlay-pane')
+      .filter((p) => isVis(p));
+    const menuItems = [];
+    const seenItems = new Set();
+    for (const pane of panes) {
+      for (const item of queryAllDeep(pane, '[role="menuitem"], button, a')) {
+        if (!seenItems.has(item) && isVis(item)) {
+          seenItems.add(item);
+          menuItems.push(item);
+        }
+      }
+    }
+    if (!menuItems.length) continue;
+
+    if (
+      menuItems.some((item) => item.getAttribute?.('data-test-id') === 'unpin-button' || matchesLabel(item, UNPIN_RE))
+    ) {
+      pinned = true;
+      break;
+    }
+    delBtn = menuItems.find(
+      (item) => isVis(item, true) && (item.getAttribute?.('data-test-id') === 'delete-button' || matchesLabel(item, DELETE_RE))
+    ) || null;
+    if (delBtn) break;
+  }
+  if (pinned) {
+    dismissOverlay();
+    return { ok: false, deleted: false, reason: 'chat_pinned' };
+  }
+  if (!delBtn) {
+    dismissOverlay();
+    return { ok: false, deleted: false, reason: 'delete_button_missing' };
+  }
+  delBtn.click();
+
+  let dlg = null;
+  for (let i = 0; i < 10 && Date.now() < deadline; i++) {
+    await sleep(baseStep);
+    const cand = queryAllDeep(doc, 'mat-dialog-container, [role="dialog"], dialog')
+      .find((d) => isVis(d) && /删除对话|刪除對話|Delete chat/i.test(cleanBtnText(d)));
+    if (cand) {
+      dlg = cand;
+      break;
+    }
+  }
+  if (!dlg) {
+    dismissOverlay();
+    return { ok: false, deleted: false, reason: 'confirm_dialog_missing' };
+  }
+
+  const dlgBtns = queryAllDeep(dlg, 'button, [role="button"]').filter((b) => isVis(b, true));
+  const confirmBtn = dlgBtns.find(
+    (b) => b.getAttribute?.('data-test-id') === 'confirm-button' || matchesLabel(b, DELETE_RE)
+  );
+  if (!confirmBtn) {
+    const cancelBtn = dlgBtns.find(
+      (b) => b.getAttribute?.('data-test-id') === 'cancel-button' || matchesLabel(b, CANCEL_RE)
+    );
+    if (cancelBtn) cancelBtn.click();
+    else dismissOverlay();
+    return { ok: false, deleted: false, reason: 'confirm_button_missing' };
+  }
+  confirmBtn.click();
+
+  for (let i = 0; i < 16 && Date.now() < deadline; i++) {
+    await sleep(Math.min(300, baseStep + 50));
+    if (!findTargetLink(doc)) {
+      return { ok: true, deleted: true, reason: 'deleted' };
+    }
+  }
+  return { ok: false, deleted: false, reason: 'delete_unconfirmed' };
+}
+
+async function deleteGeminiChatInHeadless({ url, accountId }) {
+  if (!ACCOUNT_ID_RE.test(accountId)) {
+    return { ok: false, deleted: false, reason: 'invalid_account', error: `无效的账号 ID: ${accountId}` };
+  }
+  const cleanUrl = String(url || '').trim();
+  const match = GEMINI_CONCRETE_CHAT_ID_RE.exec(cleanUrl);
+  if (!match) {
+    return { ok: false, deleted: false, reason: 'invalid_url', error: '仅支持删除具体 /app/<chat_id> 委派会话' };
+  }
+  const chatId = match[1];
+  const totalDeadline = Date.now() + 42000;
+  const remainingEvalMs = (capMs = 15000) => Math.min(capMs, totalDeadline - Date.now() - 4500);
+
+  let entry;
+  try {
+    entry = await ensureWatcherBrowser(accountId, false);
+  } catch (err) {
+    if (err && err.code === 'LOGIN_IN_PROGRESS') {
+      return { ok: false, deleted: false, reason: 'login_in_progress', error: err.message || '登录窗口打开中' };
+    }
+    throw err;
+  }
+  const target = await waitForTarget(entry.port);
+  const cdp = new CdpClient(target.webSocketDebuggerUrl);
+  await cdp.connect();
+
+  try {
+    await applyHumanUserAgent(cdp);
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    await cdp.send('Network.enable');
+    await cdp.send('Network.setBlockedURLs', { urls: BLOCKED_MEDIA_URL_PATTERNS }).catch(() => {});
+    await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
+    const navBudget = remainingEvalMs(20000);
+    if (navBudget < 3000) {
+      return { ok: false, deleted: false, reason: 'load_timeout', error: '打开浏览器耗时过长，跳过自动删除', chatId };
+    }
+    await cdp.send('Page.navigate', { url: 'https://gemini.google.com/app' }, navBudget);
+
+    const readyDeadline = Math.min(totalDeadline - 10000, Date.now() + 18000);
+    let loginSince = 0;
+    let pageReady = false;
+    while (Date.now() < readyDeadline) {
+      await sleep(500);
+      const stepBudget = remainingEvalMs(5000);
+      if (stepBudget < 1000) break;
+      const st = await cdp.evalJs(`(() => {
+        const href = location.href || '';
+        const isLogin = /accounts\\.google\\.com/i.test(href)
+          || !!document.querySelector('input[type="password"], a[href*="accounts.google.com/ServiceLogin"]');
+        const hasUi = !!document.querySelector('rich-textarea div.ql-editor[contenteditable="true"], button[data-test-id="side-nav-sparkle-button"], button[data-test-id="side-nav-menu-button"]');
+        return { isLogin, hasUi };
+      })()`, stepBudget).catch(() => null);
+      if (!st) continue;
+      if (st.isLogin && !st.hasUi) {
+        if (!loginSince) loginSince = Date.now();
+        if (Date.now() - loginSince >= 4000) {
+          return { ok: false, deleted: false, reason: 'auth_required', error: '无头浏览器未登录，跳过自动删除', chatId };
+        }
+        continue;
+      }
+      if (st.hasUi) {
+        pageReady = true;
+        break;
+      }
+    }
+    if (!pageReady) {
+      return { ok: false, deleted: false, reason: 'load_timeout', error: 'Gemini 首页加载超时，未删除会话', chatId };
+    }
+
+    // Inspect sidebar state first: if already expanded, wait briefly for async list render instead of collapsing it
+    const inspectSidebarExpr = (clickIfCollapsed) =>
+      `(${inspectGeminiSidebarStateInPage.toString()})(document, window, ${Boolean(clickIfCollapsed)})`;
+
+    let sideState = null;
+    const preBudget = remainingEvalMs(5000);
+    if (preBudget >= 1000) {
+      sideState = await cdp.evalJs(inspectSidebarExpr(false), preBudget).catch(() => null);
+    }
+
+    if (sideState && sideState.expanded && sideState.linkCount === 0) {
+      const waitExpandedDeadline = Math.min(totalDeadline - 9500, Date.now() + 4000);
+      while (Date.now() < waitExpandedDeadline) {
+        await sleep(400);
+        const b = remainingEvalMs(4000);
+        if (b < 1000) break;
+        sideState = await cdp.evalJs(inspectSidebarExpr(false), b).catch(() => null);
+        if (sideState && (sideState.linkCount > 0 || !sideState.expanded)) break;
+      }
+    }
+
+    if (!sideState || (sideState.linkCount === 0 && !sideState.expanded)) {
+      const clickBudget = remainingEvalMs(5000);
+      if (clickBudget >= 1000) {
+        await cdp.evalJs(inspectSidebarExpr(true), clickBudget).catch(() => null);
+      }
+      const listDeadline = Math.min(totalDeadline - 8500, Date.now() + 8000);
+      while (Date.now() < listDeadline) {
+        await sleep(400);
+        const b = remainingEvalMs(4000);
+        if (b < 1000) break;
+        const st = await cdp.evalJs(inspectSidebarExpr(false), b).catch(() => null);
+        if (st && st.linkCount > 0) break;
+      }
+    }
+
+    const deleteEvalBudget = remainingEvalMs(14000);
+    if (deleteEvalBudget < 4000) {
+      return { ok: false, deleted: false, reason: 'load_timeout', error: '剩余时间不足，跳过自动删除', chatId };
+    }
+    const internalBudgetMs = Math.max(2500, deleteEvalBudget - 1500);
+    const openDeleteResult = await cdp.evalJs(
+      `(${runDeleteGeminiChatInPage.toString()})(document, window, ${JSON.stringify(chatId)}, ${internalBudgetMs})`,
+      deleteEvalBudget
+    );
+
+    return { ...(openDeleteResult || { ok: false, deleted: false, reason: 'eval_empty' }), chatId };
+  } finally {
+    try {
+      await cdp.send('Page.navigate', { url: 'about:blank' }, 3500);
+    } catch {}
+    cdp.close();
+  }
+}
+
 // 附件路径检查：只收绝对路径的常规文件，最多 6 个（首轮发送与追问共用）
 function validateAttachmentList(attachments) {
   const safeFiles = [];
@@ -4265,6 +4722,26 @@ rl.on('line', (line) => {
             delegatePrompt: req.delegate_prompt ? String(req.delegate_prompt) : '',
             resumeAttemptId: String(req.resume_attempt_id || ''),
             observePending: req.observe_pending && typeof req.observe_pending === 'object' ? req.observe_pending : null,
+          });
+          process.stdout.write(JSON.stringify({ id, ...res }) + '\n');
+        } finally {
+          const poolEntry = browserPool.get(acctId);
+          if (poolEntry) poolEntry.lastUsedAt = Date.now();
+          if (!accountHasKeptSession(acctId)) activeAccounts.delete(acctId);
+        }
+        return;
+      }
+      if (req.cmd === 'delete_chat') {
+        const acctId = String(req.account_id || 'acct-1');
+        if (accountHasKeptSession(acctId)) {
+          process.stdout.write(JSON.stringify({ id, ok: false, deleted: false, reason: 'account_busy', error: '这个号正被一次多轮复审占用', accountId: acctId }) + '\n');
+          return;
+        }
+        activeAccounts.add(acctId);
+        try {
+          const res = await deleteGeminiChatInHeadless({
+            url: String(req.url || ''),
+            accountId: acctId,
           });
           process.stdout.write(JSON.stringify({ id, ...res }) + '\n');
         } finally {
