@@ -4,6 +4,21 @@ All notable changes to `web-ai-local-mcp` are documented in this file.
 
 ## [Unreleased]
 
+## [v2.5.0] - 2026-12-20
+
+### Breaking Changes
+- **Free web-only AI channels (`server.py`, `local_subagent.py`, `scripts/delegate-to-gemini.py`).** Removed all Developer REST API backends and API-key fallback paths so delegated reviews, `ask_local_ai`, and red-team checks strictly run through free web channels (`aistudio_web` / `gemini-web`) or an explicit user-configured `LOCAL_MCP_EXTERNAL_AI_CMD`.
+- **License updated to `MITNC-1.0` (`LICENSE`, `README.md`, `README.zh-CN.md`).** Adopted the MIT + NO CLAUDE License (`LicenseRef-MITNC-1.0`).
+
+### Added
+- **Native-agent-style async delegation handles and 256 KiB private report storage (`delegate_records.py`, `scripts/delegate-to-gemini.py`, `server.py`).** Added `--start`, `--poll <run_id|latest>`, `--poll-many`, and `--report <report_id>` with atomic `0600` private storage, explicit incomplete-report metadata (`report_complete`, `report_omitted_counts`), format-only recovery in the same verified chat, control-plane token binding (`control_request_token`), bounded read-only reconnection, and fail-closed anti-duplicate submission guarantees (`submission_state`).
+- **Generic external command guard hook and command-position power guard (`safety.py`, `server.py`).** Added `LOCAL_MCP_COMMAND_GUARD` external pre-execution hook support and replaced blanket text matching with shell-aware command-position detection for host shutdown/reboot/halt/poweroff (allowing `xcrun simctl shutdown` while blocking wrapper/subshell/process-substitution/merged-flag bypasses).
+- **Foreground short lease and synchronized manual pause (`headless_resume.py`, `server.py`, `scripts/gemini-mcp-auto-resume.user.js` v1.7.13).** Ordinary conversations now acquire short foreground leases to prevent foreground/headless races, pause automatically when a user draft is present, guard slow page loads and pre-send model drift, and sync the userscript's manual pause toggle (`auto_resume_enabled` -> `auto_resume_paused`) to the headless watcher daemon so paused tabs are never resumed in the background.
+
+### Fixed
+- **Delegation reliability and model defaults (`headless_resume.py`, `orchestrator/redteam.py`, `scripts/headless-resume-worker.mjs`, `scripts/delegate-to-gemini.py`, `task_bus.py`).** Honored `AI_STUDIO_MODEL` / `GEMINI_MODEL` environment defaults, hardened pre-send account rotation and `no_picker` recovery, added `fail_fast_if_busy` for red-team checks, preserved explore tools across format retries, allowed design token files, and improved JSON inner-quote repair.
+- **Offline sandboxed test runner and full regression coverage (`tests/run-offline-tests.py`, `tests/`).** Added isolated credential-free offline test execution and aligned the full test suite to the new security and anti-duplicate contracts.
+
 ## [v2.4.15] - 2026-12-18
 
 - AI Studio Web review and visual acceptance now continue while repo lookups yield new evidence, without a fixed default total. Two consecutive no-progress rounds stop exploration; time and a separately configured local manual limit still apply. The legacy caller flag `--explore-rounds` is accepted but ignored, including 0; a metadata-only round audit records requested/effective limits and terminal reasons. An incomplete review lists `unchecked` items instead of passing, including model-reported omissions or unresolved lookup deliveries. A format-only retry may run once before any evidence collection, within the original deadline; malformed reports after lookup remain incomplete rather than restarting from the original prompt. Invalid non-finite/non-positive timeouts are rejected. Gemini Web auto-resume and stall-nudge protections are unchanged.
