@@ -4,6 +4,11 @@ All notable changes to `web-ai-local-mcp` are documented in this file.
 
 ## [Unreleased]
 
+## [v2.5.1] - 2026-12-20
+
+### Added
+- **Optional auto-delete for finished delegated Gemini Web chats (`headless_resume.py`, `scripts/headless-resume-worker.mjs`, `server.py`, `.env.example`, `tests/test_v2_2_batch1.py`).** Added opt-in `MCP_DELEGATE_AUTO_DELETE_CHAT` (`0` = keep history by default, `1` = auto-delete after completed `passed`/`failed` `report_task_done`, `passed` = delete only on `passed`). Cleanup runs asynchronously in the background without blocking report delivery and enforces multi-layer anti-accidental-delete guards: strict `/app/<chat_id>` whitelist tracked only from `dispatch_delegate_task`, same-origin non-`<main>` exact path matching, Shadow DOM–aware ambiguous-row rejection, pinned-chat hard blocking (`unpin-button`, row pin icons/attributes, and icon-stripped unpin labels), confirmation-dialog text validation, stale AI Studio session expiry before busy checks, and graceful shutdown interruption (`_POLLER_STOP.wait`).
+
 ## [v2.5.0] - 2026-12-20
 
 ### Breaking Changes
