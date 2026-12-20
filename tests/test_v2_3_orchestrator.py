@@ -2315,7 +2315,8 @@ eval(ownershipBlock + '\n' + block + '\n' + `
             self.assertEqual(s_ref.get("title"), saved_title)
             self.assertGreater(s_ref.get("foreground_visible_until", 0.0), time.time())
             self.assertGreater(s_ref.get("next_poll_at", 0.0), time.time())
-            # 暂停状态下释放租约（sent=False）也不得把 next_poll_at 清零
+            # 暂停状态下释放租约（sent=False）也不得把 next_poll_at 清零（清空前文残留 last_error 以真实命中 auto_resume_paused 门禁）
+            s_ref["last_error"] = ""
             s_ref["foreground_lease_id"] = "pausedlease1"
             s_ref["foreground_lease_until"] = time.time() + 30.0
             rel_paused = headless_resume.release_foreground_resume_lease(url, lease_id="pausedlease1", sent=False)
