@@ -190,7 +190,7 @@ chmod +x start.sh
 | `read_image` | 只读 | 读取本地图片（PNG/JPG/WebP/GIF）返回标准 MCP `ImageContent`（macOS 下自动 `sips` 缩放）；支持 `question` + `LOCAL_MCP_VISION_CMD` 钩子兼容纯文本客户端 |
 | `capture_simulator` | 只读 | 一键截取已启动的 macOS iOS 模拟器画面（可选附带视觉质检） |
 | `capture_web_page` | 只读 | 一键截取无头 Chrome 网页截图并同步采集控制台与网络报错 |
-| `ask_local_ai` | 只读 | 调用本地多模态 AI 查看本机截图、图片、PDF 或文本文件（`prompt`+`files` 或批量 `tasks`），通过外部 CLI（`LOCAL_MCP_EXTERNAL_AI_CMD`）或可选 `api` 通道执行 |
+| `ask_local_ai` | 只读 | 调用本地多模态 AI 查看本机截图、图片、PDF 或文本文件（`prompt`+`files` 或批量 `tasks`），通过外部 CLI（`LOCAL_MCP_EXTERNAL_AI_CMD`）或内置无头 AI Studio 网页免费通道执行 |
 | `skills` | 只读 | 按需检索（`name=""`）或读取（`name="..."`）本地/项目 `SKILL.md` 技能与 `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` |
 | `read_project_memory` | 只读 | 检索（`memory_id=""`）或读取（`memory_id="..."`）跨多 Agent 项目记忆 |
 | `save_project_memory` | 写入 | 在 `.web-ai-memory/` 写入或更新结构化项目记忆卡 |

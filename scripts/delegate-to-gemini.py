@@ -2,15 +2,12 @@
 """
 delegate-to-gemini.py — Zero-token blocking CLI for web-ai-local-mcp Delegate Mode.
 
-Supports two backends with automatic priority routing (`--backend auto`, default):
-  1. Google AI Studio (`ai-studio`, prioritized when an API key is configured):
+Supports two free web backends with automatic priority routing (`--backend auto`, default):
+  1. Google AI Studio Web UI (`aistudio-web`, prioritized via local headless Chrome daily free quota):
      - Runs `--test-cmd` locally, captures bounded `git diff` + changed files +
-       optional `--context-file`s, encodes `--attach` images/PDFs as inlineData,
-       and calls Gemini (default `gemini-2.5-pro` with `high` thinking level) for a
-       complete structured JSON report, with an explicit local resource boundary.
-     - Automatically falls back to Gemini Web CDP if AI Studio has no key, hits
-       quota/rate limits (HTTP 402/403/429/5xx), exceeds inline payload limits, or
-       encounters network errors.
+       optional `--context-file`s, attaches `--attach` images/PDFs natively via CDP,
+       and runs Gemini Web UI with `high` thinking level for a complete structured JSON report.
+     - Automatically falls back to Gemini Web CDP on quota exhaustion.
   2. Gemini Web via local MCP (`gemini-web`):
      - Dispatches the task + native CDP `--attach` files to Gemini Web through the
        local MCP control plane, waits via HTTP long-polling with zero external LLM
@@ -26,7 +23,6 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
-import base64
 import errno
 import hashlib
 import http.client
@@ -70,11 +66,11 @@ except Exception:  # pragma: no cover - standalone fallback
     _task_bus = None
 
 VALID_MODES = ("verify", "review", "verify-and-review", "visual-acceptance", "custom")
-VALID_BACKENDS = ("auto", "aistudio-web", "ai-studio", "gemini-web")
+VALID_BACKENDS = ("auto", "aistudio-web", "gemini-web")
 VALID_THINKING_LEVELS = ("low", "medium", "high", "xhigh")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
-DEFAULT_AI_STUDIO_MODEL = "gemini-2.5-pro"
+DEFAULT_AI_STUDIO_MODEL = "Pro"
 # 仍只在原有三种评审模式默认启用查证；没有固定的默认总轮数。
 DEFAULT_EXPLORE_MODES = frozenset({"review", "verify-and-review", "visual-acceptance"})
 MAX_EXPLICIT_EXPLORE_ROUNDS = 8  # 私有本机手动设置保留原 0–8 范围
@@ -89,9 +85,7 @@ MAX_REPO_TREE_PATHS = 200
 MAX_DIFF_CHARS = 96 * 1024
 MAX_CHANGED_FILES_BUDGET_CHARS = 96 * 1024
 MAX_TEST_OUTPUT_CHARS = 12 * 1024
-MAX_AI_STUDIO_INLINE_BYTES = 15 * 1024 * 1024
 MAX_AISTUDIO_WEB_PROMPT_BYTES = 512 * 1024
-AI_STUDIO_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 
 _AUTO_CONTEXT_SKIP_NAMES = frozenset(
     {
@@ -1058,11 +1052,8 @@ _FALLBACK_TOKEN_PATTERNS = (
     (re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"), "[REDACTED:GITHUB_TOKEN]"),
 )
 
-_KEY_ENV_NAMES = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "AI_STUDIO_API_KEY")
-
-
 class AiStudioFallbackError(Exception):
-    """Raised when AI Studio fails in a way that auto mode can safely fall back from."""
+    """Raised when AI Studio Web fails in a way that auto mode can safely fall back from."""
 
     def __init__(self, reason: str, message: str, http_status: int | None = None, needs_human: bool = False, submission_state: str = "", activity_group_key: str = ""):
         super().__init__(message)
@@ -1072,16 +1063,6 @@ class AiStudioFallbackError(Exception):
         self.needs_human = needs_human
         self.submission_state = submission_state
         self.activity_group_key = activity_group_key
-
-
-class AiStudioFatalError(Exception):
-    """Raised when AI Studio fails due to client/config error that should not silently fall back."""
-
-    def __init__(self, reason: str, message: str, http_status: int | None = None):
-        super().__init__(message)
-        self.reason = reason
-        self.message = message
-        self.http_status = http_status
 
 
 class _LocalControlNoRedirect(urllib.request.HTTPRedirectHandler):
@@ -1096,11 +1077,6 @@ def _build_opener() -> urllib.request.OpenerDirector:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _LocalControlNoRedirect())
     opener._local_control_no_redirect = True
     return opener
-
-
-def _build_external_opener() -> urllib.request.OpenerDirector:
-    """Use default urllib opener (respecting system proxy if configured) for external HTTPS."""
-    return urllib.request.build_opener()
 
 
 def _format_host_port(host: str, port: int) -> str:
@@ -1156,18 +1132,6 @@ def _parse_env_file_map(path: Path) -> dict[str, str]:
     return result
 
 
-def _read_key_file(path_str: str) -> str:
-    if not path_str or not path_str.strip():
-        return ""
-    p = Path(os.path.expanduser(path_str.strip()))
-    try:
-        if p.is_file():
-            return p.read_text(encoding="utf-8", errors="replace").strip()
-    except OSError:
-        pass
-    return ""
-
-
 def _config_file_candidates(filename: str) -> list[Path]:
     """Candidate config paths: repo root first, then optional LOCAL_MCP_HOME, then ~/.web-ai-local-mcp."""
     out = [_REPO_ROOT / filename]
@@ -1192,35 +1156,6 @@ def _resolve_secret(explicit: str = "") -> str:
                     return val
         except OSError:
             continue
-    return ""
-
-
-def _resolve_ai_studio_api_key(explicit: str = "") -> str:
-    if explicit and explicit.strip():
-        return explicit.strip()
-
-    for env_key in _KEY_ENV_NAMES:
-        val = os.environ.get(env_key, "").strip()
-        if val:
-            return val
-
-    key_file_env = os.environ.get("AI_STUDIO_API_KEY_FILE", "").strip()
-    if key_file_env:
-        val = _read_key_file(key_file_env)
-        if val:
-            return val
-
-    env_files = _config_file_candidates(".env.secrets") + _config_file_candidates(".env")
-    for ef in env_files:
-        parsed = _parse_env_file_map(ef)
-        for env_key in _KEY_ENV_NAMES:
-            if parsed.get(env_key):
-                return parsed[env_key]
-        if parsed.get("AI_STUDIO_API_KEY_FILE"):
-            val = _read_key_file(parsed["AI_STUDIO_API_KEY_FILE"])
-            if val:
-                return val
-
     return ""
 
 
@@ -2442,252 +2377,6 @@ def _normalize_ai_studio_report(
     if incomplete:
         report["review_complete"] = False
     return _fit_report_to_budget(report, MAX_REPORT_BYTES) if fit else report
-
-
-def _extract_ai_studio_text(resp_json: dict[str, Any]) -> str:
-    candidates = resp_json.get("candidates")
-    if not isinstance(candidates, list) or not candidates:
-        return ""
-    first = candidates[0] if isinstance(candidates[0], dict) else {}
-    content = first.get("content") if isinstance(first.get("content"), dict) else {}
-    parts = content.get("parts") if isinstance(content.get("parts"), list) else []
-    text_chunks: list[str] = []
-    for part in parts:
-        if not isinstance(part, dict):
-            continue
-        if part.get("thought") is True:
-            continue
-        if isinstance(part.get("text"), str) and part["text"]:
-            text_chunks.append(part["text"])
-    return "\n".join(text_chunks).strip()
-
-
-def _build_thinking_config(model: str, thinking: str) -> dict[str, Any]:
-    m = model.lower()
-    if m.startswith(("gemini-2.5", "gemini-2.0")):
-        budget_map = {"low": 1024, "medium": 4096, "high": 8192, "xhigh": 16384}
-        return {"thinkingBudget": budget_map.get(thinking, 8192)}
-    return {"thinkingLevel": thinking.upper()}
-
-
-def _run_ai_studio(
-    *,
-    args: argparse.Namespace,
-    prompt_text: str,
-    cwd: Path,
-    validated_attachments: list[str],
-    context_files: list[Path],
-    api_key: str,
-    model: str,
-    opener: urllib.request.OpenerDirector,
-    extra_secrets: list[tuple[str, str]],
-) -> tuple[int, dict[str, Any]]:
-    _record_delegate_progress(args,"preparing","ai-studio",confirmed_rounds=0)
-    # Encode/size-check attachments BEFORE running --test-cmd so oversized payloads fall back immediately
-    parts: list[dict[str, Any]] = []
-    total_inline_bytes = 0
-    for att_str in validated_attachments:
-        att_path = Path(att_str)
-        ext = att_path.suffix.lower()
-        if ext in _BINARY_MIME_MAP:
-            try:
-                raw_bytes = att_path.read_bytes()
-            except OSError as exc:
-                raise AiStudioFallbackError("attachment_read_failed", str(exc))
-            total_inline_bytes += len(raw_bytes)
-            if total_inline_bytes > MAX_AI_STUDIO_INLINE_BYTES:
-                raise AiStudioFallbackError(
-                    "payload_too_large",
-                    "Attachments exceed AI Studio inline payload budget; falling back to Gemini Web CDP.",
-                )
-            parts.append(
-                {
-                    "inlineData": {
-                        "mimeType": _BINARY_MIME_MAP[ext],
-                        "data": base64.b64encode(raw_bytes).decode("ascii"),
-                    }
-                }
-            )
-        else:
-            try:
-                txt = att_path.read_text(encoding="utf-8", errors="replace")[:64000]
-            except OSError as exc:
-                raise AiStudioFallbackError("attachment_read_failed", str(exc))
-            parts.append({"text": f"### Attached file: {att_path.name}\n```\n{_redact_text(txt, extra_secrets)}\n```"})
-
-    local_tests_passed: bool | None = None
-    test_exit_code: int | None = None
-    test_output = ""
-    if args.test_cmd:
-        cached = getattr(args, "_test_result", None)
-        if cached is not None:
-            # 「只回 JSON」重试沿用第一次的测试结果，不再把整套测试跑第二遍
-            local_tests_passed, test_exit_code, test_output = cached
-        else:
-            local_tests_passed, test_exit_code, test_output = _run_local_test_cmd(
-                args.test_cmd, cwd, float(args.timeout)
-            )
-            args._test_result = (local_tests_passed, test_exit_code, test_output)
-
-    git_context = _collect_git_and_file_context(
-        cwd,
-        context_files,
-        auto_context=bool(getattr(args, "auto_context", True)),
-        max_auto_context=int(getattr(args, "max_auto_context", MAX_AUTO_CONTEXT_FILES_DEFAULT)),
-        extra_secrets=extra_secrets,
-        base_rev=str(getattr(args, "base", "") or "").strip(),
-        pathspecs=[str(x) for x in (getattr(args, "path", None) or []) if str(x).strip()],
-    )
-
-    redacted_prompt = _redact_text(prompt_text, extra_secrets)
-    redacted_test_cmd = _redact_text(args.test_cmd, extra_secrets)
-
-    test_section = ""
-    if args.test_cmd:
-        redacted_test_out = _redact_text(test_output, extra_secrets)
-        test_section = (
-            f"## Local Test Execution\n"
-            f"- Command: `{redacted_test_cmd}`\n"
-            f"- Exit code: {test_exit_code} (passed={local_tests_passed})\n"
-            f"```text\n{redacted_test_out or '(no output)'}\n```"
-        )
-
-    rules_text, rule_labels = _rules_section(cwd, extra_secrets, not getattr(args, "no_rules", False))
-    user_prompt = (
-        f"# Delegated Task ({args.mode})\n"
-        f"- Working directory: `{cwd}`\n"
-        f"- Task instructions:\n{redacted_prompt or '(none provided)'}\n\n"
-        f"{test_section}\n\n"
-        f"{rules_text}\n"
-        f"## Repository Context\n{_redact_text(git_context, extra_secrets)}\n"
-    ).strip()
-    parts.insert(0, {"text": user_prompt})
-
-    system_instruction = (
-        "You are an independent, strict senior software engineer performing code review, test verification, "
-        "and/or visual acceptance. Note: you do NOT have local MCP file tools in this mode; rely strictly on "
-        "the provided test output, git diff, full changed files, context files, and attached images/PDFs. "
-        "Never fabricate test results or file paths. Cite exact file:line for every blocker/medium/minor. "
-        "Return ONLY valid JSON matching the schema. Include every finding and unfinished check; never discard findings to fit a summary. The local safety boundary is 256 KiB of UTF-8 JSON."
-    )
-
-    request_body: dict[str, Any] = {
-        "systemInstruction": {"parts": [{"text": system_instruction}]},
-        "contents": [{"role": "user", "parts": parts}],
-        "generationConfig": {
-            "thinkingConfig": _build_thinking_config(model, args.thinking),
-            "responseMimeType": "application/json",
-            "responseSchema": {
-                "type": "OBJECT",
-                "properties": {
-                    "status": {"type": "STRING", "enum": ["passed", "failed", "needs_human"]},
-                    "summary": {"type": "STRING"},
-                    "tests_passed": {"type": "BOOLEAN"},
-                    "blockers": {"type": "ARRAY", "items": {"type": "STRING"}},
-                    "mediums": {"type": "ARRAY", "items": {"type": "STRING"}},
-                    "minors": {"type": "ARRAY", "items": {"type": "STRING"}},
-                    "next_actions": {"type": "ARRAY", "items": {"type": "STRING"}},
-                    "artifacts": {"type": "ARRAY", "items": {"type": "STRING"}},
-                    "unchecked": {"type": "ARRAY", "items": {"type": "STRING"}},
-                    "review_complete": {"type": "BOOLEAN"},
-                },
-                "required": ["status", "summary", "blockers", "mediums", "minors", "next_actions", "artifacts"],
-            },
-        },
-    }
-
-    _record_delegate_progress(args,"waiting_provider","ai-studio",confirmed_rounds=0)
-    url = f"{AI_STUDIO_BASE_URL}/{urllib.parse.quote(model, safe='')}:generateContent"
-    try:
-        http_status, resp_json = _http_json(
-            opener,
-            "POST",
-            url,
-            origin="",
-            payload=request_body,
-            timeout=max(30.0, min(float(args.timeout), 300.0)),
-            extra_headers={"x-goog-api-key": api_key},
-        )
-    except urllib.error.URLError as exc:
-        raise AiStudioFallbackError("ai_studio_network_error", f"AI Studio network error: {exc.reason}")
-    except TimeoutError:
-        raise AiStudioFallbackError("ai_studio_timeout", "AI Studio request timed out.")
-    except Exception as exc:
-        raise AiStudioFallbackError("ai_studio_request_error", _redact_text(str(exc), extra_secrets))
-
-    if http_status != 200:
-        err_msg = ""
-        if isinstance(resp_json.get("error"), dict):
-            err_msg = str(resp_json["error"].get("message") or "")
-        else:
-            err_msg = str(resp_json.get("message") or resp_json.get("error") or "")
-        redacted_msg = _redact_text(err_msg or f"AI Studio returned HTTP {http_status}", extra_secrets)
-        if http_status in (402, 403, 429, 500, 502, 503, 504):
-            raise AiStudioFallbackError(
-                f"ai_studio_http_{http_status}",
-                redacted_msg,
-                http_status=http_status,
-            )
-        raise AiStudioFatalError(
-            f"ai_studio_http_{http_status}",
-            redacted_msg,
-            http_status=http_status,
-        )
-
-    _record_delegate_progress(args,"processing_result","ai-studio",confirmed_rounds=0)
-    raw_text = _extract_ai_studio_text(resp_json)
-    if not raw_text:
-        raise AiStudioFallbackError("ai_studio_empty_response", "AI Studio returned empty candidate content.")
-
-    cleaned_text = raw_text.strip()
-    if cleaned_text.startswith("```"):
-        cleaned_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned_text, flags=re.DOTALL).strip()
-
-    try:
-        parsed_report = json.loads(cleaned_text, object_pairs_hook=_unique_json_object)
-    except json.JSONDecodeError as exc:
-        raise AiStudioFallbackError("ai_studio_invalid_json", f"AI Studio returned non-JSON output: {exc}")
-    except ValueError:
-        parsed_report = _invalid_final_report("Duplicate JSON keys make the report ambiguous.")
-
-    if not isinstance(parsed_report, dict):
-        raise AiStudioFallbackError("ai_studio_invalid_schema", "AI Studio JSON output is not an object.")
-
-    candidate = (resp_json.get("candidates") or [{}])[0]
-    finish_reason = candidate.get("finishReason") if isinstance(candidate, dict) else None
-    if finish_reason and finish_reason != "STOP":
-        parsed_report["review_complete"] = False
-        parsed_report["unchecked"] = _reported_unchecked(parsed_report, extra_secrets) + [
-            "Provider stopped without a confirmed complete report."
-        ]
-
-    if "[context file truncated]" in git_context or (args.mode in ("review","verify-and-review") and any(marker in git_context for marker in ("[git diff truncated", "Changed Files Not Shown In Full"))):
-        parsed_report["review_complete"] = False
-        parsed_report["unchecked"] = _reported_unchecked(parsed_report, extra_secrets) + [
-            "Some requested changed-source or explicit context was not included, and this backend has no repository lookup tools."
-        ]
-
-    normalized = _normalize_ai_studio_report(
-        parsed_report,
-        has_test_cmd=bool(args.test_cmd),
-        local_tests_passed=local_tests_passed,
-        test_cmd=args.test_cmd,
-        extra_secrets=extra_secrets,
-    )
-    state = normalized["status"]
-    out = {
-        "ok": state == "passed",
-        "backend": "ai-studio",
-        "model": model,
-        "thinking": args.thinking,
-        "state": state,
-        **normalized,
-    }
-    if rule_labels:
-        out["rules"] = rule_labels
-    if state == "needs_human":
-        return EXIT_NEEDS_HUMAN, out
-    return (EXIT_PASSED if state == "passed" else EXIT_FAILED), out
 
 
 _JSON_VALUE_START_RE = re.compile(
@@ -4464,14 +4153,13 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help=(
             "Execution backend: 'auto' (aistudio.google.com Web UI daily High thinking quota first, "
-            "auto-fallback to Gemini Web), 'aistudio-web', 'ai-studio' (Developer REST API), "
-            "or 'gemini-web' (default: auto)"
+            "auto-fallback to Gemini Web), 'aistudio-web', or 'gemini-web' (default: auto; REST API backend removed)"
         ),
     )
     parser.add_argument(
         "--model",
         default="",
-        help=f"Google AI Studio model ID (default: AI_STUDIO_MODEL/GEMINI_MODEL env or {DEFAULT_AI_STUDIO_MODEL})",
+        help=f"AI Studio Web model name (default: AI_STUDIO_MODEL/GEMINI_MODEL env or {DEFAULT_AI_STUDIO_MODEL})",
     )
     parser.add_argument(
         "--thinking",
@@ -4575,11 +4263,6 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Deprecated compatibility argument; accepted and reported but ignored. Review/visual modes "
         "have no fixed round count by default. Only the separate local review-round-limit.json setting can impose a cap.",
-    )
-    parser.add_argument(
-        "--api-key",
-        default="",
-        help="Optional Google AI Studio API key (prefer GEMINI_API_KEY / GOOGLE_API_KEY / AI_STUDIO_API_KEY_FILE)",
     )
     parser.add_argument(
         "--mode",
@@ -4994,7 +4677,6 @@ def _run_detached_worker(runs_dir: Path, run_id: str) -> int:
         code = _execute_in_process(
             req_args,
             opener=None,
-            external_opener=None,
             emit_fn=_capture_emit,
         )
         out_obj = captured["output"]
@@ -5044,7 +4726,6 @@ def main(
     argv: list[str] | None = None,
     *,
     opener: urllib.request.OpenerDirector | None = None,
-    external_opener: urllib.request.OpenerDirector | None = None,
 ) -> int:
     raw_argv = list(sys.argv[1:]) if argv is None else list(argv)
     parser = build_parser()
@@ -5060,7 +4741,7 @@ def main(
         return _run_detached_worker(runs_dir, str(args.detached_worker))
 
     if ((args.start and (poll_control or old_controls or args.no_detach or opener is not None
-                         or external_opener is not None or os.environ.get("DELEGATE_NO_DETACH")=="1"))
+                         or os.environ.get("DELEGATE_NO_DETACH")=="1"))
             or (poll_control and old_controls) or (args.poll and args.poll_many)
             or (args.wait_seconds is not None and (not poll_control or not math.isfinite(args.wait_seconds)
                                                     or not 0<=args.wait_seconds<=60))):
@@ -5166,7 +4847,6 @@ def main(
     should_detach = (
         (argv is None or bool(args.detach) or bool(args.start))
         and opener is None
-        and external_opener is None
         and not args.no_detach
         and os.environ.get("DELEGATE_NO_DETACH") != "1"
     )
@@ -5179,7 +4859,7 @@ def main(
             return EXIT_ERROR
         return _run_detached_parent(raw_argv, args, runs_dir, parser)
 
-    return _execute_in_process(args, opener=opener, external_opener=external_opener, emit_fn=_emit_output)
+    return _execute_in_process(args, opener=opener, emit_fn=_emit_output)
 
 
 def _detached_lifecycle_id(run_id: str) -> str:
@@ -5305,7 +4985,6 @@ def _execute_in_process(
     args: argparse.Namespace,
     *,
     opener: urllib.request.OpenerDirector | None = None,
-    external_opener: urllib.request.OpenerDirector | None = None,
     emit_fn: Any = _emit_output,
 ) -> int:
     """One durable lifecycle for the whole CLI run, including backend fallback."""
@@ -5331,7 +5010,7 @@ def _execute_in_process(
     code = EXIT_ERROR
     interrupted = False
     try:
-        code = _execute_in_process_impl(args, opener=opener, external_opener=external_opener, emit_fn=capture)
+        code = _execute_in_process_impl(args, opener=opener, emit_fn=capture)
         if emitted is not None:
             paths = [_redact_text(str(x), []) for x in (getattr(args, "path", None) or [])]
             if emitted.get("status") in ("passed", "failed", "needs_human"):
@@ -5369,8 +5048,6 @@ def _execute_in_process(
             else "error"
         )
         rounds = (out.get("explore_rounds") or {}).get("used") if isinstance(out.get("explore_rounds"), dict) else out.get("delegate_followups")
-        if out.get("backend") == "ai-studio":
-            rounds = 0
         raw_reason = (out.get("explore_policy") or {}).get("stop_reason") if isinstance(out.get("explore_policy"), dict) else None
         raw_reason = raw_reason or out.get("error")
         reason = raw_reason if isinstance(raw_reason, str) and raw_reason in {
@@ -5417,7 +5094,6 @@ def _execute_in_process_impl(
     args: argparse.Namespace,
     *,
     opener: urllib.request.OpenerDirector | None = None,
-    external_opener: urllib.request.OpenerDirector | None = None,
     emit_fn: Any = _emit_output,
 ) -> int:
     host = str(args.host or "127.0.0.1").strip().lower()
@@ -5576,16 +5252,12 @@ def _execute_in_process_impl(
                 return EXIT_ERROR
 
         http_opener = opener or _build_opener()
-        ext_opener = external_opener or _build_external_opener()
         secret = _resolve_secret(args.secret)
-        api_key = _resolve_ai_studio_api_key(args.api_key)
         model = _resolve_ai_studio_model(args.model)
 
         extra_secrets: list[tuple[str, str]] = []
         if secret:
             extra_secrets.append(("MCP_SECRET", secret))
-        if api_key:
-            extra_secrets.append(("AI_STUDIO_API_KEY", api_key))
 
         backend = str(args.backend or "auto").strip().lower()
         if backend == "auto" and args.no_cdp:
@@ -5635,49 +5307,6 @@ def _execute_in_process_impl(
                 fallback_reason = exc.reason
                 # 降级前把网页端的失败原因打到 stderr，便于排查（stdout 仍只有一份 JSON 报告）
                 print(f"[aistudio-web fallback] {exc.reason}: {exc.message}", file=sys.stderr)
-
-        if backend == "ai-studio":
-            if not api_key:
-                emit_fn(
-                    _finalize_output(
-                        {
-                            "ok": False,
-                            "backend": "ai-studio",
-                            "error": "missing_api_key",
-                            "message": "No Google AI Studio API key found (set GEMINI_API_KEY, GOOGLE_API_KEY, or AI_STUDIO_API_KEY_FILE).",
-                        }
-                    ),
-                    args.format,
-                )
-                return EXIT_ERROR
-            try:
-                code, out = _run_ai_studio(
-                    args=args,
-                    prompt_text=prompt_text,
-                    cwd=cwd_path,
-                    validated_attachments=validated_attachments,
-                    context_files=validated_context_files,
-                    api_key=api_key,
-                    model=model,
-                    opener=ext_opener,
-                    extra_secrets=extra_secrets,
-                )
-                emit_fn(_finalize_output(out), args.format)
-                return code
-            except (AiStudioFatalError, AiStudioFallbackError) as exc:
-                emit_fn(
-                    _finalize_output(
-                        {
-                            "ok": False,
-                            "backend": "ai-studio",
-                            "model": model,
-                            "error": exc.reason,
-                            "message": exc.message,
-                        }
-                    ),
-                    args.format,
-                )
-                return EXIT_ERROR
 
         code, out = _run_gemini_web(
             args=args,

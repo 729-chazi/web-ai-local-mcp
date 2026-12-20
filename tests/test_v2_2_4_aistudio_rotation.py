@@ -697,45 +697,27 @@ class TestAiStudioMultiAccountRotation(unittest.TestCase):
 
         # Falls back to GEMINI_MODEL when AI_STUDIO_MODEL is unset, then DEFAULT_MODEL when both are unset
         with mock.patch.dict(os.environ, {"AI_STUDIO_MODEL": "", "GEMINI_MODEL": "gemini-3.1-pro-preview"}, clear=False):
-            m_env, lvl = local_subagent._resolve_model_and_thinking("", "HIGH", allow_web_display_name=True)
+            m_env, lvl = local_subagent._resolve_model_and_thinking("", "HIGH")
             self.assertEqual((m_env, lvl), ("gemini-3.1-pro-preview", "HIGH"))
 
         with mock.patch.dict(os.environ, {"AI_STUDIO_MODEL": "", "GEMINI_MODEL": ""}, clear=False):
-            m_def, lvl = local_subagent._resolve_model_and_thinking("", "HIGH", allow_web_display_name=True)
+            m_def, lvl = local_subagent._resolve_model_and_thinking("", "HIGH")
             self.assertEqual((m_def, lvl), (local_subagent.DEFAULT_MODEL, "HIGH"))
-
-        # REST api mode skips space-containing web display names in AI_STUDIO_MODEL and falls back cleanly
-        with mock.patch.dict(
-            os.environ,
-            {"AI_STUDIO_MODEL": "Custom Model Pro", "GEMINI_MODEL": "gemini-3.1-pro-preview"},
-            clear=False,
-        ):
-            m_api, lvl = local_subagent._resolve_model_and_thinking("", "HIGH", allow_web_display_name=False)
-            self.assertEqual((m_api, lvl), ("gemini-3.1-pro-preview", "HIGH"))
-
-        with mock.patch.dict(
-            os.environ,
-            {"AI_STUDIO_MODEL": "Custom Model Pro", "GEMINI_MODEL": ""},
-            clear=False,
-        ):
-            m_api2, lvl = local_subagent._resolve_model_and_thinking("", "HIGH", allow_web_display_name=False)
-            self.assertEqual((m_api2, lvl), (local_subagent.DEFAULT_MODEL, "HIGH"))
 
         # Literal "default" in env is skipped rather than passed through verbatim
         with mock.patch.dict(os.environ, {"AI_STUDIO_MODEL": "default", "GEMINI_MODEL": ""}, clear=False):
-            m_w, _ = local_subagent._resolve_model_and_thinking("", "HIGH", allow_web_display_name=True)
-            m_r, _ = local_subagent._resolve_model_and_thinking("", "HIGH", allow_web_display_name=False)
+            m_w, _ = local_subagent._resolve_model_and_thinking("", "HIGH")
             self.assertEqual(m_w, local_subagent.DEFAULT_MODEL)
-            self.assertEqual(m_r, local_subagent.DEFAULT_MODEL)
 
-        # REST API mode keeps strict model ID validation and _WEB_MODEL_NAME_RE rejects trailing/embedded newlines
+        # _WEB_MODEL_NAME_RE rejects trailing/embedded newlines; REST API backends ("api"/"rest") are removed and rejected
         with self.assertRaises(ValueError):
-            local_subagent._resolve_model_and_thinking("Custom Model Pro", "HIGH", allow_web_display_name=False)
-        with self.assertRaises(ValueError):
-            local_subagent._resolve_model_and_thinking("bad\nmodel", "HIGH", allow_web_display_name=True)
+            local_subagent._resolve_model_and_thinking("bad\nmodel", "HIGH")
         self.assertIsNone(local_subagent._WEB_MODEL_NAME_RE.fullmatch("Pro\n"))
+        for banned_backend in ("api", "rest", "API"):
+            with self.assertRaises(ValueError):
+                local_subagent._resolve_backend(banned_backend)
 
-        # Runtime execution of server.ask_local_ai: forwards model="" and builds REST/api target_label accurately
+        # Runtime execution of server.ask_local_ai: forwards model="" for web and rejects removed api/rest backends
         captured_perm: list[str] = []
         fake_report = {
             "backend": "aistudio_web",
@@ -765,9 +747,14 @@ class TestAiStudioMultiAccountRotation(unittest.TestCase):
             self.assertEqual(m_run.call_args.kwargs["model"], "")
             self.assertIn("aistudio_web", captured_perm[-1])
 
-            asyncio.run(server.ask_local_ai(prompt="check api", backend="rest", model="default"))
-            self.assertEqual(m_run.call_args.kwargs["model"], "default")
-            self.assertEqual(captured_perm[-1], "api · 1 路 (gemini-3.1-pro-preview/HIGH)")
+        with mock.patch.object(server, "_check_permission", side_effect=_cap_perm), mock.patch.object(
+            server, "record_activity"
+        ):
+            err_msg = asyncio.run(server.ask_local_ai(prompt="check api", backend="api"))
+            self.assertIn("错误：", err_msg)
+            self.assertIn("REST API", err_msg)
+            err_msg2 = asyncio.run(server.ask_local_ai(prompt="check rest", backend="rest"))
+            self.assertIn("错误：", err_msg2)
 
     def test_accurate_retry_log_last_account_log_and_fail_fast_if_busy(self):
         emitted: list[str] = []

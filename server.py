@@ -197,7 +197,6 @@ from interactive_handoff import (
 )
 from local_subagent import DEFAULT_ACCOUNT_ID as DEFAULT_SUBAGENT_ACCOUNT_ID
 from local_subagent import DEFAULT_BACKEND as DEFAULT_SUBAGENT_BACKEND
-from local_subagent import resolve_default_model as resolve_subagent_default_model
 from local_subagent import run_parallel_web_subagents
 from project_memory import (
     discover_project_memories,
@@ -11083,10 +11082,10 @@ async def ask_local_ai(
     goal: str = "",
     ctx: Context | None = None,
 ) -> str:
-    """Ask a local multimodal AI (via user-configured `LOCAL_MCP_EXTERNAL_AI_CMD` or REST `api` backend) to inspect local screenshots, images, PDFs, or text files.
+    """Ask a local multimodal AI (via user-configured `LOCAL_MCP_EXTERNAL_AI_CMD` or built-in headless AI Studio Web) to inspect local screenshots, images, PDFs, or text files.
 
     Pass `prompt` + optional `files` for a single visual/file query, OR `tasks=[{prompt, id?, role?, files?}, ...]` (up to 5 tasks).
-    `backend`: `aistudio_web` (default, invokes configured `LOCAL_MCP_EXTERNAL_AI_CMD` or built-in headless AI Studio Web), `aistudio_only`, or `api` (REST API key mode).
+    `backend`: `aistudio_web` (default, invokes configured `LOCAL_MCP_EXTERNAL_AI_CMD` or built-in headless AI Studio Web) or `aistudio_only`. REST API backends are disabled.
     `model`: leave empty to use the server's configured `AI_STUDIO_MODEL` / `GEMINI_MODEL` default.
     """
     sid, cname = _extract_session_info(ctx)
@@ -11137,17 +11136,7 @@ async def ask_local_ai(
 
     task_count = len(effective_tasks)
     backend_label = str(backend or DEFAULT_SUBAGENT_BACKEND).strip()
-    is_api_backend = backend_label.lower() in {"api", "rest"}
-    display_model = (
-        resolve_subagent_default_model(model, allow_web_display_name=False)
-        if is_api_backend
-        else ""
-    )
-    target_label = (
-        f"api · {task_count} 路 ({display_model}/{thinking_level})"
-        if is_api_backend
-        else f"{backend_label} ({account_id}) · {task_count} 路"
-    )
+    target_label = f"{backend_label} ({account_id}) · {task_count} 路"
     perm_err = _check_permission("ask_local_ai", target_label, required="read", sid=sid, cname=cname)
     if perm_err:
         return perm_err

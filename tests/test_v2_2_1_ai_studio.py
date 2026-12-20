@@ -1,4 +1,3 @@
-import base64
 import importlib.util
 import io
 import json
@@ -98,26 +97,6 @@ class _ScriptedOpener:
         return _FakeHttpResponse(status, payload)
 
 
-def _ai_studio_ok_response(report_obj: dict, *, include_thought: bool = True) -> tuple[int, dict]:
-    parts = []
-    if include_thought:
-        parts.append({"thought": True, "text": "internal reasoning chain"})
-    parts.append({"text": json.dumps(report_obj, ensure_ascii=False)})
-    return (
-        200,
-        {
-            "candidates": [
-                {
-                    "content": {
-                        "role": "model",
-                        "parts": parts,
-                    }
-                }
-            ]
-        },
-    )
-
-
 class TestDelegateAiStudioPriority(unittest.TestCase):
     def setUp(self):
         self.cli = _load_cli()
@@ -135,127 +114,69 @@ class TestDelegateAiStudioPriority(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_auto_uses_ai_studio_with_high_thinking_and_attachments(self):
-        png_path = self.cwd / "shot.png"
-        png_bytes = b"\x89PNG\r\n\x1a\nfake"
-        png_path.write_bytes(png_bytes)
-        ctx_path = self.cwd / "types.py"
-        ctx_path.write_text("Number = int\n", encoding="utf-8")
+    def test_rest_api_backend_and_api_key_flag_are_removed(self):
+        self.assertNotIn("ai-studio", self.cli.VALID_BACKENDS)
+        self.assertEqual(self.cli.VALID_BACKENDS, ("auto", "aistudio-web", "gemini-web"))
+        self.assertFalse(hasattr(self.cli, "_run_ai_studio"))
+        self.assertFalse(hasattr(self.cli, "_resolve_ai_studio_api_key"))
+        self.assertFalse(hasattr(self.cli, "AI_STUDIO_BASE_URL"))
 
-        ext_opener = _ScriptedOpener(
+        err_buf = io.StringIO()
+        with mock.patch.object(sys, "stderr", err_buf):
+            with self.assertRaises(SystemExit) as cm:
+                self.cli.main(["--backend", "ai-studio", "--cwd", str(self.cwd), "--prompt", "Check"])
+        self.assertEqual(cm.exception.code, 2)
+
+        err_buf2 = io.StringIO()
+        with mock.patch.object(sys, "stderr", err_buf2):
+            with self.assertRaises(SystemExit) as cm2:
+                self.cli.main(["--api-key", "AIzaFake", "--cwd", str(self.cwd), "--prompt", "Check"])
+        self.assertEqual(cm2.exception.code, 2)
+
+    def test_failed_local_test_cmd_overrides_optimistic_web_model_status(self):
+        local_opener = _ScriptedOpener(
             [
-                _ai_studio_ok_response(
+                (
+                    200,
                     {
-                        "status": "passed",
-                        "summary": "Tests and diff look clean.",
-                        "tests_passed": True,
-                        "blockers": [],
-                        "mediums": [],
-                        "minors": [],
-                        "next_actions": [],
-                        "artifacts": ["app.py"],
-                    }
+                        "ok": True,
+                        "model": "Pro",
+                        "thinking": "high",
+                        "text": json.dumps(
+                            {
+                                "status": "passed",
+                                "summary": "Looks fine",
+                                "tests_passed": True,
+                                "blockers": [],
+                                "mediums": [],
+                                "minors": [],
+                                "next_actions": [],
+                                "artifacts": [],
+                            }
+                        ),
+                    },
                 )
             ]
         )
-        local_opener = _ScriptedOpener([])
-
         buf = io.StringIO()
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if k not in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "AI_STUDIO_API_KEY", "AI_STUDIO_API_KEY_FILE", "AI_STUDIO_MODEL", "GEMINI_MODEL")
-        }
-        env["GEMINI_API_KEY"] = "AIzaTestFakeKey1234567890"
-
-        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
             self.cli, "_parse_env_file_map", return_value={}
         ), mock.patch.object(sys, "stdout", buf):
             code = self.cli.main(
                 [
                     "--backend",
-                    "ai-studio",
-                    "--cwd",
-                    str(self.cwd),
-                    "--test-cmd",
-                    "python3 -c 'print(42)'",
-                    "--attach",
-                    str(png_path),
-                    "--context-file",
-                    str(ctx_path),
-                    "--prompt",
-                    "Review add()",
-                ],
-                opener=local_opener,
-                external_opener=ext_opener,
-            )
-
-        self.assertEqual(code, 0)
-        self.assertEqual(len(local_opener.calls), 0)
-        self.assertEqual(len(ext_opener.calls), 1)
-        call = ext_opener.calls[0]
-        self.assertIn("models/gemini-2.5-pro:generateContent", call["url"])
-        self.assertNotIn("AIzaTestFakeKey1234567890", call["url"])
-        self.assertEqual(call["headers"]["x-goog-api-key"], "AIzaTestFakeKey1234567890")
-        self.assertEqual(call["body"]["generationConfig"]["thinkingConfig"], {"thinkingBudget": 8192})
-
-        parts = call["body"]["contents"][0]["parts"]
-        prompt_blob = parts[0]["text"]
-        self.assertIn("Exit code: 0 (passed=True)", prompt_blob)
-        self.assertIn("return int(a) + int(b)", prompt_blob)
-        self.assertIn("Number = int", prompt_blob)
-        self.assertEqual(parts[1]["inlineData"]["mimeType"], "image/png")
-        self.assertEqual(base64.b64decode(parts[1]["inlineData"]["data"]), png_bytes)
-
-        out = json.loads(buf.getvalue())
-        self.assertTrue(out["ok"])
-        self.assertEqual(out["backend"], "ai-studio")
-        self.assertEqual(out["model"], "gemini-2.5-pro")
-        self.assertEqual(out["thinking"], "high")
-        self.assertTrue(out["tests_passed"])
-
-    def test_failed_local_test_cmd_overrides_optimistic_model_status(self):
-        ext_opener = _ScriptedOpener(
-            [
-                _ai_studio_ok_response(
-                    {
-                        "status": "passed",
-                        "summary": "Looks fine",
-                        "tests_passed": True,
-                        "blockers": [],
-                        "mediums": [],
-                        "minors": [],
-                        "next_actions": [],
-                        "artifacts": [],
-                    }
-                )
-            ]
-        )
-        buf = io.StringIO()
-        env = {"GEMINI_API_KEY": "AIzaTestFakeKey1234567890"}
-        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(sys, "stdout", buf):
-            code = self.cli.main(
-                [
-                    "--backend",
-                    "ai-studio",
-                    "--model",
-                    "gemini-2.5-pro",
+                    "aistudio-web",
                     "--thinking",
-                    "medium",
+                    "high",
                     "--cwd",
                     str(self.cwd),
                     "--test-cmd",
                     "python3 -c 'import sys; sys.exit(3)'",
                 ],
-                external_opener=ext_opener,
+                opener=local_opener,
             )
 
         self.assertEqual(code, 1)
-        # Verify gemini-2.5* uses thinkingBudget instead of thinkingLevel
-        self.assertEqual(
-            ext_opener.calls[0]["body"]["generationConfig"]["thinkingConfig"],
-            {"thinkingBudget": 4096},
-        )
         out = json.loads(buf.getvalue())
         self.assertFalse(out["ok"])
         self.assertEqual(out["status"], "failed")
@@ -364,22 +285,23 @@ class TestDelegateAiStudioPriority(unittest.TestCase):
         self.assertEqual(out2["backend"], "gemini-web")
         self.assertEqual(out2["fallback_reason"], "aistudio_web_connection_failed")
 
-    def test_forced_ai_studio_does_not_fallback_and_forced_gemini_web_skips_ai_studio(self):
-        ext_opener = _ScriptedOpener([(429, {"error": {"message": "Rate limit"}})])
-        local_opener = _ScriptedOpener([])
+    def test_forced_aistudio_web_does_not_fallback_and_forced_gemini_web_skips_aistudio_web(self):
+        local_opener = _ScriptedOpener(
+            [(502, {"ok": False, "reason": "quota_exceeded", "error": "Daily quota reached", "submission_state": "rejected"})]
+        )
         buf = io.StringIO()
-        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaTestFakeKey1234567890"}, clear=True), mock.patch.object(
-            sys, "stdout", buf
-        ):
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+            self.cli, "_parse_env_file_map", return_value={}
+        ), mock.patch.object(sys, "stdout", buf):
             code = self.cli.main(
-                ["--backend", "ai-studio", "--cwd", str(self.cwd), "--prompt", "Check"],
+                ["--backend", "aistudio-web", "--cwd", str(self.cwd), "--prompt", "Check"],
                 opener=local_opener,
-                external_opener=ext_opener,
             )
         self.assertEqual(code, 2)
-        self.assertEqual(len(local_opener.calls), 0)
+        self.assertEqual(len(local_opener.calls), 1)
+        self.assertIn("/activity/delegate/aistudio-web", local_opener.calls[0]["url"])
 
-        # Forced gemini-web skips AI Studio even with key present
+        # Forced gemini-web skips AI Studio Web directly
         local_opener2 = _ScriptedOpener(
             [
                 (201, {"ok": True, "task": {"task_id": "dlg_gw", "state": "pending"}}),
@@ -392,53 +314,54 @@ class TestDelegateAiStudioPriority(unittest.TestCase):
                 ),
             ]
         )
-        ext_opener2 = _ScriptedOpener([])
         buf2 = io.StringIO()
-        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaTestFakeKey1234567890"}, clear=True), mock.patch.object(
-            sys, "stdout", buf2
-        ):
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(sys, "stdout", buf2):
             code2 = self.cli.main(
                 ["--backend", "gemini-web", "--cwd", str(self.cwd), "--prompt", "Check"],
                 opener=local_opener2,
-                external_opener=ext_opener2,
             )
         self.assertEqual(code2, 0)
-        self.assertEqual(len(ext_opener2.calls), 0)
         self.assertEqual(len(local_opener2.calls), 2)
+        self.assertIn("/activity/delegate/tasks", local_opener2.calls[0]["url"])
 
-    def test_key_file_resolution_redaction_and_report_size_cap(self):
-        key_file = self.cwd / "my_aistudio_key.txt"
-        key_file.write_text("AIzaSecretKeyFromFile987654321\n", encoding="utf-8")
-
+    def test_report_redaction_and_size_cap_on_aistudio_web(self):
         huge_minors = [f"minor issue {i} " + ("x" * 200) for i in range(15)]
-        ext_opener = _ScriptedOpener(
+        local_opener = _ScriptedOpener(
             [
-                _ai_studio_ok_response(
+                (
+                    200,
                     {
-                        "status": "passed",
-                        "summary": "Leaked key AIzaSecretKeyFromFile987654321 in summary",
-                        "tests_passed": None,
-                        "blockers": [],
-                        "mediums": [],
-                        "minors": huge_minors,
-                        "next_actions": [],
-                        "artifacts": [],
-                    }
+                        "ok": True,
+                        "model": "Pro",
+                        "thinking": "high",
+                        "text": json.dumps(
+                            {
+                                "status": "passed",
+                                "summary": "Leaked key AIzaSecretKeyFromFile987654321 in summary",
+                                "tests_passed": None,
+                                "blockers": [],
+                                "mediums": [],
+                                "minors": huge_minors,
+                                "next_actions": [],
+                                "artifacts": [],
+                            }
+                        ),
+                    },
                 )
             ]
         )
         buf = io.StringIO()
-        with mock.patch.dict(os.environ, {"AI_STUDIO_API_KEY_FILE": str(key_file)}, clear=True), mock.patch.object(
-            sys, "stdout", buf
-        ):
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+            self.cli, "_parse_env_file_map", return_value={}
+        ), mock.patch.object(sys, "stdout", buf):
             code = self.cli.main(
-                ["--backend", "ai-studio", "--cwd", str(self.cwd), "--prompt", "Check"],
-                external_opener=ext_opener,
+                ["--backend", "aistudio-web", "--cwd", str(self.cwd), "--prompt", "Check"],
+                opener=local_opener,
             )
         self.assertEqual(code, 0)
         raw_out = buf.getvalue()
         self.assertNotIn("AIzaSecretKeyFromFile987654321", raw_out)
-        self.assertIn("[REDACTED:AI_STUDIO_API_KEY]", raw_out)
+        self.assertIn("[REDACTED:", raw_out)
 
         out = json.loads(raw_out)
         report_only = {
@@ -479,23 +402,44 @@ class TestDelegateAiStudioPriority(unittest.TestCase):
             )
         self.assertEqual(code3, 2)
 
-    def test_relative_attach_with_cwd_and_models_prefix_and_fatal_400(self):
+    def test_relative_attach_with_cwd_and_models_prefix_stripped(self):
         shot = self.cwd / "rel_shot.png"
         shot.write_bytes(b"\x89PNG\r\n\x1a\nrel")
 
-        # 1) Relative --attach resolves against --cwd, models/ prefix is stripped, and 400 fails fast
-        ext_opener = _ScriptedOpener([(400, {"error": {"message": "Invalid model argument"}})])
-        local_opener = _ScriptedOpener([])
+        local_opener = _ScriptedOpener(
+            [
+                (
+                    200,
+                    {
+                        "ok": True,
+                        "model": "Pro",
+                        "thinking": "high",
+                        "text": json.dumps(
+                            {
+                                "status": "passed",
+                                "summary": "Screenshot ok",
+                                "tests_passed": None,
+                                "blockers": [],
+                                "mediums": [],
+                                "minors": [],
+                                "next_actions": [],
+                                "artifacts": [],
+                            }
+                        ),
+                    },
+                )
+            ]
+        )
         buf = io.StringIO()
-        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaTestFakeKey1234567890"}, clear=True), mock.patch.object(
-            sys, "stdout", buf
-        ):
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+            self.cli, "_parse_env_file_map", return_value={}
+        ), mock.patch.object(sys, "stdout", buf):
             code = self.cli.main(
                 [
                     "--backend",
-                    "ai-studio",
+                    "aistudio-web",
                     "--model",
-                    "models/gemini-2.5-pro",
+                    "models/Pro",
                     "--cwd",
                     str(self.cwd),
                     "--attach",
@@ -504,44 +448,11 @@ class TestDelegateAiStudioPriority(unittest.TestCase):
                     "Check",
                 ],
                 opener=local_opener,
-                external_opener=ext_opener,
             )
-        self.assertEqual(code, 2)
-        self.assertEqual(len(local_opener.calls), 0)
-        self.assertIn("models/gemini-2.5-pro:generateContent", ext_opener.calls[0]["url"])
-        self.assertNotIn("models/models", ext_opener.calls[0]["url"])
-        self.assertEqual(
-            ext_opener.calls[0]["body"]["generationConfig"]["thinkingConfig"],
-            {"thinkingBudget": 8192},
-        )
-        out = json.loads(buf.getvalue())
-        self.assertEqual(out["error"], "ai_studio_http_400")
-
-    def test_oversized_payload_rejects_before_running_test_cmd_in_ai_studio(self):
-        big_png = self.cwd / "big.png"
-        big_png.write_bytes(b"\x89PNG" + b"0" * (16 * 1024 * 1024))
-        marker = self.cwd / "ran_test.txt"
-
-        buf = io.StringIO()
-        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaTestFakeKey1234567890"}, clear=True), mock.patch.object(
-            sys, "stdout", buf
-        ):
-            code = self.cli.main(
-                [
-                    "--backend",
-                    "ai-studio",
-                    "--cwd",
-                    str(self.cwd),
-                    "--attach",
-                    "big.png",
-                    "--test-cmd",
-                    f"touch {marker}",
-                ],
-            )
-        self.assertEqual(code, 2)
-        self.assertFalse(marker.exists())
-        out = json.loads(buf.getvalue())
-        self.assertEqual(out["error"], "payload_too_large")
+        self.assertEqual(code, 0)
+        self.assertEqual(local_opener.calls[0]["body"]["model"], "Pro")
+        self.assertEqual(len(local_opener.calls[0]["body"]["attachments"]), 1)
+        self.assertTrue(local_opener.calls[0]["body"]["attachments"][0].endswith("rel_shot.png"))
 
     def test_fit_report_to_budget_preserves_truncated_single_blocker_and_terminates(self):
         huge = {

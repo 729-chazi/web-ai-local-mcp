@@ -3,8 +3,7 @@
 Drop the section below into your project's `CLAUDE.md` (or `~/.claude/CLAUDE.md`) to let Claude Code focus on writing code while delegating heavy test execution, independent code review, and screenshot/PDF visual inspection to Gemini at **zero Claude tokens spent waiting**.
 
 > **Prerequisite**:
-> - Enable Delegate Mode in `web-ai-local-mcp` by setting `MCP_ENABLE_DELEGATE=1` in `.env` (or starting `server.py --enable-delegate`), and ensure the headless Chrome profile (`acct-1`) is signed into Google (`aistudio.google.com` & `gemini.google.com`). **No paid API key is required** — `--backend auto` uses your Google AI Pro browser account's daily `aistudio.google.com` **Pro (High thinking)** quota first and automatically falls back to `gemini.google.com`.
-> - (Optional) Pass `--backend ai-studio` with `GEMINI_API_KEY` / `AI_STUDIO_API_KEY_FILE` only if you explicitly want to use the paid Developer REST API.
+> - Enable Delegate Mode in `web-ai-local-mcp` by setting `MCP_ENABLE_DELEGATE=1` in `.env` (or starting `server.py --enable-delegate`), and ensure the headless Chrome profile (`acct-1`) is signed into Google (`aistudio.google.com` & `gemini.google.com`). **No paid API key is required or supported** — `--backend auto` uses your Google AI Pro browser account's daily `aistudio.google.com` **High thinking** quota first and automatically falls back to `gemini.google.com`.
 
 ---
 

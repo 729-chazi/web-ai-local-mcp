@@ -1,17 +1,14 @@
-"""Local multimodal AI runner with pluggable external CLI (`LOCAL_MCP_EXTERNAL_AI_CMD`) and REST API backend.
+"""Local multimodal AI runner via free web channels (`aistudio_web` / `aistudio_only`).
 
 Default backend (`aistudio_web`) invokes the user-configured external multimodal CLI via
-`LOCAL_MCP_EXTERNAL_AI_CMD` (parsed safely via `shlex.split`, `shell=False`), supporting local
-images, screenshots, PDFs, and text files with `secrets_guard` protection.
-
-An optional `backend="api"` mode retains the direct `generateContent` REST API runner (`gemini-2.5-pro`
-with `thinkingLevel="HIGH"`) for explicit parallel HTTP calls when an API key is configured.
+`LOCAL_MCP_EXTERNAL_AI_CMD` (parsed safely via `shlex.split`, `shell=False`) or the built-in
+headless AI Studio Web UI (`run_aistudio_web_task`), supporting local images, screenshots, PDFs,
+and text files with `secrets_guard` protection and zero Developer REST API calls.
 """
 
 from __future__ import annotations
 
 import asyncio
-import base64
 import errno
 import json
 import mimetypes
@@ -22,8 +19,6 @@ import shutil
 import signal
 import stat
 import time
-import urllib.error
-import urllib.request
 import weakref
 from pathlib import Path
 from typing import Any
@@ -32,18 +27,14 @@ from secrets_guard import is_protected_secret_file, redact_secrets
 
 DEFAULT_ACCOUNT_ID = "auto"
 DEFAULT_BACKEND = "aistudio_web"
-DEFAULT_MODEL = "gemini-2.5-pro"
+DEFAULT_MODEL = "Pro"
 DEFAULT_THINKING_LEVEL = "HIGH"
-DEFAULT_KEY_FILE = Path.home() / ".gemini-local-mcp" / "aistudio_api_key.txt"
 MAX_TASKS_PER_CALL = 5
 MAX_CONCURRENCY = 5
 DEFAULT_TIMEOUT_SECONDS = 180
-MAX_INLINE_TEXT_BYTES = 256 * 1024
 MAX_WEB_INLINE_TEXT_BYTES = 96 * 1024
 MAX_WEB_PROMPT_UTF8_BYTES = 100 * 1024
-MAX_INLINE_BINARY_BYTES = 8 * 1024 * 1024
 MAX_WEB_BINARY_BYTES = 20 * 1024 * 1024
-_MODEL_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{1,80}\Z")
 _WEB_MODEL_NAME_RE = re.compile(r"\A[^\x00-\x1f\x7f]{1,80}\Z")
 _ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _STRIPPED_SUBPROC_ENV_KEYS = ("GOOGLE_AI_STUDIO_API_KEY", "GEMINI_API_KEY", "MCP_SECRET")
@@ -81,48 +72,18 @@ _BACKEND_ALIASES = {
     "aistudio": "aistudio_only",
     "aistudio_only": "aistudio_only",
     "aistudio-only": "aistudio_only",
-    "api": "api",
-    "rest": "api",
-}
-
-_MODEL_ALIASES = {
-    "pro": "gemini-pro",
-    "pro-high": "gemini-pro",
-    "gemini-pro": "gemini-pro",
-    "pro": "gemini-3.1-pro-preview",
-    "gemini-3.1-pro-preview": "gemini-3.1-pro-preview",
-    "gemini-2.5-pro": "gemini-2.5-pro",
 }
 
 
-def _is_valid_rest_model(candidate: str) -> bool:
-    return candidate.lower() in _MODEL_ALIASES or bool(_MODEL_ID_RE.fullmatch(candidate))
-
-
-def _default_model_from_env(*, allow_web_display_name: bool = False) -> str:
+def _default_model_from_env() -> str:
     """Resolve default model from AI_STUDIO_MODEL / GEMINI_MODEL before falling back to DEFAULT_MODEL."""
     for env_key in ("AI_STUDIO_MODEL", "GEMINI_MODEL"):
         val = os.environ.get(env_key, "").strip()
         if not val or val.lower() == "default":
             continue
-        if allow_web_display_name:
-            if _WEB_MODEL_NAME_RE.fullmatch(val):
-                return val
-        elif _is_valid_rest_model(val):
+        if _WEB_MODEL_NAME_RE.fullmatch(val):
             return val
     return DEFAULT_MODEL
-
-
-def resolve_default_model(model_name: str = "", *, allow_web_display_name: bool = False) -> str:
-    """Resolve explicit or env-derived default model name for display/logging without raising."""
-    raw_model = str(model_name or "").strip()
-    if not raw_model or raw_model.lower() == "default":
-        raw_model = _default_model_from_env(allow_web_display_name=allow_web_display_name)
-    if not allow_web_display_name:
-        lower = raw_model.lower()
-        if lower in _MODEL_ALIASES:
-            return _MODEL_ALIASES[lower]
-    return raw_model
 
 _WEB_CLI_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
 
@@ -140,7 +101,7 @@ def _resolve_backend(backend: str) -> str:
     key = str(backend or DEFAULT_BACKEND).strip().lower()
     if key in _BACKEND_ALIASES:
         return _BACKEND_ALIASES[key]
-    raise ValueError(f"无效的 backend：{backend!r}（支持 aistudio_web / aistudio_only / api）")
+    raise ValueError(f"无效的 backend：{backend!r}（仅支持 aistudio_web / aistudio_only；REST API 后端已移除）")
 
 
 def _build_subprocess_env() -> dict[str, str]:
@@ -178,8 +139,8 @@ def _resolve_external_ai_command(search_path: str | None = None) -> list[str]:
     raw_cmd = os.environ.get("LOCAL_MCP_EXTERNAL_AI_CMD", "").strip()
     if not raw_cmd:
         raise RuntimeError(
-            "未配置外部多模态 AI CLI（请在 .env 中设置 `LOCAL_MCP_EXTERNAL_AI_CMD=/path/to/your-ai-cli`），"
-            "或改用 `backend=\"api\"` 并配置 `GOOGLE_AI_STUDIO_API_KEY`。"
+            "未配置外部多模态 AI CLI（请在 .env 中设置 `LOCAL_MCP_EXTERNAL_AI_CMD=/path/to/your-ai-cli`，"
+            "或留空以使用内置无头 AI Studio 网页免费通道）。"
         )
     if "\x00" in raw_cmd or "\n" in raw_cmd or "\r" in raw_cmd:
         raise ValueError("LOCAL_MCP_EXTERNAL_AI_CMD 包含非法控制字符。")
@@ -301,93 +262,23 @@ def _parse_external_ai_json(raw_out: str) -> dict[str, Any] | None:
     return None
 
 
-def _resolve_ai_studio_api_key() -> str:
-    """Load Google AI Studio API key from env or local key file without exposing it."""
-    for env_name in ("GOOGLE_AI_STUDIO_API_KEY", "GEMINI_API_KEY"):
-        val = os.environ.get(env_name, "").strip()
-        if val:
-            return val
-
-    custom_file = os.environ.get("LOCAL_MCP_AI_STUDIO_KEY_FILE", "").strip()
-    key_path = Path(os.path.expanduser(custom_file)) if custom_file else DEFAULT_KEY_FILE
-    try:
-        if key_path.is_symlink():
-            raise RuntimeError("安全拦截：拒绝从符号链接读取 Google AI Studio API Key。")
-        if key_path.is_file():
-            for line in key_path.read_text(encoding="utf-8").splitlines():
-                cleaned = line.strip()
-                if cleaned and not cleaned.startswith("#"):
-                    return cleaned
-    except RuntimeError:
-        raise
-    except OSError as exc:
-        raise RuntimeError(f"读取 Google AI Studio API Key 文件失败：{exc}") from exc
-
-    raise RuntimeError(
-        "未找到 Google AI Studio API Key，请设置环境变量 `GOOGLE_AI_STUDIO_API_KEY` "
-        "或确认本机密钥文件存在。"
-    )
-
-
 def _resolve_model_and_thinking(
     model_name: str,
     thinking_level: str = DEFAULT_THINKING_LEVEL,
-    *,
-    allow_web_display_name: bool = False,
 ) -> tuple[str, str]:
     raw_model = str(model_name or "").strip()
     if not raw_model or raw_model.lower() == "default":
-        raw_model = _default_model_from_env(allow_web_display_name=allow_web_display_name)
+        raw_model = _default_model_from_env()
 
-    if allow_web_display_name:
-        if _WEB_MODEL_NAME_RE.fullmatch(raw_model):
-            resolved = raw_model
-        else:
-            raise ValueError(f"无效的模型名称：{raw_model!r}")
+    if _WEB_MODEL_NAME_RE.fullmatch(raw_model):
+        resolved = raw_model
     else:
-        lower = raw_model.lower()
-        if lower in _MODEL_ALIASES:
-            resolved = _MODEL_ALIASES[lower]
-        elif _MODEL_ID_RE.fullmatch(raw_model):
-            resolved = raw_model
-        else:
-            raise ValueError(f"无效的模型名称：{raw_model!r}")
+        raise ValueError(f"无效的模型名称：{raw_model!r}")
 
     level = str(thinking_level or DEFAULT_THINKING_LEVEL).strip().upper()
     if level not in _VALID_THINKING_LEVELS:
         level = DEFAULT_THINKING_LEVEL
     return resolved, level
-
-
-def _build_task_parts(prompt: str, files: list[Path]) -> list[dict[str, Any]]:
-    parts: list[dict[str, Any]] = []
-    for fp in files:
-        if is_protected_secret_file(fp):
-            raise PermissionError(f"安全拦截：禁止将敏感文件发送给外部模型：{fp.name}")
-        mime, _ = mimetypes.guess_type(str(fp))
-        mime = mime or "text/plain"
-        raw_bytes = fp.read_bytes()
-        if any(mime.startswith(pfx) for pfx in _BINARY_MIME_PREFIXES):
-            if len(raw_bytes) > MAX_INLINE_BINARY_BYTES:
-                raise ValueError(f"附件过大（超过 8MB）：{fp.name}")
-            parts.append(
-                {
-                    "inlineData": {
-                        "mimeType": mime,
-                        "data": base64.b64encode(raw_bytes).decode("ascii"),
-                    }
-                }
-            )
-        else:
-            if len(raw_bytes) > MAX_INLINE_TEXT_BYTES:
-                text_body = raw_bytes[:MAX_INLINE_TEXT_BYTES].decode("utf-8", errors="replace")
-                text_body += f"\n\n[已截断：原文件共 {len(raw_bytes)} 字节，仅展示前 {MAX_INLINE_TEXT_BYTES} 字节]"
-            else:
-                text_body = raw_bytes.decode("utf-8", errors="replace")
-            parts.append({"text": f"=== FILE: {fp} ===\n{text_body}\n=== END FILE ==="})
-
-    parts.append({"text": prompt})
-    return parts
 
 
 async def run_parallel_web_subagents(
@@ -403,11 +294,11 @@ async def run_parallel_web_subagents(
     temporary: bool = True,
     on_task_update: Any = None,
 ) -> dict[str, Any]:
-    """Run up to 5 local multimodal AI tasks.
+    """Run up to 5 local multimodal AI tasks via free web channels only.
 
     Defaults to `backend="aistudio_web"`, routing through the user-configured
-    `LOCAL_MCP_EXTERNAL_AI_CMD` CLI. Pass `backend="aistudio_only"` to restrict provider to
-    `aistudio`, or `backend="api"` to explicitly use the REST `generateContent` API.
+    `LOCAL_MCP_EXTERNAL_AI_CMD` CLI or the built-in headless AI Studio Web UI.
+    Pass `backend="aistudio_only"` to restrict external CLI provider to `aistudio`.
     """
     del force_refresh_cookies, temporary  # 兼容旧调用签名
     if not tasks or not isinstance(tasks, list):
@@ -506,7 +397,6 @@ async def run_parallel_web_subagents(
                     resolved_model, resolved_level = _resolve_model_and_thinking(
                         model,
                         thinking_level,
-                        allow_web_display_name=True,
                     )
                     web_model = "Pro" if resolved_model.lower() in {"pro", "pro-high", "gemini-pro"} else resolved_model
                     cdp_acct = "" if web_account == "auto" else web_account
@@ -696,100 +586,4 @@ async def run_parallel_web_subagents(
             "results": results,
         }
 
-    # Optional explicit REST API backend (`backend="api"`)
-    resolved_model, resolved_thinking = _resolve_model_and_thinking(model, thinking_level)
-    api_key = _resolve_ai_studio_api_key()
-    conc = max(1, min(int(max_concurrency), MAX_CONCURRENCY, len(norm_tasks)))
-    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{resolved_model}:generateContent"
-    sem = asyncio.Semaphore(conc)
-
-    def _post_generate_sync(payload: dict[str, Any]) -> dict[str, Any]:
-        req = urllib.request.Request(
-            endpoint,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=per_task_timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            body_preview = redact_secrets(exc.read().decode("utf-8", errors="replace")[:300])
-            raise RuntimeError(f"AI Studio HTTP {exc.code}: {body_preview}") from exc
-
-    async def _run_one_api(t: dict[str, Any]) -> dict[str, Any]:
-        tid = t["id"]
-        role = t["role"]
-        t0 = time.monotonic()
-        if callable(on_task_update):
-            try:
-                on_task_update(tid, role, "in_progress", f"正在通过 AI Studio API {resolved_model} ({resolved_thinking}) 执行")
-            except Exception:
-                pass
-        try:
-            parts = await asyncio.to_thread(_build_task_parts, t["prompt"], t["files"])
-            payload = {
-                "contents": [{"role": "user", "parts": parts}],
-                "generationConfig": {
-                    "thinkingConfig": {"thinkingLevel": resolved_thinking}
-                },
-            }
-            async with sem:
-                data = await asyncio.wait_for(
-                    asyncio.to_thread(_post_generate_sync, payload),
-                    timeout=per_task_timeout + 5,
-                )
-            candidates = data.get("candidates") or []
-            if not candidates:
-                raise RuntimeError(f"AI Studio 未返回候选结果：{redact_secrets(str(data)[:240])}")
-            resp_parts = (candidates[0].get("content") or {}).get("parts") or []
-            text = redact_secrets(
-                "".join(str(p.get("text") or "") for p in resp_parts if not p.get("thought")).strip()
-            )
-            usage = data.get("usageMetadata") or {}
-            thoughts_tokens = int(usage.get("thoughtsTokenCount") or 0)
-            elapsed = round(time.monotonic() - t0, 2)
-            if callable(on_task_update):
-                try:
-                    on_task_update(tid, role, "done", f"完成（{elapsed}s，{len(text)} 字符）")
-                except Exception:
-                    pass
-            return {
-                "id": tid,
-                "role": role,
-                "status": "ok",
-                "elapsed_seconds": elapsed,
-                "text": text,
-                "thoughts_tokens": thoughts_tokens,
-            }
-        except Exception as exc:
-            elapsed = round(time.monotonic() - t0, 2)
-            raw_err = str(exc).strip() or type(exc).__name__
-            err_msg = redact_secrets(raw_err)
-            if callable(on_task_update):
-                try:
-                    on_task_update(tid, role, "blocked", f"失败：{err_msg[:120]}")
-                except Exception:
-                    pass
-            return {
-                "id": tid,
-                "role": role,
-                "status": "error",
-                "elapsed_seconds": elapsed,
-                "error": err_msg,
-            }
-
-    results = await asyncio.gather(*(_run_one_api(t) for t in norm_tasks))
-
-    ok_count = sum(1 for r in results if r["status"] == "ok")
-    return {
-        "backend": "api",
-        "account_id": account_id or "aistudio-api",
-        "model": f"{resolved_model} ({resolved_thinking})",
-        "cookies_refreshed": False,
-        "total": len(results),
-        "succeeded": ok_count,
-        "failed": len(results) - ok_count,
-        "elapsed_seconds": round(time.monotonic() - started_all, 2),
-        "results": results,
-    }
+    raise ValueError(f"不支持的 backend：{resolved_backend!r}（仅支持 aistudio_web / aistudio_only）")

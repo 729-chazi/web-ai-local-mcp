@@ -608,18 +608,19 @@ class TestRuleFiles(unittest.TestCase):
             _text, labels = self.cli._rules_section(sub, [])
         self.assertEqual(labels, [f"project: {os.path.join('..', 'AGENTS.md')}"])
 
-    def test_api_path_and_text_output_report_rules(self):
+    def test_web_path_and_text_output_report_rules(self):
         args = argparse.Namespace(
             host="127.0.0.1", port=8765, test_cmd="", auto_context=False, max_auto_context=0, mode="review",
-            account="", thinking="high", timeout=60.0, base="", path=[], no_rules=False,
+            account="", thinking="high", timeout=60.0, base="", path=[], no_rules=False, explore_rounds=None,
+            test_output_file="", test_exit_code=None,
         )
-        api_reply = {"candidates": [{"content": {"parts": [{"text": json.dumps({"status": "passed", "summary": "ok"})}]}}]}
+        web_reply = {"ok": True, "model": "Pro", "text": json.dumps({"status": "passed", "summary": "ok"})}
         with mock.patch.object(self.cli, "_configured_rule_files", return_value=[]), mock.patch.object(
-            self.cli, "_http_json", return_value=(200, api_reply)
+            self.cli, "_http_json", return_value=(200, web_reply)
         ) as http:
-            _code, out = self.cli._run_ai_studio(
+            _code, out = self.cli._run_aistudio_attempt(
                 args=args, prompt_text="review", cwd=self.root, validated_attachments=[], context_files=[],
-                api_key="k", model="gemini-x", opener=None, extra_secrets=[],
+                model="Pro", http_opener=None, secret="", extra_secrets=[], run_id="test-rules-1",
             )
         self.assertIn("颜色只取设计令牌", json.dumps(http.call_args.kwargs.get("payload") or http.call_args.args, ensure_ascii=False))
         self.assertEqual(out["rules"], ["project: AGENTS.md"])

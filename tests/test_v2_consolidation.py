@@ -677,7 +677,9 @@ class TestDetachedDelegateLedger(unittest.TestCase):
                     sys.executable,
                     str(script),
                     "--backend",
-                    "ai-studio",
+                    "aistudio-web",
+                    "--port",
+                    "1",
                     "--mode",
                     "review",
                     "--prompt",
@@ -693,7 +695,7 @@ class TestDetachedDelegateLedger(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 2)
             out = json.loads(proc.stdout)
-            self.assertEqual(out.get("error"), "missing_api_key")
+            self.assertEqual(out.get("error"), "aistudio_web_connection_failed")
             run_id = out.get("run_id", "")
             self.assertRegex(run_id, r"^run-\d{8}-\d{6}-[0-9a-f]{6}$")
             self.assertIn(f"--resume {run_id}", proc.stderr)
@@ -720,7 +722,7 @@ class TestDetachedDelegateLedger(unittest.TestCase):
             snap = json.loads(st.stdout)
             self.assertEqual(snap["state"], "done")
             self.assertEqual(snap["exit_code"], 2)
-            self.assertEqual(snap["output"]["error"], "missing_api_key")
+            self.assertEqual(snap["output"]["error"], "aistudio_web_connection_failed")
 
             res = subprocess.run(
                 [sys.executable, str(script), "--resume", "latest", "--runs-dir", str(runs_dir)],
@@ -733,7 +735,7 @@ class TestDetachedDelegateLedger(unittest.TestCase):
             self.assertEqual(res.returncode, 2)
             res_out = json.loads(res.stdout)
             self.assertEqual(res_out["run_id"], run_id)
-            self.assertEqual(res_out["error"], "missing_api_key")
+            self.assertEqual(res_out["error"], "aistudio_web_connection_failed")
 
             ls = subprocess.run(
                 [sys.executable, str(script), "--list-runs", "--runs-dir", str(runs_dir)],
@@ -986,7 +988,9 @@ class TestDetachedDelegateLedger(unittest.TestCase):
                     str(script),
                     "--detach",
                     "--backend",
-                    "ai-studio",
+                    "aistudio-web",
+                    "--port",
+                    "1",
                     "--runs-dir",
                     str(runs_dir),
                     "--cwd",

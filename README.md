@@ -178,7 +178,7 @@ Open `http://127.0.0.1:8765/activity` → **Settings** → **Mobile Read-Only Li
 | `read_image` | RO | Read local images (PNG/JPG/WebP/GIF) as standard MCP `ImageContent` with macOS `sips` resizing; supports `question` + `LOCAL_MCP_VISION_CMD` hook for text-only clients |
 | `capture_simulator` | RO | Capture a booted macOS iOS Simulator screenshot (with optional vision inspection) |
 | `capture_web_page` | RO | Capture a headless Chrome web page screenshot and collect console/network errors in one call |
-| `ask_local_ai` | RO | Ask a local multimodal AI to inspect screenshots, images, PDFs, or text files (`prompt`+`files` or batch `tasks`) via an external CLI (`LOCAL_MCP_EXTERNAL_AI_CMD`) or optional `api` backend |
+| `ask_local_ai` | RO | Ask a local multimodal AI to inspect screenshots, images, PDFs, or text files (`prompt`+`files` or batch `tasks`) via `LOCAL_MCP_EXTERNAL_AI_CMD` or built-in headless AI Studio Web |
 | `skills` | RO | Discover (`name=""`) or read (`name="..."`) local/project `SKILL.md` skills and `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` |
 | `read_project_memory` | RO | Discover (`memory_id=""`) or read (`memory_id="..."`) cross-agent project memories |
 | `save_project_memory` | RW | Save or update a structured project memory card under `.web-ai-memory/` |
