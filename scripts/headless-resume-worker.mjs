@@ -1632,9 +1632,10 @@ async function performResumeInHeadless({
       // and authenticated conversation hydrate. Never send on that page.
       let state = null;
       let bareHomeTicks = 0;
-      let retriedTarget = false;
+      let retryTargetCount = 0;
       let ready = false;
       const loadStarted = Date.now();
+      let lastRetryAt = loadStarted;
       const loadDeadline = loadStarted + 30000;
       const isTargetReady = value => value && value.onTargetConv && value.composerFound
         && !value.isLogin && (value.generating || (value.respCount > 0 && value.latestTextLen > 0));
@@ -1656,9 +1657,10 @@ async function performResumeInHeadless({
         }
         if (expectedConvId && !state.onTargetConv && state.onBareAppHome && state.composerFound) {
           bareHomeTicks += 1;
-          if (!retriedTarget && bareHomeTicks >= 2 && Date.now() - loadStarted >= 8000) {
-            // One same-account, same-URL recovery; original deadline is unchanged.
-            retriedTarget = true;
+          if (retryTargetCount < 2 && bareHomeTicks >= 2 && Date.now() - lastRetryAt >= 8000) {
+            // Up to two same-account, same-URL recoveries; original 30s deadline is unchanged.
+            retryTargetCount += 1;
+            lastRetryAt = Date.now();
             bareHomeTicks = 0;
             state = null;
             await cdp.send('Page.navigate', { url }, Math.max(1, loadDeadline - Date.now())).catch(() => {});

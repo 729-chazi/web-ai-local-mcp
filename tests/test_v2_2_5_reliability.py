@@ -198,6 +198,123 @@ class TestV225Reliability(unittest.TestCase):
         self.assertIn("reason: 'ui_not_ready'", window)
         self.assertIn("ui_not_ready", headless_resume._AISTUDIO_ROTATABLE_FAILURES)
 
+    def test_delegate_transient_errors_use_graduated_short_backoff_and_reset_on_success(self):
+        norm_url = "https://" + "gemini.google.com" + "/app/deadbeef123456"
+        attempt = {"id": "a1b2c3d4e5", "kind": "unknown"}
+        sess = {
+            "url": norm_url,
+            "account_id": "acct-1",
+            "lock_model": "Pro 高",
+            "delegate_task_id": "dt-test1234",
+            "delegate_mode": "review",
+            "delegate_run_id": "run-test",
+            "project_hint": "TestProj",
+            "delegate_activity_group": "test",
+            "delegate_transient_error_streak": 0,
+            "resume_rpc_id": "rpc-1",
+            "resume_pending": attempt,
+            "next_poll_at": 0.0,
+        }
+        now_t = 1000.0
+        expected_delays = [20.0, 45.0, 90.0, 180.0]
+
+        with mock.patch.dict(headless_resume._WATCHED_SESSIONS, {norm_url: sess}, clear=False), \
+             mock.patch.object(headless_resume, "_is_delegate_task_active", return_value=True), \
+             mock.patch.object(headless_resume, "_record_event"), \
+             mock.patch.object(headless_resume, "_emit_activity"), \
+             mock.patch.object(headless_resume.time, "time", side_effect=lambda: now_t):
+            for idx, expected_delay in enumerate(expected_delays):
+                sess["resume_rpc_id"] = f"rpc-err-{idx}"
+                sess["resume_pending"] = attempt
+                headless_resume._apply_resume_reply(
+                    norm_url=norm_url,
+                    bound_record=sess,
+                    target_account="acct-1",
+                    effective_lock_model="Pro 高",
+                    bound_task_id="dt-test1234",
+                    req_id=f"rpc-err-{idx}",
+                    pending={},
+                    attempt_record=attempt,
+                    fp="",
+                    is_poll=True,
+                    res={"ok": False, "reason": "wrong_account_or_missing", "error": "transient"},
+                )
+                self.assertAlmostEqual(sess["next_poll_at"] - now_t, expected_delay, places=2)
+                self.assertEqual(sess["delegate_transient_error_streak"], idx + 1)
+
+            # Successful observation resets the streak to 0
+            sess["resume_rpc_id"] = "rpc-ok"
+            sess["resume_pending"] = attempt
+            headless_resume._apply_resume_reply(
+                norm_url=norm_url,
+                bound_record=sess,
+                target_account="acct-1",
+                effective_lock_model="Pro 高",
+                bound_task_id="dt-test1234",
+                req_id="rpc-ok",
+                pending={},
+                attempt_record=attempt,
+                fp="",
+                is_poll=True,
+                res={"ok": True, "reason": "still_generating"},
+            )
+            self.assertEqual(sess["delegate_transient_error_streak"], 0)
+            self.assertAlmostEqual(sess["next_poll_at"] - now_t, 20.0, places=2)
+
+            # Next transient error starts back at 20s
+            sess["resume_rpc_id"] = "rpc-err-again"
+            sess["resume_pending"] = attempt
+            headless_resume._apply_resume_reply(
+                norm_url=norm_url,
+                bound_record=sess,
+                target_account="acct-1",
+                effective_lock_model="Pro 高",
+                bound_task_id="dt-test1234",
+                req_id="rpc-err-again",
+                pending={},
+                attempt_record=attempt,
+                fp="",
+                is_poll=True,
+                res={"ok": False, "reason": "load_timeout", "error": "loading"},
+            )
+            self.assertEqual(sess["delegate_transient_error_streak"], 1)
+            self.assertAlmostEqual(sess["next_poll_at"] - now_t, 20.0, places=2)
+
+    def test_ordinary_session_transient_error_keeps_full_backoff_and_worker_retries_twice(self):
+        norm_url = "https://" + "gemini.google.com" + "/app/ordinary123456"
+        attempt = {"id": "f0e1d2c3b4", "kind": "unknown"}
+        sess = {
+            "url": norm_url,
+            "account_id": "acct-1",
+            "lock_model": "Pro 高",
+            "resume_rpc_id": "rpc-ord",
+            "resume_pending": attempt,
+            "next_poll_at": 0.0,
+        }
+        now_t = 2000.0
+        with mock.patch.dict(headless_resume._WATCHED_SESSIONS, {norm_url: sess}, clear=False), \
+             mock.patch.object(headless_resume, "_save_watcher_config_locked", return_value=True), \
+             mock.patch.object(headless_resume, "_record_event"), \
+             mock.patch.object(headless_resume.time, "time", side_effect=lambda: now_t):
+            headless_resume._apply_resume_reply(
+                norm_url=norm_url,
+                bound_record=sess,
+                target_account="acct-1",
+                effective_lock_model="Pro 高",
+                bound_task_id="",
+                req_id="rpc-ord",
+                pending={},
+                attempt_record=attempt,
+                fp="",
+                is_poll=True,
+                res={"ok": False, "reason": "wrong_account_or_missing", "error": "missing"},
+            )
+            self.assertAlmostEqual(sess["next_poll_at"] - now_t, headless_resume._POLL_ERROR_BACKOFF_SECONDS, places=2)
+
+        self.assertGreaterEqual(headless_resume._DELEGATE_INITIAL_POLL_DELAY_SECONDS, 15.0)
+        src = (REPO_ROOT / "scripts" / "headless-resume-worker.mjs").read_text(encoding="utf-8")
+        self.assertIn("retryTargetCount < 2", src)
+
 
 if __name__ == "__main__":
     unittest.main()

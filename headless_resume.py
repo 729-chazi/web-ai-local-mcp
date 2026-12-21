@@ -1145,6 +1145,9 @@ _POLL_SESSION_MAX_AGE_SECONDS = 12 * 3600
 _POLL_MAX_SESSIONS_PER_TICK = 3
 _POLL_DRAFT_BACKOFF_SECONDS = 120.0
 _POLL_ERROR_BACKOFF_SECONDS = 180.0
+_DELEGATE_INITIAL_POLL_DELAY_SECONDS = 15.0
+_DELEGATE_TRANSIENT_ERROR_REASONS = frozenset({"wrong_account_or_missing", "load_timeout", "no_composer"})
+_DELEGATE_TRANSIENT_BACKOFF_SCHEDULE = (20.0, 45.0, 90.0)
 _POLL_LOGIN_BACKOFF_SECONDS = 15.0
 _POLL_IDLE_WARM_TICKS = 3
 _POLL_IDLE_MEDIUM_TICKS = 8
@@ -1430,7 +1433,8 @@ def _register_delegate_watch(
             "delegate_max_nudges": 6,
             "delegate_last_nudge_at": 0.0,
             "delegate_dispatched_at": now,
-            "next_poll_at": now + 6.0,
+            "delegate_transient_error_streak": 0,
+            "next_poll_at": now + _DELEGATE_INITIAL_POLL_DELAY_SECONDS,
         }
         _DELEGATE_CHAT_BY_TASK[tid] = {
             "url": norm_url,
@@ -2582,6 +2586,7 @@ def _apply_resume_reply(*, norm_url: str, bound_record: dict[str, Any], target_a
                 sess["last_fingerprint"] = ""
                 sess["last_status"] = reason_code
                 sess["last_error"] = ""
+                sess["delegate_transient_error_streak"] = 0
                 if not is_delegate:
                     sess["headless_turn_active"] = True
                 sess["resume_count"] = int(sess.get("resume_count") or 0) + 1
@@ -2612,6 +2617,7 @@ def _apply_resume_reply(*, norm_url: str, bound_record: dict[str, Any], target_a
             if sess is not None:
                 sess["last_status"] = "approved_permission"
                 sess["last_error"] = ""
+                sess["delegate_transient_error_streak"] = 0
                 sess["idle_streak"] = 0
                 sess["next_poll_at"] = time.time() + 15.0
             _refresh_global_last_error_locked()
@@ -2634,6 +2640,7 @@ def _apply_resume_reply(*, norm_url: str, bound_record: dict[str, Any], target_a
         elif reason_code in ("already_resumed", "still_generating") or (is_poll and reason_code in ("idle", "draft_present")):
             if sess is not None:
                 sess["last_error"] = ""
+                sess["delegate_transient_error_streak"] = 0
                 if sess.get("delegate_task_id"):
                     sess["last_status"] = reason_code
                     sess["idle_streak"] = 0
@@ -2691,7 +2698,17 @@ def _apply_resume_reply(*, norm_url: str, bound_record: dict[str, Any], target_a
                 sess["last_error"] = reason
                 sess["headless_turn_active"] = False
                 if is_poll:
-                    sess["next_poll_at"] = time.time() + _POLL_ERROR_BACKOFF_SECONDS
+                    if sess.get("delegate_task_id") and reason_code in _DELEGATE_TRANSIENT_ERROR_REASONS:
+                        streak = int(sess.get("delegate_transient_error_streak") or 0)
+                        sess["delegate_transient_error_streak"] = streak + 1
+                        backoff = (
+                            _DELEGATE_TRANSIENT_BACKOFF_SCHEDULE[streak]
+                            if streak < len(_DELEGATE_TRANSIENT_BACKOFF_SCHEDULE)
+                            else _POLL_ERROR_BACKOFF_SECONDS
+                        )
+                        sess["next_poll_at"] = time.time() + backoff
+                    else:
+                        sess["next_poll_at"] = time.time() + _POLL_ERROR_BACKOFF_SECONDS
             _record_event("skip", norm_url, f"未续接：{reason}", target_account)
             if is_delegate and d_tid:
                 delegate_activity = (
