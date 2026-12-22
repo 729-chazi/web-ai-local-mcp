@@ -8,6 +8,7 @@ import re
 import subprocess
 from typing import Iterable
 
+from code_graph import query_codegraph_callers
 from project_memory import discover_project_memories, resolve_project_root
 from secrets_guard import redact_secrets
 
@@ -200,9 +201,14 @@ def build_sibling_radar_hint(
     blocks: list[str] = []
     repo_root = _find_git_root(target)
     if repo_root is not None:
-        refs = _git_grep_callsites(repo_root, target, clean_syms[:3], max(1, min(max_refs, _MAX_CALLSITES)))
-        if refs:
-            blocks.append("[同源雷达 · 跨文件调用点]\n" + "\n".join(f"  - {r}" for r in refs))
+        ref_limit = max(1, min(max_refs, _MAX_CALLSITES))
+        cg_refs = query_codegraph_callers(repo_root, target, clean_syms[:3], max_refs=ref_limit)
+        if cg_refs:
+            blocks.append("[同源雷达 · 代码图谱调用点]\n" + "\n".join(f"  - {r}" for r in cg_refs))
+        else:
+            refs = _git_grep_callsites(repo_root, target, clean_syms[:3], ref_limit)
+            if refs:
+                blocks.append("[同源雷达 · 跨文件调用点]\n" + "\n".join(f"  - {r}" for r in refs))
 
     pitfalls = _match_project_pitfalls(target, clean_syms[:3])
     if pitfalls:

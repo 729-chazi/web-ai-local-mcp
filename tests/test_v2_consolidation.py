@@ -28,6 +28,7 @@ class TestV2ToolMatrix(unittest.TestCase):
 
         expected_ro = {
             "inspect_project",
+            "codegraph_explore",
             "list_files",
             "read_file",
             "search_files",

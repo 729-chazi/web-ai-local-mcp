@@ -23,7 +23,7 @@ SOURCE_FILES = (
     ".env.example", ".gitignore", "CHANGELOG.md", "CONTRIBUTING.md", "LICENSE",
     "README.md", "README.zh-CN.md", "ROADMAP.md", "SECURITY.md",
     "activity_monitor.py", "activity_scope.py", "assets/icon.png", "assets/icon.svg",
-    "checkpoints.py", "code_outline.py", "delegate_records.py",
+    "checkpoints.py", "code_graph.py", "code_outline.py", "delegate_records.py",
     "examples/CLAUDE_DELEGATE_RULE.md", "headless_resume.py", "hooks_engine.py",
     "interactive_handoff.py", "local_subagent.py", "mcp_server/__init__.py",
     "mcp_server/doctor.py", "mcp_server/file_utils.py", "mcp_server/work_gate_tool.py",
@@ -41,6 +41,7 @@ SOURCE_FILES = (
 # Fixed installed public fixture list; review additions rather than discovering
 # arbitrary personal or in-progress test_*.py files.
 TEST_FILES = (
+    'test_code_graph.py',
     'test_delegate_round_policy.py',
     'test_v2_1_batch1.py',
     'test_v2_1_batch2.py',

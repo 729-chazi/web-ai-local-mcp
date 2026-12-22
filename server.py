@@ -154,6 +154,7 @@ from mcp_server import (
     execute_work_gate,
     run_environment_doctor,
 )
+from code_graph import run_codegraph_explore
 from orchestrator import (
     build_sibling_radar_hint,
     check_before_command,
@@ -5059,6 +5060,74 @@ async def inspect_project(
     """One-shot project orientation returning tech stack markers, Git status/recent commits, compact directory tree, discovered rule guides (AGENTS.md/CLAUDE.md), and recent project memory titles in a single call."""
     sid, cname = _extract_session_info(ctx)
     res = await asyncio.to_thread(_inspect_project_sync, path, max_depth, max_entries, sid, cname)
+    is_err = _is_tool_error_result(res)
+    gate_sid = _scope_sid_for_path(sid, path, remember=False) if (not is_err and str(path or "").strip()) else ""
+    return res + _collect_bg_job_notifications(sid, gate_sid=gate_sid, include_heartbeat=not is_err)
+
+
+def _codegraph_explore_sync(
+    query: str,
+    path: str,
+    max_files: int,
+    auto_init: bool,
+    sid: str,
+    cname: str,
+) -> str:
+    t0 = time.monotonic()
+    target = _resolve_path(path)
+    if not target.exists():
+        return f"错误：路径不存在：{target}"
+    result = run_codegraph_explore(
+        target,
+        query,
+        max_files=max(1, min(_safe_int(max_files, 4), 10)),
+        auto_init=bool(auto_init),
+    )
+    dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+    if not result.get("ok"):
+        err_msg = str(result.get("error") or "codegraph 查询失败")
+        record_activity(
+            "codegraph_explore",
+            str(target),
+            f"回退提示：{err_msg[:80]}",
+            category="read",
+            print_to_terminal=False,
+            session_id=sid,
+            client_name=cname,
+            project_hint=str(target),
+            duration_ms=dur_ms,
+        )
+        return f"提示：{err_msg}"
+
+    header_bits = [f"项目：{result.get('root', target)}"]
+    if result.get("auto_initialized"):
+        header_bits.append("已自动建立本地 .codegraph 索引")
+    output = f"# 代码图谱探索（{' · '.join(header_bits)}）\n\n{result.get('output', '')}"
+    record_activity(
+        "codegraph_explore",
+        str(result.get("root", target)),
+        redact_secrets(f"query={str(query).strip()[:40]} · {'自动建索引' if result.get('auto_initialized') else '命中缓存'}"),
+        category="read",
+        print_to_terminal=False,
+        session_id=sid,
+        client_name=cname,
+        project_hint=str(result.get("root", target)),
+        duration_ms=dur_ms,
+    )
+    return output
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def codegraph_explore(
+    query: str,
+    path: str = "",
+    max_files: int = 4,
+    auto_init: bool = True,
+    ctx: Context | None = None,
+) -> str:
+    """High-density read-only code graph exploration via local codegraph CLI. Pass a symbol name or architectural question and project path to return definitions, source snippets, upstream/downstream call chains, and blast radius in one shot (with controlled lazy indexing on Git repos and timeout fallback)."""
+    sid, cname = _extract_session_info(ctx)
+    res = await asyncio.to_thread(_codegraph_explore_sync, query, path, max_files, auto_init, sid, cname)
     is_err = _is_tool_error_result(res)
     gate_sid = _scope_sid_for_path(sid, path, remember=False) if (not is_err and str(path or "").strip()) else ""
     return res + _collect_bg_job_notifications(sid, gate_sid=gate_sid, include_heartbeat=not is_err)
