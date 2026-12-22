@@ -18,7 +18,7 @@ from secrets_guard import redact_secrets
 _MAX_EXPLORE_BYTES = 48 * 1024
 _DEFAULT_EXPLORE_TIMEOUT_S = 20.0
 _DEFAULT_INIT_TIMEOUT_S = 45.0
-_DEFAULT_CALLERS_TIMEOUT_S = 2.5
+_DEFAULT_CALLERS_TIMEOUT_S = 4.0
 _MAX_QUERY_CHARS = 500
 _SKIP_PATH_PARTS = {
     "node_modules",
@@ -311,7 +311,9 @@ def query_codegraph_callers(
     """面向 sibling_radar 的高速只读调用点查询。
 
     仅在已有 .codegraph 索引时执行（绝不在热路径触发建索引），
-    多个符号共享同一个总超时预算；无索引、超时或出错时返回 None，由调用方平滑回退到 git grep。
+    多个符号共享同一个总超时预算：
+    - 正常查完且确实无外部调用时返回空列表 []（不误触发 git grep 文本回退）；
+    - 无索引、命令异常、超时或部分符号失败且未拿到任何命中时返回 None，由调用方平滑回退到 git grep。
     """
     if not has_codegraph_index(repo_root):
         return None
@@ -328,6 +330,8 @@ def query_codegraph_callers(
     deadline = time.monotonic() + max(0.5, float(timeout_s))
     hits: list[str] = []
     seen_keys: set[str] = set()
+    had_success = False
+    had_error = False
     for sym in symbols:
         if len(hits) >= max_refs:
             break
@@ -349,14 +353,21 @@ def query_codegraph_callers(
         except (OSError, subprocess.TimeoutExpired):
             return hits if hits else None
         if proc.returncode != 0:
+            had_error = True
             continue
         try:
             payload = json.loads(proc.stdout or "")
         except ValueError:
+            had_error = True
             continue
-        callers = payload.get("callers")
-        if not isinstance(callers, list):
+        if not isinstance(payload, dict) or "error" in payload:
+            had_error = True
             continue
+        if "callers" not in payload or not isinstance(payload["callers"], list):
+            had_error = True
+            continue
+        callers = payload["callers"]
+        had_success = True
         for item in callers:
             if len(hits) >= max_refs:
                 break
@@ -387,4 +398,8 @@ def query_codegraph_callers(
             caller_part = f" <- {caller_name}{rel_label}" if caller_name else ""
             hits.append(f"{rel_file}:{line_no} ({sym}{caller_part})")
 
-    return hits if hits else None
+    if hits:
+        return hits
+    if had_success and not had_error:
+        return []
+    return None

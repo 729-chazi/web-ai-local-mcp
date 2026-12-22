@@ -167,7 +167,33 @@ class TestCodeGraphBridge(unittest.TestCase):
         with mock.patch.object(code_graph, "resolve_codegraph_command", return_value=["/abs/codegraph"]), \
              mock.patch.object(code_graph.subprocess, "run", return_value=fake_proc):
             res2 = code_graph.query_codegraph_callers(self.repo, target, ["greet"])
-        self.assertIsNone(res2)
+        # 正常查完且确实无外部调用时应返回空列表 []，不与失败/未索引的 None 混淆
+        self.assertEqual(res2, [])
+
+        # sibling_radar 收到空列表 [] 时不应多余触发 git grep 文本回退
+        with mock.patch.object(code_graph, "resolve_codegraph_command", return_value=["/abs/codegraph"]), \
+             mock.patch.object(code_graph.subprocess, "run", return_value=fake_proc), \
+             mock.patch.object(sibling_radar, "_git_grep_callsites") as m_grep, \
+             mock.patch.object(sibling_radar, "_match_project_pitfalls", return_value=[]):
+            hint_empty = sibling_radar.build_sibling_radar_hint(target, ["greet"])
+        self.assertEqual(hint_empty, "")
+        m_grep.assert_not_called()
+
+        # 退出码 0 但返回缺少 callers 或含 error 的异常 JSON 时返回 None 并回退到 git grep
+        bad_payload_proc = subprocess.CompletedProcess(args=[], returncode=0, stdout='{"error":"db busy"}', stderr="")
+        with mock.patch.object(code_graph, "resolve_codegraph_command", return_value=["/abs/codegraph"]), \
+             mock.patch.object(code_graph.subprocess, "run", return_value=bad_payload_proc):
+            self.assertIsNone(code_graph.query_codegraph_callers(self.repo, target, ["greet"]))
+
+        # 命令返回非零退出码时返回 None，并平滑回退到 git grep
+        err_proc = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="db locked")
+        with mock.patch.object(code_graph, "resolve_codegraph_command", return_value=["/abs/codegraph"]), \
+             mock.patch.object(code_graph.subprocess, "run", return_value=err_proc), \
+             mock.patch.object(sibling_radar, "_git_grep_callsites", return_value=["cli.py:9 (greet) greet()"]) as m_grep_err, \
+             mock.patch.object(sibling_radar, "_match_project_pitfalls", return_value=[]):
+            hint_err = sibling_radar.build_sibling_radar_hint(target, ["greet"])
+        self.assertIn("[同源雷达 · 跨文件调用点]", hint_err)
+        m_grep_err.assert_called_once()
 
     def test_explore_truncates_48kb_and_separates_flag_like_query(self):
         db = self.repo / ".codegraph" / "codegraph.db"

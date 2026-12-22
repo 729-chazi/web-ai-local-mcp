@@ -203,8 +203,9 @@ def build_sibling_radar_hint(
     if repo_root is not None:
         ref_limit = max(1, min(max_refs, _MAX_CALLSITES))
         cg_refs = query_codegraph_callers(repo_root, target, clean_syms[:3], max_refs=ref_limit)
-        if cg_refs:
-            blocks.append("[同源雷达 · 代码图谱调用点]\n" + "\n".join(f"  - {r}" for r in cg_refs))
+        if cg_refs is not None:
+            if cg_refs:
+                blocks.append("[同源雷达 · 代码图谱调用点]\n" + "\n".join(f"  - {r}" for r in cg_refs))
         else:
             refs = _git_grep_callsites(repo_root, target, clean_syms[:3], ref_limit)
             if refs:
