@@ -407,12 +407,20 @@ def _aistudio_pt_midnight(now: float) -> float | None:
         return None
 
 
+_GENERIC_AISTUDIO_MODEL_KEYS = {
+    "", "pro", "flash", "thinking", "fast", "ultra", "gemini", "default", "auto",
+}
+
+
 def _aistudio_model_quota_key(model: str) -> str:
-    # Only scope an extended hold to an identity whose current aliases
-    # are established by the selector. Generic Pro/Flash can select several
-    # actual models, so they keep the existing local cooldown only.
+    # Scope an extended hold only to specific/concrete model identifiers.
+    # Generic labels like Pro/Flash (with or without thinking level) can select
+    # several actual models, so they keep the existing local cooldown only.
     normalized = re.sub(r"[\s_-]+", " ", str(model or "Pro").strip()[:48].casefold())
-    return "pro" if normalized in {"gemini-pro", "pro"} else ""
+    normalized = re.sub(r"\s+(?:高|中|低|high|medium|low)$", "", normalized).strip()
+    if normalized in _GENERIC_AISTUDIO_MODEL_KEYS:
+        return ""
+    return normalized
 
 
 def _aistudio_provider_reset(res: dict[str, Any], kind: str, now: float) -> float | None:
@@ -465,7 +473,7 @@ def _aistudio_valid_provider_resets(entry: dict[str, Any], now: float) -> dict[s
     if not isinstance(raw, dict) or boundary is None or not 0 < boundary - now <= 25 * 3600:
         return {}
     return {key: boundary for key, deadline in list(raw.items())[:32]
-            if key == "pro"
+            if isinstance(key, str) and key and key == _aistudio_model_quota_key(key)
             and type(deadline) in (int, float) and deadline == boundary}
 
 

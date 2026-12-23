@@ -184,7 +184,7 @@ class TestDelegateAiStudioPriority(unittest.TestCase):
         self.assertTrue(len(out["blockers"]) >= 1)
 
     def test_auto_uses_aistudio_web_and_falls_back_to_gemini_web_on_quota(self):
-        # 1) Auto mode prioritizes aistudio-web (aistudio.google.com Pro daily free pro-high quota, no API key needed)
+        # 1) Auto mode prioritizes aistudio-web (aistudio.google.com Pro daily free High thinking quota, no API key needed)
         local_ok = _ScriptedOpener(
             [
                 (
@@ -196,7 +196,7 @@ class TestDelegateAiStudioPriority(unittest.TestCase):
                         "text": json.dumps(
                             {
                                 "status": "passed",
-                                "summary": "AI Studio Web pro-high review passed.",
+                                "summary": "AI Studio Web Pro High review passed.",
                                 "tests_passed": True,
                                 "blockers": [],
                                 "mediums": [],

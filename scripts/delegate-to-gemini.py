@@ -3817,12 +3817,31 @@ def _is_quota_exhausted(exc: "AiStudioFallbackError") -> bool:
 
 def _gemini_web_lock_model_for_args(args: argparse.Namespace) -> str:
     thinking = str(getattr(args, "thinking", "") or "").strip().lower()
-    raw_model = str(getattr(args, "model", "") or "").strip().lower()
-    base = "Pro" if "pro" in raw_model else "Pro"
     lvl = {"high": "高", "xhigh": "高", "medium": "中", "low": "低"}.get(thinking, "")
-    if "flash" in raw_model:
-        return "Flash"
-    return f"{base} {lvl}" if lvl else ""
+    env_lock = os.environ.get("MCP_HEADLESS_LOCK_MODEL", "").strip()
+    if not env_lock:
+        for ef in _config_file_candidates(".env"):
+            env_lock = str(_parse_env_file_map(ef).get("MCP_HEADLESS_LOCK_MODEL") or "").strip()
+            if env_lock:
+                break
+    if env_lock.lower() in {"off", "none", "false", "0"}:
+        return "off"
+    if env_lock:
+        base = env_lock
+    else:
+        raw_model = str(getattr(args, "model", "") or "").strip()
+        base = _normalize_model_id(raw_model) if raw_model else _resolve_ai_studio_model("")
+        if re.fullmatch(r"gemini-[0-9.]+-[a-z0-9._-]+", base, flags=re.I):
+            low = base.lower()
+            if "flash" in low:
+                base = "Flash"
+            elif "pro" in low:
+                base = "Pro"
+    base = re.sub(r"\s+(?:高|中|低|high|medium|low)$", "", base, flags=re.I).strip()
+    base = re.sub(r"[^A-Za-z0-9._\-\u4e00-\u9fff ]+", "", base).strip()[:28] or DEFAULT_AI_STUDIO_MODEL
+    if "flash" in base.lower() or "fast" in base.lower():
+        return base[:32]
+    return f"{base} {lvl}"[:32] if lvl else base[:32]
 
 
 def _run_gemini_web(

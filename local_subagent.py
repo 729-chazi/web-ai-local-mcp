@@ -398,7 +398,7 @@ async def run_parallel_web_subagents(
                         model,
                         thinking_level,
                     )
-                    web_model = "Pro" if resolved_model.lower() in {"pro", "pro-high", "gemini-pro"} else resolved_model
+                    web_model = resolved_model
                     cdp_acct = "" if web_account == "auto" else web_account
                     async with web_lock:
                         if callable(on_task_update):

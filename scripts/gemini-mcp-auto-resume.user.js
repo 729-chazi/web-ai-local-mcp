@@ -2,7 +2,7 @@
 // @name         Gemini Web MCP 自动续接 (Web AI Local MCP Auto-Resume)
 // @namespace    https://github.com/729-chazi/web-ai-local-mcp
 // @version      1.7.14
-// @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号自动续接，支持普通对话前台短租约直发、前台有草稿时暂停续接防偷发、后台自动移交本机无头 Chrome 守护、无头处理中胶囊持久锁定防撞车、完成后一键刷新查看，以及自动附带 @Web AI Local MCP 蓝标、模型锁定（对话模式严格锁 Pro 高、任务模式自动降级锁基础模型 Pro 防误拦发送）与 MCP 权限弹窗自动确认。
+// @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号自动续接，支持普通对话前台短租约直发、前台有草稿时暂停续接防偷发、后台自动移交本机无头 Chrome 守护、无头处理中胶囊持久锁定防撞车、完成后一键刷新查看，以及自动附带 @Web AI Local MCP 蓝标、模型锁定（对话模式严格锁目标模型与思考档位、任务模式自动降级锁基础模型防误拦发送）与 MCP 权限弹窗自动确认。
 // @author       web-ai-local-mcp
 // @match        https://gemini.google.com/*
 // @grant        GM_xmlhttpRequest
@@ -42,7 +42,7 @@
   let storedModelLockTarget = (localStorage.getItem(CONFIG.modelLockTargetStorageKey) || '').trim();
   if (!localStorage.getItem(CONFIG.modelLockMigratedStorageKey)) {
     const lowerTarget = storedModelLockTarget.toLowerCase();
-    if (lowerTarget === 'pro' || lowerTarget === 'pro') {
+    if (lowerTarget === 'pro') {
       storedModelLockTarget = CONFIG.defaultModelLockTarget;
       localStorage.setItem(CONFIG.modelLockTargetStorageKey, storedModelLockTarget);
     }
@@ -569,7 +569,7 @@
   }
 
   const MODEL_PICKER_KNOWN_RE =
-    /(?:^|[^a-z0-9])(?:fast|thinking|pro|pro|flash|pro|flash|ultra|gemini|2\.5|3\.0|3\.1|4\.0)(?:$|[^a-z0-9])|(?:快速|思考|推理|模型)/i;
+    /(?:^|[^a-z0-9])(?:fast|thinking|pro|flash|ultra|gemini|2\.5|3\.0|3\.1|4\.0)(?:$|[^a-z0-9])|(?:快速|思考|推理|模型)/i;
   const MODEL_PICKER_FORBIDDEN_RE =
     /(?:send|stop|upload|attach|settings|sign\s*out|delete|share|new\s*chat|rename|pin|help|feedback|upgrade|subscribe|account|profile|conversation|more\s*options|发送|停止|上传|附件|设置|退出|删除|分享|新对话|重命名|帮助|反馈|升级|订阅|账号|账户|更多|选项)/i;
   const MODEL_UPGRADE_RE = /(?:upgrade|subscribe|升级|订阅)/i;
@@ -870,7 +870,7 @@
         const combined = `${txt} ${aria}`.trim();
         if (!combined || combined.length > 64) continue;
         if (MODEL_PICKER_FORBIDDEN_RE.test(combined)) continue;
-        if (MODEL_PICKER_KNOWN_RE.test(combined)) return btn;
+        if (MODEL_PICKER_KNOWN_RE.test(combined) || (modelLockTarget && matchesModelName(combined, parseModelTarget(modelLockTarget).baseModel))) return btn;
       }
     }
     return null;
@@ -955,7 +955,7 @@
       return Boolean(lo) && needles.some((n) => lo === n.toLowerCase());
     };
     const descFirstLineRe =
-      /(?:^|[^a-z0-9])(?:fast|thinking|pro|pro|flash|pro|flash|ultra|2\.5|3\.0|3\.1|4\.0)(?:$|[^a-z0-9])|(?:快速|思考|推理)/i;
+      /(?:^|[^a-z0-9])(?:fast|thinking|pro|flash|ultra|2\.5|3\.0|3\.1|4\.0)(?:$|[^a-z0-9])|(?:快速|思考|推理)/i;
     const selectors = [
       'gem-menu gem-menu-item',
       'gem-menu [role="menuitemradio"]',

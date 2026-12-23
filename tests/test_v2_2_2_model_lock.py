@@ -256,7 +256,7 @@ class TestModelLockV222(unittest.TestCase):
         self.assertEqual(resp2.status_code, 200)
         self.assertEqual(m_trig.call_args.kwargs.get("lock_model"), "Flash")
 
-    def test_two_step_neon_high_model_lock_and_userscript_v176(self):
+    def test_two_step_pro_high_model_lock_and_userscript_v176(self):
         from pathlib import Path
 
         repo_root = Path(__file__).resolve().parent.parent

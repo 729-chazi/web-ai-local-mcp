@@ -1040,7 +1040,7 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
 
   const checkAndOpenExpr = `(() => {
     ${sharedHelpersSource}
-    const knownRe = /(?:^|[^a-z0-9])(?:fast|thinking|pro|pro|flash|pro|flash|ultra|gemini|2\\.5|3\\.0|3\\.1|4\\.0)(?:$|[^a-z0-9])|(?:快速|思考|推理|模型)/i;
+    const knownRe = /(?:^|[^a-z0-9])(?:fast|thinking|pro|flash|ultra|gemini|2\\.5|3\\.0|3\\.1|4\\.0)(?:$|[^a-z0-9])|(?:快速|思考|推理|模型)/i;
     const forbiddenRe = /(?:send|stop|upload|attach|settings|sign\\s*out|delete|share|new\\s*chat|rename|pin|help|feedback|upgrade|subscribe|account|profile|conversation|more\\s*options|发送|停止|上传|附件|设置|退出|删除|分享|新对话|重命名|帮助|反馈|升级|订阅|账号|账户|更多|选项)/i;
     const isVis = (el) => {
       if (!el) return false;
@@ -1103,7 +1103,7 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
           const combined = (cleanBtnText(btn) + ' ' + (btn.getAttribute('aria-label') || '')).trim();
           if (!combined || combined.length > 64) continue;
           if (forbiddenRe.test(combined)) continue;
-          if (knownRe.test(combined)) return btn;
+          if (knownRe.test(combined) || (parsedTarget.baseModel && matchesSingle(combined, parsedTarget.baseModel))) return btn;
         }
       }
       return null;
@@ -1129,7 +1129,7 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
     const needles = ${JSON.stringify(needleList)};
     const cleanNeedles = needles.map((n) => String(n || '').replace(/\\s+/g, ' ').trim()).filter(Boolean);
     const upgradeRe = /(?:upgrade|subscribe|升级|订阅)/i;
-    const descFirstLineRe = /(?:^|[^a-z0-9])(?:fast|thinking|pro|pro|flash|pro|flash|ultra|2\\.5|3\\.0|3\\.1|4\\.0)(?:$|[^a-z0-9])|(?:快速|思考|推理)/i;
+    const descFirstLineRe = /(?:^|[^a-z0-9])(?:fast|thinking|pro|flash|ultra|2\\.5|3\\.0|3\\.1|4\\.0)(?:$|[^a-z0-9])|(?:快速|思考|推理)/i;
     const iconClassRe = /(?:^|\\s)(?:mat-icon|material-icons|material-symbols|google-symbols|google-material-icons)/;
     const blockTags = new Set(['DIV', 'P', 'LI', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER']);
     const matchesNeedle = (txt, t) => {
@@ -1484,7 +1484,7 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
           return (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
         }
       };
-      const knownRe = /(?:^|[^a-z0-9])(?:fast|thinking|pro|pro|flash|pro|flash|ultra|gemini|2\\.5|3\\.0|3\\.1|4\\.0)(?:$|[^a-z0-9])|(?:快速|思考|推理|模型)/i;
+      const knownRe = /(?:^|[^a-z0-9])(?:fast|thinking|pro|flash|ultra|gemini|2\\.5|3\\.0|3\\.1|4\\.0)(?:$|[^a-z0-9])|(?:快速|思考|推理|模型)/i;
       const forbiddenRe = /(?:send|stop|upload|attach|settings|sign\\s*out|delete|share|new\\s*chat|rename|pin|help|feedback|upgrade|subscribe|account|profile|conversation|more\\s*options|发送|停止|上传|附件|设置|退出|删除|分享|新对话|重命名|帮助|反馈|升级|订阅|账号|账户|更多|选项)/i;
       const isVis = (el) => {
         if (!el) return false;
@@ -1541,7 +1541,7 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
             if (!btn.hasAttribute('aria-haspopup') && !btn.hasAttribute('aria-expanded')) continue;
             const combined = (cleanBtnText(btn) + ' ' + (btn.getAttribute('aria-label') || '')).trim();
             if (!combined || combined.length > 64 || forbiddenRe.test(combined)) continue;
-            if (knownRe.test(combined)) {
+            if (knownRe.test(combined) || (parsedTarget.baseModel && matchesSingle(combined, parsedTarget.baseModel))) {
               picker = btn;
               break;
             }
@@ -4399,13 +4399,14 @@ async function sendAistudioTurn({
         if (stableTicks >= 2) {
           if (isTimedOut()) break;
           // Post-response model verification: read the live model selector label after generation finishes
-          // to detect silent upstream downgrades (e.g. Pro silently replaced with Flash/2.5).
+          // to detect silent upstream downgrades (e.g. Pro silently replaced with Flash).
           const observedModel = await readAistudioModelLabel(cdp).catch(() => '');
           const cleanObserved = String(observedModel || '').replace(/\s+/g, ' ').trim();
           let modelVerified = null;
-          if (cleanObserved && /(?:gemini|flash|pro|ultra|pro|pro|flash|flash)/i.test(cleanObserved)) {
-            const lowTarget = String(targetModel || '').toLowerCase();
-            const normTarget = lowTarget.replace(/-/g, ' ');
+          const lowTarget = String(targetModel || '').toLowerCase().trim();
+          const normTarget = lowTarget.replace(/[\s-]+/g, ' ').trim();
+          const lowObserved = cleanObserved.toLowerCase();
+          if (cleanObserved && (/(?:^|[^a-z0-9])(?:gemini|flash|pro|ultra|2\.5|3\.0|3\.1|4\.0)(?:$|[^a-z0-9])/i.test(cleanObserved) || (normTarget && lowObserved.includes(normTarget)))) {
             const parts = normTarget.split(/\s+/).filter(Boolean);
             const genericWords = new Set(['gemini', 'pro', 'flash', 'ultra', 'preview', 'exp', 'latest', 'thinking', 'fast']);
             const tokens = [lowTarget, normTarget];
@@ -4413,7 +4414,6 @@ async function sendAistudioTurn({
               const suffix = parts.slice(2).join(' ');
               if (suffix && !genericWords.has(suffix)) tokens.push(suffix);
             }
-            const lowObserved = cleanObserved.toLowerCase();
             modelVerified = tokens.filter(Boolean).some((tok) => lowObserved.includes(tok));
             if (modelVerified === false) {
               const evidence = await captureAistudioEvidence(cdp, accountId, netFailures);

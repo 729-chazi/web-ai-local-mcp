@@ -321,13 +321,28 @@ class TestAiStudioMultiAccountRotation(unittest.TestCase):
             "[代码审查] ",
         )
 
-        # Verify delegate-to-gemini.py maps --thinking high -> Pro 高
+        # Verify delegate-to-gemini.py maps --thinking high/medium/low -> <base> 高/中/低 (default Pro, honoring MCP_HEADLESS_LOCK_MODEL)
         spec = importlib.util.spec_from_file_location("delegate_cli_v24", REPO_ROOT / "scripts" / "delegate-to-gemini.py")
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        self.assertEqual(mod._gemini_web_lock_model_for_args(argparse.Namespace(thinking="high", model="")), "Pro 高")
-        self.assertEqual(mod._gemini_web_lock_model_for_args(argparse.Namespace(thinking="medium", model="")), "Pro 中")
-        self.assertEqual(mod._gemini_web_lock_model_for_args(argparse.Namespace(thinking="low", model="")), "Pro 低")
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(mod, "_parse_env_file_map", return_value={}):
+            self.assertEqual(mod._gemini_web_lock_model_for_args(argparse.Namespace(thinking="high", model="")), "Pro 高")
+            self.assertEqual(mod._gemini_web_lock_model_for_args(argparse.Namespace(thinking="medium", model="")), "Pro 中")
+            self.assertEqual(mod._gemini_web_lock_model_for_args(argparse.Namespace(thinking="low", model="")), "Pro 低")
+            self.assertEqual(mod._gemini_web_lock_model_for_args(argparse.Namespace(thinking="high", model="gemini-3.1-pro-preview")), "Pro 高")
+            self.assertEqual(mod._gemini_web_lock_model_for_args(argparse.Namespace(thinking="high", model="gemini-3.1-flash-preview")), "Flash")
+            self.assertEqual(mod._gemini_web_lock_model_for_args(argparse.Namespace(thinking="", model="")), "Pro")
+        with mock.patch.dict(os.environ, {"MCP_HEADLESS_LOCK_MODEL": "CustomModel 高"}, clear=False):
+            self.assertEqual(mod._gemini_web_lock_model_for_args(argparse.Namespace(thinking="high", model="gemini-3.1-pro-preview")), "CustomModel 高")
+            self.assertEqual(mod._gemini_web_lock_model_for_args(argparse.Namespace(thinking="medium", model="")), "CustomModel 中")
+        with mock.patch.dict(os.environ, {"MCP_HEADLESS_LOCK_MODEL": "off"}, clear=False):
+            self.assertEqual(mod._gemini_web_lock_model_for_args(argparse.Namespace(thinking="high", model="")), "off")
+        self.assertEqual(headless_resume._aistudio_model_quota_key("Pro"), "")
+        self.assertEqual(headless_resume._aistudio_model_quota_key("Pro 高"), "")
+        self.assertNotEqual(
+            headless_resume._aistudio_model_quota_key("gemini-4-pro-preview"),
+            headless_resume._aistudio_model_quota_key("gemini-3.1-pro-preview"),
+        )
 
         # Verify /activity/delegate/aistudio-web/followup logs mode #run_id + round_info
         recorded: list[tuple[str, str, dict]] = []
