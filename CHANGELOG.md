@@ -4,6 +4,15 @@ All notable changes to `web-ai-local-mcp` are documented in this file.
 
 ## [Unreleased]
 
+## [v2.6.1] - 2026-12-23
+
+### Added
+- **Task-mode vs Chat-mode model lock awareness (`scripts/gemini-mcp-auto-resume.user.js` v1.7.14, `scripts/headless-resume-worker.mjs`, `tests/test_v2_2_2_model_lock.py`).** Detects Gemini Web's Chat/Task segmented mode buttons so Task mode automatically locks the base model (preventing false send blocks when the thinking-level submenu is hidden) while Chat mode keeps strict thinking-level locking.
+- **Zero-quota Environment Doctor check, short-rate auto-retry, and cleaner command digests (`headless_resume.py`, `mcp_server/doctor.py`, `server.py`, `tests/test_v2_2_2_model_lock.py`).** Added a zero-quota `delegate_accounts` check to `/activity` Environment Doctor, single bounded wait + auto-retry for short AI Studio rate-limit notices (never misclassifying daily quota notices), and improved `_summarize_command` folding for nested heredocs and multiline calls.
+
+### Changed
+- **Dynamic model matching and open-source configuration cleanup (`.env.example`, `headless_resume.py`, `local_subagent.py`, `skills_scanner.py`, `scripts/delegate-to-gemini.py`, `scripts/gemini-mcp-auto-resume.user.js`, `scripts/headless-resume-worker.mjs`, `tests/`).** Replaced hardcoded model names with generic `Pro` / `Pro 高` defaults and dynamic target-model matching across picker fallbacks, post-response downgrade verification, per-model quota reset keys, and `MCP_HEADLESS_LOCK_MODEL` resolution (properly honoring explicit `off` and prioritizing `MCP_HEADLESS_LOCK_MODEL` over `--model`), and removed private rule/hook names from default scanners and test fixtures.
+
 ## [v2.6.0] - 2026-12-23
 
 ### Added

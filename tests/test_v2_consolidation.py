@@ -59,7 +59,7 @@ class TestV2ToolMatrix(unittest.TestCase):
             expected_rw.add("report_task_done")
 
         self.assertEqual(names, expected_ro | expected_rw)
-        self.assertEqual(server.SERVER_VERSION, "2.6.0")
+        self.assertEqual(server.SERVER_VERSION, "2.6.1")
 
         for t in tools:
             ann = t.annotations
