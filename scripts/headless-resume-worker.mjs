@@ -940,7 +940,77 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
     }
     return { full: clean, baseModel: clean, thinkingLevel: '', levelAliases: [] };
   };
-  const parsedTarget = parseModelTarget(target);
+  const initialParsed = parseModelTarget(target);
+
+  // Detect Gemini Web Chat vs Task mode segmented buttons before locking model.
+  // In Task mode, Gemini Web hides the thinking_level submenu, so downgrade to baseModel (e.g. "Pro").
+  const pageMode = await cdp
+    .evalJs(`(() => {
+      const taskRe = /^(?:任务|任務|tasks?|task\\s*mode|任务模式|任務模式)$/i;
+      const chatRe = /^(?:对话|對話|聊天|chat|chat\\s*mode|对话模式|對話模式)$/i;
+      const isVis = (el) => {
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const cleanTxt = (el) => {
+        if (!el) return '';
+        try {
+          const clone = el.cloneNode(true);
+          clone.querySelectorAll('mat-icon, svg, [aria-hidden="true"]').forEach((n) => n.remove());
+          const t = (clone.innerText || clone.textContent || '').replace(/\\s+/g, ' ').trim();
+          if (t) return t;
+        } catch {}
+        return (el.innerText || el.textContent || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+      };
+      const isSelected = (el) =>
+        el.getAttribute('aria-pressed') === 'true' ||
+        el.getAttribute('aria-selected') === 'true' ||
+        el.getAttribute('aria-checked') === 'true';
+      const scopeRoots = Array.from(document.querySelectorAll('input-area-v2, input-container, chat-window, main'));
+      const roots = scopeRoots.length > 0 ? scopeRoots : [document.body || document.documentElement];
+      const sel = 'button.gem-segmented-button-action, button[aria-pressed], button[aria-selected], [role="tab"], [role="radio"]';
+      const seen = new Set();
+      let foundChatSelected = false;
+      let foundTaskSelected = false;
+      let foundPaired = false;
+      for (const root of roots) {
+        if (!root) continue;
+        for (const el of root.querySelectorAll(sel)) {
+          if (!el || seen.has(el) || !isVis(el)) continue;
+          seen.add(el);
+          if (el.closest('conversations-list, mat-sidenav, nav, aside, model-response, user-query, mat-dialog-container, [role="dialog"]')) continue;
+          const txt = cleanTxt(el);
+          const aria = String(el.getAttribute('aria-label') || '').trim();
+          const isTask = taskRe.test(txt) || taskRe.test(aria);
+          const isChat = chatRe.test(txt) || chatRe.test(aria);
+          if (!isTask && !isChat) continue;
+          const parent = el.parentElement;
+          const group = (parent && parent.closest && parent.closest('chat-spark-toggle, gem-segmented-button-row, [role="group"], [role="tablist"], [role="radiogroup"], fieldset, input-area-v2, input-container')) || parent;
+          const sibs = group ? Array.from(group.querySelectorAll(sel)) : [];
+          const hasPair = sibs.some((s) => {
+            if (!s || s === el || !isVis(s)) return false;
+            const st = cleanTxt(s);
+            const sa = String(s.getAttribute('aria-label') || '').trim();
+            return isTask ? (chatRe.test(st) || chatRe.test(sa)) : (taskRe.test(st) || taskRe.test(sa));
+          });
+          if (!hasPair) continue;
+          foundPaired = true;
+          if (isTask && isSelected(el)) foundTaskSelected = true;
+          if (isChat && isSelected(el)) foundChatSelected = true;
+        }
+      }
+      if (foundPaired) {
+        if (foundTaskSelected && !foundChatSelected) return 'task';
+        if (foundChatSelected && !foundTaskSelected) return 'chat';
+      }
+      return 'unknown';
+    })()`)
+    .catch(() => 'unknown');
+
+  const effectiveTarget =
+    pageMode === 'task' && initialParsed.thinkingLevel ? initialParsed.baseModel : target;
+  const parsedTarget = parseModelTarget(effectiveTarget);
 
   const sharedHelpersSource = `
     const parsedTarget = ${JSON.stringify(parsedTarget)};
@@ -1048,7 +1118,11 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
 
   const openRes = await cdp.evalJs(checkAndOpenExpr).catch(() => ({ status: 'eval_error' }));
   if (!openRes || openRes.status !== 'opened') {
-    return { ok: openRes?.status === 'already_locked', status: openRes?.status || 'no_picker', target };
+    const st =
+      openRes?.status === 'already_locked' && effectiveTarget !== target
+        ? 'task_mode_base_locked'
+        : openRes?.status || 'no_picker';
+    return { ok: openRes?.status === 'already_locked', status: st, target: effectiveTarget };
   }
 
   const buildPickOptionExpr = (needleList) => `(() => {
@@ -1203,7 +1277,7 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
     return false;
   };
 
-  let picked = await waitForPick([target], parsedTarget.thinkingLevel ? 600 : 1800);
+  let picked = await waitForPick([effectiveTarget], parsedTarget.thinkingLevel ? 600 : 1800);
 
   if (!picked && parsedTarget.thinkingLevel) {
     // Gemini Web 2-step flow: first ensure base model (e.g. Pro), then open `thinking_level` submenu and pick level.
@@ -1240,6 +1314,74 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
       if (submenuOpened) {
         await sleep(180);
         picked = await waitForPick(parsedTarget.levelAliases, 1500);
+      } else if (pageMode !== 'chat') {
+        // Existing Task-mode conversations may hide the Chat/Task toggle.
+        // If the open model menu has >=2 enabled models, baseModel is already checked,
+        // and neither thinking_level submenu nor quota exhaustion hint exists, accept baseModel lock.
+        const fallbackInfo = await cdp
+          .evalJs(`(() => {
+            ${sharedHelpersSource}
+            const quotaRe = /(?:用量限额|限额重置|额度已满|已达上限|usage\\s*limit|limit\\s*resets|quota\\s*(?:exceeded|reached)|resets\\s*(?:at|in))/i;
+            const upgradeRe = /(?:upgrade|subscribe|升级|订阅)/i;
+            const sels = ['gem-menu gem-menu-item', 'gem-menu [role="menuitemradio"]', 'gem-menu [role="menuitem"]', '.cdk-overlay-container [role="menuitemradio"]', '.cdk-overlay-container [role="menuitem"]'];
+            const seen = new Set();
+            let visibleModelCount = 0;
+            let hasThinkingSubmenu = false;
+            let hasQuotaHint = false;
+            let baseSelected = false;
+            for (const sel of sels) {
+              for (const item of document.querySelectorAll(sel)) {
+                if (!item || seen.has(item)) continue;
+                seen.add(item);
+                const r = item.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) continue;
+                const val = String(item.getAttribute('value') || '').trim().toLowerCase();
+                const txt = (item.innerText || item.textContent || item.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+                if (val === 'thinking_level' || /(?:思考等级|thinking\\s*level)/i.test(txt)) {
+                  hasThinkingSubmenu = true;
+                  continue;
+                }
+                const isDisabled = Boolean(item.disabled || item.getAttribute('aria-disabled') === 'true');
+                if (isDisabled && quotaRe.test(txt)) {
+                  hasQuotaHint = true;
+                  continue;
+                }
+                const dtid = String(item.getAttribute('data-test-id') || '').toLowerCase();
+                const modeId = String(item.getAttribute('data-mode-id') || '').toLowerCase();
+                if (dtid.includes('upsell') || modeId.includes('upsell') || upgradeRe.test(txt)) continue;
+                if (!isDisabled) {
+                  visibleModelCount += 1;
+                  const checked = item.getAttribute('aria-checked') === 'true' || item.getAttribute('aria-selected') === 'true' || item.classList.contains('selected');
+                  if (checked && matchesSingle(txt, parsedTarget.baseModel)) baseSelected = true;
+                }
+              }
+            }
+            return { visibleModelCount, hasThinkingSubmenu, hasQuotaHint, baseSelected };
+          })()`)
+          .catch(() => null);
+        if (
+          fallbackInfo &&
+          fallbackInfo.visibleModelCount >= 2 &&
+          fallbackInfo.baseSelected &&
+          !fallbackInfo.hasThinkingSubmenu &&
+          !fallbackInfo.hasQuotaHint
+        ) {
+          await dismissMenu();
+          await sleep(160);
+          const baseOk = await cdp
+            .evalJs(`(() => {
+              ${sharedHelpersSource}
+              const host = document.querySelector('[data-test-id="bard-mode-menu-button"]');
+              const btn = host ? ((host.tagName || '').toUpperCase() === 'BUTTON' ? host : host.querySelector('button') || host) : null;
+              if (!btn) return false;
+              const lbl = ((btn.innerText || btn.textContent || '') + ' ' + (btn.getAttribute('aria-label') || '')).replace(/\\s+/g, ' ').trim();
+              return matchesSingle(lbl, parsedTarget.baseModel);
+            })()`)
+            .catch(() => false);
+          if (baseOk) {
+            return { ok: true, status: 'task_mode_base_locked', target: parsedTarget.baseModel };
+          }
+        }
       }
     }
   }
@@ -1321,7 +1463,11 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
   }
   if (picked === 'already') {
     await dismissMenu();
-    return { ok: true, status: 'already_locked', target };
+    return {
+      ok: true,
+      status: effectiveTarget !== target ? 'task_mode_base_locked' : 'already_locked',
+      target: effectiveTarget,
+    };
   }
 
   await sleep(320);
@@ -1410,10 +1556,14 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
     .catch(() => ({ matched: false, label: '' }));
   if (!verifyRes || verifyRes.matched !== true) {
     await dismissMenu();
-    return { ok: false, status: 'verify_failed', target, label: (verifyRes && verifyRes.label) || '' };
+    return { ok: false, status: 'verify_failed', target: effectiveTarget, label: (verifyRes && verifyRes.label) || '' };
   }
   await dismissMenu();
-  return { ok: true, status: 'switched', target };
+  return {
+    ok: true,
+    status: effectiveTarget !== target ? 'task_mode_base_locked' : 'switched',
+    target: effectiveTarget,
+  };
 }
 
 async function tryAutoApproveInHeadless(cdp) {
@@ -4248,11 +4398,44 @@ async function sendAistudioTurn({
         stableTicks += 1;
         if (stableTicks >= 2) {
           if (isTimedOut()) break;
+          // Post-response model verification: read the live model selector label after generation finishes
+          // to detect silent upstream downgrades (e.g. Pro silently replaced with Flash/2.5).
+          const observedModel = await readAistudioModelLabel(cdp).catch(() => '');
+          const cleanObserved = String(observedModel || '').replace(/\s+/g, ' ').trim();
+          let modelVerified = null;
+          if (cleanObserved && /(?:gemini|flash|pro|ultra|pro|pro|flash|flash)/i.test(cleanObserved)) {
+            const lowTarget = String(targetModel || '').toLowerCase();
+            const normTarget = lowTarget.replace(/-/g, ' ');
+            const parts = normTarget.split(/\s+/).filter(Boolean);
+            const genericWords = new Set(['gemini', 'pro', 'flash', 'ultra', 'preview', 'exp', 'latest', 'thinking', 'fast']);
+            const tokens = [lowTarget, normTarget];
+            if (parts.length >= 3 && parts[0] === 'gemini' && /^\d+(?:\.\d+)?$/.test(parts[1])) {
+              const suffix = parts.slice(2).join(' ');
+              if (suffix && !genericWords.has(suffix)) tokens.push(suffix);
+            }
+            const lowObserved = cleanObserved.toLowerCase();
+            modelVerified = tokens.filter(Boolean).some((tok) => lowObserved.includes(tok));
+            if (modelVerified === false) {
+              const evidence = await captureAistudioEvidence(cdp, accountId, netFailures);
+              return {
+                ok: false,
+                reason: 'model_downgraded',
+                failure_stage: 'generation',
+                submission_state: 'confirmed',
+                model: targetModel,
+                observed_model: cleanObserved.slice(0, 120),
+                thinking: targetThinking,
+                error: `AI Studio 生成完成后检测到模型静默降级：期望「${targetModel}」，实际「${cleanObserved.slice(0, 120)}」${evidence}`,
+              };
+            }
+          }
           return {
             ok: true,
             reason: 'completed', submission_state: 'confirmed',
             text: cur.latestTurnText,
             model: targetModel,
+            ...(cleanObserved ? { observed_model: cleanObserved.slice(0, 120) } : {}),
+            ...(modelVerified !== null ? { model_verified: modelVerified } : {}),
             thinking: targetThinking,
             attachedCount,
             url: cur.href,

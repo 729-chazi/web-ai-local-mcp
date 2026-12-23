@@ -29,6 +29,7 @@ def run_environment_doctor(
     get_active_write_ops_fn: Callable[[], int],
     get_permission_mode_fn: Callable[[], str],
     get_watcher_snapshot_fn: Callable[[], dict[str, Any]],
+    get_delegate_snapshot_fn: Callable[[], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run fast, zero-shell deterministic environment health checks for /activity Doctor."""
     t0 = time.monotonic()
@@ -199,6 +200,44 @@ def run_environment_doctor(
         f"当前模式：{orch_mode}",
         "支持先读后改、自动双检与红队质询、写盘前语法校验、同源雷达、防死磕退回与提交门禁",
     )
+
+    # 9. Zero-quota delegate / AI Studio account & model configuration check
+    if get_delegate_snapshot_fn is not None:
+        try:
+            ds = get_delegate_snapshot_fn() or {}
+        except Exception as exc:
+            ds = {}
+            _add("delegate_accounts", "模型与免费账号配置（零额度自检）", "warn", f"读取账号快照失败：{exc}")
+        if ds:
+            accounts = ds.get("accounts") or []
+            avail = [a["id"] for a in accounts if a.get("status") == "available"]
+            cooling = []
+            for a in accounts:
+                if a.get("status") != "available":
+                    rem = a.get("remaining_seconds")
+                    rem_txt = f"剩 {max(1, int(rem // 60))} 分钟" if isinstance(rem, int) and rem >= 60 else (f"剩 {rem} 秒" if isinstance(rem, int) else "冷却中")
+                    cooling.append(f"{a['id']}({rem_txt})")
+            cg_bin = os.environ.get("LOCAL_MCP_CODEGRAPH_BIN", "").strip() or shutil.which("codegraph") or ""
+            ai_model = str(ds.get("ai_studio_model") or "Pro")
+            lock_model = str(ds.get("headless_lock_model") or "off")
+            excl = ds.get("gemini_web_excluded") or []
+            ext_missing = bool(ds.get("external_accounts_configured")) and not bool(ds.get("external_accounts_ready"))
+            if ext_missing:
+                d_status = "warn"
+                d_summary = "外部账号配置文件缺失 · 请检查 LOCAL_MCP_EXTERNAL_ACCOUNTS_DIR"
+            elif not avail and cooling:
+                d_status = "warn"
+                d_summary = f"AI Studio {len(cooling)} 个账号均在配额冷却中（{', '.join(cooling)}）"
+            else:
+                d_status = "ok"
+                cool_part = f" · 冷却中：{', '.join(cooling)}" if cooling else ""
+                d_summary = f"可用账号 {len(avail)}/{len(accounts)}（{', '.join(avail) or '无'}）{cool_part}"
+            d_detail = (
+                f"AI Studio 模型：{ai_model} · 网页锁模型：{lock_model}"
+                + (f" · Gemini 网页排除：{', '.join(excl)}" if excl else "")
+                + f" · codegraph：{'就绪' if cg_bin else '未检测到'}"
+            )
+            _add("delegate_accounts", "模型与免费账号配置（零额度自检）", d_status, d_summary, d_detail)
 
     ok_cnt = sum(1 for c in checks if c["status"] == "ok")
     warn_cnt = sum(1 for c in checks if c["status"] == "warn")

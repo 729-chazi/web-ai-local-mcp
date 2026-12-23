@@ -115,6 +115,7 @@ from headless_resume import (
     acquire_foreground_resume_lease,
     dispatch_delegate_task,
     format_delegate_mode_tag,
+    get_aistudio_doctor_snapshot,
     get_watcher_snapshot,
     launch_watcher_login,
     aistudio_close_session,
@@ -2049,6 +2050,7 @@ def _run_environment_doctor() -> dict[str, Any]:
         get_active_write_ops_fn=_get_active_write_ops_count,
         get_permission_mode_fn=get_permission_mode,
         get_watcher_snapshot_fn=get_watcher_snapshot,
+        get_delegate_snapshot_fn=get_aistudio_doctor_snapshot,
     )
     pending_delegate_io = _delegate_io_active()
     report["delegate_io_active"] = pending_delegate_io
@@ -7645,6 +7647,9 @@ _CONTROL_HEADER_RE = re.compile(
     r"^(?:for\s+.+;\s*do|while\s+.+;\s*do|until\s+.+;\s*do|if\s+.+;\s*then)\s*$"
 )
 _BARE_SYMBOL_RE = re.compile(r"^[\s\{\}\[\]\(\),;'\"`]+$")
+_TRIPLE_QUOTE_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\s*=\s*[rRbBuUfF]{0,2}(?:\"{3}|'{3})\s*$")
+_TRIPLE_QUOTE_CLOSE_RE = re.compile(r"^(?:\"{3}|'{3})\s*$")
+_INTERPRETER_HEREDOC_PREFIX_RE = re.compile(r"^(?:python3?|bash|sh|zsh|node)\b")
 _SKIP_BODY_PREFIXES = ("import ", "from ", "using ", "package ")
 
 
@@ -7679,26 +7684,54 @@ def _join_continuation(lines: list[str], start_idx: int) -> str:
     return " ".join(p for p in parts if p)
 
 
+def _fold_open_call_line(body_lines: list[str], idx: int, stop_delim: str = "") -> str:
+    first = body_lines[idx].strip()
+    if first.endswith("\\"):
+        return _join_continuation(body_lines, idx)
+    if not first.endswith(("(", "[")):
+        return first
+    parts = [first]
+    total_len = len(first)
+    for ln in body_lines[idx + 1 : idx + 5]:
+        s = ln.strip()
+        if not s or (stop_delim and s == stop_delim) or _TRIPLE_QUOTE_CLOSE_RE.match(s):
+            break
+        parts.append(s)
+        total_len += len(s) + 1
+        if s.endswith((")", "]", "])", ")]")) or total_len >= 96:
+            break
+    return " ".join(parts)
+
+
 def _pick_meaningful_body_line(body_lines: list[str], stop_delim: str = "") -> str:
     hint = ""
     fallback = ""
+    inner_heredoc_delims: set[str] = set()
     for idx, ln in enumerate(body_lines):
         s = ln.strip()
         if stop_delim and s == stop_delim:
             break
-        if not s or _BARE_SYMBOL_RE.match(s):
+        if not s or _BARE_SYMBOL_RE.match(s) or _TRIPLE_QUOTE_CLOSE_RE.match(s):
+            continue
+        if s in inner_heredoc_delims:
             continue
         if not fallback:
-            fallback = _join_continuation(body_lines, idx) if s.endswith("\\") else s
+            fallback = _fold_open_call_line(body_lines, idx, stop_delim=stop_delim)
         if s.startswith("#") and not s.startswith("#!"):
             comment_body = s.lstrip("#").strip()
             if comment_body:
                 hint = f"# {comment_body}"
                 break
             continue
+        if _TRIPLE_QUOTE_ASSIGN_RE.match(s):
+            continue
+        m_inner = _HEREDOC_START_RE.search(s)
+        if m_inner and _INTERPRETER_HEREDOC_PREFIX_RE.match(s):
+            inner_heredoc_delims.add(m_inner.group(1))
+            continue
         if s.startswith(_SKIP_BODY_PREFIXES) or _SHELL_PREAMBLE_RE.match(s):
             continue
-        hint = _join_continuation(body_lines, idx) if s.endswith("\\") else s
+        hint = _fold_open_call_line(body_lines, idx, stop_delim=stop_delim)
         break
     return hint or fallback
 
@@ -11695,6 +11728,16 @@ def main() -> None:
     parser.add_argument("--print-secret", action="store_true", help="Print the 32-char secret and exit")
     parser.add_argument("--rotate-secret", action="store_true", help="Regenerate a new 32-char secret and exit")
     parser.add_argument(
+        "--doctor",
+        action="store_true",
+        help="Run zero-quota local environment, model, and account health check and exit",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output machine-readable JSON (used with --doctor)",
+    )
+    parser.add_argument(
         "--require-change-summary",
         action="store_true",
         help="Optional: instruct Gemini to append a modified-file summary at the end of every reply (default: off)",
@@ -11710,6 +11753,26 @@ def main() -> None:
         help="Optional: enable Delegate Mode (get_pending_task / report_task_done + /activity/delegate/* control plane, default: off)",
     )
     args = parser.parse_args()
+
+    if args.doctor:
+        restore_watcher_config()
+        report = _run_environment_doctor()
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            summary = report.get("summary") or {}
+            print(
+                f"[web-ai-local-mcp v{SERVER_VERSION} Doctor] status={summary.get('status', 'ok')} "
+                f"(ok={summary.get('ok', 0)} warn={summary.get('warn', 0)} error={summary.get('error', 0)}, "
+                f"{report.get('elapsed_ms', 0)}ms)"
+            )
+            icons = {"ok": "OK", "warn": "WARN", "error": "ERR"}
+            for chk in report.get("checks") or []:
+                tag = icons.get(str(chk.get("status") or ""), "INFO")
+                print(f"  [{tag}] {chk.get('name', '')}: {chk.get('summary', '')}")
+                if chk.get("detail"):
+                    print(f"        {chk['detail']}")
+        raise SystemExit(1 if (report.get("summary") or {}).get("status") == "error" else 0)
 
     if args.rotate_secret:
         print(get_or_create_secret(rotate=True))

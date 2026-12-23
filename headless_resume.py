@@ -231,6 +231,34 @@ def _classify_aistudio_quota_notice(res: dict[str, Any]) -> str:
     return "daily" if daily else "short_rate"
 
 
+def _aistudio_short_retry_delay(res: dict[str, Any], quota_kind: str) -> int | None:
+    """Extract an explicit short retry countdown (1..300s) from a confirmed short_rate notice."""
+    if quota_kind != "short_rate" or res.get("reason") != "quota_exceeded":
+        return None
+    err = str(res.get("error") or "")
+    prefix = "AI Studio 网页端配额受限："
+    notice = " ".join((err[len(prefix):] if err.startswith(prefix) else err).split())
+    if not notice or len(notice) > 500:
+        return None
+    if re.search(r"\bdaily\b|per\s+day|today['’]?s|每日|今日|每天", notice, re.I):
+        return None
+    m_en = re.findall(r"\b(?:retry|try\s+again)\s+(?:in|after)\s+(\d{1,3})\s*(seconds?|secs?|s|minutes?|mins?|m)\b", notice, re.I)
+    m_zh = re.findall(r"(\d{1,3})\s*(秒钟?|分钟?)\s*后\s*(?:再试|重试)", notice)
+    candidates: list[int] = []
+    for raw, unit in m_en:
+        u = unit.lower()
+        sec = int(raw) * (60 if u.startswith("m") else 1)
+        if 1 <= sec <= 300:
+            candidates.append(sec)
+    for raw, unit in m_zh:
+        sec = int(raw) * (60 if unit.startswith("分") else 1)
+        if 1 <= sec <= 300:
+            candidates.append(sec)
+    if len(candidates) == 1:
+        return candidates[0]
+    return None
+
+
 def _aistudio_quota_diagnostics(entry: Any) -> dict[str, Any]:
     """Allowlisted fields only, backward-compatible with an old quota record."""
     if not isinstance(entry, dict):
@@ -242,6 +270,9 @@ def _aistudio_quota_diagnostics(entry: Any) -> dict[str, Any]:
     provider = entry.get("provider_reset_at")
     if type(provider) in (int, float) and 0 < provider < 253402300799:
         result["quota_provider_reset_at"] = provider
+    retry_after = entry.get("retry_after_seconds")
+    if type(retry_after) is int and 1 <= retry_after <= 300:
+        result["retry_after_seconds"] = retry_after
     return result
 
 
@@ -454,6 +485,10 @@ def _aistudio_entry_for_model(entry: dict[str, Any], model: str, now: float) -> 
     }
     if reset:
         out["provider_reset_at"] = reset
+    else:
+        retry_after = entry.get("retry_after_seconds")
+        if type(retry_after) is int and 1 <= retry_after <= 300:
+            out["retry_after_seconds"] = retry_after
     return out
 
 
@@ -562,6 +597,9 @@ def _mark_aistudio_account_exhausted_today(
     expires_at = now + _aistudio_quota_cooldown_seconds()
     model_key = _aistudio_model_quota_key(model)
     provider_reset = _aistudio_provider_reset(result or {}, quota_kind, now) if model_key else None
+    short_retry = _aistudio_short_retry_delay(result or {}, quota_kind)
+    if short_retry is not None and provider_reset is None:
+        expires_at = now + max(short_retry + 2, 10)
     with _LOCK:
         if not _AISTUDIO_QUOTA_LOADED:
             _load_persisted_aistudio_quota_locked(today_pt)
@@ -572,11 +610,51 @@ def _mark_aistudio_account_exhausted_today(
         entry = {
             "pt_day": today_pt, "expires_at": expires_at,
             "quota_kind": _safe_aistudio_quota_kind(quota_kind),
+            **({"retry_after_seconds": short_retry} if short_retry is not None else {}),
             **({"provider_resets": provider} if provider else {}),
         }
         _AISTUDIO_QUOTA_EXHAUSTED[account_id] = entry
         _save_persisted_aistudio_quota_locked(today_pt)
-        return _aistudio_entry_for_model(entry, model, now)
+        view = _aistudio_entry_for_model(entry, model, now)
+        if short_retry is not None:
+            view["retry_after_seconds"] = short_retry
+        return view
+
+
+def get_aistudio_doctor_snapshot() -> dict[str, Any]:
+    """Zero-quota, zero-network snapshot of delegate models, accounts, and persisted quota holds."""
+    ai_model = str(os.environ.get("AI_STUDIO_MODEL") or os.environ.get("GEMINI_MODEL") or "Pro").strip() or "Pro"
+    lock_model = str(os.environ.get("MCP_HEADLESS_LOCK_MODEL") or "").strip()
+    ext_dir = os.environ.get("LOCAL_MCP_EXTERNAL_ACCOUNTS_DIR", "").strip()
+    ext_exists = bool(ext_dir and (Path(os.path.expanduser(ext_dir)) / "accounts.json").is_file())
+    try:
+        accounts = _resolve_aistudio_account_order("")
+    except Exception:
+        accounts = [_DEFAULT_ACCOUNT_ID]
+    excluded = sorted(_gemini_web_excluded_accounts())
+    now_ts = time.time()
+    account_states: list[dict[str, Any]] = []
+    for acct in accounts:
+        hold = _aistudio_account_quota_hold(acct, ai_model)
+        if hold is None:
+            account_states.append({"id": acct, "status": "available"})
+        else:
+            until = hold.get("quota_provider_reset_at") or hold.get("quota_cooldown_until")
+            rem_s = max(0, int(until - now_ts)) if type(until) in (int, float) else None
+            account_states.append({
+                "id": acct,
+                "status": "cooldown",
+                "quota_kind": hold.get("quota_kind", "unknown"),
+                "remaining_seconds": rem_s,
+            })
+    return {
+        "ai_studio_model": ai_model,
+        "headless_lock_model": lock_model or "off",
+        "external_accounts_configured": bool(ext_dir),
+        "external_accounts_ready": ext_exists,
+        "accounts": account_states,
+        "gemini_web_excluded": excluded,
+    }
 
 
 def reset_aistudio_quota_state(clear_disk: bool = False) -> None:
@@ -3500,6 +3578,60 @@ def run_aistudio_web_task(
         )
         retry["attempts"] = attempts + list(retry.get("attempts") or [])
         return retry
+
+    # Bounded single auto-retry when every account hit quota_exceeded and at least one
+    # reported an explicit short_rate countdown within budget (e.g. 429 retry in 30s).
+    short_delays = [
+        int(a["retry_after_seconds"])
+        for a in attempts
+        if a.get("status") == "failed"
+        and a.get("reason") == "quota_exceeded"
+        and a.get("quota_kind") == "short_rate"
+        and a.get("submission_state") in ("not_sent", "rejected")
+        and type(a.get("retry_after_seconds")) is int
+        and 1 <= a["retry_after_seconds"] <= 120
+    ]
+    if (
+        not fail_fast_if_busy
+        and not res.get("ok")
+        and not res.get("needs_human")
+        and res.get("reason") == "quota_exceeded"
+        and short_delays
+    ):
+        wait_s = min(short_delays) + 2.0
+        remaining = deadline - time.monotonic()
+        if remaining >= wait_s + 45.0:
+            wait_msg = f"AI Studio 触发短时限流，等待 {int(round(wait_s))}s 解锁后自动重试一次"
+            with _LOCK:
+                _record_event("account_rotate", "https://aistudio.google.com/prompts/new_chat", wait_msg, "")
+            _emit_activity(
+                "delegate_aistudio_web",
+                f"{model}/{thinking}",
+                f"{mode_tag}{wait_msg}",
+                status="ok",
+                project_hint=project_hint,
+                group_key=group_key,
+            )
+            time.sleep(wait_s)
+            retry_rem = deadline - time.monotonic()
+            if retry_rem >= 30.0:
+                retry = _run_aistudio_web_rotation(
+                    prompt_text=prompt_text,
+                    attachments=attachments,
+                    account_id=account_id,
+                    model=model,
+                    thinking=thinking,
+                    timeout_seconds=retry_rem,
+                    keep_session=keep_session,
+                    project_hint=project_hint,
+                    group_key=group_key,
+                    mode=mode,
+                    run_id=run_id,
+                    fail_fast_if_busy=fail_fast_if_busy,
+                )
+                retry["attempts"] = attempts + list(retry.get("attempts") or [])
+                retry["short_rate_waited_seconds"] = int(round(wait_s))
+                return retry
     return res
 
 
@@ -3764,6 +3896,13 @@ def _run_aistudio_web_rotation(
         diagnostics = ({"failure_observed_after_ms": observed} if type(observed) is int and 0 <= observed <= 1200000 else {})
         if isinstance(retry_reason,str) and retry_reason in ("permission_denied","ui_not_ready","composer_lost","worker_unavailable"):
             diagnostics["retried_after"] = retry_reason
+        if reason == "quota_exceeded":
+            q_kind = _safe_aistudio_quota_kind(res.get("quota_kind"))
+            if q_kind != "unknown":
+                diagnostics["quota_kind"] = q_kind
+            r_after = res.get("retry_after_seconds")
+            if type(r_after) is int and 1 <= r_after <= 300:
+                diagnostics["retry_after_seconds"] = r_after
         attempts.append({"account_id": acct, "status": "failed", "reason": reason, **failure_meta, **diagnostics})
         last_res = res
 
@@ -3775,11 +3914,17 @@ def _run_aistudio_web_rotation(
                                f"{mode_tag}AI Studio 配额信号已记录，但本轮提交结果未确认，停止自动重投（{quota_text}）",
                                status="error", project_hint=project_hint, group_key=group_key)
                 break
+            short_cd = res.get("retry_after_seconds")
+            cd_desc = (
+                f"冷却 {max(short_cd + 2, 10)} 秒"
+                if (type(short_cd) is int and 1 <= short_cd <= 300 and not res.get("quota_provider_reset_at"))
+                else f"冷却 {int(_aistudio_quota_cooldown_seconds() // 60)} 分钟"
+            )
             _emit_activity(
                 "delegate_aistudio_web",
                 f"{acct} · {model}/{thinking}",
                 (
-                    f"{mode_tag}AI Studio 账号 {acct} 触发配额上限（冷却 {int(_aistudio_quota_cooldown_seconds() // 60)} 分钟，{quota_text}），"
+                    f"{mode_tag}AI Studio 账号 {acct} 触发配额上限（{cd_desc}，{quota_text}），"
                     + ("自动切换下一账号" if (multi_account and has_next) else "无更多账号可切")
                 ),
                 status="error",
@@ -3803,8 +3948,13 @@ def _run_aistudio_web_rotation(
                 auth_required_accounts.append(acct)
 
         if failure_meta["submission_state"] not in ("not_sent", "rejected"):
+            status_msg = (
+                f"{mode_tag}AI Studio 检测到模型静默降级（期望={model}，实际={res.get('observed_model') or '未知'}），已拦截结果"
+                if reason == "model_downgraded"
+                else f"{mode_tag}AI Studio 执行状态未确认（{reason}，阶段={failure_meta['failure_stage']}），停止自动重投"
+            )
             _emit_activity("delegate_aistudio_web", f"{acct} · {model}/{thinking}",
-                           f"{mode_tag}AI Studio 执行状态未确认（{reason}，阶段={failure_meta['failure_stage']}），停止自动重投",
+                           status_msg,
                            status="error", project_hint=project_hint, group_key=group_key)
             break
         if not multi_account or reason not in _AISTUDIO_ROTATABLE_FAILURES:

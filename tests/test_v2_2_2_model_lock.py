@@ -267,12 +267,101 @@ class TestModelLockV222(unittest.TestCase):
         self.assertIn('gem-menu-item[value="thinking_level"]', worker_src)
         self.assertIn("parseModelTarget", worker_src)
         self.assertIn("matchesPickerLabel", worker_src)
+        self.assertIn("task_mode_base_locked", worker_src)
+        self.assertIn("gem-segmented-button-action", worker_src)
+        self.assertIn("model_downgraded", worker_src)
 
         userscript_src = (repo_root / "scripts" / "gemini-mcp-auto-resume.user.js").read_text(encoding="utf-8")
-        self.assertIn("// @version      1.7.13", userscript_src)
+        self.assertIn("// @version      1.7.14", userscript_src)
         self.assertIn("defaultModelLockTarget: 'Pro 高'", userscript_src)
         self.assertIn('gem-menu-item[value="thinking_level"]', userscript_src)
         self.assertIn("parseModelTarget", userscript_src)
+        self.assertIn("detectGeminiPageMode", userscript_src)
+        self.assertIn("getEffectiveModelLockTarget", userscript_src)
+        self.assertIn("task_mode_base_locked", userscript_src)
+
+    def test_summarize_command_skips_nested_heredoc_and_folds_multiline_call(self):
+        nested = (
+            "python3 - <<'PY'\n"
+            "import base64, json, subprocess, time\n\n"
+            'script = r"""\n'
+            "set -e\n"
+            "python3 - <<'EOF'\n"
+            "import json, sqlite3, os\n"
+            "cfg = json.load(open('/opt/demo-app/server/config.json'))\n"
+            "EOF\n"
+            '"""\n'
+            "PY"
+        )
+        s1 = server._summarize_command(nested, 100)
+        self.assertNotIn('script = r"""', s1)
+        self.assertIn("cfg = json.load", s1)
+
+        multiline_call = (
+            "python3 - <<'PY'\n"
+            "import base64, json, subprocess\n"
+            "out = json.loads(subprocess.check_output([\n"
+            '    "aliyun", "ecs", "DescribeInvocationResults",\n'
+            '    "--RegionId", "cn-beijing",\n'
+            "], text=True))\n"
+            "PY"
+        )
+        s2 = server._summarize_command(multiline_call, 120)
+        self.assertIn("aliyun", s2)
+        self.assertIn("DescribeInvocationResults", s2)
+
+    def test_short_rate_retry_delay_and_single_auto_retry(self):
+        res_short = {
+            "ok": False,
+            "reason": "quota_exceeded",
+            "error": "AI Studio 网页端配额受限：Rate limit exceeded. Retry in 25 seconds.",
+        }
+        kind = headless_resume._classify_aistudio_quota_notice(res_short)
+        self.assertEqual(kind, "short_rate")
+        self.assertEqual(headless_resume._aistudio_short_retry_delay(res_short, kind), 25)
+
+        # Daily notices must never be treated as short retry delays
+        res_daily = {
+            "ok": False,
+            "reason": "quota_exceeded",
+            "error": "AI Studio 网页端配额受限：Daily quota exceeded. Retry in 30 seconds.",
+        }
+        self.assertIsNone(headless_resume._aistudio_short_retry_delay(res_daily, "daily"))
+
+        # Single bounded wait + auto-retry through REAL _run_aistudio_web_rotation
+        single_fail = {
+            "ok": False,
+            "reason": "quota_exceeded",
+            "failure_stage": "quota",
+            "submission_state": "rejected",
+            "error": "AI Studio 网页端配额受限：Rate limit exceeded. Retry in 15 seconds.",
+        }
+        single_ok = {"ok": True, "text": "retried ok", "account_id": "acct-1"}
+        headless_resume.reset_aistudio_quota_state(clear_disk=False)
+        now_box = [1798000000.0]
+
+        def _fake_sleep(sec):
+            now_box[0] += sec
+
+        with mock.patch.dict(os.environ, {"MCP_AISTUDIO_ACCOUNTS": "acct-1"}, clear=False), mock.patch.object(
+            headless_resume, "_run_aistudio_web_single", side_effect=[single_fail, single_ok]
+        ) as m_single, mock.patch.object(headless_resume.time, "time", side_effect=lambda: now_box[0]), mock.patch.object(
+            headless_resume.time, "sleep", side_effect=_fake_sleep
+        ) as m_sleep, mock.patch.object(headless_resume, "_emit_activity"):
+            out = headless_resume.run_aistudio_web_task(prompt_text="check", model="Pro", timeout_seconds=180.0)
+        headless_resume.reset_aistudio_quota_state(clear_disk=False)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out.get("short_rate_waited_seconds"), 17)
+        self.assertEqual(m_single.call_count, 2)
+        m_sleep.assert_called_once_with(17.0)
+
+    def test_zero_quota_doctor_includes_delegate_accounts(self):
+        snap = headless_resume.get_aistudio_doctor_snapshot()
+        self.assertIn("ai_studio_model", snap)
+        self.assertIn("accounts", snap)
+        report = server._run_environment_doctor()
+        ids = {c.get("id") for c in report.get("checks", [])}
+        self.assertIn("delegate_accounts", ids)
 
 
 if __name__ == "__main__":
