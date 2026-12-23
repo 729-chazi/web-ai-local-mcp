@@ -11,7 +11,7 @@
 
 不想自己手动敲命令？直接复制下面对应的一段提示词，发给你本地的 **Antigravity、Claude Code、Codex 或 Cursor**：
 
-### 方案 A — 全新安装配置（v2.5.1）
+### 方案 A — 全新安装配置（v2.6.0）
 
 ```text
 请帮我在 Mac 上安装并配置开源项目 https://github.com/729-chazi/web-ai-local-mcp，让我可以通过网页版 AI（如 Gemini 网页版 Custom MCP）读写本地项目文件：
@@ -28,9 +28,9 @@
 ### 方案 B — 老用户一键升级并配齐多账号无头续接
 
 ```text
-请帮我把本地已安装的 web-ai-local-mcp 升级到最新 v2.5.1 并配好新功能：
+请帮我把本地已安装的 web-ai-local-mcp 升级到最新 v2.6.0 并配好新功能：
 1. 拉取最新 main 分支（或同步运行目录），核对 Python 依赖，确认当前没有运行中的委派请求、后台任务和文件写入后安全重启服务。
-2. 校验 http://127.0.0.1:8765/activity 已显示 v2.5.1，且 http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js 返回 v1.7.13。
+2. 校验 http://127.0.0.1:8765/activity 已显示 v2.6.0，且 http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js 返回 v1.7.13。
 3. 用大白话一步步指导我完成：
    - 在我用来开 Gemini 的每一个 Chrome 独立个人资料窗口里，分别打开 http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js 更新油猴脚本到 v1.7.13（支持多账号按邮箱自动路由 + 自动点击 MCP 权限确认弹窗）；
    - 在 /activity 设置面板逐个选择账号点「登录账号」，登完对应 Google 账号后在 macOS 上按 Cmd+Q 彻底退出专用登录窗口；
@@ -52,7 +52,7 @@
 
 - **v2.3.0 全自动监工护栏系统（Auto-Orchestrator，`orchestrator/` + `work_gate`）**：专治网页版模型爱抢跑、漏同源、不反思、长对话忘规矩：
   - **动手前**：先读后改门禁（未读已有文件禁止直接修改）、单文件小改快车道（≤15 行零摩擦）、非平凡改动自动双检 + 免费 AI Studio 高思考红队质询（无硬伤自动解锁 `EXECUTE`，仅硬伤或超文件阈值暂停交用户拍板，超时/配额耗尽平滑降级）；
-  - **干活中**：落盘前毫秒级语法硬校验（`.py` / `.json` / `.js` / `.mjs` + 可选 `MCP_AUTO_VERIFY_CMD`，错即拒写不损坏原文件）、同源调用雷达（`git grep` 最多 5 条跨文件调用点 + `.web-ai-memory` 踩坑匹配）、防死磕自动退回 `PLAN` 态；
+  - **干活中**：落盘前毫秒级语法硬校验（`.py` / `.json` / `.js` / `.mjs` + 可选 `MCP_AUTO_VERIFY_CMD`，错即拒写不损坏原文件）、同源调用雷达（有本地 `.codegraph` 索引时优先查图谱调用点，无索引或超时平滑回退 `git grep`，最多 5 条跨文件调用点 + `.web-ai-memory` 踩坑匹配）、防死磕自动退回 `PLAN` 态；
   - **收尾时**：按动作即时注入规则提醒、防遗忘极短状态心跳条、`git commit` 硬卡口（要求单测通过且完成独立审查，保留审计应急放行口）。所有开关均可在 `.env` 按需调整或一键降级为 `warn` / `off`。
 - **零域名一键启动（强制 HTTP/2）**：内置 `cloudflared` 临时加密隧道（默认强制 `--protocol http2`，避免代理环境下 QUIC 断流导致 `530` 报错），10 秒生成带 32 位随机密钥的 `https://...trycloudflare.com/mcp/<密钥>`，用完关窗即断。
 - **跨盘与外接硬盘友好**：支持将默认工作区指向外接 SSD（如 `/Volumes/MySSD/Projects`），启动前自动检测外接硬盘是否挂载，同时支持跨盘读取 `~/Library/Developer/Xcode/` 等系统开发日志。
@@ -174,11 +174,12 @@ chmod +x start.sh
 - **恢复方式**：只需在对话框发送任意一条普通消息（如「继续」），宿主就会立刻重新同步自定义 MCP 连接器，无需每次手动 `@` 连接器名称。
 - **最佳实践**：遇到超长历史会话时，建议直接新开一个干净的对话窗口，配合 `read_project_memory` 或 `read_handoff` 衔接项目上下文，即可保持全程不断连。
 
-## 暴露的 MCP 工具一览（v2.0.0 — 默认 20 个 / 可选 21 个）
+## 暴露的 MCP 工具一览（v2.6.0 — 默认 22 个 / 可选 25 个）
 
 | 工具名 | 权限 | 用途 |
 | :--- | :---: | :--- |
 | `inspect_project` | 只读 | 一键项目速览：技术栈识别、Git 状态与近期提交、精简目录树、规范文档及 Skills/记忆/交接数量 |
+| `codegraph_explore` | 只读 | 基于本机 `@colbymchenry/codegraph` 的高密度只读代码图谱探索（一次返回符号定义、源码片段、上下游调用链与影响面，支持受控 Git 仓库懒初始化与超时回退） |
 | `list_files` | 只读 | 列出目录文件与文件夹（支持跨盘） |
 | `read_file` | 只读 | 统一文件读取：单文件或 `files` 批量最多 6 个（注水动态预算）、`symbol` 符号直读（未命中返回模糊候选）、负数 `start_line` 倒序读尾行、`mode="outline"` 代码大纲与 `mode="info"` 文件元信息 |
 | `search_files` | 只读 | 统一搜索：单次或 `queries` 最多 8 路并发，支持 `mode="matches"`（含 `context_lines`）、`mode="files"` 与 `mode="symbols"`（命中后直读最内层完整 AST 符号体） |
@@ -198,7 +199,10 @@ chmod +x start.sh
 | `write_handoff` | 写入 | 保存或清理结构化会话交接快照（`action="save"\|"clear"`） |
 | `worktree_manage` | 写入 | 管理隔离 Git worktree（`list`、`diff`、`create`、`merge`、`remove`） |
 | `swarm` | 写入 | 实时渲染到 `/activity` 的多代理共享任务协作板 |
+| `work_gate` | 写入 | 全自动监工护栏状态机（`status`、`submit_plan`、`approve_plan`、`mark_review`、`bypass_commit`、`reset`） |
 | `run_admin_command` *(可选)* | 写入 | 仅在开启 `MCP_ALLOW_GUI_SUDO=1` 时暴露，通过 macOS 原生确认框与密码/指纹框授权执行 |
+| `get_pending_task` *(可选)* | 只读 | 仅在开启 `MCP_ENABLE_DELEGATE=1` 时暴露，领取本地代理委派的待执行任务 |
+| `report_task_done` *(可选)* | 写入 | 仅在开启 `MCP_ENABLE_DELEGATE=1` 时暴露，回传委派任务的结构化验收报告 |
 
 ## 通用玩法（不止写代码！）
 

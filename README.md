@@ -11,7 +11,7 @@ A lightweight, **zero-domain, zero-OAuth, on-demand** **Streamable HTTP MCP brid
 
 Don't want to configure anything manually? Copy and paste one of the prompts below into **Antigravity, Claude Code, Codex, or Cursor**:
 
-### Option A — Fresh Install (v2.5.1)
+### Option A — Fresh Install (v2.6.0)
 
 ```text
 Please install and set up https://github.com/729-chazi/web-ai-local-mcp on my Mac so I can connect Web AI (such as Gemini Web Custom MCP) to my local projects:
@@ -28,9 +28,9 @@ Please install and set up https://github.com/729-chazi/web-ai-local-mcp on my Ma
 ### Option B — Upgrade Existing Setup & Enable Multi-Account Headless Auto-Resume
 
 ```text
-Please upgrade my local web-ai-local-mcp installation to the latest v2.5.1 release and help me enable the new features:
+Please upgrade my local web-ai-local-mcp installation to the latest v2.6.0 release and help me enable the new features:
 1. Pull the latest main branch (or sync my runtime directory), verify Python dependencies, and restart the local server cleanly once no delegated AI requests, background jobs, or writes are running.
-2. Confirm http://127.0.0.1:8765/activity shows v2.5.1 and http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js serves v1.7.13.
+2. Confirm http://127.0.0.1:8765/activity shows v2.6.0 and http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js serves v1.7.13.
 3. Walk me step-by-step through:
    - opening http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js in EACH Chrome profile window I use for Gemini Web to update Tampermonkey to v1.7.13 (auto-routes by Google email + auto-approves MCP tool permission prompts);
    - logging into each headless watcher account one by one in /activity Settings and pressing Cmd+Q to fully quit each dedicated login Chrome window on macOS;
@@ -52,7 +52,7 @@ Built on standard **MCP Streamable HTTP** (with a 32-character random path secre
 
 - **v2.3.0 Auto-Orchestrator Guardrails (`orchestrator/` + `work_gate`)**: Built-in automated state machine for web models:
   - **Pre-Action**: Read-before-edit enforcement, zero-friction fast track for small single-file edits (<= 15 lines), automatic mechanical checks + free high-thinking AI Studio Web red-team plan challenge (auto-unlocks `EXECUTE` when clean; pauses only on blockers or oversized scope, degrading gracefully on timeout/quota);
-  - **In-Flight**: Pre-write hard syntax checks (`.py` / `.json` / `.js` / `.mjs` + optional `MCP_AUTO_VERIFY_CMD`), cross-file `git grep` sibling radar + `.web-ai-memory` pitfall hints, and anti-thrash auto-revert to `PLAN` on repeated rework or consecutive test failures;
+  - **In-Flight**: Pre-write hard syntax checks (`.py` / `.json` / `.js` / `.mjs` + optional `MCP_AUTO_VERIFY_CMD`), cross-file sibling radar (prefers local `.codegraph` callers when indexed and smoothly falls back to `git grep`) + `.web-ai-memory` pitfall hints, and anti-thrash auto-revert to `PLAN` on repeated rework or consecutive test failures;
   - **Closing**: Action-scoped one-shot rule reminders, compact uncommitted-code heartbeat status bar, and hard `git commit` gate requiring passing tests and independent review (with audited emergency bypass). All gates are configurable via `.env` (`MCP_ORCHESTRATOR_MODE=auto|warn|off`).
 - **Zero-Domain 10-Second Launch (Forced HTTP/2)**: Uses `cloudflared` Quick Tunnel with `--protocol http2` by default (preventing QUIC/UDP `530` drops behind proxies/VPNs), generating a temporary `https://...trycloudflare.com/mcp/<32-char-secret>` URL. Close the terminal window to disconnect immediately.
 - **Cross-Drive & External SSD Friendly**: Set `LOCAL_MCP_WORKSPACE` to an external volume (e.g. `/Volumes/MySSD/Projects`) with automatic mount checks on startup, while still allowing cross-drive reads (such as `~/Library/Developer/Xcode/`).
@@ -162,11 +162,12 @@ Open `http://127.0.0.1:8765/activity` → **Settings** → **Mobile Read-Only Li
 4. **MCP tools temporarily missing in automated wakeup turns after context compaction (Gemini Web)**
    In very long Gemini Web sessions that trigger automatic context compaction, internal automated wakeup turns (such as after a background subagent completes) may temporarily lose custom MCP tool declarations and fail with tool-not-found errors. Sending any regular user message immediately re-syncs the MCP connector (no need to manually `@` mention it). For smooth multi-step autonomous runs, open a fresh chat once a session gets very long and use `read_project_memory` or `read_handoff` to carry context over cleanly.
 
-## Exposed MCP Tools (v2.0.0 — 20 Default / 21 Opt-In)
+## Exposed MCP Tools (v2.6.0 — 22 Default / 25 Opt-In)
 
 | Tool | Mode | Description |
 | :--- | :---: | :--- |
 | `inspect_project` | RO | One-shot project orientation: tech stack, Git status/commits, compact tree, rule guides, and Skills/memory/handoff counts |
+| `codegraph_explore` | RO | High-density read-only code graph exploration via local `@colbymchenry/codegraph` CLI (definitions, source snippets, call chains, and blast radius in one shot with controlled lazy Git-repo indexing and fallback hints) |
 | `list_files` | RO | List files and folders (cross-drive supported) |
 | `read_file` | RO | Unified file reader: single or batch `files` (up to 6 with water-filling budget), `symbol` direct read (with fuzzy suggestions on miss), negative `start_line` tail read, `mode="outline"` (AST/heading outline), and `mode="info"` (metadata) |
 | `search_files` | RO | Unified search: single or batch `queries` (up to 8 concurrent), `mode="matches"` (with `context_lines`), `mode="files"`, and `mode="symbols"` (directly reads enclosing AST symbol bodies) |
@@ -186,7 +187,10 @@ Open `http://127.0.0.1:8765/activity` → **Settings** → **Mobile Read-Only Li
 | `write_handoff` | RW | Save or clear a structured session handoff snapshot (`action="save"\|"clear"`) |
 | `worktree_manage` | RW | Manage isolated Git worktrees (`list`, `diff`, `create`, `merge`, `remove`) |
 | `swarm` | RW | Shared multi-agent task/message board rendered live in `/activity` |
+| `work_gate` | RW | Auto-Orchestrator plan/review/commit guardrail state machine (`status`, `submit_plan`, `approve_plan`, `mark_review`, `bypass_commit`, `reset`) |
 | `run_admin_command` *(opt-in)* | RW | Only exposed when `MCP_ALLOW_GUI_SUDO=1`; runs macOS admin commands via native confirmation + password/Touch ID dialog |
+| `get_pending_task` *(opt-in)* | RO | Only exposed when `MCP_ENABLE_DELEGATE=1`; claims the next delegated task from local agents |
+| `report_task_done` *(opt-in)* | RW | Only exposed when `MCP_ENABLE_DELEGATE=1`; submits the structured completion report for a claimed delegated task |
 
 ## Universal Use Cases (Not Just Coding!)
 

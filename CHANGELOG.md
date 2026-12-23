@@ -4,6 +4,15 @@ All notable changes to `web-ai-local-mcp` are documented in this file.
 
 ## [Unreleased]
 
+## [v2.6.0] - 2026-12-23
+
+### Added
+- **Read-only local code graph exploration tool `codegraph_explore` (`code_graph.py`, `server.py`, `tests/test_code_graph.py`, `tests/run-offline-tests.py`, `tests/test_v2_consolidation.py`).** Bridges the local `@colbymchenry/codegraph` CLI via absolute executable path (`shell=False`, zero new Python dependencies, optional `LOCAL_MCP_CODEGRAPH_BIN` override) to return symbol definitions, source snippets, upstream/downstream call chains, and blast radius in a single MCP call. Supports controlled lazy `.codegraph` indexing on safe Git repositories (explicitly rejecting `/` and `$HOME`), `--` option termination for flag-like queries, secret redaction, 48 KiB output capping, and clear fallback hints on missing CLI or timeout.
+- **Code-graph-first sibling radar (`code_graph.py`, `orchestrator/sibling_radar.py`, `tests/test_code_graph.py`).** Upgraded `sibling_radar` to query existing local `.codegraph` callers first (shared 4.0s multi-symbol budget, never auto-indexing on the hot path), cleanly distinguishing genuine zero-caller results (`[]`, skipping redundant `git grep`) from unindexed, failed, timed-out, or malformed-JSON queries (`None`, smoothly falling back to `git grep`).
+
+### Fixed
+- **Delegated Gemini Web watcher startup delay and transient-unready backoff (`headless_resume.py`, `scripts/headless-resume-worker.mjs`, `tests/test_v2_2_5_reliability.py`).** Increased initial poll delay for newly dispatched delegated sessions from 6s to 15s to avoid premature redirects before freshly created chat URLs index, added up to 2 read-only same-account/same-URL re-navigations (at 8s and 18s within the 30s wait cap), and switched delegated `wrong_account_or_missing` / `load_timeout` / `no_composer` retries to a short 20s / 45s / 90s escalating backoff that resets on any successful observation (while preserving the 180s backoff for ordinary sessions).
+
 ## [v2.5.1] - 2026-12-20
 
 ### Added
