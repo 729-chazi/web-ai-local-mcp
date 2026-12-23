@@ -11,7 +11,7 @@
 
 不想自己手动敲命令？直接复制下面对应的一段提示词，发给你本地的 **Antigravity、Claude Code、Codex 或 Cursor**：
 
-### 方案 A — 全新安装配置（v2.6.1）
+### 方案 A — 全新安装配置（v2.8.0）
 
 ```text
 请帮我在 Mac 上安装并配置开源项目 https://github.com/729-chazi/web-ai-local-mcp，让我可以通过网页版 AI（如 Gemini 网页版 Custom MCP）读写本地项目文件：
@@ -22,17 +22,17 @@
 5. 帮我启动测试，拿到 https://...trycloudflare.com/mcp/<密钥> 网址后，用简单的大白话一步步指导我：
    - 粘贴进 Gemini 网页版（+ Custom）并把工具权限设为「始终允许」；
    - 打开本机监控页 http://127.0.0.1:8765/activity；
-   - 可选：在浏览器打开 http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js 安装 v1.7.14 油猴自动续接与自动允许脚本，并在 /activity 设置面板按需开启 macOS 原生沙箱与多账号无头后台续接。
+   - 可选：在浏览器打开 http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js 安装 v1.7.16 油猴自动续接与自动允许脚本，并在 /activity 设置面板按需开启 macOS 原生沙箱与多账号无头后台续接。
 ```
 
 ### 方案 B — 老用户一键升级并配齐多账号无头续接
 
 ```text
-请帮我把本地已安装的 web-ai-local-mcp 升级到最新 v2.6.1 并配好新功能：
+请帮我把本地已安装的 web-ai-local-mcp 升级到最新 v2.8.0 并配好新功能：
 1. 拉取最新 main 分支（或同步运行目录），核对 Python 依赖，确认当前没有运行中的委派请求、后台任务和文件写入后安全重启服务。
-2. 校验 http://127.0.0.1:8765/activity 已显示 v2.6.1，且 http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js 返回 v1.7.14。
+2. 校验 http://127.0.0.1:8765/activity 已显示 v2.8.0，且 http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js 返回 v1.7.16。
 3. 用大白话一步步指导我完成：
-   - 在我用来开 Gemini 的每一个 Chrome 独立个人资料窗口里，分别打开 http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js 更新油猴脚本到 v1.7.14（支持多账号按邮箱自动路由 + 自动点击 MCP 权限确认弹窗）；
+   - 在我用来开 Gemini 的每一个 Chrome 独立个人资料窗口里，分别打开 http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js 更新油猴脚本到 v1.7.16（支持多账号按邮箱自动路由 + 自动点击 MCP 权限确认弹窗）；
    - 在 /activity 设置面板逐个选择账号点「登录账号」，登完对应 Google 账号后在 macOS 上按 Cmd+Q 彻底退出专用登录窗口；
    - 按需开启 macOS Seatbelt 沙箱开关，以及在设置面板生成手机只读监控链接或二维码。
 ```
@@ -58,7 +58,7 @@
 - **跨盘与外接硬盘友好**：支持将默认工作区指向外接 SSD（如 `/Volumes/MySSD/Projects`），启动前自动检测外接硬盘是否挂载，同时支持跨盘读取 `~/Library/Developer/Xcode/` 等系统开发日志。
 - **异步命令执行 & 后台长任务管理**：
   - `run_command` 基于 `asyncio.create_subprocess_exec` 异步运行（支持 `commands` 并行命令池、`background=True` 后台长任务与 `interactive=True` 交互式 stdin），单个窗口跑命令不会阻塞其他会话读写文件；
-  - 纯只读 `wait_background_job`（多任务长轮询等待/单次快照/列表）配合 `control_background_job`（`input`/`stop`）专治耗时较长的 `xcodebuild` / `swift test`，避免隧道超时与 `for/sleep` 轮询弹窗。
+  - 统一工具 `background_job`（`wait`/`list`/`input`/`stop`）专治耗时较长的 `xcodebuild` / `swift test`，避免隧道超时与 `for/sleep` 轮询弹窗。
 - **按项目自动归类 + 本机实时 Diff 监控页 (`/activity`) + 一键体检与免重启热切工作区**：
   - 默认严格仅限本机 `127.0.0.1` 访问（经过公网隧道直接 `403` 拦截），如需在手机上实时盯进度，可在设置面板一键生成带令牌的**手机只读监控链接或二维码**（严格禁止任何写操作、设置改动与管理动作）；
   - 内置**一键环境体检（Doctor）**（零 Shell 检查 Python/虚拟环境、工作区读写与磁盘空间、`.mcp_secret`/`.env` 权限、工具链、Seatbelt 沙箱、并发态与无头守护）与**免重启热切默认工作区**（无活跃后台任务与写入冲突时直接切换当前运行态及热重启期间的 `LOCAL_MCP_WORKSPACE`，无需重启服务、不更换隧道网址，也不改写 `.env`）；
@@ -172,9 +172,9 @@ chmod +x start.sh
 ### 4. 超长对话触发上下文压缩后，自动唤醒回合找不到本地 MCP 工具怎么办？
 - **现象说明**：在 Gemini 网页版的超长对话中，一旦历史长度触及上限并触发上下文压缩，后续由后台子代理等触发的**内部自动唤醒回合**可能暂时丢失自定义 MCP 工具声明，表现为工具无法调用或返回 `not-found`。
 - **恢复方式**：只需在对话框发送任意一条普通消息（如「继续」），宿主就会立刻重新同步自定义 MCP 连接器，无需每次手动 `@` 连接器名称。
-- **最佳实践**：遇到超长历史会话时，建议直接新开一个干净的对话窗口，配合 `read_project_memory` 或 `read_handoff` 衔接项目上下文，即可保持全程不断连。
+- **最佳实践**：遇到超长历史会话时，建议直接新开一个干净的对话窗口，配合 `project_memory` 或 `handoff` 衔接项目上下文，即可保持全程不断连。
 
-## 暴露的 MCP 工具一览（v2.7.0 — 默认 25 个 / 可选 28 个）
+## 暴露的 MCP 工具一览（v2.8.0 — 默认 20 个 / 可选 25 个）
 
 | 工具名 | 权限 | 用途 |
 | :--- | :---: | :--- |
@@ -184,25 +184,22 @@ chmod +x start.sh
 | `build_context_pack` | 只读 | 一键高密度上下文打包：自动串联代码图谱、上游调用方与 AST/大纲最小符号体，按字节预算去重打包并自动放行先读后改 |
 | `run_readonly_script` | 只读 | 基于 Rust `pydantic-monty` 的只读「代码模式」隔离沙箱：无磁盘/网络权限，仅开放白名单只读查文件/搜代码/取大纲/查图谱函数，1 轮完成跨文件统计排查 |
 | `list_files` | 只读 | 列出目录文件与文件夹（支持跨盘） |
-| `read_file` | 只读 | 统一文件读取：单文件或 `files` 批量最多 6 个（注水动态预算）、`symbol` 符号直读（未命中返回模糊候选）、负数 `start_line` 倒序读尾行、`mode="outline"` 代码大纲与 `mode="info"` 文件元信息 |
+| `read_file` | 只读 | 统一文件读取：单文件或 `files` 批量最多 10 个（默认 96 KB 动态注水预算）、会话内未改文件自动去重（`force=True` 可强制重读）、`symbol` 符号直读、负数倒序读尾行、`mode="outline"` 与 `mode="info"` |
 | `search_files` | 只读 | 统一搜索：单次或 `queries` 最多 8 路并发，支持 `mode="matches"`（含 `context_lines`）、`mode="files"` 与 `mode="symbols"`（命中后直读最内层完整 AST 符号体） |
 | `write_file` | 写入 | 新建或覆写 UTF-8 文本文件（自动建父目录、记录 Diff 与撤销快照） |
-| `edit_file` | 写入 | 统一原子编辑：单处替换或 `edits` 最多 8 处跨文件原子修改（支持顶层默认 `path`），可选 `verify_command` 改完即验与 `rollback_on_verify_fail=True` 失败自动回滚 |
+| `edit_file` | 写入 | 统一原子编辑：单处替换或 `edits` 最多 16 处跨文件原子修改（支持顶层默认 `path`），可选 `verify_command` 改完即验与 `rollback_on_verify_fail=True` 失败自动回滚 |
 | `run_command` | 写入 | 异步本地命令执行：单条命令、`commands` 最多 6 路并行池、`background=True` / `interactive=True` 后台长任务、`output_mode="auto"`（脱敏落盘 + 错误簇摘要）与可选 macOS Seatbelt 沙箱 |
-| `wait_background_job` | 只读 | 统一后台任务观察：长轮询等待 1–6 个任务（`wait_for="any"\|"all"`）、`timeout_seconds=0` 瞬时快照，或留空列出全部后台任务 |
-| `control_background_job` | 写入 | 控制运行中的后台任务：`action="stop"` 干净终止进程组，或 `action="input"` 向交互式任务写入 stdin |
+| `background_job` | 写入 | 统一后台任务监控与控制：`action="wait"`（留空列出全部、`timeout_seconds=0` 瞬时快照或长轮询 1–6 个任务）、`"list"`、`"stop"` 终止进程树或 `"input"` 写入 stdin |
 | `read_image` | 只读 | 读取本地图片（PNG/JPG/WebP/GIF）返回标准 MCP `ImageContent`（macOS 下自动 `sips` 缩放）；支持 `question` + `LOCAL_MCP_VISION_CMD` 钩子兼容纯文本客户端 |
 | `capture_simulator` | 只读 | 一键截取已启动的 macOS iOS 模拟器画面（可选附带视觉质检） |
 | `capture_web_page` | 只读 | 一键截取无头 Chrome 网页截图并同步采集控制台与网络报错 |
 | `ask_local_ai` | 只读 | 调用本地多模态 AI 查看本机截图、图片、PDF 或文本文件（`prompt`+`files` 或批量 `tasks`），通过外部 CLI（`LOCAL_MCP_EXTERNAL_AI_CMD`）或内置无头 AI Studio 网页免费通道执行 |
 | `skills` | 只读 | 按需检索（`name=""`）或读取（`name="..."`）本地/项目 `SKILL.md` 技能与 `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` |
-| `read_project_memory` | 只读 | 检索（`memory_id=""`）或读取（`memory_id="..."`）跨多 Agent 项目记忆 |
-| `save_project_memory` | 写入 | 在 `.web-ai-memory/` 写入或更新结构化项目记忆卡 |
-| `read_handoff` | 只读 | 读取跨窗口/跨账号任务交接快照（`action="load"\|"list"\|"recent"`） |
-| `write_handoff` | 写入 | 保存或清理结构化会话交接快照（`action="save"\|"clear"`） |
-| `worktree_manage` | 写入 | 管理隔离 Git worktree（`list`、`diff`、`create`、`merge`、`remove`） |
-| `swarm` | 写入 | 实时渲染到 `/activity` 的多代理共享任务协作板 |
+| `project_memory` | 写入 | 统一跨 Agent 项目记忆（`.web-ai-memory/`）：`action="list"`、`"read"`（按 `memory_id`）或 `"save"` |
+| `handoff` | 写入 | 统一跨窗口/跨账号交接快照：`action="load"`、`"list"`、`"recent"`（`HANDOFF.md` + git）、`"save"` 或 `"clear"` |
 | `work_gate` | 写入 | 全自动监工护栏状态机（`status`、`submit_plan`、`approve_plan`、`mark_review`、`bypass_commit`、`reset`） |
+| `worktree_manage` *(可选)* | 写入 | 仅在开启 `MCP_ENABLE_WORKTREE=1` 或 `MCP_ENABLE_SWARM_TOOLS=1` 时暴露，管理隔离 Git worktree |
+| `swarm` *(可选)* | 写入 | 仅在开启 `MCP_ENABLE_SWARM=1` 或 `MCP_ENABLE_SWARM_TOOLS=1` 时暴露，实时渲染到 `/activity` 的多代理共享协作板 |
 | `run_admin_command` *(可选)* | 写入 | 仅在开启 `MCP_ALLOW_GUI_SUDO=1` 时暴露，通过 macOS 原生确认框与密码/指纹框授权执行 |
 | `get_pending_task` *(可选)* | 只读 | 仅在开启 `MCP_ENABLE_DELEGATE=1` 时暴露，领取本地代理委派的待执行任务 |
 | `report_task_done` *(可选)* | 写入 | 仅在开启 `MCP_ENABLE_DELEGATE=1` 时暴露，回传委派任务的结构化验收报告 |
@@ -241,12 +238,12 @@ chmod +x start.sh
 1. **不支持交互式终端与密码输入（无 PTY）**：所有命令都在非交互子进程中运行，无法使用 `vim`、`top`、交互式 `ssh` 登录，也无法中途手动输入 `y/N` 或密码；相关 CLI 需要加非交互参数（如 `-y`、`--yes`、`--non-interactive`）。
 2. **Gemini 网页版原生不支持接收 MCP 图片块**：`read_image` 虽然按标准 MCP `ImageContent` 返回图片，但 Gemini 网页版当前的自定义 MCP 客户端会丢弃图片块，只传回文本。**应对方式**：日常可手动粘贴截图到对话框；如需让 AI 跑完模拟器/真机截图后自动看图验收，请在 `.env` 中配置专为该限制设计的可选视觉代理钩子 **`LOCAL_MCP_VISION_CMD`**，让 `read_image(path, question=...)` 直接返回文本版视觉质检报告（在 Claude Desktop / Code 等原生支持 `ImageContent` 的客户端中无需配置即可直接看图）。
 3. **不是桌面 GUI 模拟点击工具**：无法控制鼠标键盘、操作图形界面窗口或代过验证码；手机真机或桌面自动化测试需要通过命令行工具链驱动（如 `xcodebuild`、`xcrun devicectl`、`xcrun simctl`、Playwright 等），并输出结构化文本或 JSON 日志供 AI 分析。
-4. **单次命令超时、输出截断与后台并发上限**：`run_command` 默认单次超时 120 秒，耗时较长的构建或测试必须改用 `run_command(background=True)` 配合 `wait_background_job` 异步等待（最多同时运行 10 个后台任务）；大文件读取与命令输出均设上限截断，不适合一次性吐出几十 MB 原始日志。
+4. **单次命令超时、输出截断与后台并发上限**：`run_command` 默认单次超时 120 秒，耗时较长的构建或测试必须改用 `run_command(background=True)` 配合 `background_job(action="wait", ...)` 异步等待（最多同时运行 10 个后台任务）；大文件读取与命令输出均设上限截断，不适合一次性吐出几十 MB 原始日志。
 5. **每次重启都要换新网址，不适合 24 小时常驻**：Cloudflare 临时隧道每次重启都会生成新的随机 `trycloudflare.com` 域名，而 Gemini 网页版暂不支持修改已有自定义连接的 URL，每次重启都必须先删旧连接再重新 `+ Custom`；同时无 OAuth 鉴权，不能长期挂在公网。
 6. **超长对话压缩后的平台侧断连边界**：在 Gemini 网页版超长会话触发上下文压缩后，由后台子代理触发的内部自动唤醒回合可能暂时丢失自定义 MCP 工具声明，需发送一条普通消息或新开干净窗口恢复。
 7. **仅原生编辑文本文件且拦截敏感路径**：`read_file`、`edit_file`、`write_file` 仅面向 UTF-8 文本文件，二进制文件（PDF、DOCX、PPTX、图片等）需通过 `run_command` 调用本地脚本生成或处理；安全护栏会硬拦截受保护系统目录、`.env.secrets`、`.mcp_secret` 及危险删除命令。
 8. **跨平台能力差异**：Windows 完整支持文件读写、PowerShell 命令执行、后台进程树清理、密钥隔离与监控页资源管理器定位，但 `run_admin_command`（原生弹窗提权）与 `read_image` 的 `sips` 自动缩放仅支持 macOS。
-9. **暂未接入原生 MCP Tasks 协议**：上游 Python `mcp` SDK 尚未提供原生 MCP Tasks 装饰器，当前通过 `run_command(background=True)`、`wait_background_job` 与 `control_background_job` 实现异步后台任务。
+9. **暂未接入原生 MCP Tasks 协议**：上游 Python `mcp` SDK 尚未提供原生 MCP Tasks 装饰器，当前通过 `run_command(background=True)` 与 `background_job` 实现异步后台任务。
 
 ## License
 

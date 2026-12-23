@@ -325,7 +325,7 @@ def _unassigned_activity_group(action: str) -> str:
     if action in {"delegate_task", "get_pending_task", "report_task_done"}:
         return "未归属 · 网页委派"
     if action in {"start_background_command", "get_background_job", "wait_background_job",
-                  "list_background_jobs", "stop_background_job", "send_job_input", "control_background_job"}:
+                  "list_background_jobs", "stop_background_job", "send_job_input", "control_background_job", "background_job"}:
         return "未归属 · 后台任务"
     if action in {"run_command", "batch_run_commands", "run_admin_command"}:
         return "未归属 · 命令"
@@ -560,6 +560,7 @@ def record_activity(
         "stop_background_job": "🛑 停止任务",
         "send_job_input": "⌨️ 后台输入",
         "control_background_job": "🎛️ 控制后台",
+        "background_job": "🎛️ 后台任务",
         "run_admin_command": "🔐 管理员命令",
         "high_risk_approval": "🛡️ 高危确认",
         "read_file": "📖 读取文件",
@@ -585,6 +586,7 @@ def record_activity(
         "run_local_subagents": "🤖 本地子代理",
         "ask_user_question": "💬 本地提问",
         "session_handoff": "🔄 跨号接力",
+        "handoff": "🤝 跨窗接力",
         "read_handoff": "🤝 读取接力",
         "write_handoff": "💾 保存接力",
         "hot_restart": "🔄 服务热重启",
@@ -599,6 +601,7 @@ def record_activity(
         "read_skill": "📘 读取 Skill",
         "get_recent_handoff": "🤝 读取交接",
         "list_project_memory": "🧠 查看记忆",
+        "project_memory": "🧠 项目记忆",
         "read_project_memory": "📖 读取记忆",
         "save_project_memory": "💾 保存记忆",
     }
@@ -858,7 +861,7 @@ _FILE_REVEALABLE_ACTIONS = {
     "read_image",
     "capture_simulator",
 }
-_COMMAND_ACTIONS = {"run_command", "batch_run_commands", "batch_edit_and_verify", "start_background_command", "send_job_input", "control_background_job", "run_admin_command", "worktree_manage"}
+_COMMAND_ACTIONS = {"run_command", "batch_run_commands", "batch_edit_and_verify", "start_background_command", "send_job_input", "control_background_job", "background_job", "run_admin_command", "worktree_manage"}
 _ACTION_CLEAN_LABELS = {
     "edit_file": "修改文件",
     "batch_edit_files": "批量修改",
@@ -874,6 +877,7 @@ _ACTION_CLEAN_LABELS = {
     "stop_background_job": "停止任务",
     "send_job_input": "后台输入",
     "control_background_job": "控制后台",
+    "background_job": "后台任务",
     "run_admin_command": "管理员命令",
     "high_risk_approval": "高危确认",
     "worktree_manage": "分支工作树",
@@ -883,6 +887,7 @@ _ACTION_CLEAN_LABELS = {
     "run_local_subagents": "本地子代理",
     "ask_user_question": "本地提问",
     "session_handoff": "跨号接力",
+    "handoff": "跨窗接力",
     "read_handoff": "读取接力",
     "write_handoff": "保存接力",
     "hot_restart": "服务热重启",
@@ -909,6 +914,7 @@ _ACTION_CLEAN_LABELS = {
     "read_skill": "读取 Skill",
     "get_recent_handoff": "读取交接",
     "list_project_memory": "查看记忆",
+    "project_memory": "项目记忆",
     "read_project_memory": "读取记忆",
     "save_project_memory": "保存记忆",
 }

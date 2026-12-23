@@ -4,6 +4,16 @@ All notable changes to `web-ai-local-mcp` are documented in this file.
 
 ## [Unreleased]
 
+## [v2.8.0] - 2026-12-23
+
+### Added
+- **Session-level duplicate-read deduplication (`mcp_server/read_cache.py`, `server.py`, `.env.example`, `tests/test_v2_8_efficiency.py`).** Tracks file `mtime_ns`, size, SHA-256 prefix, and merged read line ranges per session (default threshold `>= 2 KB`, configurable via `MCP_READ_DEDUP` / `MCP_READ_DEDUP_MIN_BYTES`). Repeated unchanged `read_file` calls covering already-read ranges return a compact unchanged notice instead of re-injecting hundreds of duplicate lines into web context, with `force=True` override and automatic cache invalidation on writes, edits, rollbacks, and New Window handoff.
+- **Userscript auto-inheritance of local default lock model (`headless_resume.py`, `server.py`, `scripts/gemini-mcp-auto-resume.user.js` v1.7.16).** `/activity/watcher/register`, `/activity/watcher/defaults` (new), and `/activity/watcher/handoff_prepare` now return `default_lock_model` from the host's `MCP_HEADLESS_LOCK_MODEL` env var so fresh `/app` pages and uncustomized tabs automatically adopt (or clear when unset) the user's local preference without poisoning server sessions or hardcoding model names, while supporting explicit `inherit` reset on off->on re-enable and respecting `Shift+Click` manual overrides across tabs.
+
+### Changed
+- **Tool schema slimming & consolidation (`server.py`, `activity_monitor.py`, `README.md`, `README.zh-CN.md`, `tests/test_v2_consolidation.py`).** Merged paired tools into unified `background_job` (`wait`/`list`/`stop`/`input`), `project_memory` (`list`/`read`/`save`), and `handoff` (`load`/`list`/`recent`/`save`/`clear`), made `swarm` and `worktree_manage` opt-in (`MCP_ENABLE_SWARM=1` / `MCP_ENABLE_WORKTREE=1` / `MCP_ENABLE_SWARM_TOOLS=1`), and tightened tool schemas/instructions — reducing default exposed tools from 25 to 20 and cutting per-turn fixed schema overhead while keeping legacy Python async helpers backward-compatible.
+- **Higher batch throughput caps (`server.py`, `tests/test_v2_8_efficiency.py`).** Raised `read_file` batch limit from 6 files / 64 KB default to 10 files / 96 KB default (up to 256 KB), and raised `edit_file` atomic batch limit from 8 to 16 edits.
+
 ## [v2.7.0] - 2026-12-23
 
 ### Added

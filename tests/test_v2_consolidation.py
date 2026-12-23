@@ -35,26 +35,25 @@ class TestV2ToolMatrix(unittest.TestCase):
             "list_files",
             "read_file",
             "search_files",
-            "wait_background_job",
             "read_image",
             "capture_simulator",
             "capture_web_page",
             "ask_local_ai",
             "skills",
-            "read_project_memory",
-            "read_handoff",
         }
         expected_rw = {
             "write_file",
             "edit_file",
             "run_command",
-            "control_background_job",
-            "save_project_memory",
-            "write_handoff",
-            "worktree_manage",
-            "swarm",
+            "background_job",
+            "project_memory",
+            "handoff",
             "work_gate",
         }
+        if getattr(server, "ENABLE_WORKTREE", False):
+            expected_rw.add("worktree_manage")
+        if getattr(server, "ENABLE_SWARM", False):
+            expected_rw.add("swarm")
         if server.ALLOW_GUI_SUDO:
             expected_rw.add("run_admin_command")
         if getattr(server, "ENABLE_DELEGATE", False):
@@ -62,7 +61,7 @@ class TestV2ToolMatrix(unittest.TestCase):
             expected_rw.add("report_task_done")
 
         self.assertEqual(names, expected_ro | expected_rw)
-        self.assertEqual(server.SERVER_VERSION, "2.7.0")
+        self.assertEqual(server.SERVER_VERSION, "2.8.0")
 
         for t in tools:
             ann = t.annotations
@@ -314,8 +313,7 @@ class TestV2CommandAndBackgroundJobs(unittest.TestCase):
                 interactive=True,
             )
             self.assertIn("bg-", start_out)
-            self.assertIn("wait_background_job", start_out)
-            self.assertIn("control_background_job", start_out)
+            self.assertIn("background_job", start_out)
             # Extract job_id (bg-xxxxxxxx)
             job_id = None
             for token in start_out.replace("`", " ").replace("：", " ").replace("（", " ").split():

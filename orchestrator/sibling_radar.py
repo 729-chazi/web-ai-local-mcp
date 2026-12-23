@@ -214,7 +214,7 @@ def build_sibling_radar_hint(
     pitfalls = _match_project_pitfalls(target, clean_syms[:3])
     if pitfalls:
         blocks.append(
-            "[踩坑记忆匹配] " + " | ".join(pitfalls) + "（可用 read_project_memory 查看详情）"
+            "[踩坑记忆匹配] " + " | ".join(pitfalls) + "（可用 project_memory 查看详情）"
         )
 
     if not blocks:

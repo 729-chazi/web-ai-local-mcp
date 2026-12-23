@@ -102,7 +102,7 @@ def record_session_tool_output(
     proj_hint = f"（项目：{saved_proj}）" if saved_proj else ""
     return (
         f"\n[上下文防压缩提醒] 本会话工具返回累计约 {total_bytes // 1024} KB，已自动保存接力快照{proj_hint}；"
-        "如需更稳更快，可建议用户点右下角「换新窗」或新开对话调用 read_handoff 无缝继续。"
+        "如需更稳更快，可建议用户点右下角「换新窗」或新开对话调用 handoff(action='load') 无缝继续。"
     )
 
 
@@ -148,7 +148,7 @@ def auto_save_compact_handoff(
             goal=goal or (f"继续处理 {title_hint}" if title_hint else f"继续 {proj_name} 当前开发任务"),
             summary="；".join(summary_parts) or "一键换新窗自动保存接力快照",
             modified_files=mod_files,
-            next_step="调用 read_handoff 读取最新快照与未提交改动，核对状态后继续推进。",
+            next_step="调用 handoff(action='load') 读取最新快照与未提交改动，核对状态后继续推进。",
             project_path=str(p.resolve()),
             write_markdown=False,
         )

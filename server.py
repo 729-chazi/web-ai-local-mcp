@@ -116,6 +116,7 @@ from headless_resume import (
     dispatch_delegate_task,
     format_delegate_mode_tag,
     get_aistudio_doctor_snapshot,
+    get_default_headless_lock_model,
     get_watcher_snapshot,
     launch_watcher_login,
     aistudio_close_session,
@@ -154,12 +155,16 @@ from mcp_server import (
     _verify_expected_sha256,
     auto_save_compact_handoff,
     build_context_pack as _build_context_pack_impl,
+    check_duplicate_read,
     execute_work_gate,
     format_diagnostics_report,
     get_any_handoff_recommendation,
     get_latest_active_gate_sid,
+    invalidate_read_cache,
     is_code_mode_available,
+    record_read_cache,
     record_session_tool_output,
+    reset_read_cache,
     reset_session_budget,
     run_check_diagnostics,
     run_environment_doctor,
@@ -367,9 +372,25 @@ def _is_delegate_enabled() -> bool:
     return os.environ.get("MCP_ENABLE_DELEGATE", "0").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _is_swarm_enabled() -> bool:
+    for key in ("MCP_ENABLE_SWARM", "MCP_ENABLE_SWARM_TOOLS"):
+        if os.environ.get(key, "0").strip().lower() in {"1", "true", "yes", "on"}:
+            return True
+    return False
+
+
+def _is_worktree_enabled() -> bool:
+    for key in ("MCP_ENABLE_WORKTREE", "MCP_ENABLE_SWARM_TOOLS"):
+        if os.environ.get(key, "0").strip().lower() in {"1", "true", "yes", "on"}:
+            return True
+    return False
+
+
 REQUIRE_CHANGE_SUMMARY = _is_change_summary_enabled()
 ALLOW_GUI_SUDO = _is_gui_sudo_enabled()
 ENABLE_DELEGATE = _is_delegate_enabled()
+ENABLE_SWARM = _is_swarm_enabled()
+ENABLE_WORKTREE = _is_worktree_enabled()
 
 _VALID_PERMISSION_MODES = ("full", "confirm", "edit", "readonly")
 _PERMISSION_MODE_LABELS = {
@@ -452,28 +473,25 @@ def _check_permission(
     )
 
 SERVER_INSTRUCTIONS = (
-    "You are connected to the user's local Mac MCP bridge for general local work "
-    "(coding, documents, local CLI tools, visual inspection). "
-    f"Default workspace: {get_default_workspace()} (cross-drive paths supported). "
-    "FAST ROUTING (minimize web round-trips): "
-    "1) Orient once with `inspect_project(path)` (tree, Git, stack, rule guides, memory & handoff counts); use `build_context_pack(path, query=..., symbols=..., entry_files=...)` to pack codegraph overview, callers, and exact AST symbol slices in ONE call. "
-    "2) Read multiple files/symbols/outlines in ONE call via `read_file(files=[...])` (up to 6 items, water-filling budget; supports `mode='content'|'outline'|'info'` and `symbol='Class.method'`). "
-    "3) Search concurrently via `search_files(queries=[...])` (up to 8); use `mode='files'` for file-only hits and `mode='symbols'` to directly fetch complete enclosing AST/outline symbol bodies in 1 turn; use `check_diagnostics(paths=[...])` for fast read-only compiler/syntax checks (Swift sourcekit-lsp/swiftc, Python, JS/TS, JSON) without full builds; for multi-step cross-file read-only audits/aggregations, use `run_readonly_script(code=..., path=...)` (isolated pydantic-monty sandbox with whitelisted read-only helpers) to finish in 1 turn with compact output. "
-    "4) Edit up to 8 places atomically via `edit_file(edits=[...])` (top-level `path` applies as default path); pass `verify_command='...'` (+ optional `rollback_on_verify_fail=True`) to edit and verify in 1 round-trip. "
-    "5) Run up to 6 independent commands in parallel via `run_command(commands=[...])`; for >30s builds/tests (`xcodebuild`, `swift test`), ALWAYS use `run_command(command=..., background=True)` then continue other work or call `wait_background_job(job_ids=[...])` (empty args lists all jobs; `control_background_job` for stop/input). "
-    "6) Check guides/skills on demand with `skills(query=...)` / `skills(name=...)`, memories with `read_project_memory(project_path, query=...)` and `save_project_memory(...)`, handoffs with `read_handoff` / `write_handoff`. "
-    "7) Complex multi-module tasks: load `skills(name='swarm-mode')`, coordinate on `swarm`, isolate branches with `worktree_manage`. "
-    "8) For code review & text subagents, ALWAYS prefer Gemini Web's built-in `invoke_subagent`; use `ask_local_ai` for local multimodal file/screenshot inspection. "
-    "9) Auto-Orchestrator guardrails (v2.3.0): always read existing files before editing; small single-file edits fast-track automatically, while multi-file or larger changes use `work_gate(action='submit_plan', ...)` for automatic check + red-team review; after independent read-only review passes, record `work_gate(action='mark_review', passed=True)` before `git commit`. "
-    "If an automated subagent wakeup (`<Automated subagent execution update>`) arrives without local MCP tools, summarize findings and end with `[NEED_MCP_RESUME]` on its own line. "
-    "v1->v2 mapping for legacy guides: batch_read_files/get_file_outline/get_file_info->read_file; batch_search_files/search_and_read->search_files; batch_edit_files/batch_edit_and_verify->edit_file; batch_run_commands/start_background_command->run_command; get_background_job/list_background_jobs->wait_background_job; stop_background_job/send_job_input->control_background_job; list_skills/read_skill->skills; list_project_memory->read_project_memory; get_recent_handoff/session_handoff->read_handoff/write_handoff."
+    "Local Mac MCP bridge (cross-drive supported). "
+    f"Workspace: {get_default_workspace()}. "
+    "FAST ROUTING: "
+    "1) Orient with `inspect_project(path)` or `build_context_pack(path, query=..., symbols=..., entry_files=...)` (codegraph + callers + AST slices in 1 call). "
+    "2) Read up to 10 files/symbols/outlines in 1 call via `read_file(files=[...])` (96 KB default batch budget; unchanged re-reads auto-dedup unless `force=True`). "
+    "3) Search concurrently via `search_files(queries=[...])` (up to 8; `mode='files'|'symbols'`); check compiler/syntax fast via `check_diagnostics(paths=[...])`; run multi-step read-only cross-file audits in 1 turn via `run_readonly_script(code=..., path=...)`. "
+    "4) Edit up to 16 places atomically via `edit_file(edits=[...])` (+ optional `verify_command`, `rollback_on_verify_fail=True`). "
+    "5) Run up to 6 commands via `run_command(commands=[...])`; for >30s builds/tests use `background=True`, then manage with `background_job(action='wait'|'list'|'stop'|'input')`. "
+    "6) Use `skills`, `project_memory`, and `handoff` on demand; prefer built-in `invoke_subagent` for text reviews and `ask_local_ai` for local images/PDFs. "
+    "7) Auto-Orchestrator (`work_gate`): read before edit; multi-file changes call `submit_plan`, then `mark_review(passed=True)` before `git commit`. "
+    "On automated subagent wakeups missing local tools, summarize and end with `[NEED_MCP_RESUME]` on its own line. "
+    "Legacy aliases: wait/control_background_job->background_job; read/save_project_memory->project_memory; read/write_handoff->handoff."
     + (
         " Visual inspection enabled via `read_image(path, question=...)` and `capture_simulator(question=..., device='booted')`."
         if os.environ.get("LOCAL_MCP_VISION_CMD", "").strip()
-        else " On macOS, call `capture_simulator(device='booted')` to capture a booted iOS Simulator screenshot."
+        else " On macOS, call `capture_simulator(device='booted')` for iOS Simulator screenshots."
     )
     + (
-        " Whenever you call `write_file` or `edit_file`, append a concise list of modified files and changes at the end of your reply."
+        " After `write_file` or `edit_file`, append a concise list of modified files."
         if REQUIRE_CHANGE_SUMMARY
         else ""
     )
@@ -724,7 +742,7 @@ def _build_server_icons() -> list[Icon]:
     return icons
 
 
-SERVER_VERSION = "2.7.0"
+SERVER_VERSION = "2.8.0"
 
 mcp = MCPServer(
     name="web-ai-local-mcp",
@@ -858,7 +876,7 @@ def _build_rule_reminder_if_needed(target: Path) -> str:
             sources = ", ".join(dict.fromkeys(e.source for e in mem_entries))
             hints.append(
                 f"[记忆提醒：该项目检测到 {len(mem_entries)} 条跨会话/多 Agent 本地记忆（来源：{sources}），"
-                f"需要查历史踩坑或架构决策时请调用 read_project_memory(project_path=\"{proj_root}\", query=\"关键词\") 按需检索]"
+                f"需要查历史踩坑或架构决策时请调用 project_memory(action=\"list\", project_path=\"{proj_root}\", query=\"关键词\") 按需检索]"
             )
     except Exception:
         mem_failed = True
@@ -1433,6 +1451,7 @@ async def activity_watcher_register(request: Request) -> JSONResponse:
         "watcher_enabled": is_watcher_enabled(),
         "handoff_recommended": bool(budget_rec.get("handoff_recommended")),
         "session_kb": int(budget_rec.get("session_kb") or 0),
+        "default_lock_model": get_default_headless_lock_model(),
     })
 
 
@@ -1455,7 +1474,26 @@ async def activity_watcher_handoff_prepare(request: Request) -> JSONResponse:
         reason="一键换新窗自动保存接力快照",
     )
     reset_session_budget()
-    return JSONResponse({"ok": True, "saved": bool(saved_proj)})
+    reset_read_cache()
+    return JSONResponse({
+        "ok": True,
+        "saved": bool(saved_proj),
+        "default_lock_model": get_default_headless_lock_model(),
+    })
+
+
+@mcp.custom_route("/activity/watcher/defaults", methods=["POST"])
+async def activity_watcher_defaults(request: Request) -> JSONResponse:
+    if not _is_allowed_watcher_bridge_request(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    budget_rec = get_any_handoff_recommendation()
+    return JSONResponse({
+        "ok": True,
+        "watcher_enabled": is_watcher_enabled(),
+        "handoff_recommended": bool(budget_rec.get("handoff_recommended")),
+        "session_kb": int(budget_rec.get("session_kb") or 0),
+        "default_lock_model": get_default_headless_lock_model(),
+    })
 
 
 @mcp.custom_route("/activity/watcher/lease", methods=["POST"])
@@ -1706,9 +1744,11 @@ def _perform_rollback_sync(event_id: int, force: bool = False) -> tuple[int, dic
                     if not isinstance(before_bytes, (bytes, bytearray)):
                         return 500, {"ok": False, "error": "missing_snapshot", "message": "快照内容缺失，无法恢复。"}
                     _atomic_write_bytes(target, bytes(before_bytes))
+                    invalidate_read_cache([target])
                     action_desc = f"已恢复到事件 #{event_id} 修改前的版本"
                 else:
                     target.unlink(missing_ok=True)
+                    invalidate_read_cache([target])
                     action_desc = f"已删除事件 #{event_id} 新建的文件"
             except OSError as exc:
                 return 500, {"ok": False, "error": "write_failed", "message": f"回滚写入失败：{exc}"}
@@ -1795,6 +1835,12 @@ async def activity_checkpoint_rollback(request: Request) -> JSONResponse:
         is_protected_write_path=is_protected_write_path,
         is_protected_secret_file=is_protected_secret_file,
     )
+    if (
+        (status_code == 200 and body.get("ok"))
+        or bool(body.get("recovery_failed"))
+        or (status_code == 500 and body.get("error") == "write_failed")
+    ):
+        reset_read_cache()
     if status_code == 200 and body.get("ok"):
         dur_ms = max(0, int((time.monotonic() - t0) * 1000))
         record_activity(
@@ -3139,6 +3185,7 @@ def _read_file_sync(
     sid: str = "",
     cname: str = "",
     symbol: str = "",
+    force: bool = False,
 ) -> str:
     t0 = time.monotonic()
     target = _resolve_path(path)
@@ -3165,13 +3212,33 @@ def _read_file_sync(
                     detail = res[:500]
                 return res
             start_line, end_line = s_lo or 1, s_hi
-        res = _read_file_body(target, start_line, end_line, max_bytes)
+        if not sym_clean and not force and start_line >= 1:
+            dup_msg = check_duplicate_read(sid, target, start_line, end_line, force=force)
+            if dup_msg is not None:
+                status = "ok"
+                gate_sid = _scope_sid_for_path(sid, target)
+                record_file_read(gate_sid, target, start_line, end_line or 0)
+                line_hint = f"{line_hint} (去重跳过)"
+                return dup_msg
+        read_meta: dict[str, Any] = {}
+        res = _read_file_body(target, start_line, end_line, max_bytes, meta_out=read_meta)
         status = _classify_result_status(res)
         if status != "ok":
             detail = res[:500]
         else:
             gate_sid = _scope_sid_for_path(sid, target)
             record_file_read(gate_sid, target, start_line if start_line > 0 else 1, end_line or 0)
+            if read_meta.get("last_shown"):
+                record_read_cache(
+                    sid,
+                    target,
+                    int(read_meta.get("start_line") or 1),
+                    int(read_meta["last_shown"]),
+                    reached_eof=bool(read_meta.get("reached_eof")),
+                    sha16=str(read_meta.get("sha16") or ""),
+                    mtime_ns=read_meta.get("mtime_ns"),
+                    size=read_meta.get("size"),
+                )
             if sym_clean:
                 res += build_sibling_radar_hint(target, [sym_clean])
         return res
@@ -3198,6 +3265,7 @@ def _read_file_body(
     start_line: int = 1,
     end_line: int | None = None,
     max_bytes: int = MAX_READ_BYTES,
+    meta_out: dict[str, Any] | None = None,
 ) -> str:
     if not target.exists():
         return f"错误：文件不存在：{target}"
@@ -3322,10 +3390,14 @@ def _read_file_body(
     last_shown = start_line - 1
     truncated = False
     has_more = False
+    any_line_truncated = False
     line_count = 0
+    captured_mtime_ns: int | None = None
+    captured_size: int | None = None
 
     try:
         with target.open("r", encoding="utf-8", errors="replace") as f:
+            st_before = os.fstat(f.fileno())
             line_no = 0
             while True:
                 line_text, eof, line_cut = _read_bounded_line(f)
@@ -3339,6 +3411,7 @@ def _read_file_body(
                     has_more = True
                     break
                 if line_cut:
+                    any_line_truncated = True
                     line_text = line_text + " ... [单行过长已截断]"
                 formatted = f"{line_no:5d} | {line_text}"
                 encoded = formatted.encode("utf-8")
@@ -3356,10 +3429,15 @@ def _read_file_body(
                     last_shown = line_no
                     truncated = True
                     has_more = True
+                    any_line_truncated = True
                     break
                 out_lines.append(formatted)
                 used_bytes += encoded_len
                 last_shown = line_no
+            st_after = os.fstat(f.fileno())
+            if st_before.st_mtime_ns == st_after.st_mtime_ns and st_before.st_size == st_after.st_size:
+                captured_mtime_ns = st_after.st_mtime_ns
+                captured_size = st_after.st_size
     except OSError as exc:
         return f"错误：读取文件失败 {target}：{exc}"
 
@@ -3433,6 +3511,19 @@ def _read_file_body(
         result_lines.append(
             f"[CONTINUATION] {json.dumps(cont_payload, ensure_ascii=False, separators=(',', ':'))}"
         )
+    if (
+        meta_out is not None
+        and last_shown >= start_line
+        and not any_line_truncated
+        and captured_mtime_ns is not None
+        and captured_size is not None
+    ):
+        meta_out["start_line"] = start_line
+        meta_out["last_shown"] = last_shown
+        meta_out["reached_eof"] = not has_more
+        meta_out["sha16"] = sha16
+        meta_out["mtime_ns"] = captured_mtime_ns
+        meta_out["size"] = captured_size
     return redact_secrets("\n".join(result_lines)) + _build_rule_reminder_if_needed(target)
 
 
@@ -3444,20 +3535,21 @@ async def read_file(
     start_line: int = 1,
     end_line: int | None = None,
     symbol: str = "",
-    max_bytes: int = MAX_READ_BYTES,
+    max_bytes: int | None = None,
+    force: bool = False,
     ctx: Context | None = None,
 ) -> str:
-    """Read single or up to 6 text files in one call (water-filling byte budget).
-    - Single: `path` + optional `start_line` (negative reads tail lines), `end_line`, or `symbol` (e.g. `MyClass.method`).
-    - Batch: `files=[path_or_dict, ...]` where each dict supports `{path, start_line?, end_line?, symbol?, mode?}`.
-    - `mode`: `'content'` (default), `'outline'` (AST/symbol outline), or `'info'` (size/lines/encoding/newline metadata).
+    """Read 1 or up to 10 text files (water-filling budget: 64 KB single / 96 KB batch default). Unchanged re-reads (>=2 KB) auto-dedup unless `force=True`.
+    - Single: `path` + optional `start_line` (negative=tail), `end_line`, `symbol` (e.g. `Class.method`), `mode='content'|'outline'|'info'`.
+    - Batch: `files=[path_or_dict, ...]` (`{path, start_line?, end_line?, symbol?, mode?, force?}`).
     """
     sid, cname = _extract_session_info(ctx)
     m = str(mode or "content").strip().lower()
     if m not in {"content", "outline", "info"}:
         return f"错误：不支持的 mode='{mode}'，仅支持 'content'、'outline' 或 'info'。" + _collect_bg_job_notifications(sid, include_heartbeat=False)
     if files is not None:
-        res = await asyncio.to_thread(_batch_read_files_sync, files, max_bytes, sid, cname, m)
+        batch_budget = _DEFAULT_BATCH_READ_BYTES if max_bytes is None else max_bytes
+        res = await asyncio.to_thread(_batch_read_files_sync, files, batch_budget, sid, cname, m, force)
         if _is_tool_error_result(res):
             return res + _collect_bg_job_notifications(sid, include_heartbeat=False)
         first_p = ""
@@ -3469,15 +3561,16 @@ async def read_file(
                 first_p = str(item.get("path") or "").strip()
                 break
         gate_sid = _scope_sid_for_path(sid, first_p) if first_p else ""
-        return res + _collect_bg_job_notifications(sid, gate_sid=gate_sid)
+        return res + _collect_bg_job_notifications(sid, gate_sid=gate_sid, output_bytes=len(res.encode("utf-8", errors="ignore")))
     if not str(path or "").strip():
-        return "错误：请提供 `path`（单文件）或 `files`（批量最多 6 个文件）。" + _collect_bg_job_notifications(sid, include_heartbeat=False)
+        return f"错误：请提供 `path`（单文件）或 `files`（批量最多 {_MAX_BATCH_READ_FILES} 个文件）。" + _collect_bg_job_notifications(sid, include_heartbeat=False)
+    single_budget = MAX_READ_BYTES if max_bytes is None else max_bytes
     if m == "outline":
         res = await asyncio.to_thread(_get_file_outline_sync, path, 120, sid, cname)
     elif m == "info":
         res = await asyncio.to_thread(_get_file_info_sync, path, sid, cname)
     else:
-        res = await asyncio.to_thread(_read_file_sync, path, start_line, end_line, max_bytes, sid, cname, symbol)
+        res = await asyncio.to_thread(_read_file_sync, path, start_line, end_line, single_budget, sid, cname, symbol, force)
     if _is_tool_error_result(res):
         return res + _collect_bg_job_notifications(sid, include_heartbeat=False)
     gate_sid = _scope_sid_for_path(sid, path)
@@ -4745,7 +4838,9 @@ async def search_files(
 
 _MAX_BATCH_SEARCH_QUERIES = 8
 _MAX_BATCH_SEARCH_BYTES = 48 * 1024
-_MAX_BATCH_READ_FILES = 6
+_MAX_BATCH_READ_FILES = 10
+_DEFAULT_BATCH_READ_BYTES = 98304
+_MAX_BATCH_READ_BYTES = 262144
 _STACK_MARKERS = (
     "Package.swift",
     "Podfile",
@@ -5072,7 +5167,7 @@ def _inspect_project_sync(path: str, max_depth: int, max_entries: int, sid: str,
             f"{m.get('title', '') if isinstance(m, dict) else getattr(m, 'title', '')}"
             for m in memories
         ]
-        sections.append("## 近期项目记忆（前 5 条，可用 read_project_memory 读取）\n" + "\n".join(mem_lines))
+        sections.append("## 近期项目记忆（前 5 条，可用 project_memory 读取）\n" + "\n".join(mem_lines))
     tree_block = "\n".join(tree_lines) if tree_lines else "(空目录)"
     if truncated_tree:
         tree_block += f"\n... (已达最大条目数 {entry_cap})"
@@ -6034,10 +6129,11 @@ def _batch_read_files_sync(
     sid: str,
     cname: str,
     default_mode: str = "content",
+    force: bool = False,
 ) -> str:
     t0 = time.monotonic()
     if not isinstance(files, list) or not files:
-        return "错误：files 必须是非空列表（最多 6 个文件）。"
+        return f"错误：files 必须是非空列表（最多 {_MAX_BATCH_READ_FILES} 个文件）。"
 
     specs: list[dict[str, Any]] = []
     for item in files:
@@ -6046,7 +6142,7 @@ def _batch_read_files_sync(
         if isinstance(item, str):
             p = item.strip()
             if p:
-                specs.append({"path": p, "start_line": 1, "end_line": None, "symbol": "", "mode": default_mode})
+                specs.append({"path": p, "start_line": 1, "end_line": None, "symbol": "", "mode": default_mode, "force": force})
         elif isinstance(item, dict):
             p = str(item.get("path") or "").strip()
             if p:
@@ -6062,12 +6158,13 @@ def _batch_read_files_sync(
                 item_mode = str(item.get("mode") or default_mode).strip().lower()
                 if item_mode not in {"content", "outline", "info"}:
                     item_mode = default_mode
-                specs.append({"path": p, "start_line": sl, "end_line": el, "symbol": sym, "mode": item_mode})
+                item_force = bool(item.get("force", force))
+                specs.append({"path": p, "start_line": sl, "end_line": el, "symbol": sym, "mode": item_mode, "force": item_force})
 
     if not specs:
         return "错误：files 中未包含有效文件路径。"
 
-    budget = max(4096, min(_safe_int(total_max_bytes, 65536), 131072))
+    budget = max(4096, min(_safe_int(total_max_bytes, _DEFAULT_BATCH_READ_BYTES), _MAX_BATCH_READ_BYTES))
     parts: list[str] = [f"批量读取完成（共 {len(specs)} 个文件，总预算 {_human_size(budget)}，动态配额分配）"]
     if len(files) > _MAX_BATCH_READ_FILES:
         parts.append(f"[提示：超过上限，仅读取前 {_MAX_BATCH_READ_FILES} 个文件]")
@@ -6105,6 +6202,7 @@ def _batch_read_files_sync(
         future_reserved = sum(slot_budgets[idx:])
         max_this_slot = max(256, remaining_budget - future_reserved)
         slot_budget = min(remaining_budget, max(planned_slot, max_this_slot))
+        pending_cache_meta: dict[str, Any] | None = None
         try:
             item_mode = spec["mode"]
             if item_mode == "info":
@@ -6123,18 +6221,43 @@ def _batch_read_files_sync(
                             record_file_read(_scope_sid_for_path(sid, target), target, s_lo or 1, s_hi or 0)
                             body += build_sibling_radar_hint(target, [spec["symbol"]])
                 else:
-                    body = _read_file_body(target, sl, el, slot_budget)
-                    if _classify_result_status(body) == "ok":
-                        record_file_read(_scope_sid_for_path(sid, target), target, sl if sl > 0 else 1, el or 0)
+                    dup_msg = (
+                        check_duplicate_read(sid, target, sl, el, force=bool(spec.get("force")))
+                        if (not spec.get("force") and sl >= 1)
+                        else None
+                    )
+                    if dup_msg is not None:
+                        body = dup_msg
+                        record_file_read(_scope_sid_for_path(sid, target), target, sl, el or 0)
+                    else:
+                        read_meta: dict[str, Any] = {}
+                        body = _read_file_body(target, sl, el, slot_budget, meta_out=read_meta)
+                        if _classify_result_status(body) == "ok":
+                            record_file_read(_scope_sid_for_path(sid, target), target, sl if sl > 0 else 1, el or 0)
+                            if read_meta.get("last_shown"):
+                                pending_cache_meta = read_meta
         except Exception as exc:
             body = f"错误：读取文件异常：{exc}"
         mode_tag = f" [{spec['mode']}]" if spec["mode"] != "content" else ""
         block = f"\n=== [{idx}/{len(specs)}] {spec['path']}{mode_tag} ===\n{body}"
         b_len = len(block.encode("utf-8"))
         hard_cap = min(slot_budget, remaining_budget)
+        was_hard_capped = False
         if b_len > hard_cap:
             block = block.encode("utf-8")[:hard_cap].decode("utf-8", errors="ignore") + "\n... (单文件预算截断)"
             b_len = len(block.encode("utf-8"))
+            was_hard_capped = True
+        if pending_cache_meta is not None and not was_hard_capped:
+            record_read_cache(
+                sid,
+                target,
+                int(pending_cache_meta.get("start_line") or 1),
+                int(pending_cache_meta["last_shown"]),
+                reached_eof=bool(pending_cache_meta.get("reached_eof")),
+                sha16=str(pending_cache_meta.get("sha16") or ""),
+                mtime_ns=pending_cache_meta.get("mtime_ns"),
+                size=pending_cache_meta.get("size"),
+            )
         parts.append(block)
         remaining_budget = max(0, remaining_budget - b_len)
 
@@ -6281,6 +6404,7 @@ def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: 
 
         try:
             _atomic_write_text(target, content, exclusive=not overwrite)
+            invalidate_read_cache([target])
         except FileExistsError:
             return f"错误：文件已存在且 overwrite=False：{target}"
         except OSError as exc:
@@ -6596,6 +6720,7 @@ def _edit_file_sync(
 
         try:
             _atomic_write_text(target, updated, exclusive=False)
+            invalidate_read_cache([target])
         except OSError as exc:
             return f"错误：保存修改失败 {target}：{exc}"
 
@@ -6676,10 +6801,9 @@ async def edit_file(
     rollback_on_verify_fail: bool = False,
     ctx: Context | None = None,
 ) -> str:
-    """Atomically edit one file or up to 8 places across files (`edits`), with optional CAS (`expected_sha256`), immediate verification (`verify_command`), and rollback (`rollback_on_verify_fail=True`).
-    - Single edit: `path`, `old_text`, `new_text` (+ optional `replace_all`, `expected_replacements`, `start_line`, `end_line`, `expected_sha256`).
-    - Batch atomic edits (up to 8): `edits=[{path?, old_text, new_text, replace_all?, expected_replacements?, start_line?, end_line?, expected_sha256?}, ...]` (top-level `path` is used as default when an item omits `path`).
-    - Edit + verify in 1 round-trip: pass `verify_command` (e.g. `pytest`, `python3 -m py_compile ...`, `swift build`). Pre-validates command permission & safety before touching any file.
+    """Atomically edit 1 file or up to 16 places (`edits`), with optional `expected_sha256`, `verify_command`, and `rollback_on_verify_fail=True`.
+    - Single: `path`, `old_text`, `new_text` (+ optional `replace_all`, `expected_replacements`, `start_line`, `end_line`, `expected_sha256`).
+    - Batch (up to 16): `edits=[{path?, old_text, new_text, ...}]` (top-level `path` acts as default).
     """
     sid, cname = _extract_session_info(ctx)
     has_edits = edits is not None
@@ -6770,7 +6894,7 @@ async def edit_file(
         return res + _collect_bg_job_notifications(sid, gate_sid=gate_sid)
 
     if not str(path or "").strip():
-        return "错误：请提供 `path` + `old_text` + `new_text`（单处修改）或 `edits`（批量最多 8 处修改）。" + _collect_bg_job_notifications(sid, include_heartbeat=False)
+        return f"错误：请提供 `path` + `old_text` + `new_text`（单处修改）或 `edits`（批量最多 {_MAX_BATCH_EDITS} 处修改）。" + _collect_bg_job_notifications(sid, include_heartbeat=False)
 
     res = await asyncio.to_thread(
         _edit_file_sync,
@@ -6790,7 +6914,7 @@ async def edit_file(
     return res + _collect_bg_job_notifications(sid, gate_sid=_scope_sid_for_path(sid, path, remember=False))
 
 
-_MAX_BATCH_EDITS = 8
+_MAX_BATCH_EDITS = 16
 _MAX_BATCH_FILE_BYTES = 4 * 1024 * 1024
 _MAX_BATCH_TOTAL_BYTES = 16 * 1024 * 1024
 
@@ -7044,6 +7168,7 @@ def _batch_edit_files_sync(
             target = unique_targets[key][0]
             try:
                 _atomic_write_bytes(target, encoded_map[key])
+                invalidate_read_cache([target])
                 written.append((target, orig_bytes_map[key]))
             except Exception as exc:
                 rb_errors: list[str] = []
@@ -7052,6 +7177,7 @@ def _batch_edit_files_sync(
                         _atomic_write_bytes(prev_target, prev_bytes)
                     except Exception as rb_exc:
                         rb_errors.append(f"{prev_target}: {rb_exc}")
+                invalidate_read_cache([t for t, _ in written] + [target])
                 if rb_errors:
                     return (
                         f"错误：写入 {target} 失败（{exc}），自动回滚已写入文件时部分失败："
@@ -7203,6 +7329,7 @@ def _rollback_written_snapshots_sync(
                 continue
             try:
                 _atomic_write_bytes(fpath, orig_bytes)
+                invalidate_read_cache([fpath])
                 restored += 1
                 record_activity(
                     "rollback_file",
@@ -7743,7 +7870,6 @@ def _worktree_manage_sync(
         return "\n".join(msgs)
 
 
-@mcp.tool(annotations=EDIT_ANNOTATIONS)
 async def worktree_manage(
     action: str,
     repo_path: str = "",
@@ -7752,12 +7878,16 @@ async def worktree_manage(
     force: bool = False,
     ctx: Context | None = None,
 ) -> str:
-    """Manage isolated Git worktrees for Swarm parallel work (`list` and `diff` are read-only; `create`, `merge`, `remove` require edit permission; `remove` refuses dirty worktrees or unmerged branches unless `force=True`). Strictly scoped to `<repo_parent>/.web-ai-worktrees/<repo>-<name>` and `swarm/<name>` branches."""
+    """Manage isolated Git worktrees for parallel work (`list`/`diff`/`create`/`merge`/`remove`; opt-in via MCP_ENABLE_WORKTREE=1)."""
     sid, cname = _extract_session_info(ctx)
     res = await asyncio.to_thread(_worktree_manage_sync, action, repo_path, name, base_ref, force, sid, cname)
     is_err = _is_tool_error_result(res)
     gate_sid = _scope_sid_for_path(sid, repo_path, remember=False) if (not is_err and str(repo_path or "").strip()) else ""
     return res + _collect_bg_job_notifications(sid, gate_sid=gate_sid, include_heartbeat=not is_err)
+
+
+if ENABLE_WORKTREE:
+    mcp.tool(annotations=EDIT_ANNOTATIONS)(worktree_manage)
 
 
 def _format_swarm_snapshot(snap: dict[str, Any]) -> str:
@@ -7891,7 +8021,6 @@ def _swarm_board_sync(
     return "已清空并重置 Swarm 协作板。"
 
 
-@mcp.tool(annotations=EDIT_ANNOTATIONS)
 async def swarm(
     action: str,
     goal: str = "",
@@ -7906,7 +8035,7 @@ async def swarm(
     mentions: list[str] | None = None,
     ctx: Context | None = None,
 ) -> str:
-    """Coordinate multi-agent Swarm work on a shared local board rendered live in `/activity` (`status` is read-only; `init`, `update_task`, `post`, `clear` require edit permission)."""
+    """Coordinate multi-agent Swarm work on `/activity` (`status`/`init`/`update_task`/`post`/`clear`; opt-in via MCP_ENABLE_SWARM=1)."""
     sid, cname = _extract_session_info(ctx)
     res = await asyncio.to_thread(
         _swarm_board_sync,
@@ -7925,6 +8054,10 @@ async def swarm(
         cname,
     )
     return res + _collect_bg_job_notifications(sid, include_heartbeat=not _is_tool_error_result(res))
+
+
+if ENABLE_SWARM:
+    mcp.tool(annotations=EDIT_ANNOTATIONS)(swarm)
 
 
 # Backward-compatible Python alias (not registered as a duplicate MCP tool)
@@ -8450,7 +8583,7 @@ async def run_command(
     """Run local terminal command(s) with safety checks:
     - Single foreground: `command='...'` (`auto_background=True` promotes timeouts to background; `output_mode='digest'` folds build/test noise).
     - Parallel batch (up to 6): `commands=['cmd1', {'command': 'cmd2', 'cwd': '...'}]` (defaults to `output_mode='digest'`, `timeout_seconds=60`).
-    - Background job (>30s builds/tests): `command='...'`, `background=True` (or `interactive=True` for stdin via `control_background_job`). Returns `job_id` immediately; monitor via `wait_background_job`.
+    - Background job (>30s builds/tests): `command='...'`, `background=True` (or `interactive=True` for stdin). Returns `job_id` immediately; monitor/control via `background_job(action='wait'|'list'|'stop'|'input')`.
     """
     raw_mode = str(output_mode or "auto").strip().lower()
     if raw_mode not in {"auto", "raw", "digest"}:
@@ -8644,7 +8777,7 @@ async def run_command(
                 return (
                     f"命令运行超过 {timeout_seconds} 秒，已无缝转为后台任务：{promoted_job_id}（PID {proc.pid}，未终止进程）。\n"
                     f"工作目录：{workdir}\n"
-                    f"可先处理其他独立工作，或调用 wait_background_job(job_id=\"{promoted_job_id}\") 查看实时日志与结果。"
+                    f"可先处理其他独立工作，或调用 background_job(action=\"wait\", job_id=\"{promoted_job_id}\") 查看实时日志与结果。"
                     + _collect_bg_job_notifications(sid, gate_sid=gate_sid)
                 )
 
@@ -9265,7 +9398,7 @@ def _collect_bg_job_notifications(
                 state = "成功完成" if rc == 0 else f"异常结束（退出码 {rc}）"
                 notices.append(
                     f"[后台任务通知] {jid} 已{state}（耗时 {elapsed}s，命令：{short_cmd}），"
-                    f"请调用 wait_background_job(job_id=\"{jid}\", timeout_seconds=0) 读取完整日志结果。"
+                    f"请调用 background_job(action=\"wait\", job_id=\"{jid}\", timeout_seconds=0) 读取完整日志结果。"
                 )
         else:
             idle = _refresh_bg_job_output_activity(job, now_mono)
@@ -9276,7 +9409,7 @@ def _collect_bg_job_notifications(
                 elapsed = max(0, int(now_wall - float(job["started_at"])))
                 notices.append(
                     f"[⚠️ 后台任务疑似卡住] {jid} 已连续 {int(idle)}s 无新日志输出（总耗时 {elapsed}s，命令：{short_cmd}），"
-                    f"建议调用 wait_background_job(job_id=\"{jid}\", timeout_seconds=0) 检查状态或 control_background_job(job_id=\"{jid}\", action=\"stop\") 终止。"
+                    f"建议调用 background_job(action=\"wait\", job_id=\"{jid}\", timeout_seconds=0) 检查状态或 background_job(action=\"stop\", job_id=\"{jid}\") 终止。"
                 )
     bg_part = ("\n\n" + "\n".join(notices)) if notices else ""
     return bg_part + steering_notice + budget_notice + heartbeat
@@ -9528,7 +9661,7 @@ async def start_background_command(
         if running_count >= _MAX_RUNNING_BG_JOBS:
             return (
                 f"错误：当前运行中的后台任务已达上限（{_MAX_RUNNING_BG_JOBS} 个）。"
-                f"请先调用 wait_background_job() / control_background_job(action=\"stop\") 清理不再需要的任务后再启动。"
+                f"请先调用 background_job(action=\"list\") / background_job(action=\"stop\") 清理不再需要的任务后再启动。"
             )
 
         _prune_old_bg_jobs()
@@ -9622,13 +9755,13 @@ async def start_background_command(
         group_key=_background_activity_group(_BG_JOBS[job_id]),
     )
     rec_wait = job_profile["recommended_wait"]
-    interactive_hint = f"\n交互输入已开启，可随时调用 control_background_job(job_id=\"{job_id}\", action=\"input\", text=\"...\") 发送标准输入。" if interactive else ""
+    interactive_hint = f"\n交互输入已开启，可随时调用 background_job(action=\"input\", job_id=\"{job_id}\", text=\"...\") 发送标准输入。" if interactive else ""
     cmd_action_rule = match_action_rules("command", command, sid)
     return (
         f"已启动后台任务：{job_id}（PID {proc.pid}，类型：{job_profile['profile_label']}）\n"
         f"工作目录：{workdir}\n"
         f"可先并行处理其他独立读写任务，无需原地空等；任务结束或连续无新日志输出卡住时，后续任意工具返回末尾会自动附带通知。"
-        f"需要主动等待或查看日志时调用 wait_background_job(job_id=\"{job_id}\", timeout_seconds={rec_wait})。"
+        f"需要主动等待或查看日志时调用 background_job(action=\"wait\", job_id=\"{job_id}\", timeout_seconds={rec_wait})。"
         + interactive_hint
         + cmd_gate_msg
         + cmd_action_rule
@@ -9676,7 +9809,7 @@ async def send_job_input(
             if job.get("finished_at") is not None or stdin.is_closing():
                 return f"错误：后台任务 {key} 的标准输入管道已关闭。"
             if any((ord(ch) < 0x20 and ch not in ("\t", "\n", "\r")) or ord(ch) == 0x7F for ch in payload) or re.search(r"\r(?!\n)", text):
-                return "安全拦截：禁止通过 control_background_job(action='input') 发送控制字符或独立回车符（仅允许可见字符、Tab 与标准换行）。"
+                return "安全拦截：禁止通过 background_job(action='input') 发送控制字符或独立回车符（仅允许可见字符、Tab 与标准换行）。"
             # 将 CRLF 归一化为 LF 再同时用于安全校验与 stdin 写入，确保 Python 校验与 Unix 非 PTY Shell 解析完全一致
             normalized_payload = payload.replace("\r\n", "\n")
             prev_buf = str(job.get("stdin_line_buffer") or "")
@@ -9725,7 +9858,7 @@ async def send_job_input(
         project_hint=str(job.get("cwd") or ""),
         group_key=_background_activity_group(job),
     )
-    return f"已向后台任务 {key} 发送输入（{len(normalized_payload.encode('utf-8'))} bytes）。可调用 wait_background_job(job_id=\"{key}\", timeout_seconds=5) 查看最新输出。" + _collect_bg_job_notifications(sid, exclude_job_id=key, gate_sid=str(job.get("gate_session_id") or ""))
+    return f"已向后台任务 {key} 发送输入（{len(normalized_payload.encode('utf-8'))} bytes）。可调用 background_job(action=\"wait\", job_id=\"{key}\", timeout_seconds=5) 查看最新输出。" + _collect_bg_job_notifications(sid, exclude_job_id=key, gate_sid=str(job.get("gate_session_id") or ""))
 
 
 async def get_background_job(
@@ -9819,12 +9952,12 @@ async def get_background_job(
             job["last_stall_warn_mono"] = time.monotonic()
             header.append(
                 f"⚠️ 警告：该任务已连续 {int(idle_secs)} 秒无新日志输出（阈值 {stall_limit} 秒），可能已卡住或等待交互输入；"
-                f"如确认异常可调用 control_background_job(job_id=\"{key}\", action=\"stop\") 终止。"
+                f"如确认异常可调用 background_job(action=\"stop\", job_id=\"{key}\") 终止。"
             )
         else:
             header.append(
                 f"提示：任务仍在运行（距上次日志输出约 {int(idle_secs)} 秒，运行中仅展示最新 {eff_tail} 行以节省上下文），"
-                f"可先做其他独立工作或再次调用 wait_background_job(job_id=\"{key}\", timeout_seconds={rec_wait})。"
+                f"可先做其他独立工作或再次调用 background_job(action=\"wait\", job_id=\"{key}\", timeout_seconds={rec_wait})。"
             )
 
     extra = _collect_bg_job_notifications(sid, exclude_job_id=key, gate_sid=str(job.get("gate_session_id") or ""))
@@ -10019,7 +10152,6 @@ def _read_bg_job_output_sync(
     return redacted, idle_secs, 0
 
 
-@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def wait_background_job(
     job_id: str = "",
     job_ids: list[str] | str | None = None,
@@ -10029,7 +10161,7 @@ async def wait_background_job(
     output_mode: str = "digest",
     ctx: Context | None = None,
 ) -> str:
-    """Read-only background job monitor: list all jobs (when `job_id` & `job_ids` are empty), instant status snapshot (`timeout_seconds=0`), or long-poll wait for 1–6 jobs (wakes immediately on `any`/`all`, capped at 80s, returns digested/error-clustered output when finished)."""
+    """Internal compatibility helper (merged into `background_job` in v2.8.0)."""
     sid, cname = _extract_session_info(ctx)
     raw_ids: list[str] = []
     if job_id and str(job_id).strip():
@@ -10150,7 +10282,7 @@ async def wait_background_job(
                 job["last_stall_warn_mono"] = time.monotonic()
                 lines.append(
                     f"⚠️ 警告：已连续 {int(idle_secs)} 秒无新日志输出（阈值 {stall_limit} 秒{cpu_part}），可能卡住或等待输入；"
-                    f"可用 control_background_job(job_id=\"{jid}\", action=\"input\"|\"stop\") 干预。"
+                    f"可用 background_job(action=\"input\"|\"stop\", job_id=\"{jid}\") 干预。"
                 )
             elif eff_timeout == 0:
                 lines.append(
@@ -10159,7 +10291,7 @@ async def wait_background_job(
             elif poll_count >= 2:
                 lines.append(
                     f"运行中（第 {poll_count} 次轮询，距上次输出约 {int(idle_secs)} 秒，本轮新增日志 {delta_bytes} 字节{cpu_part}；"
-                    f"建议传 timeout_seconds=75 减少轮询，期间可穿插独立只读工作，若确认卡死可用 control_background_job(job_id=\"{jid}\", action=\"stop\") 终止）。"
+                    f"建议传 timeout_seconds=75 减少轮询，期间可穿插独立只读工作，若确认卡死可用 background_job(action=\"stop\", job_id=\"{jid}\") 终止）。"
                 )
             else:
                 lines.append(
@@ -10303,7 +10435,6 @@ async def stop_background_job(job_id: str, ctx: Context | None = None) -> str:
     return await _stop_background_job_impl(job_id, ctx=ctx)
 
 
-@mcp.tool(annotations=COMMAND_ANNOTATIONS)
 async def control_background_job(
     action: str,
     job_id: str,
@@ -10311,10 +10442,7 @@ async def control_background_job(
     append_newline: bool = True,
     ctx: Context | None = None,
 ) -> str:
-    """Control a running background job started by `run_command(background=True)`.
-    - `action='stop'`: terminate the process tree of `job_id`.
-    - `action='input'`: send `text` (with safety checks) to stdin of an `interactive=True` job.
-    """
+    """Internal compatibility helper (merged into `background_job` in v2.8.0)."""
     sid, _ = _extract_session_info(ctx)
     act = str(action or "").strip().lower()
     if act == "stop":
@@ -10322,6 +10450,45 @@ async def control_background_job(
     if act == "input":
         return await send_job_input(job_id=job_id, text=text, append_newline=append_newline, ctx=ctx)
     return f"错误：不支持的 action='{action}'，仅支持 'stop' 或 'input'。" + _collect_bg_job_notifications(sid, include_heartbeat=False)
+
+
+@mcp.tool(annotations=COMMAND_ANNOTATIONS)
+async def background_job(
+    action: str = "wait",
+    job_id: str = "",
+    job_ids: list[str] | str | None = None,
+    timeout_seconds: int = 55,
+    wait_for: str = "any",
+    tail_lines: int = 80,
+    output_mode: str = "digest",
+    text: str = "",
+    append_newline: bool = True,
+    ctx: Context | None = None,
+) -> str:
+    """Unified background job monitor & controller: `action='wait'` (default; empty IDs lists all, `timeout_seconds=0` snapshot, else long-poll 1–6 jobs), `'list'`, `'stop'` (kill process tree), or `'input'` (send stdin)."""
+    sid, _ = _extract_session_info(ctx)
+    act = str(action or "wait").strip().lower()
+    if act == "list":
+        return await list_background_jobs(ctx=ctx)
+    if act == "wait":
+        return await wait_background_job(
+            job_id=job_id,
+            job_ids=job_ids,
+            timeout_seconds=timeout_seconds,
+            wait_for=wait_for,
+            tail_lines=tail_lines,
+            output_mode=output_mode,
+            ctx=ctx,
+        )
+    if act in {"stop", "input"}:
+        return await control_background_job(
+            action=act,
+            job_id=job_id,
+            text=text,
+            append_newline=append_newline,
+            ctx=ctx,
+        )
+    return f"错误：不支持的 action='{action}'，仅支持 'wait'、'list'、'stop' 或 'input'。" + _collect_bg_job_notifications(sid, include_heartbeat=False)
 
 
 def _delegate_task_notifications(sid: str, task: dict[str, Any]) -> str:
@@ -11013,7 +11180,7 @@ def _list_project_memory_sync(
         return (
             f"项目：{project_root}\n"
             f"未发现本地跨会话记忆（已自动扫描 .web-ai-memory、MEMORY.md、memory-bank、Claude Code、Antigravity、Cursor、Trae、Qoder、ZCode、Cline、Windsurf 等）。\n"
-            f"可通过 save_project_memory 在该项目沉淀首条踩坑经验或决策记录。"
+            f"可通过 project_memory(action=\"save\", ...) 在该项目沉淀首条踩坑经验或决策记录。"
         )
 
     filtered = entries
@@ -11046,7 +11213,7 @@ def _list_project_memory_sync(
             lines.append(f"  摘要：{e.summary}")
     if len(filtered) > len(shown):
         lines.append(f"\n[还有 {len(filtered) - len(shown)} 条未显示，请传 query 精准筛选或调大 limit]")
-    lines.append("\n按需读取单条完整正文请调用：read_project_memory(memory_id=\"<上方ID>\", project_path=\"...\")")
+    lines.append("\n按需读取单条完整正文请调用：project_memory(action=\"read\", memory_id=\"<上方ID>\", project_path=\"...\")")
     return redact_secrets("\n".join(lines))
 
 
@@ -11101,7 +11268,7 @@ def _read_project_memory_sync(memory_id: str, project_path: str = "", sid: str =
             return f"错误：扫描项目记忆失败：{exc}"
 
     if not exact:
-        return f"错误：在项目 {project_root} 中未找到记忆 '{cleaned_id}'。请先调用 read_project_memory() 查看可用 ID。"
+        return f"错误：在项目 {project_root} 中未找到记忆 '{cleaned_id}'。请先调用 project_memory(action='list') 查看可用 ID。"
     if len(exact) > 1:
         ids = ", ".join(e.memory_id for e in exact[:6])
         return f"错误：'{cleaned_id}' 匹配到多条记忆（{ids}），请传入完整 memory_id。"
@@ -11131,7 +11298,6 @@ def _read_project_memory_sync(memory_id: str, project_path: str = "", sid: str =
     )
 
 
-@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def read_project_memory(
     memory_id: str = "",
     project_path: str = "",
@@ -11141,10 +11307,7 @@ async def read_project_memory(
     include_antigravity: bool = True,
     ctx: Context | None = None,
 ) -> str:
-    """Read or search cross-session, multi-agent project memories (.web-ai-memory, MEMORY.md, Claude Code, Antigravity, Cursor, Trae, Qoder, ZCode, Cline, Windsurf).
-    - Omit `memory_id` (pass optional `query`/`tag`): returns compact index only—never dumps full bodies.
-    - Pass `memory_id`: reads full content of that memory card.
-    """
+    """Internal compatibility helper (merged into `project_memory` in v2.8.0)."""
     sid, cname = _extract_session_info(ctx)
     if str(memory_id or "").strip():
         res = await asyncio.to_thread(_read_project_memory_sync, memory_id, project_path, sid, cname)
@@ -11189,6 +11352,7 @@ def _save_project_memory_sync(
     except Exception as exc:
         return f"错误：保存项目记忆失败：{exc}"
 
+    invalidate_read_cache([saved_path])
     record_activity(
         "save_project_memory",
         str(saved_path),
@@ -11199,10 +11363,9 @@ def _save_project_memory_sync(
         client_name=cname,
         project_hint=str(saved_path.parent.parent),
     )
-    return f"已保存项目记忆：{saved_id}\n路径：{saved_path}\n（换新会话、换账号或换其他网页 AI 后，可通过 read_project_memory 按需检索此记忆）"
+    return f"已保存项目记忆：{saved_id}\n路径：{saved_path}\n（换新会话、换账号或换其他网页 AI 后，可通过 project_memory 按需检索此记忆）"
 
 
-@mcp.tool(annotations=EDIT_ANNOTATIONS)
 async def save_project_memory(
     title: str,
     content: str,
@@ -11212,7 +11375,7 @@ async def save_project_memory(
     memory_id: str = "",
     ctx: Context | None = None,
 ) -> str:
-    """Save or update a structured project memory card (pitfalls, architecture decisions, environment quirks) inside <project_root>/.web-ai-memory/ for cross-session and cross-account reuse."""
+    """Internal compatibility helper (merged into `project_memory` in v2.8.0)."""
     sid, cname = _extract_session_info(ctx)
     perm_err = _check_permission(
         "save_project_memory",
@@ -11229,6 +11392,48 @@ async def save_project_memory(
     is_err = _is_tool_error_result(res)
     gate_sid = "" if is_err else _scope_sid_for_path(sid, project_path)
     return res + _collect_bg_job_notifications(sid, gate_sid=gate_sid, include_heartbeat=not is_err)
+
+
+@mcp.tool(annotations=EDIT_ANNOTATIONS)
+async def project_memory(
+    action: str = "",
+    project_path: str = "",
+    memory_id: str = "",
+    query: str = "",
+    tag: str = "",
+    limit: int = 25,
+    include_antigravity: bool = True,
+    title: str = "",
+    content: str = "",
+    category: str = "pitfall",
+    tags: str = "",
+    ctx: Context | None = None,
+) -> str:
+    """Read, search, or save cross-agent project memory cards (`.web-ai-memory/`). `action='list'` (index only), `'read'` (with `memory_id`), or `'save'` (with `title` + `content`); when omitted, auto-infers from `title`/`content`/`memory_id`."""
+    act = str(action or "").strip().lower()
+    if not act:
+        act = "save" if (title.strip() and content.strip()) else ("read" if memory_id.strip() else "list")
+    if act == "save":
+        return await save_project_memory(
+            title=title,
+            content=content,
+            project_path=project_path,
+            category=category,
+            tags=tags,
+            memory_id=memory_id,
+            ctx=ctx,
+        )
+    if act in {"list", "read"}:
+        return await read_project_memory(
+            memory_id=memory_id if act == "read" else "",
+            project_path=project_path,
+            query=query,
+            tag=tag,
+            limit=limit,
+            include_antigravity=include_antigravity,
+            ctx=ctx,
+        )
+    return f"错误：不支持的 action='{action}'，仅支持 'list'、'read' 或 'save'。"
 
 
 def _resolve_work_gate_sid(
@@ -11264,15 +11469,7 @@ async def work_gate(
     cwd: str = "",
     ctx: Context | None = None,
 ) -> str:
-    """Auto-Orchestrator guardrails & plan gate (v2.3.0):
-    All actions support optional `cwd` to target a specific project directory (defaults to the session's most recently accessed project).
-    - `action='status'`: view current phase (PLAN / EXECUTE / BLOCKED_NEED_USER), read/modified counts, test & review status.
-    - `action='submit_plan'`: submit structured plan (`goal`, `current_state`, `alternatives`, `sibling_scan`, `planned_files`, `verify_plan`) for automatic mechanical check + free high-thinking red-team review -> auto-unlocks EXECUTE when safe.
-    - `action='approve_plan'`: unlock BLOCKED_NEED_USER after explicit user confirmation.
-    - `action='mark_review'`: record independent read-only review outcome (`passed=True/False`, `summary=...`) for git commit gate.
-    - `action='bypass_commit'`: one-time emergency bypass for git commit gate (`reason=...`, logged to activity audit).
-    - `action='reset'`: reset targeted project scope gate state back to PLAN.
-    """
+    """Auto-Orchestrator gate (optional `cwd`): `status`, `submit_plan` (`goal`, `current_state`, `alternatives`, `sibling_scan`, `planned_files`, `verify_plan`), `approve_plan`, `mark_review` (`passed`, `summary`), `bypass_commit` (`reason`), or `reset`."""
     sid, cname = _extract_session_info(ctx)
     act = str(action or "status").strip().lower()
     cwd_clean = str(cwd or "").strip()
@@ -11727,6 +11924,8 @@ async def session_handoff(
             )
         except (OSError, ValueError) as exc:
             return f"错误：保存跨账号接力快照失败：{exc}" + _collect_bg_job_notifications(sid, include_heartbeat=False)
+        if md_path:
+            invalidate_read_cache([md_path])
         dur_ms = max(0, int((time.monotonic() - t0) * 1000))
         record_activity(
             "session_handoff",
@@ -11744,7 +11943,7 @@ async def session_handoff(
         )
         return (
             f"已保存项目 `{entry['project']}` 的跨账号接力快照（{entry['updated_at_iso']}）。"
-            f"{extra}\n切换新账号或新会话后，直接调用 `read_handoff(action='load', project='{entry['project']}')` 即可无缝接棒。"
+            f"{extra}\n切换新账号或新会话后，直接调用 `handoff(action='load', project='{entry['project']}')` 即可无缝接棒。"
             + _collect_bg_job_notifications(sid, gate_sid=save_gate_sid)
         )
 
@@ -11775,7 +11974,6 @@ async def session_handoff(
     return "错误：action 必须是 `load`、`save`、`list` 或 `clear` 之一。" + _collect_bg_job_notifications(sid, include_heartbeat=False)
 
 
-@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def read_handoff(
     action: str = "load",
     project: str = "",
@@ -11783,11 +11981,7 @@ async def read_handoff(
     include_antigravity: bool = False,
     ctx: Context | None = None,
 ) -> str:
-    """Read cross-account/cross-window handoff context (read-only).
-    - `action='load'` (default): restore saved handoff snapshot for `project` (or latest).
-    - `action='list'`: list all saved handoff snapshots.
-    - `action='recent'`: read project `HANDOFF.md` + git status/log (set `include_antigravity=True` for local brain plans).
-    """
+    """Internal compatibility helper (merged into `handoff` in v2.8.0)."""
     act = str(action or "load").strip().lower()
     if act == "recent":
         sid, _ = _extract_session_info(ctx)
@@ -11800,7 +11994,6 @@ async def read_handoff(
     return "错误：action 必须是 `load`、`list` 或 `recent` 之一。"
 
 
-@mcp.tool(annotations=EDIT_ANNOTATIONS)
 async def write_handoff(
     action: str = "save",
     project: str = "",
@@ -11815,10 +12008,7 @@ async def write_handoff(
     write_markdown: bool = False,
     ctx: Context | None = None,
 ) -> str:
-    """Save or clear cross-account / cross-window handoff snapshots (`~/.gemini-local-mcp/session_handoff.json` + optional `ACTIVE_SESSIONS.md`).
-    - `action='save'` (default): persist current goal, progress, pending items, and next step before switching accounts/tabs.
-    - `action='clear'`: remove saved handoff snapshot for `project` (or all if empty).
-    """
+    """Internal compatibility helper (merged into `handoff` in v2.8.0)."""
     act = str(action or "save").strip().lower()
     if act not in {"save", "clear"}:
         return "错误：action 必须是 `save` 或 `clear` 之一。"
@@ -11836,6 +12026,50 @@ async def write_handoff(
         write_markdown=write_markdown,
         ctx=ctx,
     )
+
+
+@mcp.tool(annotations=EDIT_ANNOTATIONS)
+async def handoff(
+    action: str = "load",
+    project: str = "",
+    project_path: str = "",
+    goal: str = "",
+    summary: str = "",
+    completed: list[str] | None = None,
+    pending: list[str] | None = None,
+    next_step: str = "",
+    modified_files: list[str] | None = None,
+    account_hint: str = "",
+    write_markdown: bool = False,
+    include_antigravity: bool = False,
+    ctx: Context | None = None,
+) -> str:
+    """Cross-window/cross-account session handoff: `action='load'` (default), `'list'`, `'recent'` (`HANDOFF.md` + git), `'save'`, or `'clear'`."""
+    act = str(action or "load").strip().lower()
+    if act in {"load", "list", "recent"}:
+        return await read_handoff(
+            action=act,
+            project=project,
+            project_path=project_path,
+            include_antigravity=include_antigravity,
+            ctx=ctx,
+        )
+    if act in {"save", "clear"}:
+        return await write_handoff(
+            action=act,
+            project=project,
+            goal=goal,
+            summary=summary,
+            completed=completed,
+            pending=pending,
+            next_step=next_step,
+            modified_files=modified_files,
+            project_path=project_path,
+            account_hint=account_hint,
+            write_markdown=write_markdown,
+            ctx=ctx,
+        )
+    return "错误：action 必须是 `load`、`list`、`recent`、`save` 或 `clear` 之一。"
 
 
 _LAN_ALLOWED_PATHS = frozenset(

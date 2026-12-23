@@ -5,7 +5,7 @@ description: Zero-external-CLI Swarm workflow for complex multi-module coding ta
 
 # Swarm Mode Workflow
 
-Use this workflow when a task spans multiple independent modules, files, or layers (for example: backend + frontend + tests, or parallel refactoring across subsystems). Do **not** use Swarm overhead for small single-file fixes.
+Use this workflow when a task spans multiple independent modules, files, or layers (for example: backend + frontend + tests, or parallel refactoring across subsystems). Do **not** use Swarm overhead for small single-file fixes. Note: `swarm` and `worktree_manage` are opt-in in v2.8.0+ — enable `MCP_ENABLE_SWARM_TOOLS=1` (or `MCP_ENABLE_SWARM=1` / `MCP_ENABLE_WORKTREE=1`) in `.env` before using them.
 
 ## Roles
 
@@ -28,6 +28,6 @@ Use this workflow when a task spans multiple independent modules, files, or laye
 2. **Initialize Board**: Call `swarm(action="init", goal="...", tasks=[{"id": "T1", "title": "...", "owner": "worker-api", "files": ["..."]}, ...])`.
 3. **Optional Branch Isolation**: If the change is experimental or touches sensitive shared code, call `worktree_manage(action="create", repo_path="...", name="<task-slug>")` so edits stay isolated on `swarm/<task-slug>`.
 4. **Dispatch Parallel Workers**: Spawn parallel subagents for independent tasks (e.g., design/implementation drafts for disjoint modules), updating `swarm(action="update_task", ...)` and `swarm(action="post", ...)` at milestones so progress is visible live in `/activity`.
-5. **Apply Atomically**: Use `edit_file(edits=[...], verify_command="...")` to apply coordinated edits across up to 8 files atomically with per-file rollback snapshots and immediate verification.
-6. **Verify & Review**: Run automated tests (`run_command` or `run_command(command="...", background=True)` + `wait_background_job`), then dispatch an independent `@verifier` subagent with the complete diff and test output. Fix any High/Medium issues and re-verify until `PASS`.
+5. **Apply Atomically**: Use `edit_file(edits=[...], verify_command="...")` to apply up to 16 coordinated edits atomically with per-file rollback snapshots and immediate verification.
+6. **Verify & Review**: Run automated tests (`run_command` or `run_command(command="...", background=True)` + `background_job(action="wait", ...)`), then dispatch an independent `@verifier` subagent with the complete diff and test output. Fix any High/Medium issues and re-verify until `PASS`.
 7. **Merge & Clean Up**: If a worktree was used, inspect via `worktree_manage(action="diff", ...)`, merge via `worktree_manage(action="merge", ...)`, and clean up via `worktree_manage(action="remove", ...)`. Mark all tasks `done` on `swarm`.

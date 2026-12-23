@@ -24,6 +24,12 @@ from mcp_server.file_utils import (
     _normalize_expected_sha256,
     _verify_expected_sha256,
 )
+from mcp_server.read_cache import (
+    check_duplicate_read,
+    invalidate_read_cache,
+    record_read_cache,
+    reset_read_cache,
+)
 from mcp_server.session_budget import (
     auto_save_compact_handoff,
     get_any_handoff_recommendation,
@@ -46,12 +52,16 @@ __all__ = [
     "_verify_expected_sha256",
     "auto_save_compact_handoff",
     "build_context_pack",
+    "check_duplicate_read",
     "execute_work_gate",
     "format_diagnostics_report",
     "get_any_handoff_recommendation",
     "get_latest_active_gate_sid",
+    "invalidate_read_cache",
     "is_code_mode_available",
+    "record_read_cache",
     "record_session_tool_output",
+    "reset_read_cache",
     "reset_session_budget",
     "run_check_diagnostics",
     "run_environment_doctor",

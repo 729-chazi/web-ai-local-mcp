@@ -1885,24 +1885,32 @@ def launch_watcher_login(account_id: str | None = None) -> dict[str, Any]:
 
 _LOCK_MODEL_RE = re.compile(r"^[A-Za-z0-9 ._+\-\u4e00-\u9fff]{1,32}$")
 _LOCK_MODEL_OFF_TOKENS = frozenset({"off", "none", "0", "false"})
+_LOCK_MODEL_INHERIT_TOKENS = frozenset({"default", "inherit"})
 
 
 def _sanitize_lock_model(raw: str | None) -> str:
     val = str(raw or "").strip()
-    if not val or val.lower() in _LOCK_MODEL_OFF_TOKENS:
+    if not val or val.lower() in _LOCK_MODEL_OFF_TOKENS or val.lower() in _LOCK_MODEL_INHERIT_TOKENS:
         return ""
     if not _LOCK_MODEL_RE.match(val):
         return ""
     return val
 
 
+def get_default_headless_lock_model() -> str:
+    """Return sanitized local MCP_HEADLESS_LOCK_MODEL default (empty string if unset or off)."""
+    return _sanitize_lock_model(os.environ.get("MCP_HEADLESS_LOCK_MODEL", ""))
+
+
 def _normalize_explicit_lock_model(raw: str | None) -> str | None:
-    """Return None when unspecified (inherit env), 'off' when explicitly disabled, or sanitized model name."""
+    """Return None when unspecified, '' when explicitly inheriting env default ('default'/'inherit'), 'off' when disabled, or sanitized model name."""
     if raw is None:
         return None
     val = str(raw).strip()
     if not val or val.lower() in _LOCK_MODEL_OFF_TOKENS:
         return "off"
+    if val.lower() in _LOCK_MODEL_INHERIT_TOKENS:
+        return ""
     if not _LOCK_MODEL_RE.match(val):
         return None
     return val
@@ -1912,7 +1920,7 @@ def _restore_persisted_lock_model(raw: Any) -> str:
     if raw is None:
         return ""
     val = str(raw).strip()
-    if not val:
+    if not val or val.lower() in _LOCK_MODEL_INHERIT_TOKENS:
         return ""
     if val.lower() in _LOCK_MODEL_OFF_TOKENS:
         return "off"
@@ -1920,9 +1928,11 @@ def _restore_persisted_lock_model(raw: Any) -> str:
 
 
 def _resolve_effective_lock_model(explicit: str | None, session_val: str = "") -> str:
-    """Resolve final lock_model string sent to worker ('off' disables even when env is set)."""
+    """Resolve final lock_model string sent to worker ('off' disables even when env is set; '' explicitly inherits env)."""
     if explicit == "off":
         return "off"
+    if explicit == "":
+        return _get_env_lock_model()
     if explicit:
         return explicit
     sess_clean = _restore_persisted_lock_model(session_val)
@@ -1934,7 +1944,7 @@ def _resolve_effective_lock_model(explicit: str | None, session_val: str = "") -
 
 
 def _get_env_lock_model() -> str:
-    return _sanitize_lock_model(os.environ.get("MCP_HEADLESS_LOCK_MODEL", ""))
+    return get_default_headless_lock_model()
 
 
 def register_watched_session(
@@ -2028,8 +2038,18 @@ def register_watched_session(
                     existing["last_status"] = "watching"
             existing["last_seen"] = int(now)
             if has_lock_model and clean_lock_model != existing.get("lock_model", ""):
-                existing["lock_model"] = clean_lock_model
-                changed = True
+                existing_lock = str(existing.get("lock_model") or "")
+                # Explicit 'inherit'/'default' (clean_lock_model == "") is a no-op when
+                # the session already resolves to the current env default (e.g. after
+                # trigger_headless_resume persisted effective_lock_model), preventing
+                # routine 45s heartbeats from wiping idle/error backoff.
+                if not (
+                    clean_lock_model == ""
+                    and existing_lock != "off"
+                    and _resolve_effective_lock_model(None, existing_lock) == _get_env_lock_model()
+                ):
+                    existing["lock_model"] = clean_lock_model
+                    changed = True
             if title and title.strip()[:120] != existing.get("title"):
                 existing["title"] = str(title).strip()[:120]
                 changed = True

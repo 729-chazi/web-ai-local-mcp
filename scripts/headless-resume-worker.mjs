@@ -1584,7 +1584,7 @@ async function tryAutoApproveInHeadless(cdp) {
       const REJECT_EN_RE = /^(?:cancel|deny|decline|reject|don'?t\\s+allow|do\\s+not\\s+allow|skip|dismiss|not\\s+now)\\b/i;
       const HARD_FORBIDDEN_RE = /(?:删除对话|删除此对话|delete\\s+chat|断开连接|移除连接|disconnect|remove\\s+app|退出登录|sign\\s+out)/i;
       const BROWSER_PERM_RE = /(?:cookie|通知权限|桌面通知|browser\\s+notifications?|剪贴板|clipboard|摄像头|camera|麦克风|microphone|位置信息|获取位置|geolocation)/i;
-      const STRONG_MCP_RE = /(?:web\\s*ai\\s*local\\s*mcp|web-ai-local-mcp|local\\s*mcp|\\bmcp\\b|工具调用|调用工具|扩展程序|关联应用|connected\\s+app|search_files|list_files|batch_read|get_pending_task|report_task_done|work_gate|save_project_memory|run_command|edit_file|write_file|read_file|tool\\s+call)/i;
+      const STRONG_MCP_RE = /(?:web\\s*ai\\s*local\\s*mcp|web-ai-local-mcp|local\\s*mcp|\\bmcp\\b|工具调用|调用工具|扩展程序|关联应用|connected\\s+app|search_files|list_files|batch_read|get_pending_task|report_task_done|work_gate|background_job|project_memory|handoff|check_diagnostics|build_context_pack|run_readonly_script|codegraph_explore|save_project_memory|run_command|edit_file|write_file|read_file|tool\\s+call)/i;
       const POSITIVE_RE = /(?:web\\s*ai\\s*local\\s*mcp|web-ai-local-mcp|local\\s*mcp|\\bmcp\\b|工具|tool|扩展|extension|关联应用|connected\\s+app|是否允许|请求使用|请求权限|需要您的许可|需要许可|想要使用|运行|执行|调用|访问|wants?\\s+to\\s+(?:use|run|call|access)|allow\\s+.+\\s+to|confirm\\s+action|permission)/i;
       const ICON_RE = /(?:^|\\s)(?:mat-icon|material-icons|material-symbols|google-symbols|google-material-icons)/;
 

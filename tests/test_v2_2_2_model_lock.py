@@ -272,7 +272,7 @@ class TestModelLockV222(unittest.TestCase):
         self.assertIn("model_downgraded", worker_src)
 
         userscript_src = (repo_root / "scripts" / "gemini-mcp-auto-resume.user.js").read_text(encoding="utf-8")
-        self.assertIn("// @version      1.7.15", userscript_src)
+        self.assertIn("// @version      1.7.16", userscript_src)
         self.assertIn("defaultModelLockTarget: 'Pro 高'", userscript_src)
         self.assertIn('gem-menu-item[value="thinking_level"]', userscript_src)
         self.assertIn("parseModelTarget", userscript_src)

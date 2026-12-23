@@ -11,7 +11,7 @@ A lightweight, **zero-domain, zero-OAuth, on-demand** **Streamable HTTP MCP brid
 
 Don't want to configure anything manually? Copy and paste one of the prompts below into **Antigravity, Claude Code, Codex, or Cursor**:
 
-### Option A — Fresh Install (v2.6.1)
+### Option A — Fresh Install (v2.8.0)
 
 ```text
 Please install and set up https://github.com/729-chazi/web-ai-local-mcp on my Mac so I can connect Web AI (such as Gemini Web Custom MCP) to my local projects:
@@ -22,17 +22,17 @@ Please install and set up https://github.com/729-chazi/web-ai-local-mcp on my Ma
 5. Test launching it and walk me through:
    - pasting the generated https://...trycloudflare.com/mcp/<secret> URL into Gemini Web (+ Custom) and setting permissions to "Always allow";
    - opening http://127.0.0.1:8765/activity in my browser;
-   - optionally installing the v1.7.14 Tampermonkey auto-resume & auto-approve script via http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js and turning on macOS Seatbelt sandbox / Headless Multi-Account Auto-Resume in the /activity Settings panel.
+   - optionally installing the v1.7.16 Tampermonkey auto-resume & auto-approve script via http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js and turning on macOS Seatbelt sandbox / Headless Multi-Account Auto-Resume in the /activity Settings panel.
 ```
 
 ### Option B — Upgrade Existing Setup & Enable Multi-Account Headless Auto-Resume
 
 ```text
-Please upgrade my local web-ai-local-mcp installation to the latest v2.6.1 release and help me enable the new features:
+Please upgrade my local web-ai-local-mcp installation to the latest v2.8.0 release and help me enable the new features:
 1. Pull the latest main branch (or sync my runtime directory), verify Python dependencies, and restart the local server cleanly once no delegated AI requests, background jobs, or writes are running.
-2. Confirm http://127.0.0.1:8765/activity shows v2.6.1 and http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js serves v1.7.14.
+2. Confirm http://127.0.0.1:8765/activity shows v2.8.0 and http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js serves v1.7.16.
 3. Walk me step-by-step through:
-   - opening http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js in EACH Chrome profile window I use for Gemini Web to update Tampermonkey to v1.7.14 (auto-routes by Google email + auto-approves MCP tool permission prompts);
+   - opening http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js in EACH Chrome profile window I use for Gemini Web to update Tampermonkey to v1.7.16 (auto-routes by Google email + auto-approves MCP tool permission prompts);
    - logging into each headless watcher account one by one in /activity Settings and pressing Cmd+Q to fully quit each dedicated login Chrome window on macOS;
    - optionally enabling the macOS Seatbelt sandbox toggle and generating a mobile read-only monitor link / QR code in /activity Settings.
 ```
@@ -58,7 +58,7 @@ Built on standard **MCP Streamable HTTP** (with a 32-character random path secre
 - **Cross-Drive & External SSD Friendly**: Set `LOCAL_MCP_WORKSPACE` to an external volume (e.g. `/Volumes/MySSD/Projects`) with automatic mount checks on startup, while still allowing cross-drive reads (such as `~/Library/Developer/Xcode/`).
 - **Async Commands & Long-Running Background Jobs**:
   - `run_command` executes asynchronously via `asyncio.create_subprocess_exec` (supporting parallel `commands` pools, `background=True` for long builds, and `interactive=True` for stdin jobs) with timeout process-group cleanup so one busy chat never blocks another;
-  - `wait_background_job` (read-only long-poll wait/inspect/list) and `control_background_job` (`input`/`stop`) handle long builds (`xcodebuild`, `swift test`) without hitting tunnel timeouts or spamming `for/sleep` polling loops.
+  - `background_job` (`wait`/`list`/`input`/`stop`) handles long builds (`xcodebuild`, `swift test`) without hitting tunnel timeouts or spamming `for/sleep` polling loops.
 - **Project-Grouped Live Diff Monitor (`/activity`), One-Click Doctor & Zero-Restart Workspace Hot-Switch**:
   - Strictly restricted to direct localhost requests (`127.0.0.1` / `localhost` / `[::1]`) — any proxied/Cloudflare request receives `403 Forbidden`, unless you explicitly generate a tokenized **Mobile Read-Only** share link / QR code in Settings (strictly read-only, all write/settings/admin routes blocked);
   - Built-in **One-Click Environment Doctor** (deterministic checks for Python/venv, workspace disk space, `.mcp_secret`/`.env` permissions, CLI toolchain, Seatbelt sandbox, concurrency state, and headless watcher) and **Zero-Restart Workspace Hot-Switch** (safely switch `LOCAL_MCP_WORKSPACE` live for the active runtime & hot-restarts when no background jobs or active writes are running, without rotating your tunnel URL or modifying `.env`);
@@ -160,9 +160,9 @@ Open `http://127.0.0.1:8765/activity` → **Settings** → **Mobile Read-Only Li
 3. **Running multiple chats or multiple Google accounts simultaneously**
    Multiple chats and even multiple Google accounts (in different browser profiles) can share the same running tunnel URL. Work on separate projects in parallel chats and avoid editing the same file or running two `xcodebuild` jobs at the exact same time.
 4. **MCP tools temporarily missing in automated wakeup turns after context compaction (Gemini Web)**
-   In very long Gemini Web sessions that trigger automatic context compaction, internal automated wakeup turns (such as after a background subagent completes) may temporarily lose custom MCP tool declarations and fail with tool-not-found errors. Sending any regular user message immediately re-syncs the MCP connector (no need to manually `@` mention it). For smooth multi-step autonomous runs, open a fresh chat once a session gets very long and use `read_project_memory` or `read_handoff` to carry context over cleanly.
+   In very long Gemini Web sessions that trigger automatic context compaction, internal automated wakeup turns (such as after a background subagent completes) may temporarily lose custom MCP tool declarations and fail with tool-not-found errors. Sending any regular user message immediately re-syncs the MCP connector (no need to manually `@` mention it). For smooth multi-step autonomous runs, open a fresh chat once a session gets very long and use `project_memory` or `handoff` to carry context over cleanly.
 
-## Exposed MCP Tools (v2.7.0 — 25 Default / 28 Opt-In)
+## Exposed MCP Tools (v2.8.0 — 20 Default / 25 Opt-In)
 
 | Tool | Mode | Description |
 | :--- | :---: | :--- |
@@ -172,25 +172,22 @@ Open `http://127.0.0.1:8765/activity` → **Settings** → **Mobile Read-Only Li
 | `build_context_pack` | RO | One-shot focused context packer combining codegraph overview, upstream callers, and exact AST/outline symbol slices within `max_bytes` (also registers packed ranges for Read-Before-Edit) |
 | `run_readonly_script` | RO | Isolated read-only Python Code Mode sandbox (`pydantic-monty`) exposing whitelisted read-only host helpers (`list_files`, `read_text`, `search_text`, `file_outline`, `codegraph`) for multi-step cross-file audits in 1 turn |
 | `list_files` | RO | List files and folders (cross-drive supported) |
-| `read_file` | RO | Unified file reader: single or batch `files` (up to 6 with water-filling budget), `symbol` direct read (with fuzzy suggestions on miss), negative `start_line` tail read, `mode="outline"` (AST/heading outline), and `mode="info"` (metadata) |
+| `read_file` | RO | Unified file reader: single or batch `files` (up to 10 with 96 KB default water-filling budget), session duplicate-read dedup (`force=True` to bypass), `symbol` direct read, negative `start_line` tail read, `mode="outline"`, and `mode="info"` |
 | `search_files` | RO | Unified search: single or batch `queries` (up to 8 concurrent), `mode="matches"` (with `context_lines`), `mode="files"`, and `mode="symbols"` (directly reads enclosing AST symbol bodies) |
 | `write_file` | RW | Create or overwrite a UTF-8 text file (auto-creates parent directories, records diff & rollback snapshot) |
-| `edit_file` | RW | Unified atomic editor: single replace or batch `edits` (up to 8 across files, optional top-level default `path`), plus optional `verify_command` + `rollback_on_verify_fail=True` |
+| `edit_file` | RW | Unified atomic editor: single replace or batch `edits` (up to 16 across files, optional top-level default `path`), plus optional `verify_command` + `rollback_on_verify_fail=True` |
 | `run_command` | RW | Async local shell execution: single command, parallel `commands` pool (up to 6), `background=True` / `interactive=True` long-running jobs, `output_mode="auto"` (spill-redacted digest), and optional macOS Seatbelt sandbox |
-| `wait_background_job` | RO | Unified background-job observer: long-poll wait for 1–6 jobs (`wait_for="any"\|"all"`), instant snapshot (`timeout_seconds=0`), or list all jobs when `job_id`/`job_ids` are omitted |
-| `control_background_job` | RW | Control a running background job: `action="stop"` (clean process-group termination) or `action="input"` (write stdin to an interactive job) |
+| `background_job` | RW | Unified background-job monitor & controller: `action="wait"` (list all if empty, `timeout_seconds=0` snapshot, or long-poll 1–6 jobs), `"list"`, `"stop"`, or `"input"` |
 | `read_image` | RO | Read local images (PNG/JPG/WebP/GIF) as standard MCP `ImageContent` with macOS `sips` resizing; supports `question` + `LOCAL_MCP_VISION_CMD` hook for text-only clients |
 | `capture_simulator` | RO | Capture a booted macOS iOS Simulator screenshot (with optional vision inspection) |
 | `capture_web_page` | RO | Capture a headless Chrome web page screenshot and collect console/network errors in one call |
 | `ask_local_ai` | RO | Ask a local multimodal AI to inspect screenshots, images, PDFs, or text files (`prompt`+`files` or batch `tasks`) via `LOCAL_MCP_EXTERNAL_AI_CMD` or built-in headless AI Studio Web |
 | `skills` | RO | Discover (`name=""`) or read (`name="..."`) local/project `SKILL.md` skills and `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` |
-| `read_project_memory` | RO | Discover (`memory_id=""`) or read (`memory_id="..."`) cross-agent project memories |
-| `save_project_memory` | RW | Save or update a structured project memory card under `.web-ai-memory/` |
-| `read_handoff` | RO | Read cross-window/cross-account handoff snapshots (`action="load"\|"list"\|"recent"`) |
-| `write_handoff` | RW | Save or clear a structured session handoff snapshot (`action="save"\|"clear"`) |
-| `worktree_manage` | RW | Manage isolated Git worktrees (`list`, `diff`, `create`, `merge`, `remove`) |
-| `swarm` | RW | Shared multi-agent task/message board rendered live in `/activity` |
+| `project_memory` | RW | Unified cross-agent project memory manager (`.web-ai-memory/`): `action="list"`, `"read"` (by `memory_id`), or `"save"` |
+| `handoff` | RW | Unified cross-window/cross-account session handoff: `action="load"`, `"list"`, `"recent"` (`HANDOFF.md` + git), `"save"`, or `"clear"` |
 | `work_gate` | RW | Auto-Orchestrator plan/review/commit guardrail state machine (`status`, `submit_plan`, `approve_plan`, `mark_review`, `bypass_commit`, `reset`) |
+| `worktree_manage` *(opt-in)* | RW | Only exposed when `MCP_ENABLE_WORKTREE=1` or `MCP_ENABLE_SWARM_TOOLS=1`; manages isolated Git worktrees |
+| `swarm` *(opt-in)* | RW | Only exposed when `MCP_ENABLE_SWARM=1` or `MCP_ENABLE_SWARM_TOOLS=1`; shared multi-agent board rendered live in `/activity` |
 | `run_admin_command` *(opt-in)* | RW | Only exposed when `MCP_ALLOW_GUI_SUDO=1`; runs macOS admin commands via native confirmation + password/Touch ID dialog |
 | `get_pending_task` *(opt-in)* | RO | Only exposed when `MCP_ENABLE_DELEGATE=1`; claims the next delegated task from local agents |
 | `report_task_done` *(opt-in)* | RW | Only exposed when `MCP_ENABLE_DELEGATE=1`; submits the structured completion report for a claimed delegated task |
@@ -229,12 +226,12 @@ To keep expectations realistic, here is what `web-ai-local-mcp` **cannot do** an
 1. **No interactive TTY / TUI / stdin prompts**: Commands run in non-interactive subprocesses without a PTY. You cannot run `vim`, `htop`, interactive `ssh`, or CLIs that pause for `y/N` or password prompts—pass non-interactive flags (`-y`, `--yes`, `--non-interactive`) instead.
 2. **Gemini Web strips MCP `ImageContent` image blocks natively**: Although `read_image` returns standard MCP `ImageContent`, Gemini Web's Custom MCP client currently drops image blocks and only delivers text to the model. **Workaround**: either paste/upload screenshots manually in chat, or configure the optional **`LOCAL_MCP_VISION_CMD`** local vision bridge in `.env` (specifically designed for this limitation) so `read_image(path, question=...)` returns a structured visual inspection text report automatically (clients that natively support MCP `ImageContent`, such as Claude Desktop/Code, can view images directly without configuring a bridge).
 3. **Not a GUI / mouse / keyboard automation tool**: It cannot click UI elements, solve CAPTCHAs, or drive desktop windows directly. Automated app/device testing must be driven via CLI toolchains (`xcodebuild`, `xcrun devicectl`, `xcrun simctl`, Playwright, etc.) that emit structured text or JSON logs.
-4. **Web timeouts, output caps, and concurrency limits**: Synchronous `run_command` calls default to a 120s timeout—long builds/tests must use `run_command(background=True)` + `wait_background_job` (capped at 10 concurrent running jobs). File reads and command outputs are truncated for context safety and are not meant for dumping tens of megabytes of raw logs.
+4. **Web timeouts, output caps, and concurrency limits**: Synchronous `run_command` calls default to a 120s timeout—long builds/tests must use `run_command(background=True)` + `background_job(action="wait", ...)` (capped at 10 concurrent running jobs). File reads and command outputs are truncated for context safety and are not meant for dumping tens of megabytes of raw logs.
 5. **Ephemeral URL on every restart (not for 24/7 hosting)**: Cloudflare Quick Tunnel assigns a fresh random `trycloudflare.com` URL on every launch. Because Gemini Web does not allow editing an existing Custom MCP URL, you must delete the old entry and re-add the new URL after each restart. There is no OAuth layer, so do not leave it running unattended 24/7.
 6. **Gemini Web context-compaction edge case**: In very long Gemini Web chats that trigger automatic context compaction, internal automated wakeup turns (e.g. after a subagent completes) may temporarily lose custom MCP tool declarations until you send a regular message or start a fresh chat.
 7. **Text-only file editing & protected paths**: `read_file`, `edit_file`, and `write_file` handle UTF-8 text files only (binary formats like PDF/DOCX/PPTX/images require running local scripts via `run_command`). Built-in guardrails block modifying protected OS directories, `.env.secrets`, `.mcp_secret`, and destructive shell commands.
 8. **Platform differences**: Windows supports file tools, PowerShell execution, process-tree cleanup, secrets isolation, and `/activity` Explorer reveal, but `run_admin_command` (native GUI elevation prompt) and `read_image`'s `sips` auto-resizing are macOS-only.
-9. **No native MCP Tasks protocol yet**: The upstream Python `mcp` SDK does not yet expose native MCP Tasks decorators; async jobs currently rely on `run_command(background=True)`, `wait_background_job`, and `control_background_job`.
+9. **No native MCP Tasks protocol yet**: The upstream Python `mcp` SDK does not yet expose native MCP Tasks decorators; async jobs currently rely on `run_command(background=True)` and `background_job`.
 
 ## License
 

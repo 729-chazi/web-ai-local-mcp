@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini Web MCP 自动续接 (Web AI Local MCP Auto-Resume)
 // @namespace    https://github.com/729-chazi/web-ai-local-mcp
-// @version      1.7.15
-// @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号自动续接，支持普通对话前台短租约直发、前台有草稿时暂停续接防偷发、后台自动移交本机无头 Chrome 守护、无头处理中胶囊持久锁定防撞车、完成后一键刷新查看、长对话防压缩提醒与一键换新窗接力，以及自动附带 @Web AI Local MCP 蓝标、模型锁定（对话模式严格锁目标模型与思考档位、任务模式自动降级锁基础模型防误拦发送）与 MCP 权限弹窗自动确认。
+// @version      1.7.16
+// @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号自动续接，支持普通对话前台短租约直发、前台有草稿时暂停续接防偷发、后台自动移交本机无头 Chrome 守护、无头处理中胶囊持久锁定防撞车、完成后一键刷新查看、长对话防压缩提醒与一键换新窗接力，以及自动附带 @Web AI Local MCP 蓝标、模型锁定（自动继承本机默认配置、对话模式严格锁思考档位、任务模式自动降级锁基础模型防误拦）与 MCP 权限弹窗自动确认。
 // @author       web-ai-local-mcp
 // @match        https://gemini.google.com/*
 // @grant        GM_xmlhttpRequest
@@ -27,6 +27,8 @@
     autoApproveStorageKey: 'web_ai_local_mcp_auto_approve_enabled',
     modelLockStorageKey: 'web_ai_local_mcp_model_lock_enabled',
     modelLockTargetStorageKey: 'web_ai_local_mcp_model_lock_target',
+    modelLockUserCustomizedStorageKey: 'web_ai_local_mcp_model_lock_user_customized',
+    serverDefaultModelLockStorageKey: 'web_ai_local_mcp_server_default_lock_model',
     modelLockMigratedStorageKey: 'web_ai_local_mcp_model_lock_migrated_v176',
     pendingHandoffStorageKey: 'web_ai_local_mcp_pending_handoff_v1',
     handoffPromptText: '读取接力快照并继续当前任务',
@@ -50,7 +52,13 @@
     }
     localStorage.setItem(CONFIG.modelLockMigratedStorageKey, '1');
   }
-  let modelLockTarget = storedModelLockTarget || CONFIG.defaultModelLockTarget;
+  let storedServerDefaultModel = (localStorage.getItem(CONFIG.serverDefaultModelLockStorageKey) || '').trim();
+  let modelLockUserCustomized =
+    localStorage.getItem(CONFIG.modelLockUserCustomizedStorageKey) === '1'
+    || (Boolean(storedModelLockTarget) && storedModelLockTarget !== CONFIG.defaultModelLockTarget);
+  let modelLockTarget = modelLockUserCustomized
+    ? (storedModelLockTarget || CONFIG.defaultModelLockTarget)
+    : (storedServerDefaultModel || storedModelLockTarget || CONFIG.defaultModelLockTarget);
   let consecutiveCount = 0;
   let autoApproveCount = 0;
   let modelLockSwitchCount = 0;
@@ -274,18 +282,84 @@
     if (!route) return true;
     return !isDelegateOwnedRoute(route);
   }
+  function getBridgeReportedLockModel(allowInheritToken = false) {
+    if (!modelLockEnabled) return '';
+    if (typeof modelLockUserCustomized !== 'undefined' && !modelLockUserCustomized) {
+      return allowInheritToken ? 'inherit' : null;
+    }
+    return typeof getEffectiveModelLockTarget === 'function' ? getEffectiveModelLockTarget() : modelLockTarget;
+  }
+
+  function applyServerDefaultLockModel(rawDefault) {
+    if (typeof rawDefault !== 'string') return;
+    const serverDefault = rawDefault.trim().slice(0, 32);
+    const isCustomized = typeof modelLockUserCustomized !== 'undefined' ? modelLockUserCustomized : false;
+    if (!serverDefault) {
+      if (typeof storedServerDefaultModel !== 'undefined') {
+        storedServerDefaultModel = '';
+      }
+      try {
+        if (typeof localStorage !== 'undefined' && CONFIG.serverDefaultModelLockStorageKey) {
+          localStorage.removeItem(CONFIG.serverDefaultModelLockStorageKey);
+        }
+      } catch (_) {}
+      if (!isCustomized) {
+        const fallbackTarget = (typeof storedModelLockTarget !== 'undefined' && storedModelLockTarget)
+          ? storedModelLockTarget
+          : CONFIG.defaultModelLockTarget;
+        if (fallbackTarget && fallbackTarget !== modelLockTarget) {
+          modelLockTarget = fallbackTarget;
+          if (typeof inferredTaskModeRoute !== 'undefined') inferredTaskModeRoute = '';
+          if (typeof resetPassiveNotFoundBackoff === 'function') resetPassiveNotFoundBackoff();
+          if (typeof updateModelLockBtn === 'function') updateModelLockBtn();
+        }
+      }
+      return;
+    }
+    if (typeof storedServerDefaultModel !== 'undefined') {
+      storedServerDefaultModel = serverDefault;
+    }
+    try {
+      if (typeof localStorage !== 'undefined' && CONFIG.serverDefaultModelLockStorageKey) {
+        localStorage.setItem(CONFIG.serverDefaultModelLockStorageKey, serverDefault);
+      }
+    } catch (_) {}
+    if (!isCustomized && serverDefault !== modelLockTarget) {
+      modelLockTarget = serverDefault;
+      if (typeof inferredTaskModeRoute !== 'undefined') inferredTaskModeRoute = '';
+      if (typeof resetPassiveNotFoundBackoff === 'function') resetPassiveNotFoundBackoff();
+      if (typeof updateModelLockBtn === 'function') updateModelLockBtn();
+      if (modelLockEnabled && canManualPageAutomation() && typeof ensureLockedModel === 'function') {
+        ensureLockedModel({ force: true });
+      }
+    }
+  }
+
+  async function fetchBridgeDefaults() {
+    const reply = await localBridgePost('/activity/watcher/defaults', {}, 3000);
+    if (reply?.ok && typeof reply.handoff_recommended === 'boolean') {
+      handoffRecommended = reply.handoff_recommended;
+      handoffSessionKb = Number.isFinite(Number(reply.session_kb)) ? Number(reply.session_kb) : 0;
+      if (typeof updateHandoffBtn === 'function') updateHandoffBtn();
+    }
+    if (reply?.ok && typeof reply.default_lock_model === 'string') {
+      applyServerDefaultLockModel(reply.default_lock_model);
+    }
+    return reply;
+  }
+
   async function acquireForegroundLease(route = currentResumeRoute()) {
     if (!route || route !== currentResumeRoute()) return { ok: false, reason: 'route_changed' };
-    const reply = await localBridgePost('/activity/watcher/lease', {
+    const leasePayload = {
       action: 'acquire',
       url: location.href,
       title: (typeof document !== 'undefined' && document.title) || '',
       account_email: detectCurrentGoogleEmail(),
-      lock_model: modelLockEnabled
-        ? (typeof getEffectiveModelLockTarget === 'function' ? getEffectiveModelLockTarget() : modelLockTarget)
-        : '',
       lease_seconds: 75,
-    }, 5000);
+    };
+    const reportedModel = getBridgeReportedLockModel();
+    if (reportedModel !== null) leasePayload.lock_model = reportedModel;
+    const reply = await localBridgePost('/activity/watcher/lease', leasePayload, 5000);
     if (currentResumeRoute() !== route) {
       if (reply?.ok && reply.lease_id) {
         localBridgePost('/activity/watcher/lease', { action: 'release', url: route, lease_id: reply.lease_id, sent: false }, 3000);
@@ -315,21 +389,24 @@
   }
   async function reportCurrentSession(opts = {}) {
     const route = currentResumeRoute();
-    if (!route) return 'unknown';
+    if (!route) {
+      await fetchBridgeDefaults();
+      return 'unknown';
+    }
     const epoch = ++ownershipEpoch;
     const isVisiblePage = typeof document !== 'undefined' ? !document.hidden : true;
     const fgVisible = typeof opts.foregroundVisible === 'boolean' ? opts.foregroundVisible : isVisiblePage;
-    const reply = await localBridgePost('/activity/watcher/register', {
+    const registerPayload = {
       url: location.href,
       title: (typeof document !== 'undefined' && document.title) || '',
       account_email: detectCurrentGoogleEmail(),
       reset_backoff: Boolean(opts && opts.resetBackoff),
-      lock_model: modelLockEnabled
-        ? (typeof getEffectiveModelLockTarget === 'function' ? getEffectiveModelLockTarget() : modelLockTarget)
-        : '',
       foreground_visible: fgVisible,
       auto_resume_enabled: typeof enabled === 'boolean' ? enabled : true,
-    }, 3500);
+    };
+    const reportedModel = getBridgeReportedLockModel(true);
+    if (reportedModel !== null) registerPayload.lock_model = reportedModel;
+    const reply = await localBridgePost('/activity/watcher/register', registerPayload, 3500);
     if (currentResumeRoute() !== route || epoch !== ownershipEpoch) return 'changed';
     const previous = bridgeOwnership.route === route
       ? bridgeOwnership
@@ -380,6 +457,9 @@
       handoffRecommended = reply.handoff_recommended;
       handoffSessionKb = Number.isFinite(Number(reply.session_kb)) ? Number(reply.session_kb) : 0;
       if (typeof updateHandoffBtn === 'function') updateHandoffBtn();
+    }
+    if (reply?.ok && typeof reply.default_lock_model === 'string') {
+      applyServerDefaultLockModel(reply.default_lock_model);
     }
     if (autoApproveEnabled && canManualPageAutomation()) {
       scheduleApproveCheck();
@@ -1731,7 +1811,7 @@
   const APPROVE_BROWSER_PERM_RE =
     /(?:cookie|通知权限|桌面通知|browser\s+notifications?|剪贴板|clipboard|摄像头|camera|麦克风|microphone|位置信息|获取位置|geolocation)/i;
   const APPROVE_STRONG_MCP_RE =
-    /(?:web\s*ai\s*local\s*mcp|web-ai-local-mcp|local\s*mcp|\bmcp\b|工具调用|调用工具|扩展程序|关联应用|connected\s+app|search_files|list_files|batch_read|get_pending_task|report_task_done|work_gate|save_project_memory|run_command|edit_file|write_file|read_file|tool\s+call)/i;
+    /(?:web\s*ai\s*local\s*mcp|web-ai-local-mcp|local\s*mcp|\bmcp\b|工具调用|调用工具|扩展程序|关联应用|connected\s+app|search_files|list_files|batch_read|get_pending_task|report_task_done|work_gate|background_job|project_memory|handoff|check_diagnostics|build_context_pack|run_readonly_script|codegraph_explore|save_project_memory|run_command|edit_file|write_file|read_file|tool\s+call)/i;
   const APPROVE_POSITIVE_CONTEXT_RE =
     /(?:web\s*ai\s*local\s*mcp|web-ai-local-mcp|local\s*mcp|\bmcp\b|工具|tool|扩展|extension|关联应用|connected\s+app|是否允许|请求使用|请求权限|需要您的许可|需要许可|想要使用|运行|执行|调用|访问|wants?\s+to\s+(?:use|run|call|access)|allow\s+.+\s+to|confirm\s+action|permission)/i;
   const ICON_CLASS_RE =
@@ -2142,6 +2222,9 @@
         const nextName = window.prompt(`请输入要锁定的 Gemini 模型名称${hint}：`, modelLockTarget);
         if (nextName !== null && nextName.trim()) {
           modelLockTarget = nextName.trim().slice(0, 32);
+          storedModelLockTarget = modelLockTarget;
+          modelLockUserCustomized = true;
+          localStorage.setItem(CONFIG.modelLockUserCustomizedStorageKey, '1');
           localStorage.setItem(CONFIG.modelLockTargetStorageKey, modelLockTarget);
           modelLockEnabled = true;
           localStorage.setItem(CONFIG.modelLockStorageKey, 'true');
@@ -2216,11 +2299,14 @@
   async function triggerOneClickNewWindowHandoff(inPlace = false) {
     updateHandoffBtn('换新窗：保存中...');
     try {
-      await localBridgePost(
+      const prepReply = await localBridgePost(
         '/activity/watcher/handoff_prepare',
         { title: (typeof document !== 'undefined' && document.title) || '' },
         5000
       );
+      if (prepReply?.ok && typeof prepReply.default_lock_model === 'string') {
+        applyServerDefaultLockModel(prepReply.default_lock_model);
+      }
     } catch (_) {}
     try {
       localStorage.setItem(
@@ -2613,6 +2699,7 @@
             updatePill('委派已结束');
             return;
           } else if (leaseRes.reason === 'delegate_managed') {
+            bridgeOwnership = { ...bridgeOwnership, route, mode: 'managed', delegateKnown: true };
             useHeadless = true;
           } else {
             lastTriggerAt = Date.now();
@@ -2628,17 +2715,17 @@
           await releaseForegroundLease(route, acquiredLeaseId, false);
           acquiredLeaseId = '';
         }
-        const remote = await localBridgePost(
-          '/activity/watcher/trigger',
-          {
-            url: location.href,
-            title: document.title || '',
-            account_email: detectCurrentGoogleEmail(),
-            fingerprint,
-            lock_model: modelLockEnabled ? getEffectiveModelLockTarget() : '',
-          },
-          50000
-        );
+        const triggerPayload = {
+          url: location.href,
+          title: document.title || '',
+          account_email: detectCurrentGoogleEmail(),
+          fingerprint,
+        };
+        const reportedModel = getBridgeReportedLockModel(false);
+        if (!isDelegateOwnedRoute(route) && reportedModel !== null) {
+          triggerPayload.lock_model = reportedModel;
+        }
+        const remote = await localBridgePost('/activity/watcher/trigger', triggerPayload, 50000);
         if (remote && remote.ok) {
           lastHandledFingerprint = fingerprint;
           consecutiveCount += 1;
@@ -2807,8 +2894,34 @@
         resetPassiveNotFoundBackoff();
         updateModelLockBtn();
         reportCurrentSession();
+      } else if (ev.key === CONFIG.modelLockUserCustomizedStorageKey) {
+        modelLockUserCustomized = ev.newValue === '1';
+        const curStored = (localStorage.getItem(CONFIG.modelLockTargetStorageKey) || '').trim();
+        storedModelLockTarget = curStored;
+        modelLockTarget = modelLockUserCustomized
+          ? (curStored || CONFIG.defaultModelLockTarget)
+          : (storedServerDefaultModel || curStored || CONFIG.defaultModelLockTarget);
+        inferredTaskModeRoute = '';
+        resetPassiveNotFoundBackoff();
+        updateModelLockBtn();
+        reportCurrentSession();
+      } else if (ev.key === CONFIG.serverDefaultModelLockStorageKey) {
+        storedServerDefaultModel = (ev.newValue || '').trim().slice(0, 32);
+        if (!modelLockUserCustomized) {
+          modelLockTarget = storedServerDefaultModel || storedModelLockTarget || CONFIG.defaultModelLockTarget;
+          inferredTaskModeRoute = '';
+          resetPassiveNotFoundBackoff();
+          updateModelLockBtn();
+        }
       } else if (ev.key === CONFIG.modelLockTargetStorageKey) {
-        modelLockTarget = (ev.newValue || CONFIG.defaultModelLockTarget).trim() || CONFIG.defaultModelLockTarget;
+        const nextVal = (ev.newValue || '').trim();
+        storedModelLockTarget = nextVal;
+        modelLockUserCustomized =
+          localStorage.getItem(CONFIG.modelLockUserCustomizedStorageKey) === '1'
+          || (Boolean(nextVal) && nextVal !== CONFIG.defaultModelLockTarget);
+        modelLockTarget = modelLockUserCustomized
+          ? (nextVal || CONFIG.defaultModelLockTarget)
+          : (storedServerDefaultModel || nextVal || CONFIG.defaultModelLockTarget);
         inferredTaskModeRoute = '';
         resetPassiveNotFoundBackoff();
         updateModelLockBtn();
