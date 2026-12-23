@@ -26,7 +26,9 @@ SOURCE_FILES = (
     "checkpoints.py", "code_graph.py", "code_outline.py", "delegate_records.py",
     "examples/CLAUDE_DELEGATE_RULE.md", "headless_resume.py", "hooks_engine.py",
     "interactive_handoff.py", "local_subagent.py", "mcp_server/__init__.py",
-    "mcp_server/doctor.py", "mcp_server/file_utils.py", "mcp_server/work_gate_tool.py",
+    "mcp_server/code_mode.py", "mcp_server/context_pack.py", "mcp_server/diagnostics.py",
+    "mcp_server/doctor.py", "mcp_server/file_utils.py", "mcp_server/session_budget.py",
+    "mcp_server/work_gate_tool.py",
     "orchestrator/__init__.py", "orchestrator/guard.py", "orchestrator/redteam.py",
     "orchestrator/sibling_radar.py", "project_memory.py", "remote_view.py",
     "requirements.txt", "safety.py", "sandbox_mac.py", "scripts/capture-web-page.mjs",
@@ -54,6 +56,8 @@ TEST_FILES = (
     'test_v2_2_batch2.py',
     'test_v2_3_orchestrator.py',
     'test_v2_4_parallel_explore.py',
+    'test_v2_7_code_mode_handoff.py',
+    'test_v2_7_diagnostics_context.py',
     'test_v2_consolidation.py',
 )
 

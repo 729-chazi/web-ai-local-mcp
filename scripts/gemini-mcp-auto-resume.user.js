@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini Web MCP 自动续接 (Web AI Local MCP Auto-Resume)
 // @namespace    https://github.com/729-chazi/web-ai-local-mcp
-// @version      1.7.14
-// @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号自动续接，支持普通对话前台短租约直发、前台有草稿时暂停续接防偷发、后台自动移交本机无头 Chrome 守护、无头处理中胶囊持久锁定防撞车、完成后一键刷新查看，以及自动附带 @Web AI Local MCP 蓝标、模型锁定（对话模式严格锁目标模型与思考档位、任务模式自动降级锁基础模型防误拦发送）与 MCP 权限弹窗自动确认。
+// @version      1.7.15
+// @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号自动续接，支持普通对话前台短租约直发、前台有草稿时暂停续接防偷发、后台自动移交本机无头 Chrome 守护、无头处理中胶囊持久锁定防撞车、完成后一键刷新查看、长对话防压缩提醒与一键换新窗接力，以及自动附带 @Web AI Local MCP 蓝标、模型锁定（对话模式严格锁目标模型与思考档位、任务模式自动降级锁基础模型防误拦发送）与 MCP 权限弹窗自动确认。
 // @author       web-ai-local-mcp
 // @match        https://gemini.google.com/*
 // @grant        GM_xmlhttpRequest
@@ -28,6 +28,8 @@
     modelLockStorageKey: 'web_ai_local_mcp_model_lock_enabled',
     modelLockTargetStorageKey: 'web_ai_local_mcp_model_lock_target',
     modelLockMigratedStorageKey: 'web_ai_local_mcp_model_lock_migrated_v176',
+    pendingHandoffStorageKey: 'web_ai_local_mcp_pending_handoff_v1',
+    handoffPromptText: '读取接力快照并继续当前任务',
     defaultModelLockTarget: 'Pro 高',
     pageLoadSettleMs: 3500,
     modelLockCooldownMs: 6000,
@@ -68,6 +70,11 @@
   let blockedModelLockKey = '';
   let inferredTaskModeRoute = '';
   let lastObservedPageMode = 'unknown';
+  let handoffRecommended = false;
+  let handoffSessionKb = 0;
+  let handoffPrefillRunning = false;
+  let handoffFeedbackTimer = null;
+  const TAB_INSTANCE_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   let wasGenerating = false;
   let lastHeadlessSyncPollAt = 0;
   let pageLoadCompleteAt = document.readyState === 'complete' ? Date.now() : 0;
@@ -368,6 +375,11 @@
         headlessLastResumedAt: previous.headlessLastResumedAt,
         mode: ['managed', 'retired'].includes(previous.mode) ? previous.mode : 'unknown',
       };
+    }
+    if (reply?.ok && typeof reply.handoff_recommended === 'boolean') {
+      handoffRecommended = reply.handoff_recommended;
+      handoffSessionKb = Number.isFinite(Number(reply.session_kb)) ? Number(reply.session_kb) : 0;
+      if (typeof updateHandoffBtn === 'function') updateHandoffBtn();
     }
     if (autoApproveEnabled && canManualPageAutomation()) {
       scheduleApproveCheck();
@@ -2152,15 +2164,146 @@
       modelLockBtn.blur();
     });
 
+    const handoffBtn = document.createElement('button');
+    handoffBtn.id = 'web-ai-local-mcp-handoff-btn';
+    handoffBtn.type = 'button';
+    handoffBtn.tabIndex = -1;
+    handoffBtn.style.cssText = baseBtnCss;
+    handoffBtn.title = '一键保存当前任务接力快照并打开干净新对话（自动预填唤醒词）；Shift+点击在当前页切换';
+    handoffBtn.addEventListener('mousedown', (ev) => {
+      ev.preventDefault();
+    });
+    handoffBtn.addEventListener('click', (ev) => {
+      triggerOneClickNewWindowHandoff(Boolean(ev.shiftKey));
+      handoffBtn.blur();
+    });
+
+    bar.appendChild(handoffBtn);
     bar.appendChild(modelLockBtn);
     bar.appendChild(approveBtn);
     bar.appendChild(mentionBtn);
     bar.appendChild(pill);
     document.body.appendChild(bar);
+    updateHandoffBtn();
     updateModelLockBtn();
     updateAutoApproveBtn();
     updateAutoMentionBtn();
     updatePill();
+  }
+
+  function updateHandoffBtn(extra = '') {
+    const btn = document.getElementById('web-ai-local-mcp-handoff-btn');
+    if (!btn) return;
+    if (extra) {
+      btn.textContent = extra;
+      btn.style.opacity = '0.98';
+      btn.style.borderColor = 'rgba(52,211,153,0.92)';
+      return;
+    }
+    if (handoffRecommended) {
+      btn.textContent = '换新窗·防压缩';
+      btn.style.opacity = '0.98';
+      btn.style.borderColor = 'rgba(251,191,36,0.95)';
+      btn.title = `本会话工具输出累计约 ${handoffSessionKb} KB，建议点此一键保存接力快照并打开干净新对话防压缩断连；Shift+点击在当前页切换`;
+    } else {
+      btn.textContent = '换新窗';
+      btn.style.opacity = '0.76';
+      btn.style.borderColor = 'rgba(148,163,184,0.38)';
+      btn.title = '一键保存当前任务接力快照并打开干净新对话（自动预填唤醒词）；Shift+点击在当前页切换';
+    }
+  }
+
+  async function triggerOneClickNewWindowHandoff(inPlace = false) {
+    updateHandoffBtn('换新窗：保存中...');
+    try {
+      await localBridgePost(
+        '/activity/watcher/handoff_prepare',
+        { title: (typeof document !== 'undefined' && document.title) || '' },
+        5000
+      );
+    } catch (_) {}
+    try {
+      localStorage.setItem(
+        CONFIG.pendingHandoffStorageKey,
+        JSON.stringify({
+          ts: Date.now(),
+          prompt: CONFIG.handoffPromptText,
+          fromTab: TAB_INSTANCE_ID,
+          inPlace: Boolean(inPlace),
+        })
+      );
+    } catch (_) {}
+    handoffRecommended = false;
+    handoffSessionKb = 0;
+    updateHandoffBtn('换新窗：已就绪');
+    if (handoffFeedbackTimer !== null) clearTimeout(handoffFeedbackTimer);
+    handoffFeedbackTimer = setTimeout(() => {
+      handoffFeedbackTimer = null;
+      updateHandoffBtn();
+    }, 3000);
+    const uMatch = location.pathname.match(/^\/u\/(\d+)\//);
+    const newChatUrl = uMatch ? `${location.origin}/u/${uMatch[1]}/app` : `${location.origin}/app`;
+    if (inPlace) {
+      location.href = newChatUrl;
+    } else {
+      window.open(newChatUrl, '_blank', 'noopener');
+    }
+  }
+
+  async function tryConsumePendingHandoffPrefill() {
+    if (handoffPrefillRunning) return;
+    if (!/^\/(?:u\/\d+\/)?app\/?$/.test(location.pathname)) return;
+    let raw = '';
+    try {
+      raw = localStorage.getItem(CONFIG.pendingHandoffStorageKey) || '';
+    } catch (_) {
+      return;
+    }
+    if (!raw) return;
+    let data = null;
+    try {
+      data = JSON.parse(raw);
+    } catch (_) {
+      try {
+        localStorage.removeItem(CONFIG.pendingHandoffStorageKey);
+      } catch (_) {}
+      return;
+    }
+    if (!data || !data.prompt || !Number.isFinite(Number(data.ts)) || Date.now() - Number(data.ts) > 120000) {
+      try {
+        localStorage.removeItem(CONFIG.pendingHandoffStorageKey);
+      } catch (_) {}
+      return;
+    }
+    if (!data.inPlace && data.fromTab && data.fromTab === TAB_INSTANCE_ID) {
+      return;
+    }
+    handoffPrefillRunning = true;
+    try {
+      let composer = null;
+      const deadline = Date.now() + 8000;
+      while (Date.now() < deadline) {
+        if (!/^\/(?:u\/\d+\/)?app\/?$/.test(location.pathname)) return;
+        composer = findComposer();
+        if (composer) break;
+        await sleep(250);
+      }
+      if (!composer) return;
+      try {
+        localStorage.removeItem(CONFIG.pendingHandoffStorageKey);
+      } catch (_) {}
+      if (getComposerText(composer).length > 0) return;
+      insertTextIntoComposer(composer, String(data.prompt));
+      composer.focus();
+      updateHandoffBtn('已预填接力词·按回车发送');
+      if (handoffFeedbackTimer !== null) clearTimeout(handoffFeedbackTimer);
+      handoffFeedbackTimer = setTimeout(() => {
+        handoffFeedbackTimer = null;
+        updateHandoffBtn();
+      }, 5000);
+    } finally {
+      handoffPrefillRunning = false;
+    }
   }
 
   function updateModelLockBtn(extra = '', isWarning = false) {
@@ -2293,8 +2436,10 @@
         lastHandledFingerprint = '';
       }
       updateModelLockBtn();
+      updateHandoffBtn();
       updatePill();
       reportCurrentSession();
+      tryConsumePendingHandoffPrefill();
       return;
     }
     const observedMode = detectGeminiPageMode();
@@ -2624,6 +2769,7 @@
     installAutoMentionInterceptors();
     startBackgroundHeartbeat();
     reportCurrentSession();
+    tryConsumePendingHandoffPrefill();
     setInterval(() => reportCurrentSession(), 45000);
     if (document.body) {
       const observer = new MutationObserver(() => {

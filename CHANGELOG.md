@@ -4,6 +4,14 @@ All notable changes to `web-ai-local-mcp` are documented in this file.
 
 ## [Unreleased]
 
+## [v2.7.0] - 2026-12-23
+
+### Added
+- **Fast read-only compiler diagnostics tool `check_diagnostics` (`mcp_server/diagnostics.py`, `server.py`, `tests/test_v2_7_diagnostics_context.py`).** Runs sub-second syntax and compiler diagnostics without triggering a full build: Swift (`swiftc -parse` preflight + idle-reaped `sourcekit-lsp` `publishDiagnostics` pool when `buildServer.json` or `Package.swift` is present, with smooth fallback), Python (`ast` + `compile`), JSON, JavaScript (`node --check`), and TypeScript (`tsc --noEmit`). Supports up to 12 paths or automatic Git dirty-file discovery when given a directory.
+- **One-shot focused context packer `build_context_pack` (`mcp_server/context_pack.py`, `server.py`, `tests/test_v2_7_diagnostics_context.py`).** Combines local `codegraph_explore`, upstream `codegraph callers`, and AST/outline symbol-body extraction into a deduplicated, byte-budgeted context bundle in a single tool call, and automatically registers packed line ranges for Read-Before-Edit.
+- **Isolated read-only Python Code Mode sandbox `run_readonly_script` (`mcp_server/code_mode.py`, `requirements.txt`, `server.py`, `tests/test_v2_7_code_mode_handoff.py`).** Powered by Rust `pydantic-monty` with zero direct filesystem/network/env access, exposing only whitelisted read-only host helpers (`list_files`, `read_text`, `search_text`, `file_outline`, `codegraph`) under strict timeout, memory, recursion, call-count, secret-redaction, and root-scope guardrails.
+- **Long-session anti-compaction tracker and one-click New Window handoff (`mcp_server/session_budget.py`, `server.py`, `scripts/gemini-mcp-auto-resume.user.js` v1.7.15, `.env.example`, `tests/test_v2_7_code_mode_handoff.py`).** Tracks cumulative MCP tool output per session (configurable via `MCP_HANDOFF_WARN_BYTES`, default 180 KB), auto-saves a compact handoff snapshot before web compaction hits, highlights the userscript's new `换新窗·防压缩` button via `/activity/watcher/register`, and opens a clean `/app` tab with an auto-prefilled wakeup prompt via `/activity/watcher/handoff_prepare`.
+
 ## [v2.6.1] - 2026-12-23
 
 ### Added

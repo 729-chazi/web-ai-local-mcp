@@ -162,12 +162,15 @@ Open `http://127.0.0.1:8765/activity` → **Settings** → **Mobile Read-Only Li
 4. **MCP tools temporarily missing in automated wakeup turns after context compaction (Gemini Web)**
    In very long Gemini Web sessions that trigger automatic context compaction, internal automated wakeup turns (such as after a background subagent completes) may temporarily lose custom MCP tool declarations and fail with tool-not-found errors. Sending any regular user message immediately re-syncs the MCP connector (no need to manually `@` mention it). For smooth multi-step autonomous runs, open a fresh chat once a session gets very long and use `read_project_memory` or `read_handoff` to carry context over cleanly.
 
-## Exposed MCP Tools (v2.6.0 — 22 Default / 25 Opt-In)
+## Exposed MCP Tools (v2.7.0 — 25 Default / 28 Opt-In)
 
 | Tool | Mode | Description |
 | :--- | :---: | :--- |
 | `inspect_project` | RO | One-shot project orientation: tech stack, Git status/commits, compact tree, rule guides, and Skills/memory/handoff counts |
 | `codegraph_explore` | RO | High-density read-only code graph exploration via local `@colbymchenry/codegraph` CLI (definitions, source snippets, call chains, and blast radius in one shot with controlled lazy Git-repo indexing and fallback hints) |
+| `check_diagnostics` | RO | Fast read-only compiler & syntax diagnostics without full builds (Swift `swiftc -parse` + cached `sourcekit-lsp`, Python, JSON, JavaScript, TypeScript; auto-discovers Git dirty files on directories) |
+| `build_context_pack` | RO | One-shot focused context packer combining codegraph overview, upstream callers, and exact AST/outline symbol slices within `max_bytes` (also registers packed ranges for Read-Before-Edit) |
+| `run_readonly_script` | RO | Isolated read-only Python Code Mode sandbox (`pydantic-monty`) exposing whitelisted read-only host helpers (`list_files`, `read_text`, `search_text`, `file_outline`, `codegraph`) for multi-step cross-file audits in 1 turn |
 | `list_files` | RO | List files and folders (cross-drive supported) |
 | `read_file` | RO | Unified file reader: single or batch `files` (up to 6 with water-filling budget), `symbol` direct read (with fuzzy suggestions on miss), negative `start_line` tail read, `mode="outline"` (AST/heading outline), and `mode="info"` (metadata) |
 | `search_files` | RO | Unified search: single or batch `queries` (up to 8 concurrent), `mode="matches"` (with `context_lines`), `mode="files"`, and `mode="symbols"` (directly reads enclosing AST symbol bodies) |

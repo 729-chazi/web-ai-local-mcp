@@ -152,8 +152,20 @@ from mcp_server import (
     _is_binary_bytes,
     _normalize_expected_sha256,
     _verify_expected_sha256,
+    auto_save_compact_handoff,
+    build_context_pack as _build_context_pack_impl,
     execute_work_gate,
+    format_diagnostics_report,
+    get_any_handoff_recommendation,
+    get_latest_active_gate_sid,
+    is_code_mode_available,
+    record_session_tool_output,
+    reset_session_budget,
+    run_check_diagnostics,
     run_environment_doctor,
+    run_readonly_script as _run_readonly_script_impl,
+    shutdown_code_mode_pool,
+    shutdown_diagnostics_pool,
 )
 from code_graph import run_codegraph_explore
 from orchestrator import (
@@ -444,9 +456,9 @@ SERVER_INSTRUCTIONS = (
     "(coding, documents, local CLI tools, visual inspection). "
     f"Default workspace: {get_default_workspace()} (cross-drive paths supported). "
     "FAST ROUTING (minimize web round-trips): "
-    "1) Orient once with `inspect_project(path)` (tree, Git, stack, rule guides, memory & handoff counts). "
+    "1) Orient once with `inspect_project(path)` (tree, Git, stack, rule guides, memory & handoff counts); use `build_context_pack(path, query=..., symbols=..., entry_files=...)` to pack codegraph overview, callers, and exact AST symbol slices in ONE call. "
     "2) Read multiple files/symbols/outlines in ONE call via `read_file(files=[...])` (up to 6 items, water-filling budget; supports `mode='content'|'outline'|'info'` and `symbol='Class.method'`). "
-    "3) Search concurrently via `search_files(queries=[...])` (up to 8); use `mode='files'` for file-only hits and `mode='symbols'` to directly fetch complete enclosing AST/outline symbol bodies in 1 turn. "
+    "3) Search concurrently via `search_files(queries=[...])` (up to 8); use `mode='files'` for file-only hits and `mode='symbols'` to directly fetch complete enclosing AST/outline symbol bodies in 1 turn; use `check_diagnostics(paths=[...])` for fast read-only compiler/syntax checks (Swift sourcekit-lsp/swiftc, Python, JS/TS, JSON) without full builds; for multi-step cross-file read-only audits/aggregations, use `run_readonly_script(code=..., path=...)` (isolated pydantic-monty sandbox with whitelisted read-only helpers) to finish in 1 turn with compact output. "
     "4) Edit up to 8 places atomically via `edit_file(edits=[...])` (top-level `path` applies as default path); pass `verify_command='...'` (+ optional `rollback_on_verify_fail=True`) to edit and verify in 1 round-trip. "
     "5) Run up to 6 independent commands in parallel via `run_command(commands=[...])`; for >30s builds/tests (`xcodebuild`, `swift test`), ALWAYS use `run_command(command=..., background=True)` then continue other work or call `wait_background_job(job_ids=[...])` (empty args lists all jobs; `control_background_job` for stop/input). "
     "6) Check guides/skills on demand with `skills(query=...)` / `skills(name=...)`, memories with `read_project_memory(project_path, query=...)` and `save_project_memory(...)`, handoffs with `read_handoff` / `write_handoff`. "
@@ -712,7 +724,7 @@ def _build_server_icons() -> list[Icon]:
     return icons
 
 
-SERVER_VERSION = "2.6.1"
+SERVER_VERSION = "2.7.0"
 
 mcp = MCPServer(
     name="web-ai-local-mcp",
@@ -1414,11 +1426,36 @@ async def activity_watcher_register(request: Request) -> JSONResponse:
         return JSONResponse({"ok": False, "reason": "watcher_capacity"}, status_code=409)
     # The page bridge needs only acknowledgement and minimal headless phase,
     # never local workspace names, account identities, errors, paths, or raw text.
+    budget_rec = get_any_handoff_recommendation()
     return JSONResponse({
         "ok": True,
         "session": summarize_session_for_bridge(sess),
         "watcher_enabled": is_watcher_enabled(),
+        "handoff_recommended": bool(budget_rec.get("handoff_recommended")),
+        "session_kb": int(budget_rec.get("session_kb") or 0),
     })
+
+
+@mcp.custom_route("/activity/watcher/handoff_prepare", methods=["POST"])
+async def activity_watcher_handoff_prepare(request: Request) -> JSONResponse:
+    if not _is_allowed_watcher_bridge_request(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    title = str(payload.get("title") or "").strip()[:120]
+    gate_sid = get_latest_active_gate_sid()
+    saved_proj = await asyncio.to_thread(
+        auto_save_compact_handoff,
+        gate_sid=gate_sid,
+        title_hint=title,
+        reason="一键换新窗自动保存接力快照",
+    )
+    reset_session_budget()
+    return JSONResponse({"ok": True, "saved": bool(saved_proj)})
 
 
 @mcp.custom_route("/activity/watcher/lease", methods=["POST"])
@@ -1922,6 +1959,14 @@ def _perform_hot_restart() -> None:
     global _RESTART_PENDING
     try:
         _cleanup_bg_jobs_on_exit()
+    except Exception:
+        pass
+    try:
+        shutdown_diagnostics_pool()
+    except Exception:
+        pass
+    try:
+        shutdown_code_mode_pool()
     except Exception:
         pass
     try:
@@ -3436,7 +3481,7 @@ async def read_file(
     if _is_tool_error_result(res):
         return res + _collect_bg_job_notifications(sid, include_heartbeat=False)
     gate_sid = _scope_sid_for_path(sid, path)
-    return res + _collect_bg_job_notifications(sid, gate_sid=gate_sid)
+    return res + _collect_bg_job_notifications(sid, gate_sid=gate_sid, output_bytes=len(res.encode("utf-8", errors="ignore")))
 
 
 _MAX_INFO_SCAN_BYTES = 16 * 1024 * 1024
@@ -4647,7 +4692,7 @@ async def search_files(
                 record_search(q_gate_sid, q_str)
                 last_q_gate_sid = q_gate_sid
         gate_sid = _scope_sid_for_path(sid, path) if str(path or "").strip() else last_q_gate_sid
-        return res + _collect_bg_job_notifications(sid, gate_sid=gate_sid)
+        return res + _collect_bg_job_notifications(sid, gate_sid=gate_sid, output_bytes=len(res.encode("utf-8", errors="ignore")))
 
     if not str(query or "").strip():
         return "错误：请提供 `query`（单条搜索）或 `queries`（批量最多 8 组并发搜索）。" + _collect_bg_job_notifications(sid, include_heartbeat=False)
@@ -5133,6 +5178,256 @@ async def codegraph_explore(
     is_err = _is_tool_error_result(res)
     gate_sid = _scope_sid_for_path(sid, path, remember=False) if (not is_err and str(path or "").strip()) else ""
     return res + _collect_bg_job_notifications(sid, gate_sid=gate_sid, include_heartbeat=not is_err)
+
+
+def _check_diagnostics_sync(
+    path: str,
+    paths: list[str] | None,
+    use_lsp: bool,
+    timeout_seconds: int,
+    sid: str,
+    cname: str,
+) -> str:
+    raw_items: list[str] = []
+    if isinstance(paths, list):
+        for item in paths[:12]:
+            s = str(item or "").strip()
+            if s:
+                raw_items.append(s)
+    if str(path or "").strip():
+        raw_items.insert(0, str(path).strip())
+    if not raw_items:
+        raw_items = [""]
+
+    resolved_targets: list[Path] = []
+    for raw in raw_items:
+        resolved_targets.append(_resolve_path(raw))
+
+    clamped_timeout = max(5.0, min(float(_safe_int(timeout_seconds, 20)), 45.0))
+    report = run_check_diagnostics(
+        resolved_targets,
+        max_files=12,
+        timeout_s=clamped_timeout,
+        use_lsp=bool(use_lsp),
+    )
+    anchor = resolved_targets[0]
+    base_dir = anchor if anchor.is_dir() else anchor.parent
+    formatted = format_diagnostics_report(report, base_dir=base_dir)
+    record_activity(
+        "check_diagnostics",
+        str(anchor),
+        f"检查 {report.get('files_checked', 0)} 文件 · 错误 {report.get('error_count', 0)} · 警告 {report.get('warning_count', 0)}",
+        status="ok" if report.get("ok") else "error",
+        category="read",
+        print_to_terminal=False,
+        session_id=sid,
+        client_name=cname,
+        project_hint=str(anchor),
+        duration_ms=int(report.get("elapsed_ms") or 0),
+    )
+    return formatted
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def check_diagnostics(
+    path: str = "",
+    paths: list[str] | None = None,
+    use_lsp: bool = True,
+    timeout_seconds: int = 20,
+    ctx: Context | None = None,
+) -> str:
+    """Fast read-only compiler & syntax diagnostics without running a full build. Supports Swift (instant swiftc -parse + cached sourcekit-lsp typecheck when buildServer.json/Package.swift exists), Python (ast+compile), JSON, JavaScript (node --check), and TypeScript (tsc --noEmit). Pass a file, a directory (auto-picks Git dirty files), or `paths=[...]` (up to 12)."""
+    sid, cname = _extract_session_info(ctx)
+    res = await asyncio.to_thread(_check_diagnostics_sync, path, paths, use_lsp, timeout_seconds, sid, cname)
+    is_err = _is_tool_error_result(res)
+    hint_path = str(path or "").strip() or (str(paths[0]).strip() if isinstance(paths, list) and paths else "")
+    gate_sid = _scope_sid_for_path(sid, hint_path, remember=False) if (not is_err and hint_path) else ""
+    return res + _collect_bg_job_notifications(sid, gate_sid=gate_sid, include_heartbeat=not is_err)
+
+
+def _build_context_pack_sync(
+    path: str,
+    query: str,
+    symbols: list[str] | None,
+    entry_files: list[str] | None,
+    max_bytes: int,
+    include_callers: bool,
+    auto_init_graph: bool,
+    sid: str,
+    cname: str,
+) -> str:
+    t0 = time.monotonic()
+    target = _resolve_path(path)
+    if not target.exists():
+        return f"错误：路径不存在：{target}"
+
+    resolved_entries: list[Path] = []
+    if isinstance(entry_files, list):
+        base_for_rel = target if target.is_dir() else target.parent
+        for raw_ef in entry_files[:6]:
+            s = str(raw_ef or "").strip()
+            if not s:
+                continue
+            p = Path(os.path.expanduser(s))
+            if not p.is_absolute():
+                p = base_for_rel / p
+            resolved_entries.append(p)
+
+    clean_syms = [str(x).strip() for x in (symbols or []) if isinstance(x, str) and str(x).strip()][:8]
+    pack = _build_context_pack_impl(
+        target,
+        query=query,
+        symbols=clean_syms,
+        entry_files=resolved_entries,
+        max_bytes=_safe_int(max_bytes, 28 * 1024),
+        include_callers=bool(include_callers),
+        auto_init_graph=bool(auto_init_graph),
+    )
+    dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+    if not pack.get("ok"):
+        return f"错误：{pack.get('error') or '上下文打包失败'}"
+
+    # 将本次打包出的源码行区登记为已读，方便后续 edit_file 直接通过 Read-Before-Edit
+    gate_sid = _scope_sid_for_path(sid, str(pack.get("project_root") or target), remember=True)
+    for abs_fp, s_ln, e_ln in pack.get("packed_ranges") or []:
+        try:
+            record_file_read(gate_sid, Path(abs_fp), start_line=s_ln, end_line=e_ln)
+        except Exception:
+            pass
+    if query or clean_syms:
+        try:
+            record_search(gate_sid, query or ",".join(clean_syms))
+        except Exception:
+            pass
+
+    record_activity(
+        "build_context_pack",
+        str(pack.get("project_root") or target),
+        f"{pack.get('sections_count', 0)} 段 · {pack.get('files_count', 0)} 文件 · {pack.get('bytes_used', 0) // 1024} KB",
+        category="read",
+        print_to_terminal=False,
+        session_id=sid,
+        client_name=cname,
+        project_hint=str(pack.get("project_root") or target),
+        duration_ms=dur_ms,
+    )
+    return str(pack.get("text") or "")
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def build_context_pack(
+    path: str = "",
+    query: str = "",
+    symbols: list[str] | None = None,
+    entry_files: list[str] | None = None,
+    max_bytes: int = 28672,
+    include_callers: bool = True,
+    auto_init_graph: bool = True,
+    ctx: Context | None = None,
+) -> str:
+    """One-shot focused context packer for web AI: combines local codegraph exploration, upstream callers, and exact AST/outline symbol slices within `max_bytes` (default 28 KB, deduplicated & redacted) so you orient in 1 turn instead of 4-6 separate reads. Packed line ranges count as read for Read-Before-Edit."""
+    sid, cname = _extract_session_info(ctx)
+    res = await asyncio.to_thread(
+        _build_context_pack_sync,
+        path,
+        query,
+        symbols,
+        entry_files,
+        max_bytes,
+        include_callers,
+        auto_init_graph,
+        sid,
+        cname,
+    )
+    is_err = _is_tool_error_result(res)
+    gate_sid = _scope_sid_for_path(sid, path, remember=False) if (not is_err and str(path or "").strip()) else ""
+    return res + _collect_bg_job_notifications(
+        sid,
+        gate_sid=gate_sid,
+        include_heartbeat=not is_err,
+        output_bytes=0 if is_err else len(res.encode("utf-8", errors="ignore")),
+    )
+
+
+def _run_readonly_script_sync(
+    code: str,
+    path: str,
+    inputs: dict[str, Any] | None,
+    timeout_seconds: int,
+    sid: str,
+    cname: str,
+) -> str:
+    target = _resolve_path(path)
+    if not target.exists():
+        return f"错误：路径不存在：{target}"
+    root = target if target.is_dir() else target.parent
+    clamped_timeout = max(1.0, min(float(_safe_int(timeout_seconds, 6)), 15.0))
+    res = _run_readonly_script_impl(
+        root,
+        code,
+        inputs=inputs if isinstance(inputs, dict) else None,
+        timeout_s=clamped_timeout,
+    )
+    dur_ms = int(res.get("elapsed_ms") or 0)
+    host_calls = int(res.get("host_calls") or 0)
+    if not res.get("ok"):
+        err = str(res.get("error") or "沙箱脚本执行失败")
+        stdout_part = str(res.get("stdout") or "").strip()
+        record_activity(
+            "run_readonly_script",
+            str(root),
+            f"失败（{host_calls} 次只读调用）：{err[:80]}",
+            status="error",
+            category="read",
+            print_to_terminal=False,
+            session_id=sid,
+            client_name=cname,
+            project_hint=str(root),
+            duration_ms=dur_ms,
+        )
+        extra = f"\n\n[已输出]\n{stdout_part}" if stdout_part else ""
+        return f"错误：{err}{extra}"
+
+    gate_sid = _scope_sid_for_path(sid, str(root), remember=True)
+    for abs_fp, s_ln, e_ln in res.get("read_records") or []:
+        try:
+            record_file_read(gate_sid, Path(abs_fp), start_line=s_ln, end_line=e_ln)
+        except Exception:
+            pass
+    record_activity(
+        "run_readonly_script",
+        str(root),
+        f"完成 · {host_calls} 次只读调用 · {dur_ms}ms",
+        category="read",
+        print_to_terminal=False,
+        session_id=sid,
+        client_name=cname,
+        project_hint=str(root),
+        duration_ms=dur_ms,
+    )
+    header = f"# 只读代码模式执行完成（根目录：`{root.name}` · 只读调用 {host_calls} 次 · {dur_ms}ms）"
+    return f"{header}\n\n{res.get('output', '')}"
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def run_readonly_script(
+    code: str,
+    path: str = "",
+    inputs: dict[str, Any] | None = None,
+    timeout_seconds: int = 6,
+    ctx: Context | None = None,
+) -> str:
+    """Isolated read-only Python Code Mode sandbox (powered by Rust pydantic-monty) for multi-step cross-file audits, diffs, and aggregations in ONE round-trip. No filesystem/network/env access; only whitelisted read-only host functions are exposed: `list_files(rel_path='', recursive=False, max_entries=200)`, `read_text(rel_path, start_line=1, end_line=0)`, `search_text(query, rel_path='', is_regex=False, file_glob='', max_results=60)`, `file_outline(rel_path)`, `codegraph(query, max_files=4)`."""
+    sid, cname = _extract_session_info(ctx)
+    res = await asyncio.to_thread(_run_readonly_script_sync, code, path, inputs, timeout_seconds, sid, cname)
+    is_err = _is_tool_error_result(res)
+    gate_sid = _scope_sid_for_path(sid, path, remember=False) if (not is_err and str(path or "").strip()) else ""
+    return res + _collect_bg_job_notifications(
+        sid,
+        gate_sid=gate_sid,
+        include_heartbeat=not is_err,
+        output_bytes=0 if is_err else len(res.encode("utf-8", errors="ignore")),
+    )
 
 
 def _batch_search_files_sync(
@@ -8934,12 +9229,19 @@ def _collect_bg_job_notifications(
     exclude_job_ids: set[str] | None = None,
     gate_sid: str = "",
     include_heartbeat: bool = True,
+    output_bytes: int = 0,
 ) -> str:
-    """Build piggyback completion/stall notices for background jobs + unread mid-turn steering notes + gate heartbeat."""
+    """Build piggyback completion/stall notices for background jobs + unread mid-turn steering notes + gate heartbeat + long-session handoff budget warning."""
     steering_notice = consume_steering_notes(session_id)
-    heartbeat = format_heartbeat(gate_sid or _get_last_gate_sid(session_id)) if include_heartbeat else ""
+    eff_gate_sid = gate_sid or _get_last_gate_sid(session_id)
+    heartbeat = format_heartbeat(eff_gate_sid) if include_heartbeat else ""
+    budget_notice = (
+        record_session_tool_output(session_id, output_bytes=output_bytes, gate_sid=eff_gate_sid)
+        if output_bytes > 0
+        else ""
+    )
     if not _BG_JOBS:
-        return steering_notice + heartbeat
+        return steering_notice + budget_notice + heartbeat
     excluded = set(exclude_job_ids) if exclude_job_ids else set()
     if exclude_job_id:
         excluded.add(exclude_job_id)
@@ -8977,7 +9279,7 @@ def _collect_bg_job_notifications(
                     f"建议调用 wait_background_job(job_id=\"{jid}\", timeout_seconds=0) 检查状态或 control_background_job(job_id=\"{jid}\", action=\"stop\") 终止。"
                 )
     bg_part = ("\n\n" + "\n".join(notices)) if notices else ""
-    return bg_part + steering_notice + heartbeat
+    return bg_part + steering_notice + budget_notice + heartbeat
 
 
 def _cleanup_bg_jobs_on_exit() -> None:

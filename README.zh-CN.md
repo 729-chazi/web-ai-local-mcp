@@ -174,12 +174,15 @@ chmod +x start.sh
 - **恢复方式**：只需在对话框发送任意一条普通消息（如「继续」），宿主就会立刻重新同步自定义 MCP 连接器，无需每次手动 `@` 连接器名称。
 - **最佳实践**：遇到超长历史会话时，建议直接新开一个干净的对话窗口，配合 `read_project_memory` 或 `read_handoff` 衔接项目上下文，即可保持全程不断连。
 
-## 暴露的 MCP 工具一览（v2.6.0 — 默认 22 个 / 可选 25 个）
+## 暴露的 MCP 工具一览（v2.7.0 — 默认 25 个 / 可选 28 个）
 
 | 工具名 | 权限 | 用途 |
 | :--- | :---: | :--- |
 | `inspect_project` | 只读 | 一键项目速览：技术栈识别、Git 状态与近期提交、精简目录树、规范文档及 Skills/记忆/交接数量 |
 | `codegraph_explore` | 只读 | 基于本机 `@colbymchenry/codegraph` 的高密度只读代码图谱探索（一次返回符号定义、源码片段、上下游调用链与影响面，支持受控 Git 仓库懒初始化与超时回退） |
+| `check_diagnostics` | 只读 | 秒级只读编译器与语法诊断（Swift 走 `swiftc -parse` + 空闲回收 `sourcekit-lsp` 池，同时支持 Python/JSON/JS/TS；传目录自动抓 Git 脏文件） |
+| `build_context_pack` | 只读 | 一键高密度上下文打包：自动串联代码图谱、上游调用方与 AST/大纲最小符号体，按字节预算去重打包并自动放行先读后改 |
+| `run_readonly_script` | 只读 | 基于 Rust `pydantic-monty` 的只读「代码模式」隔离沙箱：无磁盘/网络权限，仅开放白名单只读查文件/搜代码/取大纲/查图谱函数，1 轮完成跨文件统计排查 |
 | `list_files` | 只读 | 列出目录文件与文件夹（支持跨盘） |
 | `read_file` | 只读 | 统一文件读取：单文件或 `files` 批量最多 6 个（注水动态预算）、`symbol` 符号直读（未命中返回模糊候选）、负数 `start_line` 倒序读尾行、`mode="outline"` 代码大纲与 `mode="info"` 文件元信息 |
 | `search_files` | 只读 | 统一搜索：单次或 `queries` 最多 8 路并发，支持 `mode="matches"`（含 `context_lines`）、`mode="files"` 与 `mode="symbols"`（命中后直读最内层完整 AST 符号体） |

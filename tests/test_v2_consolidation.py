@@ -29,6 +29,9 @@ class TestV2ToolMatrix(unittest.TestCase):
         expected_ro = {
             "inspect_project",
             "codegraph_explore",
+            "check_diagnostics",
+            "build_context_pack",
+            "run_readonly_script",
             "list_files",
             "read_file",
             "search_files",
@@ -59,7 +62,7 @@ class TestV2ToolMatrix(unittest.TestCase):
             expected_rw.add("report_task_done")
 
         self.assertEqual(names, expected_ro | expected_rw)
-        self.assertEqual(server.SERVER_VERSION, "2.6.1")
+        self.assertEqual(server.SERVER_VERSION, "2.7.0")
 
         for t in tools:
             ann = t.annotations

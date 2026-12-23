@@ -1,1 +1,2 @@
 mcp>=2.3.0
+pydantic-monty>=1.0.0
