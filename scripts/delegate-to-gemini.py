@@ -71,8 +71,8 @@ VALID_THINKING_LEVELS = ("low", "medium", "high", "xhigh")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 DEFAULT_AI_STUDIO_MODEL = "Pro"
-# 仍只在原有三种评审模式默认启用查证；没有固定的默认总轮数。
-DEFAULT_EXPLORE_MODES = frozenset({"review", "verify-and-review", "visual-acceptance"})
+# 所有委派模式默认均支持按需只读查证；没有固定的默认总轮数。
+DEFAULT_EXPLORE_MODES = frozenset(VALID_MODES)
 MAX_EXPLICIT_EXPLORE_ROUNDS = 8  # 私有本机手动设置保留原 0–8 范围
 MAX_NO_PROGRESS_ROUNDS = 2
 MAX_CONTEXT_FILES = 20
@@ -4280,14 +4280,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--explore-rounds",
         type=int,
         default=None,
-        help="Deprecated compatibility argument; accepted and reported but ignored. Review/visual modes "
+        help="Deprecated compatibility argument; accepted and reported but ignored. All delegated modes "
         "have no fixed round count by default. Only the separate local review-round-limit.json setting can impose a cap.",
     )
     parser.add_argument(
         "--mode",
         choices=VALID_MODES,
         default="verify-and-review",
-        help="Delegated workflow mode (default: verify-and-review)",
+        help="Delegated workflow mode (default: verify-and-review; all modes allow on-demand read-only repo exploration by default)",
     )
     parser.add_argument(
         "--cwd",

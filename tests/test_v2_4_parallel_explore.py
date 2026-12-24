@@ -714,15 +714,17 @@ class TestExploreUpgrades(unittest.TestCase):
         )
 
     def test_default_uses_evidence_while_manual_limit_is_preserved(self):
-        for mode in ("review", "verify-and-review", "visual-acceptance"):
+        for mode in ("review", "verify-and-review", "visual-acceptance", "verify", "custom"):
             self.assertIsNone(self.cli._explore_round_limit(self._args(mode=mode)))
-        for mode in ("verify", "custom"):
-            self.assertEqual(self.cli._explore_round_limit(self._args(mode=mode)), 0)
+        unknown_policy = self.cli._resolve_explore_policy(self._args(mode="unknown"))
+        self.assertEqual(unknown_policy["effective"], 0)
+        self.assertEqual(unknown_policy["source"], "mode_default")
         for flag in (0, 3, 99):
             self.assertIsNone(self.cli._explore_round_limit(self._args(explore_rounds=flag)))
         for limit in (0, 3, 8):
             with mock.patch.object(self.cli, "_read_manual_round_limit", return_value=limit):
                 self.assertEqual(self.cli._explore_round_limit(self._args(explore_rounds=6)), limit)
+                self.assertEqual(self.cli._explore_round_limit(self._args(mode="custom")), limit)
 
     def _run_loop(self, replies, **kw):
         calls = []
