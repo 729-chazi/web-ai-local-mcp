@@ -4,6 +4,17 @@ All notable changes to `web-ai-local-mcp` are documented in this file.
 
 ## [Unreleased]
 
+## [v2.8.1] - 2026-12-25
+
+### Added
+- **Configurable Gemini Web account priority (`headless_resume.py`, `.env.example`, `tests/test_v2_2_batch1.py`, `tests/test_v2_2_batch2.py`).** Added optional `MCP_GEMINI_WEB_ACCOUNTS` (comma-separated account priority order for unnamed Gemini Web delegation) while continuing to honor `MCP_GEMINI_WEB_EXCLUDE_ACCOUNTS`. AI Studio account selection (`_order_by_idle`, `_reserve_next_account`, and `fail_fast_if_busy`) now also prefers accounts without active Gemini Web delegate sessions.
+- **Actionable delegation failure diagnostics & repo-tree pruning (`scripts/delegate-to-gemini.py`, `examples/CLAUDE_DELEGATE_RULE.md`, `tests/test_v2_2_3_auto_context_sim.py`).** Added structured `diagnosis` and `recommended_actions` fields (rendered in both JSON and text output) plus `context_stats` propagation on Turn-1 retries and session replays so calling agents can self-recover without guessing. `_select_repo_tree_paths` now filters vendor/lock noise, caps untouched subdirectories, and normalizes changed paths relative to subdirectory `--cwd`.
+
+### Fixed
+- **Isolated live tabs for Gemini Web delegation (`scripts/headless-resume-worker.mjs`, `headless_resume.py`, `server.py`, `tests/test_v2_4_parallel_explore.py`).** Delegated Gemini Web tasks now run in isolated per-task live tabs (`delegateTabs`) instead of navigating back to `about:blank` after dispatch, preserving the live stream so mid-turn and final `report_task_done` MCP permission dialogs render and get auto-approved immediately. Includes pre-send unsent-draft cleanup (preventing `draft_present` deadlocks while strictly preserving `submit_unconfirmed` guardrails), decoupled in-flight vs. hold tracking, `convId`-normalized URL matching, AI Studio follow-up focus restoration, automatic leak-free tab teardown on completion/cancellation (`retire_delegate_task` / `close_delegate_tab`), and runtime Node regression tests.
+- **Hardened AI Studio UI error & quota classification (`scripts/headless-resume-worker.mjs`, `tests/test_v2_4_parallel_explore.py`).** Tightened `PURE_AISTUDIO_UI_ERROR_NOTICE_RE` and `hasRealModelTurnOutput` (with length and whitelist bounds) to accurately distinguish pure UI permission/quota rejections from real model output without ReDoS or `submission_state` bypass, backed by 18 Node behavior cases.
+- **Default read-only exploration across all delegation modes (`scripts/delegate-to-gemini.py`, `README.md`, `README.zh-CN.md`, `examples/CLAUDE_DELEGATE_RULE.md`).** All delegation modes now allow on-demand read-only repository lookup and follow-ups by default.
+
 ## [v2.8.0] - 2026-12-23
 
 ### Added
