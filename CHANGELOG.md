@@ -4,6 +4,11 @@ All notable changes to `web-ai-local-mcp` are documented in this file.
 
 ## [Unreleased]
 
+## [v2.8.3] - 2026-12-25
+
+### Fixed
+- **AI Studio pure UI permission/quota rejection classification & service-unavailable routing (`scripts/headless-resume-worker.mjs`, `tests/test_v2_4_parallel_explore.py`).** Stripped turn timestamps and Material icon chrome from model-turn text extraction, scoped `hasTurnErrorDom` to exclude action buttons/footers/thought panels, added bounded ReDoS-safe metadata stripping (`TURN_META_ONLY_RE` / `stripTrailingTurnUiMeta` with `>=300`-char fast exit), expanded localized Chinese/English permission & quota card recognition, and merged fresh banner signals via `readSignal` so pure zero-output rejections return `submission_state="rejected"` (restoring browser-restart retry, account rotation, and Gemini Web fallback) while strictly preserving `unknown` whenever real output or thought appeared. Added `settleAistudioGeneratingBeforeError` (preserving `initialCur` activity/output and clamping sleep/eval timeouts to `totalDeadline`) to eliminate generating-state race conditions, updated `classifyGenerationError` to recognize `service is unavailable` and `Model isn't available right now` without being hijacked by `permHit`, and expanded Node regression tests to 28 behavior cases.
+
 ## [v2.8.2] - 2026-12-25
 
 ### Fixed
