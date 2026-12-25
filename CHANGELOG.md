@@ -4,6 +4,9 @@ All notable changes to `web-ai-local-mcp` are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- **License updated to `MITNC-1.1` (`LICENSE`, `README.md`, `README.zh-CN.md`).** Updated from `MITNC-1.0` to the MIT + No Capture License (`LicenseRef-MITNC-1.1`).
+
 ## [v2.8.4] - 2026-12-25
 
 ### Fixed

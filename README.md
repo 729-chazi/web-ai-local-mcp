@@ -235,4 +235,4 @@ To keep expectations realistic, here is what `web-ai-local-mcp` **cannot do** an
 
 ## License
 
-[MITNC-1.0](./LICENSE)
+[MITNC-1.1](./LICENSE)
