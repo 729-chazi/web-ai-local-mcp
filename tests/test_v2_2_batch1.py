@@ -362,6 +362,101 @@ class TestV22Batch1DelegateTaskBus(unittest.TestCase):
                 res3 = headless_resume.trigger_headless_resume(chat_url, source="poll")
                 self.assertEqual(res3["reason"], "delegate_done")
                 self.assertNotIn(chat_url, headless_resume._WATCHED_SESSIONS)
+
+                # Early poll (<35s) still passes delegate_task_id for live-tab attach without delegate_prompt,
+                # live_tab responses shorten next_poll_at, and retire_delegate_task triggers async tab close.
+                created2 = task_bus.create_task(mode="review", prompt="Verify live tab", cwd=tmpdir)
+                tid2 = created2["task_id"]
+                chat_url2 = chat_url + "livetab"
+                with mock.patch.object(headless_resume, "_ensure_poller_thread_locked"):
+                    headless_resume._register_delegate_watch(
+                        chat_url2, task_id=tid2, account_id="acct-1", lock_model="Pro"
+                    )
+                sess2 = headless_resume._WATCHED_SESSIONS[chat_url2]
+                early_payloads: list[dict] = []
+
+                def fake_live_rpc(payload, timeout, proc=None, guard_account=None, **_extra):
+                    early_payloads.append(payload)
+                    return {"ok": True, "reason": "still_generating", "fingerprint": "f0", "live_tab": True}
+
+                with mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=object()), \
+                     mock.patch.object(headless_resume, "_worker_rpc", side_effect=fake_live_rpc), \
+                     mock.patch.object(headless_resume, "_save_watcher_config_locked"):
+                    t_before = time.time()
+                    res_live = headless_resume.trigger_headless_resume(chat_url2, source="poll")
+                    self.assertTrue(res_live["ok"])
+                    self.assertEqual(res_live["reason"], "still_generating")
+                    self.assertEqual(early_payloads[0].get("delegate_task_id"), tid2)
+                    self.assertNotIn("delegate_prompt", early_payloads[0])
+                    self.assertLessEqual(sess2["next_poll_at"] - t_before, 8.0)
+
+                close_calls: list[dict] = []
+                with mock.patch.object(
+                    headless_resume,
+                    "_schedule_close_delegate_tab_async",
+                    side_effect=lambda **kw: close_calls.append(kw),
+                ), mock.patch.object(headless_resume, "_save_watcher_config_locked"):
+                    # AI Studio idle ordering & reservation avoid accounts currently holding an active delegate watch
+                    self.assertEqual(
+                        headless_resume._order_by_idle(["acct-1", "acct-2", "acct-3"]),
+                        ["acct-2", "acct-3", "acct-1"],
+                    )
+                    picked_acct = headless_resume._reserve_next_account(["acct-1", "acct-2", "acct-3"])
+                    self.assertEqual(picked_acct, "acct-2")
+                    with headless_resume._LOCK:
+                        headless_resume._AISTUDIO_BUSY.pop(picked_acct, None)
+                    # fail_fast_if_busy rotation also prefers non-delegate-busy account first
+                    fast_seen: list[str] = []
+
+                    def fake_single(**kw):
+                        fast_seen.append(kw["acct"])
+                        return {"ok": True, "reply": "ok", "account_id": kw["acct"]}
+
+                    with mock.patch.object(headless_resume, "_resolve_aistudio_account_order", return_value=["acct-1", "acct-2"]), \
+                         mock.patch.object(headless_resume, "_run_aistudio_web_single", side_effect=fake_single), \
+                         mock.patch.object(headless_resume, "_aistudio_account_quota_hold", return_value=None):
+                        ff_res = headless_resume._run_aistudio_web_rotation(
+                            prompt_text="ping",
+                            attachments=[],
+                            model="Pro",
+                            thinking="high",
+                            timeout_seconds=30.0,
+                            keep_session=False,
+                            fail_fast_if_busy=True,
+                        )
+                    self.assertTrue(ff_res["ok"])
+                    self.assertEqual(fast_seen, ["acct-2"])
+                    self.assertTrue(headless_resume.retire_delegate_task(tid2))
+                self.assertNotIn(chat_url2, headless_resume._WATCHED_SESSIONS)
+                self.assertEqual(len(close_calls), 1)
+                self.assertEqual(close_calls[0]["task_id"], tid2)
+
+                # MCP_GEMINI_WEB_ACCOUNTS sets unnamed dispatch priority (acct-2 -> acct-1) while respecting exclusions
+                import os
+                tried_accounts: list[str] = []
+
+                def fake_dispatch_rpc(payload, timeout, proc=None, guard_account=None, **_extra):
+                    tried_accounts.append(payload["account_id"])
+                    if payload["account_id"] == "acct-2":
+                        return {"ok": False, "reason": "account_busy", "error": "busy"}
+                    return {"ok": True, "reason": "dispatched", "chatUrl": chat_url + "acct1fb"}
+
+                with mock.patch.dict(
+                    os.environ,
+                    {"MCP_GEMINI_WEB_ACCOUNTS": "acct-3, acct-2, acct-1", "MCP_GEMINI_WEB_EXCLUDE_ACCOUNTS": "acct-3"},
+                    clear=False,
+                ), mock.patch.object(headless_resume, "_resolve_aistudio_account_order", return_value=["acct-1", "acct-2", "acct-3"]), \
+                     mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=object()), \
+                     mock.patch.object(headless_resume, "_worker_rpc", side_effect=fake_dispatch_rpc), \
+                     mock.patch.object(headless_resume, "_register_delegate_watch"), \
+                     mock.patch.object(headless_resume, "_record_event"), \
+                     mock.patch.object(headless_resume, "_emit_activity"):
+                    disp = headless_resume.dispatch_delegate_task(
+                        task_id="dt-pref1", prompt_text="hello", account_id=""
+                    )
+                self.assertTrue(disp["ok"])
+                self.assertEqual(tried_accounts, ["acct-2", "acct-1"])
+                self.assertEqual(disp["account_id"], "acct-1")
         finally:
             headless_resume._ENABLED = orig_enabled
             headless_resume._WATCHED_SESSIONS.clear()
@@ -606,7 +701,10 @@ class TestV22Batch1DelegateTaskBus(unittest.TestCase):
                         return {"ok": True, "deleted": True, "reason": "deleted"}
                     return {"ok": True}
 
-                with mock.patch.dict(os.environ, {"MCP_DELEGATE_AUTO_DELETE_CHAT": "1"}), \
+                with mock.patch.dict(
+                         os.environ,
+                         {"MCP_DELEGATE_AUTO_DELETE_CHAT": "1", "MCP_GEMINI_WEB_ACCOUNTS": ""},
+                     ), \
                      mock.patch.object(headless_resume, "_DEFAULT_ACCOUNT_ID", "acct-1"), \
                      mock.patch.object(headless_resume, "_gemini_web_excluded_accounts", return_value=set()), \
                      mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=object()), \

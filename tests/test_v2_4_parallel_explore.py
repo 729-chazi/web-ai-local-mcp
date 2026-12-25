@@ -1129,6 +1129,544 @@ class TestWorkerSource(unittest.TestCase):
             self.assertIn("accountHasKeptSession(acctId)", block.split("activeAccounts.add")[0], cmd)
             self.assertNotRegex(block, r"\n\s*activeAccounts\.delete\(acctId\)", cmd)
 
+    def test_zero_output_retryable_permission_denied_is_marked_rejected_but_partial_output_stays_unknown(self):
+        import shutil
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node not installed")
+
+        fn = self._function("sendAistudioTurn")
+        self.assertIn("let sawModelOutput = false;", fn)
+        self.assertIn("if (hasRealModelTurnOutput(cur, preCount)) {", fn)
+        self.assertIn("sawModelOutput = true;", fn)
+        self.assertIn("const classified = classifyAistudioPermissionFailure({", fn)
+        self.assertIn("submission_state: classified.submission_state,", fn)
+        self.assertIn("const classifiedQuota = classifyAistudioQuotaFailure({", fn)
+        self.assertIn("submission_state: classifiedQuota.submission_state,", fn)
+
+        worker_path = REPO_ROOT / "scripts" / "headless-resume-worker.mjs"
+        harness = r"""
+const fs = require('fs');
+const assert = require('assert');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+const extractBlock = (anchor, endAnchor) => {
+  const s = src.indexOf(anchor);
+  const e = src.indexOf(endAnchor, s);
+  if (s < 0 || e < 0) throw new Error('missing block: ' + anchor);
+  return src.slice(s, e);
+};
+const inspectFnBlock = extractBlock('function buildAiStudioInspectExpr()', 'function normalizeUiNoticeText(');
+const helpersBlock = extractBlock('function normalizeUiNoticeText(', 'async function runAiStudioWebInHeadless(');
+const loaded = new Function(inspectFnBlock + '\n' + helpersBlock + '\nreturn { buildAiStudioInspectExpr, hasRealModelTurnOutput, classifyAistudioPermissionFailure, classifyAistudioQuotaFailure };')();
+
+// 0) Verify buildAiStudioInspectExpr produces syntactically valid JS and exposes new fields
+const exprStr = loaded.buildAiStudioInspectExpr();
+new Function('return ' + exprStr);
+assert(exprStr.includes('latestNonErrorTurnText'), 'missing latestNonErrorTurnText');
+assert(exprStr.includes('hasTurnErrorDom'), 'missing hasTurnErrorDom');
+assert(exprStr.includes('hasModelThought'), 'missing hasModelThought');
+
+const { hasRealModelTurnOutput, classifyAistudioPermissionFailure, classifyAistudioQuotaFailure } = loaded;
+
+// 1) Zero-output + retryable "permission denied. Please try again." after sawActivity -> rejected
+let r = classifyAistudioPermissionFailure({
+  cur: { generating: false, modelTurnCount: 1, latestTurnText: '', latestNonErrorTurnText: '', hasTurnErrorDom: true, hasModelThought: false, turnPermHit: 'Failed to generate content: permission denied. Please try again.' },
+  preCount: 0,
+  currentPerm: 'error Failed to generate content: permission denied. Please try again. close',
+  netFailuresSlice: [],
+  sawActivity: true,
+  sawModelOutput: false,
+  submissionUnknown: false,
+});
+assert.strictEqual(r.reason, 'permission_denied');
+assert.strictEqual(r.submission_state, 'rejected');
+
+// 2) Zero-output + HTTP 401/403 on GenerateAccessToken/GenerateContent -> rejected
+r = classifyAistudioPermissionFailure({
+  cur: { generating: false, modelTurnCount: 0, latestTurnText: '', latestNonErrorTurnText: '', hasTurnErrorDom: false, hasModelThought: false },
+  preCount: 0,
+  currentPerm: 'Failed to generate content',
+  netFailuresSlice: [{ status: 401, url: 'https://example.invalid/$rpc/MakerSuiteService/GenerateAccessToken' }],
+  sawActivity: true,
+  sawModelOutput: false,
+  submissionUnknown: false,
+});
+assert.strictEqual(r.reason, 'permission_denied');
+assert.strictEqual(r.submission_state, 'rejected');
+
+// 3) sawActivity=true + bare permission denied WITHOUT "Please try again" and WITHOUT 401/403 -> unknown
+r = classifyAistudioPermissionFailure({
+  cur: { generating: false, modelTurnCount: 0, latestTurnText: '', latestNonErrorTurnText: '', hasTurnErrorDom: false, hasModelThought: false },
+  preCount: 0,
+  currentPerm: 'permission denied',
+  netFailuresSlice: [],
+  sawActivity: true,
+  sawModelOutput: false,
+  submissionUnknown: false,
+});
+assert.strictEqual(r.reason, 'permission_denied');
+assert.strictEqual(r.submission_state, 'unknown');
+
+// 4) Earlier poll already observed model output -> unknown even with retryable error + 401
+r = classifyAistudioPermissionFailure({
+  cur: { generating: false, modelTurnCount: 1, latestTurnText: '', latestNonErrorTurnText: '', hasTurnErrorDom: true, hasModelThought: false },
+  preCount: 0,
+  currentPerm: 'Failed to generate content: permission denied. Please try again.',
+  netFailuresSlice: [{ status: 403, url: 'https://example.invalid/GenerateContent' }],
+  sawActivity: true,
+  sawModelOutput: true,
+  submissionUnknown: false,
+});
+assert.strictEqual(r.submission_state, 'unknown');
+
+// 5) Same-tick partial model text + inline error node (<240 chars total) -> unknown
+const mixedCur = {
+  generating: false,
+  modelTurnCount: 1,
+  latestTurnText: 'Sure, here is the fix.\nFailed to generate content: permission denied. Please try again.',
+  latestNonErrorTurnText: 'Sure, here is the fix.',
+  hasTurnErrorDom: true,
+  hasModelThought: false,
+  turnPermHit: 'Failed to generate content: permission denied. Please try again.',
+};
+assert.strictEqual(hasRealModelTurnOutput(mixedCur, 0, mixedCur.turnPermHit), true);
+r = classifyAistudioPermissionFailure({
+  cur: mixedCur,
+  preCount: 0,
+  currentPerm: mixedCur.turnPermHit,
+  netFailuresSlice: [{ status: 403, url: 'https://example.invalid/GenerateContent' }],
+  sawActivity: true,
+  sawModelOutput: false,
+  submissionUnknown: false,
+});
+assert.strictEqual(r.submission_state, 'unknown');
+
+// 6) Short model prose mentioning "permission denied" with NO error DOM -> real output -> unknown
+const proseCur = {
+  generating: false,
+  modelTurnCount: 1,
+  latestTurnText: 'The upstream API returned permission denied.',
+  latestNonErrorTurnText: 'The upstream API returned permission denied.',
+  hasTurnErrorDom: false,
+  hasModelThought: false,
+  turnPermHit: '',
+};
+assert.strictEqual(hasRealModelTurnOutput(proseCur, 0), true);
+r = classifyAistudioPermissionFailure({
+  cur: proseCur,
+  preCount: 0,
+  currentPerm: 'Failed to generate content: permission denied. Please try again.',
+  netFailuresSlice: [{ status: 401, url: 'https://example.invalid/GenerateAccessToken' }],
+  sawActivity: true,
+  sawModelOutput: false,
+  submissionUnknown: false,
+});
+assert.strictEqual(r.submission_state, 'unknown');
+
+// 7) Model thought stream already started (hasModelThought=true, latestNonErrorTurnText="") -> unknown
+const thoughtCur = {
+  generating: false,
+  modelTurnCount: 1,
+  latestTurnText: '',
+  latestNonErrorTurnText: '',
+  hasTurnErrorDom: false,
+  hasModelThought: true,
+};
+assert.strictEqual(hasRealModelTurnOutput(thoughtCur, 0), true);
+r = classifyAistudioPermissionFailure({
+  cur: thoughtCur,
+  preCount: 0,
+  currentPerm: 'Failed to generate content: permission denied. Please try again.',
+  netFailuresSlice: [{ status: 401, url: 'https://example.invalid/GenerateAccessToken' }],
+  sawActivity: true,
+  sawModelOutput: false,
+  submissionUnknown: false,
+});
+assert.strictEqual(r.submission_state, 'unknown');
+
+// 8) Still generating -> unknown
+r = classifyAistudioPermissionFailure({
+  cur: { generating: true, modelTurnCount: 0, latestTurnText: '', latestNonErrorTurnText: '', hasTurnErrorDom: false, hasModelThought: false },
+  preCount: 0,
+  currentPerm: 'Failed to generate content: permission denied. Please try again.',
+  netFailuresSlice: [{ status: 401, url: 'https://example.invalid/GenerateAccessToken' }],
+  sawActivity: true,
+  sawModelOutput: false,
+  submissionUnknown: false,
+});
+assert.strictEqual(r.submission_state, 'unknown');
+
+// 9) submissionUnknown=true -> unknown
+r = classifyAistudioPermissionFailure({
+  cur: { generating: false, modelTurnCount: 0, latestTurnText: '', latestNonErrorTurnText: '', hasTurnErrorDom: false, hasModelThought: false },
+  preCount: 0,
+  currentPerm: 'Failed to generate content: permission denied. Please try again.',
+  netFailuresSlice: [{ status: 401, url: 'https://example.invalid/GenerateAccessToken' }],
+  sawActivity: false,
+  sawModelOutput: false,
+  submissionUnknown: true,
+});
+assert.strictEqual(r.submission_state, 'unknown');
+
+// 10) Generic "Failed to generate content" without permission denied & without 401/403 -> generation_failed + unknown
+r = classifyAistudioPermissionFailure({
+  cur: { generating: false, modelTurnCount: 0, latestTurnText: '', latestNonErrorTurnText: '', hasTurnErrorDom: false, hasModelThought: false },
+  preCount: 0,
+  currentPerm: 'Failed to generate content. Please try again.',
+  netFailuresSlice: [],
+  sawActivity: false,
+  sawModelOutput: false,
+  submissionUnknown: false,
+});
+assert.strictEqual(r.reason, 'generation_failed');
+assert.strictEqual(r.submission_state, 'unknown');
+
+// 11) Inline error with hasTurnErrorDom=true and multi-line whitespace-normalized exact match -> rejected
+const inlineErrCur = {
+  generating: false,
+  modelTurnCount: 1,
+  latestTurnText: 'Failed to generate content:\npermission denied.  Please try again.',
+  latestNonErrorTurnText: 'Failed to generate content:\npermission denied.  Please try again.',
+  hasTurnErrorDom: true,
+  hasModelThought: false,
+  turnPermHit: 'Failed to generate content: permission denied. Please try again.',
+};
+assert.strictEqual(hasRealModelTurnOutput(inlineErrCur, 0, inlineErrCur.turnPermHit), false);
+r = classifyAistudioPermissionFailure({
+  cur: inlineErrCur,
+  preCount: 0,
+  currentPerm: inlineErrCur.turnPermHit,
+  netFailuresSlice: [],
+  sawActivity: true,
+  sawModelOutput: false,
+  submissionUnknown: false,
+});
+assert.strictEqual(r.reason, 'permission_denied');
+assert.strictEqual(r.submission_state, 'rejected');
+
+// 12) mat-icon fallback path: latestNonErrorTurnText === turnPermHit, but contains leading model prose -> MUST stay unknown
+const matIconMixedText = 'Sure, here is the fix.\nFailed to generate content: permission denied. Please try again.';
+const matIconMixedCur = {
+  generating: false,
+  modelTurnCount: 1,
+  latestTurnText: matIconMixedText,
+  latestNonErrorTurnText: matIconMixedText,
+  hasTurnErrorDom: true,
+  hasModelThought: false,
+  turnPermHit: matIconMixedText,
+};
+assert.strictEqual(hasRealModelTurnOutput(matIconMixedCur, 0, matIconMixedText), true);
+r = classifyAistudioPermissionFailure({
+  cur: matIconMixedCur,
+  preCount: 0,
+  currentPerm: matIconMixedText,
+  netFailuresSlice: [{ status: 403, url: 'https://example.invalid/GenerateContent' }],
+  sawActivity: true,
+  sawModelOutput: false,
+  submissionUnknown: false,
+});
+assert.strictEqual(r.submission_state, 'unknown');
+
+// 13) First tick (sawActivity=false) with new model turn (modelTurnCount > preCount) + bare permission denied -> MUST stay unknown
+r = classifyAistudioPermissionFailure({
+  cur: {
+    generating: false,
+    modelTurnCount: 1,
+    latestTurnText: '',
+    latestNonErrorTurnText: '',
+    hasTurnErrorDom: true,
+    hasModelThought: false,
+    turnPermHit: 'permission denied',
+  },
+  preCount: 0,
+  currentPerm: 'permission denied',
+  netFailuresSlice: [],
+  sawActivity: false,
+  sawModelOutput: false,
+  submissionUnknown: false,
+});
+assert.strictEqual(r.reason, 'permission_denied');
+assert.strictEqual(r.submission_state, 'unknown');
+
+// 14) Unicode ellipsis in static thought headers ('Thinking…' / '正在思考…') is excluded from real thought
+const headerReMatch = exprStr.match(/const staticHeaderRe = (\/.*\/i);/);
+assert(headerReMatch, 'staticHeaderRe not found in inspect expr');
+const staticHeaderRe = eval(headerReMatch[1]);
+assert.strictEqual(staticHeaderRe.test('Thinking…'), true);
+assert.strictEqual(staticHeaderRe.test('正在思考…'), true);
+assert.strictEqual(staticHeaderRe.test('Thinking...'), true);
+assert.strictEqual(staticHeaderRe.test('Let me inspect server.py first'), false);
+
+// 15) Zero-output daily quota rejection after spinner/empty turn placeholder -> rejected (allows account rotation & gemini-web fallback)
+const liveDailyQuotaMsg = 'error Failed to generate content, Quota exceeded: you have reached the daily limit of requests for this model (resets in 17小时15分钟). Please select a different model, or try again tomorrow. close';
+const quotaEmptyTurnCur = {
+  generating: false,
+  modelTurnCount: 1,
+  latestTurnText: liveDailyQuotaMsg,
+  latestNonErrorTurnText: liveDailyQuotaMsg,
+  hasTurnErrorDom: true,
+  hasModelThought: false,
+  turnQuotaHit: liveDailyQuotaMsg,
+};
+assert.strictEqual(hasRealModelTurnOutput(quotaEmptyTurnCur, 0, liveDailyQuotaMsg), false);
+let qr = classifyAistudioQuotaFailure({
+  cur: quotaEmptyTurnCur,
+  preCount: 0,
+  currentQuota: liveDailyQuotaMsg,
+  netFailuresSlice: [],
+  sawActivity: true,
+  sawModelOutput: false,
+  submissionUnknown: false,
+});
+assert.strictEqual(qr.submission_state, 'rejected');
+
+// 16) Quota error AFTER partial model output -> MUST stay unknown (no duplicate submission)
+qr = classifyAistudioQuotaFailure({
+  cur: {
+    generating: false,
+    modelTurnCount: 1,
+    latestTurnText: 'Partial output before quota limit',
+    latestNonErrorTurnText: 'Partial output before quota limit',
+    hasTurnErrorDom: false,
+    hasModelThought: false,
+  },
+  preCount: 0,
+  currentQuota: liveDailyQuotaMsg,
+  netFailuresSlice: [{ status: 429, url: 'https://example.invalid/GenerateContent' }],
+  sawActivity: true,
+  sawModelOutput: true,
+  submissionUnknown: false,
+});
+assert.strictEqual(qr.submission_state, 'unknown');
+
+// 17) Quota error while still generating or submissionUnknown=true -> MUST stay unknown
+qr = classifyAistudioQuotaFailure({
+  cur: { generating: true, modelTurnCount: 0, latestTurnText: '', latestNonErrorTurnText: '', hasTurnErrorDom: false, hasModelThought: false },
+  preCount: 0,
+  currentQuota: liveDailyQuotaMsg,
+  netFailuresSlice: [],
+  sawActivity: true,
+  sawModelOutput: false,
+  submissionUnknown: false,
+});
+assert.strictEqual(qr.submission_state, 'unknown');
+
+// 18) Quota error notice followed by arbitrary trailing non-period model prose -> MUST NOT match pure UI error (stays unknown)
+const trailingProseQuota = 'Failed to generate content, Quota exceeded: you have reached the daily limit and here is the partial fix: return ok';
+const trailingProseCur = {
+  generating: false,
+  modelTurnCount: 1,
+  latestTurnText: trailingProseQuota,
+  latestNonErrorTurnText: trailingProseQuota,
+  hasTurnErrorDom: true,
+  hasModelThought: false,
+  turnQuotaHit: trailingProseQuota,
+};
+assert.strictEqual(hasRealModelTurnOutput(trailingProseCur, 0, trailingProseQuota), true);
+qr = classifyAistudioQuotaFailure({
+  cur: trailingProseCur,
+  preCount: 0,
+  currentQuota: trailingProseQuota,
+  netFailuresSlice: [{ status: 429, url: 'https://example.invalid/GenerateContent' }],
+  sawActivity: true,
+  sawModelOutput: false,
+  submissionUnknown: false,
+});
+assert.strictEqual(qr.submission_state, 'unknown');
+
+console.log('ALL_18_CASES_OK');
+"""
+        proc = subprocess.run([node_bin, "-e", harness, str(worker_path)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn("ALL_18_CASES_OK", proc.stdout)
+
+    def test_delegate_live_tab_isolation_and_lifecycle_guards(self):
+        wait_fn = self._function("waitForTarget")
+        self.assertIn("isTargetOwnedByDelegate", wait_fn)
+
+        restart_fn = self._function("restartAccountBrowser")
+        self.assertIn("delegateTabs", restart_fn)
+
+        dispatch_fn = self._function("dispatchDelegateTaskInHeadless")
+        self.assertIn("createIsolatedPageTarget", dispatch_fn)
+        self.assertIn("delegateTabs.set(cleanTaskId", dispatch_fn)
+        self.assertIn("cdp.ws.readyState === WebSocket.OPEN", dispatch_fn)
+        self.assertIn("if (!keepLiveDelegateTab)", dispatch_fn)
+        self.assertIn("closeIsolatedPageTarget", dispatch_fn)
+        # cdp.connect() must happen inside try { ... } so isolatedTarget is closed on connect failure
+        self.assertLess(dispatch_fn.index("try {"), dispatch_fn.index("await cdp.connect()"))
+
+        resume_fn = self._function("performResumeInHeadless")
+        self.assertIn("delegateTabs.get(cleanDelegateId)", resume_fn)
+        self.assertIn("!state.composerFound", resume_fn)
+        self.assertIn("clearUnsentLiveDraft", resume_fn)
+        self.assertIn("wroteLiveDraft = false", resume_fn)
+        self.assertIn("if (!useLiveTab)", resume_fn)
+        self.assertIn("tryAutoApproveInHeadless(safeLive)", resume_fn)
+        self.assertIn("...liveMeta", resume_fn)
+        self.assertIn("if (accountHasKeptSession(accountId))", resume_fn)
+
+        close_acct_fn = self._function("closeWatcherAccount")
+        self.assertIn("closeDelegateTab", close_acct_fn)
+
+        kill_fn = self._function("killAllChromes")
+        self.assertIn("delegateTabs", kill_fn)
+        followup_fn = self._function("followupAistudioSession")
+        self.assertIn("Emulation.setFocusEmulationEnabled", followup_fn)
+        self.assertIn("Page.bringToFront", followup_fn)
+        self.assertIn("req.cmd === 'close_delegate_tab'", self.src)
+        self.assertIn("resolveDelegateTabAccount(req.task_id, req.url, req.account_id)", self.src)
+        self.assertIn("hasLiveDelegateTabForResume(acctId, req.delegate_task_id, req.url)", self.src)
+
+    def test_delegate_live_tab_runtime_lifecycle_and_isolation_behavior(self):
+        import shutil
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node binary not available")
+        worker_path = REPO_ROOT / "scripts" / "headless-resume-worker.mjs"
+        harness = r"""
+const fs = require('fs');
+const assert = require('assert');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+
+function slice(startMarker, endMarker) {
+  const s = src.indexOf(startMarker);
+  assert(s >= 0, 'missing start: ' + startMarker);
+  const e = src.indexOf(endMarker, s);
+  assert(e > s, 'missing end: ' + endMarker);
+  return src.slice(s, e);
+}
+
+const partA = slice('function normalizeUiNoticeText(', 'async function runAiStudioWebInHeadless(');
+const partB = slice('const activeAccounts = new Set();', 'async function followupAistudioSession(');
+
+const closedTargets = [];
+const sandbox = {
+  Map, Set, Array, String, Number, Boolean, RegExp, Date, Promise, Object, Error,
+  WebSocket: { OPEN: 1, CLOSED: 3 },
+  aistudioSessions: new Map(),
+  delegateTabs: new Map(),
+  browserPool: new Map(),
+  closeIsolatedPageTarget: async (port, targetId) => { closedTargets.push({ port, targetId }); },
+};
+vm.createContext(sandbox);
+vm.runInContext(
+  partA + '\n' + partB + '\nthis.__exports = { hasRealModelTurnOutput, PURE_AISTUDIO_UI_ERROR_NOTICE_RE, activeAccounts, inFlightAccountCounts, aistudioSessions, delegateTabs, browserPool, beginAccountWork, endAccountWork, syncAccountActiveState, hasLiveDelegateTabForResume, resolveDelegateTabAccount, closeDelegateTab };',
+  sandbox
+);
+
+(async () => {
+  const {
+    hasRealModelTurnOutput,
+    PURE_AISTUDIO_UI_ERROR_NOTICE_RE,
+    activeAccounts,
+    inFlightAccountCounts,
+    aistudioSessions,
+    delegateTabs,
+    browserPool,
+    beginAccountWork,
+    endAccountWork,
+    syncAccountActiveState,
+    hasLiveDelegateTabForResume,
+    resolveDelegateTabAccount,
+    closeDelegateTab,
+  } = sandbox.__exports;
+
+  // 1) Length guard (>=240) & tightened Chinese suffix whitelist on PURE_AISTUDIO_UI_ERROR_NOTICE_RE
+  const zhProse = 'Failed to generate content, 这里是模型已经写出的正文结论';
+  assert.strictEqual(PURE_AISTUDIO_UI_ERROR_NOTICE_RE.test(zhProse), false);
+  assert.strictEqual(hasRealModelTurnOutput({
+    modelTurnCount: 1,
+    latestNonErrorTurnText: zhProse,
+    hasTurnErrorDom: true,
+    hasModelThought: false,
+    turnQuotaHit: zhProse,
+  }, 0, zhProse), true);
+
+  const zhPure = 'Failed to generate content, 权限遭拒。请重试';
+  assert.strictEqual(PURE_AISTUDIO_UI_ERROR_NOTICE_RE.test(zhPure), true);
+  assert.strictEqual(hasRealModelTurnOutput({
+    modelTurnCount: 1,
+    latestNonErrorTurnText: zhPure,
+    hasTurnErrorDom: true,
+    hasModelThought: false,
+    turnPermHit: zhPure,
+  }, 0, zhPure), false);
+
+  const longNotice = 'Permission denied. ' + 'Please try again. '.repeat(20);
+  assert(longNotice.length >= 240);
+  assert.strictEqual(hasRealModelTurnOutput({
+    modelTurnCount: 1,
+    latestNonErrorTurnText: longNotice,
+    hasTurnErrorDom: true,
+    hasModelThought: false,
+    turnPermHit: longNotice,
+  }, 0, longNotice), true);
+
+  // 2) inFlightAccountCounts vs delegateTabs hold: closing tab while RPC is in-flight keeps activeAccounts
+  browserPool.set('acct-2', { lastUsedAt: 0 });
+  const fakeCdpClosed = [];
+  const fakeCdp = { ws: { readyState: 1 }, close: () => fakeCdpClosed.push('closed') };
+  const baseUrl = 'https://' + 'gemini.google.com/app/';
+  const tabUrl = baseUrl + 'abcdef123456';
+  const rawTabUrl = 'https://' + 'gemini.google.com/u/0/app/abcdef123456?pli=1&hl=zh-CN';
+  delegateTabs.set('dt-live1', {
+    cdp: fakeCdp,
+    targetId: 'T-1',
+    accountId: 'acct-2',
+    chatUrl: rawTabUrl,
+    convId: 'abcdef123456',
+    port: 55111,
+  });
+
+  // 3) resolveDelegateTabAccount resolves by task_id, then by normalized convId or raw URL when task_id/account_id omitted
+  assert.strictEqual(resolveDelegateTabAccount('dt-live1', '', ''), 'acct-2');
+  assert.strictEqual(resolveDelegateTabAccount('', tabUrl, ''), 'acct-2');
+  assert.strictEqual(resolveDelegateTabAccount('', rawTabUrl, ''), 'acct-2');
+  assert.strictEqual(resolveDelegateTabAccount('', baseUrl + 'unknown999', 'acct-1'), 'acct-1');
+
+  // 4) hasLiveDelegateTabForResume allows isolated live-tab resume even when AI Studio holds same account
+  aistudioSessions.set('s-1', { accountId: 'acct-2', cdp: { send: async () => {}, close: () => {} } });
+  assert.strictEqual(hasLiveDelegateTabForResume('acct-2', 'dt-live1', tabUrl), true);
+  assert.strictEqual(hasLiveDelegateTabForResume('acct-2', 'dt-live1', rawTabUrl), true);
+  assert.strictEqual(hasLiveDelegateTabForResume('acct-2', 'dt-live1', baseUrl + 'other999999'), false);
+  fakeCdp.ws.readyState = 3;
+  assert.strictEqual(hasLiveDelegateTabForResume('acct-2', 'dt-live1', tabUrl), false);
+  fakeCdp.ws.readyState = 1;
+  aistudioSessions.delete('s-1');
+
+  // 5) In-flight RPC protection against premature activeAccounts.delete during closeDelegateTab (matched by normalized URL against raw /u/0/ chatUrl)
+  beginAccountWork('acct-2');
+  assert.strictEqual(activeAccounts.has('acct-2'), true);
+  const closeRes = await closeDelegateTab('', tabUrl);
+  assert.strictEqual(closeRes.closed, true);
+  assert.strictEqual(closeRes.task_id, 'dt-live1');
+  assert.strictEqual(fakeCdpClosed.length, 1);
+  assert.deepStrictEqual(closedTargets, [{ port: 55111, targetId: 'T-1' }]);
+  // Still in-flight, so acct-2 MUST remain active
+  assert.strictEqual(activeAccounts.has('acct-2'), true);
+  assert.strictEqual(inFlightAccountCounts.get('acct-2'), 1);
+  // Once RPC ends and no hold remains, acct-2 is released
+  endAccountWork('acct-2');
+  assert.strictEqual(activeAccounts.has('acct-2'), false);
+  assert.strictEqual(inFlightAccountCounts.has('acct-2'), false);
+
+  // 6) syncAccountActiveState keeps active when hold exists even if inFlight is 0
+  delegateTabs.set('dt-live2', { cdp: fakeCdp, targetId: 'T-2', accountId: 'acct-2', chatUrl: tabUrl, convId: 'abcdef123456', port: 55111 });
+  syncAccountActiveState('acct-2');
+  assert.strictEqual(activeAccounts.has('acct-2'), true);
+  delegateTabs.delete('dt-live2');
+  syncAccountActiveState('acct-2');
+  assert.strictEqual(activeAccounts.has('acct-2'), false);
+
+  console.log('LIVE_TAB_RUNTIME_OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        proc = subprocess.run([node_bin, "-e", harness, str(worker_path)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn("LIVE_TAB_RUNTIME_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

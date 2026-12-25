@@ -82,9 +82,11 @@ MAX_AUTO_CONTEXT_FILES_CAP = 20
 MAX_AUTO_CONTEXT_FILE_BYTES = 48 * 1024
 MAX_AUTO_CONTEXT_BUDGET_CHARS = 96 * 1024
 MAX_REPO_TREE_PATHS = 200
+MAX_REPO_TREE_UNTOUCHED_SUBDIR_FILES = 12
 MAX_DIFF_CHARS = 96 * 1024
 MAX_CHANGED_FILES_BUDGET_CHARS = 96 * 1024
 MAX_TEST_OUTPUT_CHARS = 12 * 1024
+SOFT_AISTUDIO_WEB_PROMPT_BYTES = 260 * 1024
 MAX_AISTUDIO_WEB_PROMPT_BYTES = 512 * 1024
 
 _AUTO_CONTEXT_SKIP_NAMES = frozenset(
@@ -112,6 +114,13 @@ _AUTO_CONTEXT_SKIP_DIRS = frozenset(
         "deriveddata",
         "pods",
         "vendor",
+        "third_party",
+        "thirdparty",
+        "external",
+        "externals",
+        "carthage",
+        "submodules",
+        "xcframeworks",
         ".venv",
         "venv",
         "__pycache__",
@@ -1055,7 +1064,16 @@ _FALLBACK_TOKEN_PATTERNS = (
 class AiStudioFallbackError(Exception):
     """Raised when AI Studio Web fails in a way that auto mode can safely fall back from."""
 
-    def __init__(self, reason: str, message: str, http_status: int | None = None, needs_human: bool = False, submission_state: str = "", activity_group_key: str = ""):
+    def __init__(
+        self,
+        reason: str,
+        message: str,
+        http_status: int | None = None,
+        needs_human: bool = False,
+        submission_state: str = "",
+        activity_group_key: str = "",
+        context_stats: dict[str, Any] | None = None,
+    ):
         super().__init__(message)
         self.reason = reason
         self.message = message
@@ -1063,6 +1081,123 @@ class AiStudioFallbackError(Exception):
         self.needs_human = needs_human
         self.submission_state = submission_state
         self.activity_group_key = activity_group_key
+        self.context_stats = context_stats
+
+
+def _build_failure_diagnosis(
+    error: str,
+    message: str,
+    submission_state: str,
+    context_stats: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return concise, actionable failure classification so calling agents can self-recover instead of guessing."""
+    err = str(error or "").strip().lower()
+    stats = context_stats if isinstance(context_stats, dict) else {}
+    input_bytes = int(stats.get("input_bytes") or 0)
+    soft_limit = int(stats.get("soft_limit_bytes") or SOFT_AISTUDIO_WEB_PROMPT_BYTES)
+    top_files = [
+        f"{item.get('path')} ({int(item.get('bytes') or 0) // 1024} KiB)"
+        for item in (stats.get("top_files") or [])[:3]
+        if isinstance(item, dict) and item.get("path")
+    ]
+    heavy_hint = f" Largest packed files: {', '.join(top_files)}." if top_files else ""
+    is_heavy = input_bytes > soft_limit
+
+    if err == "aistudio_web_prompt_too_large":
+        size_part = f" ({input_bytes // 1024} KiB)" if input_bytes > 0 else ""
+        return {
+            "category": "input_too_large",
+            "is_local_permission_error": False,
+            "likely_cause": f"Initial prompt{size_part} exceeded the {MAX_AISTUDIO_WEB_PROMPT_BYTES // 1024} KiB local safety boundary.{heavy_hint}",
+            "recommended_actions": [
+                "Split the review into 2+ smaller runs using explicit --path <dir-or-file> scopes.",
+                "Remove redundant --context-file arguments; the reviewer can read repo files on demand.",
+            ],
+        }
+    if err == "aistudio_web_permission_denied":
+        cause = (
+            "Upstream Google AI Studio Web rejected the generation request ('permission denied'), "
+            "NOT a local filesystem or MCP channel permission error."
+        )
+        if is_heavy:
+            cause += f" The prompt was large ({input_bytes // 1024} KiB > {soft_limit // 1024} KiB soft target), which often triggers upstream rejection.{heavy_hint}"
+        actions = [
+            "Do not treat this as a local permission failure; retry once after narrowing scope with --path <module> (or splitting into 2 smaller reviews).",
+        ]
+        if top_files:
+            actions.append("Avoid passing oversized --context-file inputs when the reviewer can read specific line ranges on demand.")
+        actions.append("If a narrowed retry still fails across accounts, fall back to the host agent's built-in read-only subagent.")
+        return {
+            "category": "upstream_transient_rejection",
+            "is_local_permission_error": False,
+            "likely_cause": cause,
+            "recommended_actions": actions,
+        }
+    if err == "aistudio_web_quota_exceeded":
+        return {
+            "category": "quota_exhausted",
+            "is_local_permission_error": False,
+            "likely_cause": "AI Studio Web accounts are currently in quota cooldown.",
+            "recommended_actions": [
+                "Wait for cooldown expiry or switch to the host agent's built-in read-only subagent if immediate review is needed.",
+            ],
+        }
+    if err in ("aistudio_web_auth_required", "aistudio_web_media_terms_required", "aistudio_web_login_in_progress"):
+        return {
+            "category": "auth_or_terms_required",
+            "is_local_permission_error": False,
+            "likely_cause": "Headless browser profile needs manual sign-in or one-time UI confirmation.",
+            "recommended_actions": [
+                "Ask the user to sign in / acknowledge the prompt in the headless Chrome profile, then retry.",
+            ],
+        }
+    if err == "aistudio_web_forbidden":
+        return {
+            "category": "local_mcp_auth_failed",
+            "is_local_permission_error": True,
+            "likely_cause": "Local MCP server rejected the delegate request with HTTP 403 forbidden (missing or mismatched MCP_SECRET / same-origin check).",
+            "recommended_actions": [
+                "Run delegate-to-gemini.py from the configured MCP server directory (or pass --secret / set MCP_SECRET matching the running server).",
+            ],
+        }
+    if err == "aistudio_web_delegate_disabled":
+        return {
+            "category": "delegate_disabled",
+            "is_local_permission_error": False,
+            "likely_cause": "Local MCP server does not have delegate mode enabled (MCP_ENABLE_DELEGATE=1).",
+            "recommended_actions": [
+                "Enable MCP_ENABLE_DELEGATE=1 on the local MCP server and restart it, or fall back to a local read-only subagent.",
+            ],
+        }
+    if err == "aistudio_web_connection_failed":
+        return {
+            "category": "local_service_unreachable",
+            "is_local_permission_error": False,
+            "likely_cause": "Could not connect to the local MCP server control plane.",
+            "recommended_actions": [
+                "Check that the local MCP server is running on the configured loopback port and retry.",
+            ],
+        }
+    if err in ("aistudio_web_timeout", "timeout"):
+        cause = f"AI Studio Web timed out before returning a confirmed verdict (submission_state={submission_state or 'unknown'})."
+        if is_heavy:
+            cause += f" Large prompt ({input_bytes // 1024} KiB) increases turn latency.{heavy_hint}"
+        return {
+            "category": "timeout",
+            "is_local_permission_error": False,
+            "likely_cause": cause,
+            "recommended_actions": [
+                "Split the scope with --path <module> or increase --timeout, then re-run.",
+            ],
+        }
+    return {
+        "category": "upstream_generation_error",
+        "is_local_permission_error": False,
+        "likely_cause": f"Upstream delegate execution failed ({error or 'error'}, submission_state={submission_state or 'unknown'}).{heavy_hint}",
+        "recommended_actions": [
+            "Retry once with a narrower --path scope if the prompt was large; if it repeats, fall back to a local read-only subagent.",
+        ],
+    }
 
 
 class _LocalControlNoRedirect(urllib.request.HTTPRedirectHandler):
@@ -1444,6 +1579,9 @@ def _emit_output(data: dict[str, Any], fmt: str) -> None:
             print(f"rotation={att.get('account_id')}:{att.get('status')}:{att.get('reason') or ''}")
         if summary:
             print(summary)
+        diag = data.get("diagnosis")
+        if isinstance(diag, dict) and diag.get("likely_cause"):
+            print(f"\nDiagnosis ({diag.get('category') or 'info'}): {diag['likely_cause']}")
         for label, key in (
             ("Blockers", "blockers"),
             ("Mediums", "mediums"),
@@ -1456,6 +1594,12 @@ def _emit_output(data: dict[str, Any], fmt: str) -> None:
             if isinstance(items, list) and items:
                 print(f"\n{label}:")
                 for item in items:
+                    print(f"  - {item}")
+        if isinstance(diag, dict) and not (isinstance(data.get("next_actions"), list) and data.get("next_actions")):
+            rec_actions = diag.get("recommended_actions")
+            if isinstance(rec_actions, list) and rec_actions:
+                print("\nRecommended actions:")
+                for item in rec_actions:
                     print(f"  - {item}")
         return
 
@@ -2058,6 +2202,76 @@ def _capture_sim_shots(
     return paths, temps
 
 
+def _select_repo_tree_paths(
+    all_lines: list[str],
+    changed_rel_paths: list[str],
+    cwd: Path,
+    *,
+    repo_root: Path | None = None,
+    max_paths: int = MAX_REPO_TREE_PATHS,
+    max_untouched_subdir: int = MAX_REPO_TREE_UNTOUCHED_SUBDIR_FILES,
+) -> tuple[list[str], int]:
+    """Filter vendor/lock noise, prioritize changed top-level dirs, and cap untouched large subdirs."""
+    if max_paths <= 0:
+        return [], len(all_lines)
+    cwd_resolved = cwd.resolve()
+    root_resolved = (repo_root or cwd).resolve()
+    changed_set: set[str] = set()
+    for raw_rel in changed_rel_paths:
+        if not raw_rel:
+            continue
+        norm_raw = raw_rel.replace("\\", "/")
+        try:
+            changed_abs = (root_resolved / raw_rel).resolve()
+            changed_set.add(changed_abs.relative_to(cwd_resolved).as_posix())
+        except (ValueError, OSError):
+            if root_resolved == cwd_resolved:
+                changed_set.add(norm_raw)
+    changed_top_dirs: set[str] = set()
+    changed_subdirs: set[str] = set()
+    for rel in changed_set:
+        parts = Path(rel).parts
+        if len(parts) > 1:
+            changed_top_dirs.add(parts[0])
+        if len(parts) > 2:
+            changed_subdirs.add(f"{parts[0]}/{parts[1]}")
+
+    candidates: list[tuple[int, str]] = []
+    for p_str in all_lines:
+        norm = p_str.replace("\\", "/")
+        cand_p = cwd / p_str
+        try:
+            cand_resolved = cand_p.resolve()
+        except OSError:
+            cand_resolved = cand_p
+        if _is_sensitive_path_local(cand_p) or _is_sensitive_path_local(cand_resolved):
+            continue
+        if norm not in changed_set and _should_skip_auto_context_rel(norm):
+            continue
+        parts = Path(norm).parts
+        priority = 0 if (norm in changed_set or (len(parts) > 1 and parts[0] in changed_top_dirs)) else 1
+        candidates.append((priority, p_str))
+
+    candidates.sort(key=lambda item: item[0])
+    tree_paths: list[str] = []
+    subdir_counts: dict[str, int] = {}
+    for _, p_str in candidates:
+        norm = p_str.replace("\\", "/")
+        parts = Path(norm).parts
+        if len(parts) > 2 and norm not in changed_set:
+            sub_key = f"{parts[0]}/{parts[1]}"
+            if sub_key not in changed_subdirs:
+                cnt = subdir_counts.get(sub_key, 0)
+                if cnt >= max_untouched_subdir:
+                    continue
+                subdir_counts[sub_key] = cnt + 1
+        tree_paths.append(p_str)
+        if len(tree_paths) >= max_paths:
+            break
+    omitted = max(0, len(all_lines) - len(tree_paths))
+    return tree_paths, omitted
+
+
 def _collect_git_and_file_context(
     cwd: Path,
     context_files: list[Path],
@@ -2067,8 +2281,12 @@ def _collect_git_and_file_context(
     extra_secrets: list[tuple[str, str]] | None = None,
     base_rev: str = "",
     pathspecs: list[str] | None = None,
+    stats_out: dict[str, Any] | None = None,
+    auto_context_names_only: bool = False,
 ) -> str:
     sections: list[str] = []
+    section_bytes: dict[str, int] = {}
+    file_entries: list[dict[str, Any]] = []
     rc, inside = _run_git_text(cwd, ["rev-parse", "--is-inside-work-tree"])
     changed_rel_paths: list[str] = []
     diff_out_raw = ""
@@ -2133,7 +2351,9 @@ def _collect_git_and_file_context(
                 suffix += "]..."
                 diff_redacted = diff_redacted[:MAX_DIFF_CHARS] + suffix
             title = f"git diff {base_rev}" if base_ok else "git diff"
-            sections.append(f"### {title}\n```diff\n{diff_redacted}\n```")
+            diff_sec = f"### {title}\n```diff\n{diff_redacted}\n```"
+            section_bytes["diff"] = len(diff_sec.encode("utf-8"))
+            sections.append(diff_sec)
 
         # -uall：新建文件夹里的新文件逐个列出，否则只给一个文件夹名，新文件整份看不到
         _, porcelain = _run_git_text(
@@ -2198,9 +2418,13 @@ def _collect_git_and_file_context(
             budget -= len(text)
             longest = max((len(m) for m in re.findall(r"`+", text)), default=0)
             fence = "`" * max(3, longest + 1)
-            included_files.append(f"#### {rel}\n{fence}\n{text}\n{fence}")
+            block = f"#### {rel}\n{fence}\n{text}\n{fence}"
+            included_files.append(block)
+            file_entries.append({"path": _redact_text(rel, extra_secrets), "bytes": len(block.encode("utf-8")), "source": "changed"})
         if included_files:
-            sections.append("### Changed Files (Full Source Within Budget)\n" + "\n\n".join(included_files))
+            changed_sec = "### Changed Files (Full Source Within Budget)\n" + "\n\n".join(included_files)
+            section_bytes["changed_files"] = len(changed_sec.encode("utf-8"))
+            sections.append(changed_sec)
         if not_included:
             sections.append(
                 "### Changed Files Not Shown In Full\n" + "\n".join(f"- {x}" for x in not_included[:200])
@@ -2218,52 +2442,59 @@ def _collect_git_and_file_context(
                 )
                 auto_budget = MAX_AUTO_CONTEXT_BUDGET_CHARS
                 auto_blocks: list[str] = []
-                for cand_path, rel_path, matched_syms in auto_matches:
-                    if auto_budget <= 0:
-                        break
-                    try:
-                        raw = cand_path.read_bytes()
-                    except OSError:
-                        continue
-                    if len(raw) > 128 * 1024 or _is_probably_binary(raw):
-                        continue
-                    decoded = _redact_text(raw.decode("utf-8", errors="replace"), extra_secrets)
-                    slice_limit = min(MAX_AUTO_CONTEXT_FILE_BYTES, auto_budget)
-                    txt = decoded[:slice_limit]
-                    if len(decoded) > slice_limit:
-                        txt += "\n...[auto-context file truncated]..."
-                    auto_budget -= len(txt)
-                    sym_tag = ", ".join(matched_syms[:5])
-                    auto_blocks.append(f"#### {rel_path} (references: {sym_tag})\n```\n{txt}\n```")
-                if auto_blocks:
-                    sections.append(
-                        "### Auto-Discovered Cross-File Callers & References\n" + "\n\n".join(auto_blocks)
-                    )
+                if auto_context_names_only:
+                    caller_lines = [
+                        f"- {rel_path} (references: {', '.join(matched_syms[:5])})"
+                        for _, rel_path, matched_syms in auto_matches
+                    ]
+                    if caller_lines:
+                        auto_sec = (
+                            "### Auto-Discovered Cross-File Callers & References (Use `read` tool as needed)\n"
+                            + "\n".join(caller_lines)
+                        )
+                        section_bytes["auto_context"] = len(auto_sec.encode("utf-8"))
+                        sections.append(auto_sec)
+                else:
+                    for cand_path, rel_path, matched_syms in auto_matches:
+                        if auto_budget <= 0:
+                            break
+                        try:
+                            raw = cand_path.read_bytes()
+                        except OSError:
+                            continue
+                        if len(raw) > 128 * 1024 or _is_probably_binary(raw):
+                            continue
+                        decoded = _redact_text(raw.decode("utf-8", errors="replace"), extra_secrets)
+                        slice_limit = min(MAX_AUTO_CONTEXT_FILE_BYTES, auto_budget)
+                        txt = decoded[:slice_limit]
+                        if len(decoded) > slice_limit:
+                            txt += "\n...[auto-context file truncated]..."
+                        auto_budget -= len(txt)
+                        sym_tag = ", ".join(matched_syms[:5])
+                        block = f"#### {rel_path} (references: {sym_tag})\n```\n{txt}\n```"
+                        auto_blocks.append(block)
+                        file_entries.append({"path": _redact_text(rel_path, extra_secrets), "bytes": len(block.encode("utf-8")), "source": "auto_context"})
+                    if auto_blocks:
+                        auto_sec = "### Auto-Discovered Cross-File Callers & References\n" + "\n\n".join(auto_blocks)
+                        section_bytes["auto_context"] = len(auto_sec.encode("utf-8"))
+                        sections.append(auto_sec)
 
             rc_tree, ls_out = _run_git_text(cwd, ["ls-files"], timeout=5.0)
             if rc_tree == 0 and ls_out.strip():
-                tree_paths: list[str] = []
                 all_lines = [p_line.strip() for p_line in ls_out.splitlines() if p_line.strip()]
-                for p_str in all_lines:
-                    cand_p = cwd / p_str
-                    try:
-                        cand_resolved = cand_p.resolve()
-                    except OSError:
-                        cand_resolved = cand_p
-                    if _is_sensitive_path_local(cand_p) or _is_sensitive_path_local(cand_resolved):
-                        continue
-                    tree_paths.append(p_str)
-                    if len(tree_paths) >= MAX_REPO_TREE_PATHS:
-                        break
+                tree_paths, omitted_tree = _select_repo_tree_paths(
+                    all_lines, changed_rel_paths, cwd, repo_root=repo_root
+                )
                 if tree_paths:
-                    total_tracked = len(all_lines)
-                    suffix = f"\n...({total_tracked - len(tree_paths)} more files)" if total_tracked > len(tree_paths) else ""
-                    sections.append(
+                    suffix = f"\n...({omitted_tree} more files)" if omitted_tree > 0 else ""
+                    tree_sec = (
                         f"### Repository File Tree (git ls-files)\n```text\n"
                         + "\n".join(tree_paths)
                         + suffix
                         + "\n```"
                     )
+                    section_bytes["repo_tree"] = len(tree_sec.encode("utf-8"))
+                    sections.append(tree_sec)
     else:
         if base_rev:
             raise ValueError("Requested --base cannot be verified outside a Git repository.")
@@ -2284,11 +2515,20 @@ def _collect_git_and_file_context(
                     display_name = str(cf.relative_to(cwd_resolved))
                 except ValueError:
                     display_name = cf.name
-                ctx_blocks.append(f"#### {display_name}\n```\n{txt}\n```")
+                block = f"#### {display_name}\n```\n{txt}\n```"
+                ctx_blocks.append(block)
+                file_entries.append({"path": _redact_text(display_name, extra_secrets), "bytes": len(block.encode("utf-8")), "source": "context_file"})
             except OSError:
                 continue
         if ctx_blocks:
-            sections.append("### Explicit Context Files\n" + "\n\n".join(ctx_blocks))
+            ctx_sec = "### Explicit Context Files\n" + "\n\n".join(ctx_blocks)
+            section_bytes["context_files"] = len(ctx_sec.encode("utf-8"))
+            sections.append(ctx_sec)
+
+    if stats_out is not None:
+        top_files = sorted(file_entries, key=lambda x: x["bytes"], reverse=True)[:5]
+        stats_out["sections"] = section_bytes
+        stats_out["top_files"] = top_files
 
     return "\n\n".join(sections)
 
@@ -3085,14 +3325,20 @@ def _run_aistudio_web(
             )
             args._test_result = (local_tests_passed, test_exit_code, test_output)
 
+    auto_context_enabled = bool(getattr(args, "auto_context", True))
+    max_auto_ctx = int(getattr(args, "max_auto_context", MAX_AUTO_CONTEXT_FILES_DEFAULT))
+    base_rev = str(getattr(args, "base", "") or "").strip()
+    pathspecs = [str(x) for x in (getattr(args, "path", None) or []) if str(x).strip()]
+    context_stats: dict[str, Any] = {}
     git_context = _collect_git_and_file_context(
         cwd,
         context_files,
-        auto_context=bool(getattr(args, "auto_context", True)),
-        max_auto_context=int(getattr(args, "max_auto_context", MAX_AUTO_CONTEXT_FILES_DEFAULT)),
+        auto_context=auto_context_enabled,
+        max_auto_context=max_auto_ctx,
         extra_secrets=extra_secrets,
-        base_rev=str(getattr(args, "base", "") or "").strip(),
-        pathspecs=[str(x) for x in (getattr(args, "path", None) or []) if str(x).strip()],
+        base_rev=base_rev,
+        pathspecs=pathspecs,
+        stats_out=context_stats,
     )
     redacted_prompt = _redact_text(prompt_text, extra_secrets)
     redacted_test_cmd = _redact_text(args.test_cmd, extra_secrets)
@@ -3145,12 +3391,39 @@ def _run_aistudio_web(
     rules_text, rule_labels = _rules_section(cwd, extra_secrets, not getattr(args, "no_rules", False))
     full_prompt = _compose(explore_enabled)
     initial_input_bytes = len(full_prompt.encode("utf-8"))
+    if (
+        explore_enabled
+        and auto_context_enabled
+        and initial_input_bytes > SOFT_AISTUDIO_WEB_PROMPT_BYTES
+        and (context_stats.get("sections") or {}).get("auto_context", 0) > 8 * 1024
+    ):
+        slim_stats: dict[str, Any] = {}
+        git_context = _collect_git_and_file_context(
+            cwd,
+            context_files,
+            auto_context=True,
+            max_auto_context=max_auto_ctx,
+            extra_secrets=extra_secrets,
+            base_rev=base_rev,
+            pathspecs=pathspecs,
+            stats_out=slim_stats,
+            auto_context_names_only=True,
+        )
+        slim_stats["auto_context_slimmed"] = True
+        slim_stats["unslimmed_input_bytes"] = initial_input_bytes
+        context_stats = slim_stats
+        full_prompt = _compose(explore_enabled)
+        initial_input_bytes = len(full_prompt.encode("utf-8"))
+    context_stats["input_bytes"] = initial_input_bytes
+    context_stats["soft_limit_bytes"] = SOFT_AISTUDIO_WEB_PROMPT_BYTES
+    context_stats["limit_bytes"] = MAX_AISTUDIO_WEB_PROMPT_BYTES
     if initial_input_bytes > MAX_AISTUDIO_WEB_PROMPT_BYTES:
         raise AiStudioFallbackError(
             "aistudio_web_prompt_too_large",
             f"Complete initial prompt is {initial_input_bytes} bytes; local limit is {MAX_AISTUDIO_WEB_PROMPT_BYTES} bytes. "
             "Nothing was submitted. Split the requested review scope and verify each part separately.",
             submission_state="not_sent",
+            context_stats=context_stats,
         )
 
     web_model = model
@@ -3210,8 +3483,13 @@ def _run_aistudio_web(
     replay_media = {path: _media_fingerprint(path) for path in validated_attachments}
     confirmed_rounds = 0
     _record_delegate_progress(args,"waiting_provider","aistudio-web",confirmed_rounds=confirmed_rounds)
-    resp_json = _post_aistudio(http_opener, base_url, origin, "/activity/delegate/aistudio-web", payload,
-                               req_timeout, secret, extra_secrets, transport_timeout=total_budget)
+    try:
+        resp_json = _post_aistudio(http_opener, base_url, origin, "/activity/delegate/aistudio-web", payload,
+                                   req_timeout, secret, extra_secrets, transport_timeout=total_budget)
+    except AiStudioFallbackError as exc:
+        if not exc.context_stats:
+            exc.context_stats = context_stats
+        raise
     _record_delegate_progress(args,"processing_result","aistudio-web",confirmed_rounds=confirmed_rounds)
     text = str(resp_json.get("text") or "")
     _accept_activity_group(args, resp_json.get("activity_group_key"))
@@ -3286,6 +3564,11 @@ def _run_aistudio_web(
                     )
                 except AiStudioFallbackError as exc:
                     if exc.reason not in ("aistudio_web_timeout", "aistudio_web_prompt_too_large"):
+                        if not exc.context_stats:
+                            exc.context_stats = {
+                                **context_stats,
+                                "input_bytes": len(retry_prompt.encode("utf-8")),
+                            }
                         raise
                     limit_hit = "time" if exc.reason == "aistudio_web_timeout" else "prompt_too_large"
                     if limit_hit == "prompt_too_large":
@@ -3510,6 +3793,11 @@ def _run_aistudio_web(
                             limit_hit = "replay_too_large"
                             unchecked.append("Full evidence could not be replayed within the existing 512 KiB request limit.")
                         else:
+                            if not replay_error.context_stats:
+                                replay_error.context_stats = {
+                                    **context_stats,
+                                    "input_bytes": len(replay_prompt.encode("utf-8")),
+                                }
                             raise
                         unchecked.extend(
                             _redact_text(delegate_explore.describe_request(req), extra_secrets)
@@ -5045,10 +5333,16 @@ def _execute_in_process(
                 emitted.update(status="failed", summary="Complete review input exceeds the local safety limit; nothing was narrowed silently.",
                                review_complete=False, provider_report_missing=True,
                                unchecked=["Requested scope was not reviewed; split it into explicit parts."])
+                diag = emitted.get("diagnosis")
+                if isinstance(diag, dict) and diag.get("recommended_actions") and not emitted.get("next_actions"):
+                    emitted["next_actions"] = list(diag["recommended_actions"])
             elif emitted.get("submission_state") == "unknown":
                 emitted.update(status="failed", summary="The submitted review could not be confirmed; no duplicate request was sent.",
                                review_complete=False, provider_report_missing=True,
                                unchecked=["No confirmed final verdict was received."])
+                diag = emitted.get("diagnosis")
+                if isinstance(diag, dict) and diag.get("recommended_actions") and not emitted.get("next_actions"):
+                    emitted["next_actions"] = list(diag["recommended_actions"])
             emitted, code = _complete_report(emitted, code)
         return code
     except KeyboardInterrupt:
@@ -5317,7 +5611,12 @@ def _execute_in_process_impl(
                         "error": exc.reason,
                         "message": exc.message,
                         "submission_state": exc.submission_state,
+                        "diagnosis": _build_failure_diagnosis(
+                            exc.reason, exc.message, exc.submission_state, exc.context_stats
+                        ),
                     }
+                    if exc.context_stats:
+                        err_out["context_stats"] = exc.context_stats
                     if exc.needs_human:
                         err_out["state"] = "needs_human"
                         err_out["needs_human"] = True

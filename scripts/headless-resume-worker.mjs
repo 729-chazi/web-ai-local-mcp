@@ -371,13 +371,37 @@ async function killProcessGroupAndWait(proc, waitMs = 1800) {
   }
 }
 
-async function fetchJson(url, timeoutMs = 4000) {
+async function fetchJson(url, timeoutMs = 4000, method = 'GET') {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetch(url, { signal: ctrl.signal });
+    const res = await fetch(url, { method, signal: ctrl.signal });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function createIsolatedPageTarget(port, timeoutMs = 6000) {
+  const endpoint = `http://127.0.0.1:${port}/json/new?about%3Ablank`;
+  for (const method of ['PUT', 'GET']) {
+    try {
+      const target = await fetchJson(endpoint, timeoutMs, method);
+      if (target && target.id && target.webSocketDebuggerUrl) return target;
+    } catch {}
+  }
+  return null;
+}
+
+async function closeIsolatedPageTarget(port, targetId, timeoutMs = 3000) {
+  if (!port || !targetId) return;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    await fetch(`http://127.0.0.1:${port}/json/close/${encodeURIComponent(targetId)}`, { signal: ctrl.signal });
+  } catch {
+    // ignore close errors when Chrome/tab is already gone
   } finally {
     clearTimeout(timer);
   }
@@ -388,8 +412,12 @@ async function waitForTarget(port, timeoutMs = 15000) {
   while (Date.now() < deadline) {
     try {
       const list = await fetchJson(`http://127.0.0.1:${port}/json/list`, 2000);
-      const page = list.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
+      const page = list.find((t) => t.type === 'page' && t.webSocketDebuggerUrl && !isTargetOwnedByDelegate(t.id));
       if (page) return page;
+      if (list.some((t) => t.type === 'page')) {
+        const fresh = await createIsolatedPageTarget(port, 3000);
+        if (fresh) return fresh;
+      }
     } catch {}
     await sleep(250);
   }
@@ -641,14 +669,29 @@ function syncExternalCookiesEnabled() {
 const browserPool = new Map(); // accountId -> { proc, port, lastUsedAt, cookiesSynced }
 // 留着可以追问的 AI Studio 对话页：sessionId -> { cdp, accountId, inspectExpr, ... }，空闲超过 SESSION_IDLE_MS 自动关
 const aistudioSessions = new Map();
+// 活跃中的 gemini-web 委派专属常驻标签页：taskId -> { cdp, targetId, accountId, chatUrl, convId, port, createdAt, lastUsedAt }
+// 派发后保留原标签页实时流，避免切走 about:blank 导致后续 MCP 权限弹窗（如 report_task_done）无法渲染。
+const delegateTabs = new Map();
+const DELEGATE_TAB_IDLE_MS = 20 * 60 * 1000;
+const MAX_DELEGATE_TABS_PER_ACCOUNT = 3;
+
+function isTargetOwnedByDelegate(targetId) {
+  if (!targetId) return false;
+  for (const tab of delegateTabs.values()) {
+    if (tab.targetId === targetId) return true;
+  }
+  return false;
+}
 
 /**
- * 关掉一个号的常驻无头浏览器，下次用时重开。这个号上还留着追问的对话时不动（关了会打断委派方的追问
- * 和上层的占号记录），返回 false 让调用方直接换号。
+ * 关掉一个号的常驻无头浏览器，下次用时重开。这个号上还留着追问的对话或活跃委派页时不动，返回 false 让调用方直接换号。
  */
 async function restartAccountBrowser(accountId) {
   for (const sess of aistudioSessions.values()) {
     if (sess.accountId === accountId) return false;
+  }
+  for (const tab of delegateTabs.values()) {
+    if (tab.accountId === accountId) return false;
   }
   const stale = browserPool.get(accountId);
   if (!stale) return true;
@@ -1755,85 +1798,176 @@ async function performResumeInHeadless({
     && Number.isInteger(before) && before > 0 && Number.isInteger(value.userTurnCount)
     && value.userTurnCount > before && value.userTurnMatches === true);
 
-  const runAttempt = async (forceSync) => {
-    let entry;
-    try {
-      entry = await ensureWatcherBrowser(accountId, forceSync);
-    } catch (err) {
-      if (err && err.code === 'LOGIN_IN_PROGRESS') {
-        return { ok: false, reason: 'login_in_progress', error: err.message };
+  const cleanDelegateId = String(delegateTaskId || '').trim();
+  const runAttempt = async (forceSync, allowLiveTab = true) => {
+    const existingTab = allowLiveTab && !forceSync && cleanDelegateId ? delegateTabs.get(cleanDelegateId) : null;
+    const useLiveTab = Boolean(
+      existingTab
+      && existingTab.accountId === accountId
+      && existingTab.convId === expectedConvId
+      && existingTab.cdp
+      && existingTab.cdp.ws
+      && existingTab.cdp.ws.readyState === WebSocket.OPEN
+    );
+    let cdp;
+    if (useLiveTab) {
+      cdp = existingTab.cdp;
+      existingTab.lastUsedAt = Date.now();
+    } else {
+      let entry;
+      try {
+        entry = await ensureWatcherBrowser(accountId, forceSync);
+      } catch (err) {
+        if (err && err.code === 'LOGIN_IN_PROGRESS') {
+          return { ok: false, reason: 'login_in_progress', error: err.message };
+        }
+        throw err;
       }
-      throw err;
+      const target = await waitForTarget(entry.port, 8000);
+      cdp = new CdpClient(target.webSocketDebuggerUrl);
+      await cdp.connect();
+      await applyHumanUserAgent(cdp);
     }
-    const target = await waitForTarget(entry.port, 8000);
-    const cdp = new CdpClient(target.webSocketDebuggerUrl);
-    await cdp.connect();
-    await applyHumanUserAgent(cdp);
     try {
-      await cdp.send('Page.enable');
-      await cdp.send('Runtime.enable');
-      await cdp.send('Network.enable').catch(() => {});
-      await cdp.send('Network.setBlockedURLs', { urls: BLOCKED_MEDIA_URL_PATTERNS }).catch(() => {});
-      await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true });
-      await cdp.send('Page.bringToFront');
-      await cdp.send('Page.navigate', { url });
-
-      // The app can briefly show its home composer while the target route
-      // and authenticated conversation hydrate. Never send on that page.
-      let state = null;
-      let bareHomeTicks = 0;
-      let retryTargetCount = 0;
-      let ready = false;
-      const loadStarted = Date.now();
-      let lastRetryAt = loadStarted;
-      const loadDeadline = loadStarted + 30000;
       const isTargetReady = value => value && value.onTargetConv && value.composerFound
         && !value.isLogin && (value.generating || (value.respCount > 0 && value.latestTextLen > 0));
-      while (Date.now() < loadDeadline) {
-        await sleep(800);
-        try {
-          state = await cdp.evalJs(inspectExpr);
-        } catch {
-          state = null;  // Navigation destroyed the old execution context.
-          continue;
+      let state = null;
+      let ready = false;
+      if (useLiveTab) {
+        await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
+        await cdp.send('Page.bringToFront').catch(() => {});
+        state = await cdp.evalJs(inspectExpr).catch(() => null);
+        if (!state || !state.onTargetConv || state.isLogin || !state.composerFound) {
+          await closeDelegateTab(cleanDelegateId);
+          return { _retryWithoutLiveTab: true };
         }
-        if (!state) continue;
-        if (state.isLogin) {
-          return {
-            ok: false,
-            reason: 'auth_required',
-            error: `账号 ${accountId} 无头浏览器未登录或登录态已失效，请在设置面板点击「登录无头账号」完成一次登录`,
-          };
-        }
-        if (expectedConvId && !state.onTargetConv && state.onBareAppHome && state.composerFound) {
-          bareHomeTicks += 1;
-          if (retryTargetCount < 2 && bareHomeTicks >= 2 && Date.now() - lastRetryAt >= 8000) {
-            // Up to two same-account, same-URL recoveries; original 30s deadline is unchanged.
-            retryTargetCount += 1;
-            lastRetryAt = Date.now();
-            bareHomeTicks = 0;
-            state = null;
-            await cdp.send('Page.navigate', { url }, Math.max(1, loadDeadline - Date.now())).catch(() => {});
+        ready = Boolean(isTargetReady(state));
+        // On a live streaming delegate tab, approve any MCP permission prompt immediately
+        // even before model response text has rendered (e.g. tool-only turns).
+        if (!observePending) {
+          const safeLive = guarded(cdp);
+          const approvedLive = await tryAutoApproveInHeadless(safeLive);
+          if (approvedLive && approvedLive.clicked) {
+            await sleep(900);
+            return {
+              ok: true,
+              reason: 'approved_permission',
+              label: String(approvedLive.label || ''),
+              fingerprint: String(state.fingerprint || ''),
+              live_tab: true,
+            };
           }
-          continue;
-        }
-        bareHomeTicks = 0;
-        if (isTargetReady(state)) {
-          if (!state.hasSentinel && !state.generating) {
-            const prevLen = state.latestTextLen;
-            const prevCount = state.respCount;
-            await sleep(700);
-            const settled = await cdp.evalJs(inspectExpr).catch(() => null);
-            state = settled;
-            if (!isTargetReady(state)) continue;
-            if (state.latestTextLen !== prevLen || state.respCount !== prevCount) {
-              await sleep(700);
-              state = await cdp.evalJs(inspectExpr).catch(() => null);
-              if (!isTargetReady(state)) continue;
+          if (state.generating) {
+            return {
+              ok: pollMode,
+              reason: 'still_generating',
+              fingerprint: String(state.fingerprint || ''),
+              progress_meter: progressMeter(state),
+              live_tab: true,
+            };
+          }
+          if (!ready) {
+            const settleDeadline = Date.now() + 2500;
+            while (Date.now() < settleDeadline) {
+              await sleep(500);
+              const approvedRetry = await tryAutoApproveInHeadless(safeLive);
+              if (approvedRetry && approvedRetry.clicked) {
+                await sleep(900);
+                return {
+                  ok: true,
+                  reason: 'approved_permission',
+                  label: String(approvedRetry.label || ''),
+                  fingerprint: String(state.fingerprint || ''),
+                  live_tab: true,
+                };
+              }
+              const nextState = await cdp.evalJs(inspectExpr).catch(() => null);
+              if (!nextState || !nextState.onTargetConv || nextState.isLogin || !nextState.composerFound) {
+                await closeDelegateTab(cleanDelegateId);
+                return { _retryWithoutLiveTab: true };
+              }
+              state = nextState;
+              if (state.generating) {
+                return {
+                  ok: pollMode,
+                  reason: 'still_generating',
+                  fingerprint: String(state.fingerprint || ''),
+                  progress_meter: progressMeter(state),
+                  live_tab: true,
+                };
+              }
+              if (isTargetReady(state)) {
+                ready = true;
+                break;
+              }
             }
           }
-          ready = true;
-          break;
+        } else {
+          // Read-only pending observation on a live tab: no navigation needed.
+          ready = Boolean(state && state.onTargetConv && state.composerFound && !state.isLogin);
+        }
+      } else {
+        await cdp.send('Page.enable');
+        await cdp.send('Runtime.enable');
+        await cdp.send('Network.enable').catch(() => {});
+        await cdp.send('Network.setBlockedURLs', { urls: BLOCKED_MEDIA_URL_PATTERNS }).catch(() => {});
+        await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true });
+        await cdp.send('Page.bringToFront');
+        await cdp.send('Page.navigate', { url });
+
+        // The app can briefly show its home composer while the target route
+        // and authenticated conversation hydrate. Never send on that page.
+        let bareHomeTicks = 0;
+        let retryTargetCount = 0;
+        const loadStarted = Date.now();
+        let lastRetryAt = loadStarted;
+        const loadDeadline = loadStarted + 30000;
+        while (Date.now() < loadDeadline) {
+          await sleep(800);
+          try {
+            state = await cdp.evalJs(inspectExpr);
+          } catch {
+            state = null;  // Navigation destroyed the old execution context.
+            continue;
+          }
+          if (!state) continue;
+          if (state.isLogin) {
+            return {
+              ok: false,
+              reason: 'auth_required',
+              error: `账号 ${accountId} 无头浏览器未登录或登录态已失效，请在设置面板点击「登录无头账号」完成一次登录`,
+            };
+          }
+          if (expectedConvId && !state.onTargetConv && state.onBareAppHome && state.composerFound) {
+            bareHomeTicks += 1;
+            if (retryTargetCount < 2 && bareHomeTicks >= 2 && Date.now() - lastRetryAt >= 8000) {
+              // Up to two same-account, same-URL recoveries; original 30s deadline is unchanged.
+              retryTargetCount += 1;
+              lastRetryAt = Date.now();
+              bareHomeTicks = 0;
+              state = null;
+              await cdp.send('Page.navigate', { url }, Math.max(1, loadDeadline - Date.now())).catch(() => {});
+            }
+            continue;
+          }
+          bareHomeTicks = 0;
+          if (isTargetReady(state)) {
+            if (!state.hasSentinel && !state.generating) {
+              const prevLen = state.latestTextLen;
+              const prevCount = state.respCount;
+              await sleep(700);
+              const settled = await cdp.evalJs(inspectExpr).catch(() => null);
+              state = settled;
+              if (!isTargetReady(state)) continue;
+              if (state.latestTextLen !== prevLen || state.respCount !== prevCount) {
+                await sleep(700);
+                state = await cdp.evalJs(inspectExpr).catch(() => null);
+                if (!isTargetReady(state)) continue;
+              }
+            }
+            ready = true;
+            break;
+          }
         }
       }
       if (!ready) {
@@ -1878,6 +2012,7 @@ async function performResumeInHeadless({
         }
         return { ok: false, reason: 'submit_observation_pending', error: '上次续接提交待确认，未重复发送' };
       }
+      const liveMeta = useLiveTab ? { live_tab: true } : {};
       const safe = guarded(cdp);
       // 在检查 generating/sentinel 前优先处理内联 MCP 权限确认弹窗（等待权限确认时 Gemini 常仍显示生成中状态）
       const approvedNow = await tryAutoApproveInHeadless(safe);
@@ -1888,18 +2023,19 @@ async function performResumeInHeadless({
           reason: 'approved_permission',
           label: String(approvedNow.label || ''),
           fingerprint: String(state.fingerprint || ''),
+          ...liveMeta,
         };
       }
       let fp = String(state.fingerprint || '');
       if (state.generating) {
-        return { ok: pollMode, reason: 'still_generating', fingerprint: fp, progress_meter: progressMeter(state) };
+        return { ok: pollMode, reason: 'still_generating', fingerprint: fp, progress_meter: progressMeter(state), ...liveMeta };
       }
       let isDelegateNudge = false;
       if (!state.hasSentinel) {
         const cleanDelegateId = String(delegateTaskId || '').trim();
         const cleanDelegatePrompt = String(delegatePrompt || '').trim();
         if (!cleanDelegateId || !cleanDelegatePrompt) {
-          return { ok: pollMode, reason: pollMode ? 'idle' : 'no_sentinel', fingerprint: fp };
+          return { ok: pollMode, reason: pollMode ? 'idle' : 'no_sentinel', fingerprint: fp, ...liveMeta };
         }
         await sleep(1500);
         const waitingState = await cdp.evalJs(inspectExpr).catch(() => null);
@@ -1914,6 +2050,7 @@ async function performResumeInHeadless({
             reason: 'approved_permission',
             label: String(approvedLater.label || ''),
             fingerprint: fp,
+            ...liveMeta,
           };
         }
         const recheck = await cdp.evalJs(inspectExpr).catch(() => null);
@@ -1923,7 +2060,7 @@ async function performResumeInHeadless({
         state = recheck;
         fp = String(recheck.fingerprint || '');
         if (recheck.generating) {
-          return { ok: pollMode, reason: 'still_generating', fingerprint: fp, progress_meter: progressMeter(state) };
+          return { ok: pollMode, reason: 'still_generating', fingerprint: fp, progress_meter: progressMeter(state), ...liveMeta };
         }
         isDelegateNudge = !state.hasSentinel;
       }
@@ -1959,6 +2096,29 @@ async function performResumeInHeadless({
         return { ok: false, reason: 'conversation_changed', error: '目标会话已变化，下次巡检重新判断' };
       }
 
+      const clearUnsentLiveDraft = async () => {
+        if (!useLiveTab) return;
+        const cleared = await safe.evalJs(`(() => {
+          for (const sel of ['rich-textarea div.ql-editor[contenteditable="true"]',
+            'input-container div.ql-editor[contenteditable="true"]',
+            'main div.ql-editor[contenteditable="true"]']) {
+            const el = document.querySelector(sel);
+            if (!el || !el.isConnected) continue;
+            el.focus();
+            try { document.execCommand('selectAll', false); document.execCommand('delete', false); } catch {}
+            if ((el.innerText || el.textContent || '').trim()) {
+              el.innerHTML = '';
+              el.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+            return !(el.innerText || el.textContent || '').trim();
+          }
+          return false;
+        })()`).catch(() => false);
+        if (!cleared && cleanDelegateId) {
+          await closeDelegateTab(cleanDelegateId);
+        }
+      };
+
       const insertText = async (text, requireEmpty) => safe.evalJs(`(() => {
         for (const sel of ['rich-textarea div.ql-editor[contenteditable="true"]',
           'input-container div.ql-editor[contenteditable="true"]',
@@ -1972,52 +2132,66 @@ async function performResumeInHeadless({
         }
         return false;
       })()`).catch(() => false);
-      if (!await insertText(`@${APP_MENTION_NAME}`, true)) {
-        return { ok: false, reason: 'focus_failed', error: '无法在目标会话输入续接消息，未发送' };
-      }
-      // 等待官方 @Web AI Local MCP 联想菜单出现并点击
+      let wroteLiveDraft = false;
       let picked = false;
-      const menuDeadline = Date.now() + 5000;
-      while (Date.now() < menuDeadline) {
-        picked = await safe.evalJs(`(() => {
-          const target = ${JSON.stringify(APP_MENTION_NAME.toLowerCase())};
-          const sels = [
-            '[role="listbox"] [role="option"]',
-            '[role="menu"] [role="menuitem"]',
-            '.mat-mdc-option',
-            '.cdk-overlay-container button',
-            '.cdk-overlay-container [role="option"]',
-          ];
-          for (const sel of sels) {
-            for (const item of document.querySelectorAll(sel)) {
-              const r = item.getBoundingClientRect();
-              if (r.width <= 0 || r.height <= 0) continue;
-              const txt = (item.innerText || item.textContent || '').trim().toLowerCase();
-              if (txt.includes(target)) { item.click(); return true; }
+      let suffixText = '';
+      let attempt = null;
+      try {
+        if (!await insertText(`@${APP_MENTION_NAME}`, true)) {
+          return { ok: false, reason: 'focus_failed', error: '无法在目标会话输入续接消息，未发送' };
+        }
+        wroteLiveDraft = useLiveTab;
+        // 等待官方 @Web AI Local MCP 联想菜单出现并点击
+        const menuDeadline = Date.now() + 5000;
+        while (Date.now() < menuDeadline) {
+          picked = await safe.evalJs(`(() => {
+            const target = ${JSON.stringify(APP_MENTION_NAME.toLowerCase())};
+            const sels = [
+              '[role="listbox"] [role="option"]',
+              '[role="menu"] [role="menuitem"]',
+              '.mat-mdc-option',
+              '.cdk-overlay-container button',
+              '.cdk-overlay-container [role="option"]',
+            ];
+            for (const sel of sels) {
+              for (const item of document.querySelectorAll(sel)) {
+                const r = item.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) continue;
+                const txt = (item.innerText || item.textContent || '').trim().toLowerCase();
+                if (txt.includes(target)) { item.click(); return true; }
+              }
             }
-          }
-          return false;
-        })()`);
-        if (picked) break;
-        await sleep(150);
-      }
+            return false;
+          })()`);
+          if (picked) break;
+          await sleep(150);
+        }
 
-      const suffixText = isDelegateNudge ? String(delegatePrompt || '').trim() : RESUME_SUFFIX;
-      await sleep(picked ? 300 : 180);
-      if (!await insertText(` ${suffixText}`, false)) return { ok: false, reason: 'focus_failed', error: '未能完整输入续接消息，未发送' };
-      await sleep(300);
+        suffixText = isDelegateNudge ? String(delegatePrompt || '').trim() : RESUME_SUFFIX;
+        await sleep(picked ? 300 : 180);
+        if (!await insertText(` ${suffixText}`, false)) {
+          return { ok: false, reason: 'focus_failed', error: '未能完整输入续接消息，未发送' };
+        }
+        await sleep(300);
 
-      const beforeSend = await cdp.evalJs(inspectExpr).catch(() => null);
-      const clean = value => String(value || '').replace(/\s+/g,' ').trim();
-      if (!isTargetReady(beforeSend) || beforeSend.generating
-          || String(beforeSend.fingerprint || '') !== fp
-          || !Number.isInteger(beforeSend.userTurnCount) || beforeSend.userTurnCount <= 0
-          || beforeSend.userTurnCount !== state.userTurnCount
-          || !clean(beforeSend.composerText).includes(clean(suffixText))) {
-        return { ok: false, reason: 'conversation_changed', error: '发送前无法确认目标会话和完整内容，未发送续接消息' };
+        const beforeSend = await cdp.evalJs(inspectExpr).catch(() => null);
+        const clean = value => String(value || '').replace(/\s+/g,' ').trim();
+        if (!isTargetReady(beforeSend) || beforeSend.generating
+            || String(beforeSend.fingerprint || '') !== fp
+            || !Number.isInteger(beforeSend.userTurnCount) || beforeSend.userTurnCount <= 0
+            || beforeSend.userTurnCount !== state.userTurnCount
+            || !clean(beforeSend.composerText).includes(clean(suffixText))) {
+          return { ok: false, reason: 'conversation_changed', error: '发送前无法确认目标会话和完整内容，未发送续接消息' };
+        }
+        attempt = {id: resumeAttemptId, kind: isDelegateNudge ? 'nudge' : 'sentinel',
+          user_turns: beforeSend.userTurnCount, fingerprint_hash: createHash('sha256').update(fp).digest('hex')};
+        // Entering click path: never clear/re-send on submit_unconfirmed (click reply may be lost).
+        wroteLiveDraft = false;
+      } finally {
+        if (wroteLiveDraft) {
+          await clearUnsentLiveDraft();
+        }
       }
-      const attempt = {id: resumeAttemptId, kind: isDelegateNudge ? 'nudge' : 'sentinel',
-        user_turns: beforeSend.userTurnCount, fingerprint_hash: createHash('sha256').update(fp).digest('hex')};
       let clicked;
       try {
         clicked = await safe.evalJs(`(() => {
@@ -2037,7 +2211,10 @@ async function performResumeInHeadless({
         // Click reply can be lost; no Enter or second click.
         return { ok: false, reason: 'submit_unconfirmed', resume_attempt: attempt };
       }
-      if (clicked !== true) return { ok: false, reason: 'send_button_missing', error: '没有可确认的发送按钮，未发送续接消息' };
+      if (clicked !== true) {
+        await clearUnsentLiveDraft();
+        return { ok: false, reason: 'send_button_missing', error: '没有可确认的发送按钮，未发送续接消息' };
+      }
       const confirmExpr = buildInspectPageExpr(expectedConvId, suffixText);
       const confirmDeadline = Date.now() + 4500;
       let confirmed = false;
@@ -2048,20 +2225,28 @@ async function performResumeInHeadless({
       }
       if (!confirmed) return { ok: false, reason: 'submit_unconfirmed', resume_attempt: attempt };
       return { ok: true, reason: isDelegateNudge ? 'delegate_nudged' : 'resumed',
-        pickedMention: !!picked, fingerprint: fp, modelLock, resume_attempt: attempt };
+        pickedMention: !!picked, fingerprint: fp, modelLock, resume_attempt: attempt, ...liveMeta };
     } finally {
-      // 切回 about:blank 释放页面持续渲染占用（无论是否触发发送）
-      try {
-        await cdp.send('Page.navigate', { url: 'about:blank' }, 4000);
-      } catch {}
-      cdp.close();
+      if (!useLiveTab) {
+        // 切回 about:blank 释放页面持续渲染占用（无论是否触发发送）
+        try {
+          await cdp.send('Page.navigate', { url: 'about:blank' }, 4000);
+        } catch {}
+        cdp.close();
+      }
     }
   };
 
-  const first = await runAttempt(false);
+  let first = await runAttempt(false, true);
+  if (first && first._retryWithoutLiveTab) {
+    if (accountHasKeptSession(accountId)) {
+      return { ok: false, reason: 'account_busy', error: '这个号正被一次多轮复审占用', accountId };
+    }
+    first = await runAttempt(false, false);
+  }
   if (!first.ok && first.reason === 'auth_required' && syncExternalCookiesEnabled()) {
     try {
-      return await runAttempt(true);
+      return await runAttempt(true, false);
     } catch (syncErr) {
       return {
         ok: false,
@@ -2122,12 +2307,26 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
       }
       throw err;
     }
-    const target = await waitForTarget(entry.port);
-    const cdp = new CdpClient(target.webSocketDebuggerUrl);
-    await cdp.connect();
-    await applyHumanUserAgent(cdp);
+    if (cleanTaskId && delegateTabs.has(cleanTaskId)) {
+      await closeDelegateTab(cleanTaskId);
+    }
+    const acctTabs = Array.from(delegateTabs.entries())
+      .filter(([, t]) => t.accountId === accountId)
+      .sort((a, b) => (a[1].lastUsedAt || 0) - (b[1].lastUsedAt || 0));
+    while (acctTabs.length >= MAX_DELEGATE_TABS_PER_ACCOUNT) {
+      const oldest = acctTabs.shift();
+      if (oldest) await closeDelegateTab(oldest[0]);
+    }
+    const isolatedTarget = cleanTaskId ? await createIsolatedPageTarget(entry.port, 5000) : null;
+    const isIsolatedTab = Boolean(isolatedTarget);
+    const target = isolatedTarget || (await waitForTarget(entry.port));
+    let cdp = null;
+    let keepLiveDelegateTab = false;
 
     try {
+      cdp = new CdpClient(target.webSocketDebuggerUrl);
+      await cdp.connect();
+      await applyHumanUserAgent(cdp);
       await cdp.send('Page.enable');
       await cdp.send('Runtime.enable');
       await cdp.send('DOM.enable');
@@ -2591,6 +2790,28 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
         if (concreteAt && Date.now() - concreteAt >= 2500) break;
       }
 
+      if (isIsolatedTab && cleanTaskId && isConcreteChatUrl(chatUrl) && cdp.ws && cdp.ws.readyState === WebSocket.OPEN) {
+        const convId = (chatUrl.match(/\/app\/([A-Za-z0-9_-]+)/) || [])[1] || '';
+        const liveEntry = {
+          cdp,
+          targetId: target.id,
+          accountId,
+          chatUrl,
+          convId,
+          port: entry.port,
+          createdAt: Date.now(),
+          lastUsedAt: Date.now(),
+        };
+        delegateTabs.set(cleanTaskId, liveEntry);
+        keepLiveDelegateTab = true;
+        cdp.ws.addEventListener('close', () => {
+          if (delegateTabs.get(cleanTaskId) === liveEntry) {
+            delegateTabs.delete(cleanTaskId);
+            syncAccountActiveState(accountId);
+          }
+        }, { once: true });
+      }
+
       return {
         ok: true,
         reason: 'dispatched',
@@ -2601,16 +2822,24 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
         approvedDuringDispatch,
         chatUrl,
         modelLock,
+        liveDelegateTab: keepLiveDelegateTab,
       };
     } finally {
-      try {
-        await cdp.send('Page.setInterceptFileChooserDialog', { enabled: false }, 2000);
-      } catch {}
-      {
+      if (cdp) {
         try {
-          await cdp.send('Page.navigate', { url: 'about:blank' }, 4000);
+          await cdp.send('Page.setInterceptFileChooserDialog', { enabled: false }, 2000);
         } catch {}
-        cdp.close();
+      }
+      if (!keepLiveDelegateTab) {
+        if (isIsolatedTab) {
+          try { cdp?.close(); } catch {}
+          await closeIsolatedPageTarget(entry.port, target.id);
+        } else if (cdp) {
+          try {
+            await cdp.send('Page.navigate', { url: 'about:blank' }, 4000);
+          } catch {}
+          try { cdp.close(); } catch {}
+        }
       }
     }
   };
@@ -3447,6 +3676,40 @@ function buildAiStudioInspectExpr() {
         return (turnEl.innerText || turnEl.textContent || '').trim();
       }
     };
+    const extractModelNonErrorTurnText = (turnEl) => {
+      try {
+        const clone = turnEl.cloneNode(true);
+        clone
+          .querySelectorAll(
+            'ms-thought-chunk, .thought-container, .thinking-container, [data-test-id*="thought" i], ' +
+              'mat-expansion-panel, .turn-footer, .actions-container, button, mat-icon, svg, ' +
+              '.error-message, .turn-error, ms-error-banner, ms-error-message, [role="alert"]'
+          )
+          .forEach((n) => n.remove());
+        return (clone.innerText || clone.textContent || '').trim();
+      } catch {
+        return (turnEl.innerText || turnEl.textContent || '').trim();
+      }
+    };
+    const extractHasModelThought = (turnEl) => {
+      try {
+        const thoughtNodes = turnEl.querySelectorAll(
+          'ms-thought-chunk, .thought-container, .thinking-container, [data-test-id*="thought" i], mat-expansion-panel'
+        );
+        const staticHeaderRe = /^(?:thoughts?|thinking(?:\\.{0,3}|…|\\s+process)?|thought\\s+for\\s+[\\d.]+\\s*(?:s|sec|secs|seconds|m|min|mins|minutes)|show\\s+thinking|expand\\s+to\\s+view\\s+model\\s+thoughts|正在思考(?:\\.{0,3}|…)?|思考(?:过程|了[\\d.]+秒)?)(?:[:：.…\\s]*)$/i;
+        for (const node of thoughtNodes) {
+          const clone = node.cloneNode(true);
+          clone
+            .querySelectorAll('mat-expansion-panel-header, .mat-expansion-panel-header, .thought-header, .thinking-header, button, [role="button"], mat-icon, svg')
+            .forEach((n) => n.remove());
+          const body = String(clone.innerText || clone.textContent || '').replace(/\\s+/g, ' ').trim();
+          if (body && !staticHeaderRe.test(body)) return true;
+        }
+        return false;
+      } catch {
+        return false;
+      }
+    };
 
     const modelTurnSels = [
       'ms-chat-turn[data-turn-role="Model"]',
@@ -3469,6 +3732,8 @@ function buildAiStudioInspectExpr() {
     }
     const latestTurnEl = modelTurns.length > 0 ? modelTurns[modelTurns.length - 1] : null;
     const latestTurnText = latestTurnEl ? extractModelTurnText(latestTurnEl) : '';
+    const latestNonErrorTurnText = latestTurnEl ? extractModelNonErrorTurnText(latestTurnEl) : '';
+    const hasModelThought = latestTurnEl ? extractHasModelThought(latestTurnEl) : false;
     const visibleErrorNode = actuallyVisible;
     const hasTurnErrorDom = Boolean(latestTurnEl && (
       Array.from(latestTurnEl.querySelectorAll('.error-message, .turn-error, ms-error-banner, ms-error-message, [role="alert"]')).some(visibleErrorNode)
@@ -3522,8 +3787,105 @@ function buildAiStudioInspectExpr() {
       generating,
       modelTurnCount: modelTurns.length,
       latestTurnText,
+      latestNonErrorTurnText,
+      hasTurnErrorDom,
+      hasModelThought,
     };
   })()`;
+}
+
+function normalizeUiNoticeText(text) {
+  return String(text || '').replace(/\s+/g, ' ').trim();
+}
+
+const PURE_AISTUDIO_UI_ERROR_NOTICE_RE =
+  /^(?:(?:error|error_outline)\s+)?(?:failed\s+to\s+generate\s+content(?:\s*[,，:：\-]\s*(?:permission\s+denied|the\s+caller\s+does\s+not\s+have\s+permission|quota\s+exceeded(?:\s*[:：\-]\s*you(?:'ve|\s+have)\s+reached\s+(?:your|the)\s+(?:daily|rate)?\s*limit(?:\s+of\s+requests)?(?:\s+for\s+this\s+model)?(?:\s*[（(]resets?\s+in\s+[\w\s\u4e00-\u9fff:：-]{1,36}[)）])?)?|rate\s+limit(?:\s+exceeded)?|resource\s+exhausted|权限遭拒|超出配额|额度已用完|今日额度已用完|请求过于频繁|资源已耗尽))?|permission\s+denied|权限遭拒|无法生成内容(?:\s*[,，:：\-]\s*(?:权限遭拒|超出配额|额度已用完))?|生成内容失败(?:\s*[,，:：\-]\s*(?:权限遭拒|超出配额|额度已用完))?|quota\s+exceeded(?:\s*[:：\-]\s*you(?:'ve|\s+have)\s+reached\s+(?:your|the)\s+(?:daily|rate)?\s*limit(?:\s+of\s+requests)?(?:\s+for\s+this\s+model)?(?:\s*[（(]resets?\s+in\s+[\w\s\u4e00-\u9fff:：-]{1,36}[)）])?)?|rate\s+limit(?:\s+exceeded)?|resource\s+exhausted|too\s+many\s+requests|you(?:'ve|\s+have)\s+(?:reached\s+(?:your|the)\s+(?:rate\s+|daily\s+)?limit(?:\s+of\s+requests)?(?:\s+for\s+this\s+model)?(?:\s*[（(]resets?\s+in\s+[\w\s\u4e00-\u9fff:：-]{1,36}[)）])?|exceeded\s+your\s+current\s+quota(?:\s*,?\s*please\s+check\s+your\s+plan(?:\s+and\s+billing\s+details)?)?)|超出配额|额度已用完|今日额度已用完|请求过于频繁)(?:[.,!，。！:：\s]*(?:please\s+(?:try\s+again(?:\s+later)?|select\s+a\s+different\s+model(?:\s*,?\s*or\s+try\s+again\s+(?:later|tomorrow))?)|try\s+again(?:\s+(?:later|tomorrow))?|请稍后重试|请重试|请切换(?:其他)?模型或明天再试))*[.,!，。！\s]*(?:\s+(?:close|dismiss))?$/i;
+
+function hasRealModelTurnOutput(cur, preCount, extraNotice = '') {
+  if (!cur || Number(cur.modelTurnCount || 0) <= Number(preCount || 0)) return false;
+  if (cur.hasModelThought) return true;
+  const rawNonError = cur.latestNonErrorTurnText !== undefined ? cur.latestNonErrorTurnText : cur.latestTurnText;
+  const normText = normalizeUiNoticeText(rawNonError);
+  if (!normText) return false;
+  // 仅在当前回合明确带有错误 DOM、文本在 UI 提示长度上限内且严格匹配首尾锚定的纯 UI 报错提示、
+  // 且与捕获到的 UI 报错提示完全一致时，才视作纯报错而非模型回复（阻断 mat-icon 兜底路径下混入模型正文）
+  if (cur.hasTurnErrorDom && normText.length < 240 && PURE_AISTUDIO_UI_ERROR_NOTICE_RE.test(normText)) {
+    const notices = [cur.turnPermHit, cur.turnQuotaHit, extraNotice]
+      .map(normalizeUiNoticeText)
+      .filter(Boolean);
+    if (notices.some((n) => normText === n)) return false;
+  }
+  return true;
+}
+
+function classifyAistudioPermissionFailure({
+  cur,
+  preCount,
+  currentPerm,
+  netFailuresSlice = [],
+  sawActivity = false,
+  sawModelOutput = false,
+  submissionUnknown = false,
+}) {
+  const permText = String(currentPerm || '');
+  const hasAuthHttpError = (netFailuresSlice || []).some(
+    (f) =>
+      (f?.status === 401 || f?.status === 403) &&
+      /(?:generateaccesstoken|streamgeneratecontent|generatecontent)/i.test(String(f?.url || ''))
+  );
+  const denied = /permission\s*denied|权限遭拒/i.test(permText) || hasAuthHttpError;
+  const noModelReply = !sawModelOutput && !hasRealModelTurnOutput(cur, preCount, permText);
+  const explicitRetryableDenial = /please\s+try\s+again|请重试/i.test(permText) || hasAuthHttpError;
+  const hadActivity = Boolean(
+    sawActivity || (cur && Number(cur.modelTurnCount || 0) > Number(preCount || 0))
+  );
+  const cleanRejection =
+    denied && !cur?.generating && !submissionUnknown && noModelReply && (!hadActivity || explicitRetryableDenial);
+  return {
+    denied,
+    hasAuthHttpError,
+    noModelReply,
+    cleanRejection,
+    reason: denied ? 'permission_denied' : 'generation_failed',
+    submission_state: cleanRejection ? 'rejected' : 'unknown',
+  };
+}
+
+function classifyAistudioQuotaFailure({
+  cur,
+  preCount,
+  currentQuota,
+  netFailuresSlice = [],
+  sawActivity = false,
+  sawModelOutput = false,
+  submissionUnknown = false,
+}) {
+  const quotaText = String(currentQuota || '');
+  const hasQuotaHttpError = (netFailuresSlice || []).some(
+    (f) =>
+      f?.status === 429 &&
+      /(?:generateaccesstoken|streamgeneratecontent|generatecontent)/i.test(String(f?.url || ''))
+  );
+  const noModelReply = !sawModelOutput && !hasRealModelTurnOutput(cur, preCount, quotaText);
+  const explicitQuotaRejection =
+    /(?:failed\s+to\s+generate\s+content|quota\s*exceeded|daily\s*limit|rate\s*limit|resource\s*exhausted|too\s*many\s*requests|reached\s*(?:your|the)\s*limit|exceeded\s*your\s*current\s*quota|超出配额|额度已用完|今日额度|请求过于频繁)/i.test(
+      quotaText
+    ) || hasQuotaHttpError;
+  const hadActivity = Boolean(
+    sawActivity || (cur && Number(cur.modelTurnCount || 0) > Number(preCount || 0))
+  );
+  const cleanRejection =
+    Boolean(quotaText || hasQuotaHttpError) &&
+    !cur?.generating &&
+    !submissionUnknown &&
+    noModelReply &&
+    (!hadActivity || explicitQuotaRejection);
+  return {
+    hasQuotaHttpError,
+    noModelReply,
+    cleanRejection,
+    submission_state: cleanRejection ? 'rejected' : 'unknown',
+  };
 }
 
 async function runAiStudioWebInHeadless({
@@ -4281,6 +4643,7 @@ async function sendAistudioTurn({
 
   // 6. Wait for generation to start and finish cleanly
   let sawActivity = false;
+  let sawModelOutput = false;
   let lastText = '';
   let stableTicks = 0;
   let lastCur = null;
@@ -4340,9 +4703,18 @@ async function sendAistudioTurn({
     const currentQuota = currentSignal(cur,'Quota');
     const currentPerm = currentSignal(cur,'Perm');
     if (currentQuota) {
+      const classifiedQuota = classifyAistudioQuotaFailure({
+        cur,
+        preCount,
+        currentQuota,
+        netFailuresSlice: netFailures.slice(netStart),
+        sawActivity,
+        sawModelOutput,
+        submissionUnknown,
+      });
       return { ok: false, reason: 'quota_exceeded', failure_stage: 'quota',
         failure_observed_after_ms: Math.max(0,Date.now()-turnStartedAt),
-        submission_state: !sawActivity && !cur.generating && cur.modelTurnCount <= preCount && !submissionUnknown ? 'rejected' : 'unknown',
+        submission_state: classifiedQuota.submission_state,
         error: `AI Studio 网页端配额受限：${currentQuota}` };
     }
     if (currentPerm) {
@@ -4350,16 +4722,21 @@ async function sendAistudioTurn({
       const evidence = await captureAistudioEvidence(cdp, accountId, netFailures);
       // 页面上的「Failed to generate content」不一定是权限问题：只有原文写明 permission denied
       // 或网络记录里有 401/403 才叫权限遭拒，其余如实报「生成失败」加页面原文
-      const denied =
-        /permission\s*denied|权限遭拒/i.test(currentPerm) ||
-        netFailures.slice(netStart).some((f) => (f.status === 401 || f.status === 403)
-          && /(?:generateaccesstoken|streamgeneratecontent|generatecontent)/i.test(String(f.url || '')));
+      const classified = classifyAistudioPermissionFailure({
+        cur,
+        preCount,
+        currentPerm,
+        netFailuresSlice: netFailures.slice(netStart),
+        sawActivity,
+        sawModelOutput,
+        submissionUnknown,
+      });
       return {
         ok: false,
-        reason: denied ? 'permission_denied' : 'generation_failed',
+        reason: classified.reason,
         failure_stage: 'generation', failure_observed_after_ms: observedAt,
-        submission_state: denied && !sawActivity && !cur.generating && cur.modelTurnCount <= preCount && !submissionUnknown ? 'rejected' : 'unknown',
-        error: denied
+        submission_state: classified.submission_state,
+        error: classified.denied
           ? `AI Studio 账号 ${accountId} 权限遭拒：${currentPerm}${evidence}`
           : `AI Studio 账号 ${accountId} 生成失败（页面原文）：${currentPerm}${evidence}`,
       };
@@ -4382,6 +4759,9 @@ async function sendAistudioTurn({
     }
     if (cur.generating || cur.modelTurnCount > preCount) {
       sawActivity = true;
+    }
+    if (hasRealModelTurnOutput(cur, preCount)) {
+      sawModelOutput = true;
     }
     if (!sawActivity && Date.now() > startGraceDeadline) {
       // 带上截图与失败请求：没开始生成的原因多半就在页面上（弹框、没登录、按钮灰着）
@@ -4617,11 +4997,14 @@ async function closeWatcherAccount(accountId) {
   if (!ACCOUNT_ID_RE.test(accountId)) {
     throw new Error(`无效的账号 ID: ${accountId}`);
   }
-  // 关浏览器前先关掉这个号上留着追问的对话，免得它们空占着号直到超时
+  // 关浏览器前先关掉这个号上留着追问的对话与活跃委派标签页，免得它们空占着号直到超时
   for (const [sid, sess] of Array.from(aistudioSessions.entries())) {
     if (sess.accountId === accountId) await closeAistudioSession(sid);
   }
-  activeAccounts.delete(accountId);
+  for (const [tid, tab] of Array.from(delegateTabs.entries())) {
+    if (tab.accountId === accountId) await closeDelegateTab(tid);
+  }
+  syncAccountActiveState(accountId);
   const entry = browserPool.get(accountId);
   if (!entry) return { ok: true, closed: false };
   browserPool.delete(accountId);
@@ -4630,6 +5013,7 @@ async function closeWatcherAccount(accountId) {
 }
 
 const activeAccounts = new Set();
+const inFlightAccountCounts = new Map();
 const pendingIdleCloses = new Set();
 // 每个号各排各的队：三个号各有一个无头 Chrome，互不干扰，可以同时跑；同一个号内仍按先后执行
 const accountQueues = new Map();
@@ -4647,9 +5031,81 @@ async function waitAllAccountQueues() {
   await Promise.all(Array.from(accountQueues.values()));
 }
 
-// 这个号上是否有留着追问的 AI Studio 对话：有就不能被续接、投递抢走同一个浏览器，也不能被空闲回收
+// 这个号上是否有留着追问的 AI Studio 对话：有就不能被共享页续接、投递抢走同一个标签页，也不能被空闲回收
 const accountHasKeptSession = (acctId) => Array.from(aistudioSessions.values()).some((x) => x.accountId === acctId);
+const accountHasKeptDelegateTab = (acctId) => Array.from(delegateTabs.values()).some((x) => x.accountId === acctId);
+const accountHasActiveHold = (acctId) => accountHasKeptSession(acctId) || accountHasKeptDelegateTab(acctId);
+function syncAccountActiveState(acctId) {
+  if (!acctId) return;
+  if ((inFlightAccountCounts.get(acctId) || 0) > 0 || accountHasActiveHold(acctId)) {
+    activeAccounts.add(acctId);
+  } else {
+    activeAccounts.delete(acctId);
+  }
+}
+function beginAccountWork(acctId) {
+  if (!acctId) return;
+  inFlightAccountCounts.set(acctId, (inFlightAccountCounts.get(acctId) || 0) + 1);
+  activeAccounts.add(acctId);
+}
+function endAccountWork(acctId) {
+  if (!acctId) return;
+  const next = (inFlightAccountCounts.get(acctId) || 0) - 1;
+  if (next > 0) inFlightAccountCounts.set(acctId, next);
+  else inFlightAccountCounts.delete(acctId);
+  syncAccountActiveState(acctId);
+}
+function extractGeminiConvId(url = '') {
+  return (String(url || '').match(/\/app\/([A-Za-z0-9_-]+)/) || [])[1] || '';
+}
+function hasLiveDelegateTabForResume(acctId, taskId, url = '') {
+  const cleanId = String(taskId || '').trim();
+  if (!cleanId) return false;
+  const tab = delegateTabs.get(cleanId);
+  if (!tab || tab.accountId !== acctId) return false;
+  const expectedConvId = extractGeminiConvId(url);
+  if (!expectedConvId || tab.convId !== expectedConvId) return false;
+  return Boolean(tab.cdp && tab.cdp.ws && tab.cdp.ws.readyState === WebSocket.OPEN);
+}
+function findDelegateTabKeyByUrl(cleanUrl = '') {
+  if (!cleanUrl) return '';
+  const urlConvId = extractGeminiConvId(cleanUrl);
+  for (const [tid, tab] of delegateTabs.entries()) {
+    if ((urlConvId && tab.convId === urlConvId) || tab.chatUrl === cleanUrl) {
+      return tid;
+    }
+  }
+  return '';
+}
+function resolveDelegateTabAccount(taskId, url = '', fallbackAccountId = '') {
+  const cleanId = String(taskId || '').trim();
+  if (cleanId && delegateTabs.has(cleanId)) {
+    return delegateTabs.get(cleanId).accountId || '';
+  }
+  const byUrlKey = findDelegateTabKeyByUrl(String(url || '').trim());
+  if (byUrlKey) {
+    return delegateTabs.get(byUrlKey)?.accountId || '';
+  }
+  return String(fallbackAccountId || '').trim();
+}
 const SESSION_IDLE_MS = 10 * 60 * 1000;
+
+async function closeDelegateTab(taskId, url = '') {
+  const cleanId = String(taskId || '').trim();
+  const cleanUrl = String(url || '').trim();
+  const key = (cleanId && delegateTabs.has(cleanId)) ? cleanId : findDelegateTabKeyByUrl(cleanUrl);
+  if (!key) return { ok: true, closed: false };
+  const tab = delegateTabs.get(key);
+  delegateTabs.delete(key);
+  try {
+    tab.cdp?.close();
+  } catch {}
+  await closeIsolatedPageTarget(tab.port, tab.targetId);
+  syncAccountActiveState(tab.accountId);
+  const poolEntry = browserPool.get(tab.accountId);
+  if (poolEntry) poolEntry.lastUsedAt = Date.now();
+  return { ok: true, closed: true, task_id: key, account_id: tab.accountId };
+}
 
 async function closeAistudioSession(sessionId) {
   const sess = aistudioSessions.get(sessionId);
@@ -4661,7 +5117,7 @@ async function closeAistudioSession(sessionId) {
   try {
     sess.cdp.close();
   } catch {}
-  activeAccounts.delete(sess.accountId);
+  syncAccountActiveState(sess.accountId);
   const poolEntry = browserPool.get(sess.accountId);
   if (poolEntry) poolEntry.lastUsedAt = Date.now();
   return { ok: true, closed: true };
@@ -4681,6 +5137,9 @@ async function followupAistudioSession({ sessionId, promptText, timeoutMs = 1800
   if (!checked.ok) return { ...checked, session_id: sessionId, account_id: sess.accountId };
   let res;
   try {
+    // 并发隔离委派标签页巡检可能已把同号 Chrome 的焦点切走，追问前恢复前台焦点与焦点模拟
+    await sess.cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
+    await sess.cdp.send('Page.bringToFront').catch(() => {});
     let attachedCount = 0;
     if (checked.files.length > 0) {
       // 复审方要看的图片或截图：挂进同一个对话的输入框再发这一轮
@@ -4733,19 +5192,29 @@ setInterval(() => {
       }).catch(() => {});
     }
   }
+  for (const [tid, tab] of Array.from(delegateTabs.entries())) {
+    if (now - (tab.lastUsedAt || tab.createdAt || 0) > DELEGATE_TAB_IDLE_MS) {
+      enqueueForAccount(tab.accountId, async () => {
+        const cur = delegateTabs.get(tid);
+        if (cur && Date.now() - (cur.lastUsedAt || cur.createdAt || 0) > DELEGATE_TAB_IDLE_MS) {
+          await closeDelegateTab(tid);
+        }
+      }).catch(() => {});
+    }
+  }
 }, 30 * 1000).unref();
 
 // 定期回收空闲超过 IDLE_SHUTDOWN_MS（默认 3 分钟）的无头 Chrome，关闭排在该号自己的队列里，避免与正在跑的任务竞态
 setInterval(() => {
   const now = Date.now();
   for (const [acctId, entry] of Array.from(browserPool.entries())) {
-    if (activeAccounts.has(acctId) || pendingIdleCloses.has(acctId)) continue;
+    if (activeAccounts.has(acctId) || (inFlightAccountCounts.get(acctId) || 0) > 0 || accountHasActiveHold(acctId) || pendingIdleCloses.has(acctId)) continue;
     if (now - entry.lastUsedAt > IDLE_SHUTDOWN_MS) {
       pendingIdleCloses.add(acctId);
       enqueueForAccount(acctId, async () => {
         try {
           const current = browserPool.get(acctId);
-          if (!current || current !== entry || activeAccounts.has(acctId)) return;
+          if (!current || current !== entry || activeAccounts.has(acctId) || (inFlightAccountCounts.get(acctId) || 0) > 0 || accountHasActiveHold(acctId)) return;
           if (Date.now() - current.lastUsedAt <= IDLE_SHUTDOWN_MS) return;
           await closeWatcherAccount(acctId);
         } catch {
@@ -4760,6 +5229,10 @@ setInterval(() => {
 
 // 一次并行关掉本进程拉起的所有 Chrome（池里的和还没进池的），控制在 Python 侧的等待时限内
 async function killAllChromes() {
+  for (const tab of delegateTabs.values()) {
+    try { tab.cdp?.close(); } catch {}
+  }
+  delegateTabs.clear();
   const pooled = Array.from(browserPool.values()).filter((e) => e.proc);
   const procs = new Set(liveChromes);
   for (const e of pooled) procs.delete(e.proc);
@@ -4829,7 +5302,7 @@ rl.on('line', (line) => {
       }
       if (req.cmd === 'aistudio_web') {
         const acctId = String(req.account_id || 'acct-1');
-        activeAccounts.add(acctId);
+        beginAccountWork(acctId);
         try {
           const res = await runAiStudioWebInHeadless({
             promptText: String(req.prompt_text || ''),
@@ -4844,23 +5317,38 @@ rl.on('line', (line) => {
         } finally {
           const poolEntry = browserPool.get(acctId);
           if (poolEntry) poolEntry.lastUsedAt = Date.now();
-          // 留着追问对话的号仍算在用，不让空闲回收把它的浏览器关掉
-          if (!accountHasKeptSession(acctId)) activeAccounts.delete(acctId);
+          endAccountWork(acctId);
         }
         return;
       }
       if (req.cmd === 'aistudio_followup') {
-        const res = await followupAistudioSession({
-          sessionId: String(req.session_id || ''),
-          promptText: String(req.prompt_text || ''),
-          timeoutMs: Number(req.timeout_ms || 180000),
-          attachments: Array.isArray(req.attachments) ? req.attachments : [],
-        });
-        process.stdout.write(JSON.stringify({ id, ...res }) + '\n');
+        const sid = String(req.session_id || '');
+        const sessAcct = aistudioSessions.get(sid)?.accountId || '';
+        if (sessAcct) beginAccountWork(sessAcct);
+        try {
+          const res = await followupAistudioSession({
+            sessionId: sid,
+            promptText: String(req.prompt_text || ''),
+            timeoutMs: Number(req.timeout_ms || 180000),
+            attachments: Array.isArray(req.attachments) ? req.attachments : [],
+          });
+          process.stdout.write(JSON.stringify({ id, ...res }) + '\n');
+        } finally {
+          if (sessAcct) {
+            const poolEntry = browserPool.get(sessAcct);
+            if (poolEntry) poolEntry.lastUsedAt = Date.now();
+            endAccountWork(sessAcct);
+          }
+        }
         return;
       }
       if (req.cmd === 'aistudio_close') {
         const res = await closeAistudioSession(String(req.session_id || ''));
+        process.stdout.write(JSON.stringify({ id, ...res }) + '\n');
+        return;
+      }
+      if (req.cmd === 'close_delegate_tab') {
+        const res = await closeDelegateTab(String(req.task_id || ''), String(req.url || ''));
         process.stdout.write(JSON.stringify({ id, ...res }) + '\n');
         return;
       }
@@ -4871,6 +5359,7 @@ rl.on('line', (line) => {
           return;
         }
         activeAccounts.add(acctId);
+        beginAccountWork(acctId);
         try {
           const res = await dispatchDelegateTaskInHeadless({
             taskId: String(req.task_id || ''),
@@ -4884,17 +5373,18 @@ rl.on('line', (line) => {
         } finally {
           const poolEntry = browserPool.get(acctId);
           if (poolEntry) poolEntry.lastUsedAt = Date.now();
-          if (!accountHasKeptSession(acctId)) activeAccounts.delete(acctId);
+          endAccountWork(acctId);
         }
         return;
       }
       if (req.cmd === 'resume') {
         const acctId = String(req.account_id || 'acct-1');
-        if (accountHasKeptSession(acctId)) {
+        if (accountHasKeptSession(acctId) && !hasLiveDelegateTabForResume(acctId, req.delegate_task_id, req.url)) {
           process.stdout.write(JSON.stringify({ id, ok: false, reason: 'account_busy', error: '这个号正被一次多轮复审占用', accountId: acctId }) + '\n');
           return;
         }
         activeAccounts.add(acctId);
+        beginAccountWork(acctId);
         try {
           const res = await performResumeInHeadless({
             url: String(req.url || ''),
@@ -4912,7 +5402,7 @@ rl.on('line', (line) => {
         } finally {
           const poolEntry = browserPool.get(acctId);
           if (poolEntry) poolEntry.lastUsedAt = Date.now();
-          if (!accountHasKeptSession(acctId)) activeAccounts.delete(acctId);
+          endAccountWork(acctId);
         }
         return;
       }
@@ -4923,6 +5413,7 @@ rl.on('line', (line) => {
           return;
         }
         activeAccounts.add(acctId);
+        beginAccountWork(acctId);
         try {
           const res = await deleteGeminiChatInHeadless({
             url: String(req.url || ''),
@@ -4932,7 +5423,7 @@ rl.on('line', (line) => {
         } finally {
           const poolEntry = browserPool.get(acctId);
           if (poolEntry) poolEntry.lastUsedAt = Date.now();
-          if (!accountHasKeptSession(acctId)) activeAccounts.delete(acctId);
+          endAccountWork(acctId);
         }
         return;
       }
@@ -4947,6 +5438,8 @@ rl.on('line', (line) => {
   let acctKey = '';
   if (req.cmd === 'aistudio_followup' || req.cmd === 'aistudio_close') {
     acctKey = aistudioSessions.get(String(req.session_id || ''))?.accountId || '';
+  } else if (req.cmd === 'close_delegate_tab') {
+    acctKey = resolveDelegateTabAccount(req.task_id, req.url, req.account_id);
   } else if (req.cmd !== 'shutdown') {
     acctKey = String(req.account_id || 'acct-1');
   }

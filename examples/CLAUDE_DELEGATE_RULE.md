@@ -66,5 +66,5 @@ The CLI blocks locally (consuming 0 Claude tokens while waiting) and prints a co
 - **Exit `0` (`status: "passed"`)**: Verification and review passed with 0 blockers. Proceed to summarize or commit.
 - **Exit `1` (`status: "failed"`)**: Read `blockers[]`, `mediums[]`, `minors[]`, and `next_actions[]` from stdout, fix all reported blockers/mediums in code, and re-run `delegate-to-gemini.py` until exit `0`.
 - **Exit `4` (`needs_human: true`)**: Gemini Web needs manual sign-in / CAPTCHA / 2FA. Pause and ask the user to complete login in the headless profile, then retry.
-- **Exit `2` (error / timeout)**: Inspect `error` and `message` in stdout; fall back to local verification only if both AI Studio and the local MCP server are unavailable.
+- **Exit `2` (error / timeout)**: Inspect `error`, `message`, `diagnosis`, and `context_stats` in stdout. Do **not** mistake upstream AI Studio rejections (such as `aistudio_web_permission_denied`) for local filesystem permissions — follow `diagnosis.recommended_actions` for one self-recovery attempt (e.g., split scope with `--path` if the prompt is large) before falling back to local verification or a built-in read-only subagent.
 ```

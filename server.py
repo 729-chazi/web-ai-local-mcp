@@ -131,6 +131,7 @@ from headless_resume import (
     try_freeze_worker_rpc,
     unfreeze_worker_rpc,
     restore_watcher_config,
+    retire_delegate_task,
     run_aistudio_web_task,
     schedule_delegate_chat_cleanup,
     set_activity_hook,
@@ -2839,6 +2840,10 @@ async def activity_delegate_cancel_task(request: Request) -> JSONResponse:
     task = bus_cancel_task(task_id, reason=reason)
     if task is None:
         return JSONResponse({"ok": False, "error": "not_found", "message": f"未找到任务：{task_id}"}, status_code=404)
+    try:
+        retire_delegate_task(task["task_id"])
+    except Exception:
+        pass
     record_activity(
         "delegate_task",
         task["task_id"],
@@ -10584,6 +10589,10 @@ def _report_task_done_impl(
         project_hint=task["cwd"],
         group_key=bus_get_task_activity_group(task["task_id"]),
     )
+    try:
+        retire_delegate_task(task["task_id"])
+    except Exception:
+        pass
     try:
         schedule_delegate_chat_cleanup(task_id=task["task_id"], task_state=task["state"])
     except Exception:

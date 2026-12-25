@@ -66,12 +66,77 @@ def _delegate_url_digest(url: str) -> str:
     return hashlib.sha256(url.encode("utf-8")).hexdigest()
 
 
+def _schedule_close_delegate_tab_async(*, task_id: str, account_id: str = "", url: str = "") -> None:
+    """Best-effort non-blocking close of an isolated live delegate tab in the headless worker."""
+    tid = str(task_id or "").strip()
+    if not tid or _POLLER_STOP.is_set():
+        return
+    proc = _WORKER_PROC
+    if proc is None or proc.poll() is not None:
+        return
+    acct = str(account_id or "").strip() or _DEFAULT_ACCOUNT_ID
+    clean_url = str(url or "").strip()
+
+    def _run() -> None:
+        try:
+            _worker_rpc(
+                {
+                    "id": uuid.uuid4().hex[:10],
+                    "cmd": "close_delegate_tab",
+                    "task_id": tid,
+                    "account_id": acct,
+                    "url": clean_url,
+                },
+                10.0,
+                proc=proc,
+            )
+        except Exception:
+            pass
+
+    try:
+        threading.Thread(target=_run, name=f"headless-close-tab-{tid[-8:]}", daemon=True).start()
+    except Exception:
+        pass
+
+
 def _retire_delegate_locked(url: str) -> None:
     _RETIRED_DELEGATE_DIGESTS[_delegate_url_digest(url)] = None
     while len(_RETIRED_DELEGATE_DIGESTS) > 128:
         _RETIRED_DELEGATE_DIGESTS.pop(next(iter(_RETIRED_DELEGATE_DIGESTS)))
-    _WATCHED_SESSIONS.pop(url, None)
+    removed = _WATCHED_SESSIONS.pop(url, None)
     _save_watcher_config_locked()
+    if isinstance(removed, dict) and removed.get("delegate_task_id"):
+        _schedule_close_delegate_tab_async(
+            task_id=str(removed.get("delegate_task_id") or ""),
+            account_id=str(removed.get("account_id") or _DEFAULT_ACCOUNT_ID),
+            url=url,
+        )
+
+
+def retire_delegate_task(task_id: str) -> bool:
+    """Retire an active delegated Gemini watch entry and close its isolated live tab if open."""
+    tid = str(task_id or "").strip()
+    if not tid:
+        return False
+    retired = False
+    fallback_info: dict[str, Any] | None = None
+    with _LOCK:
+        urls = [u for u, s in _WATCHED_SESSIONS.items() if str(s.get("delegate_task_id") or "") == tid]
+        for u in urls:
+            _retire_delegate_locked(u)
+            retired = True
+        if not retired:
+            rec = _DELEGATE_CHAT_BY_TASK.get(tid)
+            if isinstance(rec, dict):
+                fallback_info = dict(rec)
+    if fallback_info:
+        _schedule_close_delegate_tab_async(
+            task_id=tid,
+            account_id=str(fallback_info.get("account_id") or _DEFAULT_ACCOUNT_ID),
+            url=str(fallback_info.get("url") or ""),
+        )
+        retired = True
+    return retired
 
 _RECENT_EVENTS: deque[dict[str, Any]] = deque(maxlen=_MAX_RECENT_EVENTS)
 _LAST_ERROR = ""
@@ -783,6 +848,19 @@ def _validate_gemini_url(url: str) -> str:
 def _gemini_web_excluded_accounts() -> set[str]:
     raw = os.environ.get("MCP_GEMINI_WEB_EXCLUDE_ACCOUNTS", "")
     return {x.strip() for x in raw.split(",") if x.strip() and _ACCOUNT_ID_RE.match(x.strip())}
+
+
+def _gemini_web_preferred_accounts() -> list[str]:
+    """Optional comma-separated preferred account order for Gemini Web delegation (`MCP_GEMINI_WEB_ACCOUNTS`)."""
+    raw = os.environ.get("MCP_GEMINI_WEB_ACCOUNTS", "")
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for part in raw.split(","):
+        cid = part.strip()
+        if cid and _ACCOUNT_ID_RE.match(cid) and cid not in seen:
+            seen.add(cid)
+            ordered.append(cid)
+    return ordered
 
 
 def _validate_account_id(account_id: str) -> str:
@@ -2483,6 +2561,9 @@ def trigger_headless_resume(
             )
             return reject_unsent_locked(reason)
         if bound_task_id:
+            # Always pass delegate_task_id so the worker can attach to the live isolated delegate tab
+            # for instant permission auto-approve; only include delegate_prompt when nudging is due.
+            delegate_tid = bound_task_id
             nudge_count = int(bound_record.get("delegate_nudge_count") or 0)
             max_nudges = int(bound_record.get("delegate_max_nudges") or 6)
             last_touch = max(
@@ -2491,7 +2572,6 @@ def trigger_headless_resume(
                 float(bound_record.get("last_resumed_at") or 0.0),
             )
             if pending.get("kind") == "nudge" or (not pending and nudge_count < max_nudges and (now - last_touch) >= 35.0):
-                delegate_tid = bound_task_id
                 delegate_prompt = (
                     f"请继续完成委派任务 {bound_task_id} 的核查；如已核查完毕请立即调用 "
                     f"report_task_done(task_id=\"{bound_task_id}\", ...) 回传完整结构化 JSON 报告（含全部问题与未查项）；"
@@ -2512,7 +2592,8 @@ def trigger_headless_resume(
     }
     if delegate_tid:
         cmd_payload["delegate_task_id"] = delegate_tid
-        cmd_payload["delegate_prompt"] = delegate_prompt
+        if delegate_prompt:
+            cmd_payload["delegate_prompt"] = delegate_prompt
 
     reply_ready = threading.Event()
     def apply_reply(response: dict[str, Any], *, late: bool = False) -> dict[str, Any]:
@@ -2725,7 +2806,7 @@ def _apply_resume_reply(*, norm_url: str, bound_record: dict[str, Any], target_a
                 sess["last_error"] = ""
                 sess["delegate_transient_error_streak"] = 0
                 sess["idle_streak"] = 0
-                sess["next_poll_at"] = time.time() + 15.0
+                sess["next_poll_at"] = time.time() + (4.0 if res.get("live_tab") else 15.0)
             _refresh_global_last_error_locked()
             btn_lbl = str(res.get("label") or "允许")
             _record_event("resumed", norm_url, f"已自动点击权限弹窗「{btn_lbl}」（账号 {target_account}）", target_account)
@@ -2750,7 +2831,7 @@ def _apply_resume_reply(*, norm_url: str, bound_record: dict[str, Any], target_a
                 if sess.get("delegate_task_id"):
                     sess["last_status"] = reason_code
                     sess["idle_streak"] = 0
-                    sess["next_poll_at"] = time.time() + 20.0
+                    sess["next_poll_at"] = time.time() + (5.0 if res.get("live_tab") else 20.0)
                     meter = res.get("progress_meter")
                     sig = ()
                     if reason_code == "still_generating" and isinstance(meter, dict):
@@ -3017,7 +3098,10 @@ def dispatch_delegate_task(
         candidates = [first_acct]
     else:
         candidates: list[str] = []
-        if first_acct not in excluded:
+        for cand in _gemini_web_preferred_accounts():
+            if cand not in excluded and cand not in candidates:
+                candidates.append(cand)
+        if first_acct not in excluded and first_acct not in candidates:
             candidates.append(first_acct)
         for cand in _resolve_aistudio_account_order():
             if cand not in excluded and cand not in candidates:
@@ -3129,8 +3213,11 @@ def dispatch_delegate_task(
                     import task_bus
 
                     done_rec = task_bus.get_task(tid_clean)
-                    if isinstance(done_rec, dict) and str(done_rec.get("state") or "") in {"passed", "failed"}:
-                        schedule_delegate_chat_cleanup(task_id=tid_clean, task_state=str(done_rec["state"]))
+                    done_state = str(done_rec.get("state") or "") if isinstance(done_rec, dict) else ""
+                    if done_state in _DELEGATE_TERMINAL_STATES:
+                        retire_delegate_task(tid_clean)
+                    if done_state in {"passed", "failed"}:
+                        schedule_delegate_chat_cleanup(task_id=tid_clean, task_state=done_state)
                 except Exception:
                     pass
             return res
@@ -3484,19 +3571,39 @@ def _expire_stale_sessions_locked() -> None:
                 _AISTUDIO_BUSY.pop(acct, None)
 
 
+def _active_delegate_accounts_locked() -> set[str]:
+    """Accounts currently holding an active Gemini Web delegate watch session."""
+    return {
+        str(s.get("account_id") or _DEFAULT_ACCOUNT_ID).strip()
+        for s in _WATCHED_SESSIONS.values()
+        if s.get("delegate_task_id") and _is_delegate_task_active(str(s.get("delegate_task_id") or ""))
+    }
+
+
 def _order_by_idle(candidates: list[str]) -> list[str]:
-    """空着的号排前面，原有先后不变；全都在忙时原样返回，由工作进程按号排队。"""
+    """完全空着的号排前面，其次是仅挂着隔离委派页的号，最后是 AI Studio 在用号；原有先后不变。"""
     with _LOCK:
         _expire_stale_sessions_locked()
-        busy = {a for a, n in _AISTUDIO_BUSY.items() if n > 0}
-    return [a for a in candidates if a not in busy] + [a for a in candidates if a in busy]
+        ai_busy = {a for a, n in _AISTUDIO_BUSY.items() if n > 0}
+        delegate_busy = _active_delegate_accounts_locked()
+    return (
+        [a for a in candidates if a not in ai_busy and a not in delegate_busy]
+        + [a for a in candidates if a not in ai_busy and a in delegate_busy]
+        + [a for a in candidates if a in ai_busy]
+    )
 
 
 def _reserve_next_account(candidates: list[str]) -> str:
-    """在锁里挑第一个空着的号（都忙就挑第一个）并立刻记为在用。"""
+    """在锁里优先挑既无 AI Studio 占用又无活跃委派页的号（其次任意非 AI Studio 忙号），并立刻记为在用。"""
     with _LOCK:
         _expire_stale_sessions_locked()
-        pick = next((a for a in candidates if _AISTUDIO_BUSY.get(a, 0) <= 0), candidates[0])
+        delegate_busy = _active_delegate_accounts_locked()
+        pick = next(
+            (a for a in candidates if _AISTUDIO_BUSY.get(a, 0) <= 0 and a not in delegate_busy),
+            None,
+        )
+        if pick is None:
+            pick = next((a for a in candidates if _AISTUDIO_BUSY.get(a, 0) <= 0), candidates[0])
         _AISTUDIO_BUSY[pick] = _AISTUDIO_BUSY.get(pick, 0) + 1
     return pick
 
@@ -3800,7 +3907,13 @@ def _run_aistudio_web_rotation(
         if fail_fast_if_busy:
             with _LOCK:
                 _expire_stale_sessions_locked()
-                idle_pick = next((a for a in remaining_accts if _AISTUDIO_BUSY.get(a, 0) <= 0), None)
+                delegate_busy = _active_delegate_accounts_locked()
+                idle_pick = next(
+                    (a for a in remaining_accts if _AISTUDIO_BUSY.get(a, 0) <= 0 and a not in delegate_busy),
+                    None,
+                )
+                if idle_pick is None:
+                    idle_pick = next((a for a in remaining_accts if _AISTUDIO_BUSY.get(a, 0) <= 0), None)
                 if idle_pick is not None:
                     _AISTUDIO_BUSY[idle_pick] = _AISTUDIO_BUSY.get(idle_pick, 0) + 1
             if idle_pick is None:

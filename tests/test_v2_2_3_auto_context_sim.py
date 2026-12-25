@@ -199,6 +199,182 @@ class TestAutoContextDiscovery(unittest.TestCase):
         expected_marker = "[" + "REDACTED:CUSTOM_SECRET]"
         self.assertIn(expected_marker, ctx)
 
+    def test_repo_tree_filters_vendor_and_caps_untouched_large_subdirs(self):
+        all_lines = (
+            [f"third_party/libfoo/f{i}.c" for i in range(10)]
+            + [f"Packages/ArchiveLib/src/file_{i}.h" for i in range(25)]
+            + ["src/billing_engine.py", "src/checkout_service.py", "docs/notes.md"]
+        )
+        selected, omitted = delegate_cli._select_repo_tree_paths(
+            all_lines,
+            ["src/billing_engine.py"],
+            self.repo,
+            max_paths=50,
+            max_untouched_subdir=12,
+        )
+        # Vendor dir is skipped; changed dir files come first; untouched Packages/ArchiveLib capped at 12
+        self.assertFalse(any(p.startswith("third_party/") for p in selected))
+        self.assertEqual(selected[:2], ["src/billing_engine.py", "src/checkout_service.py"])
+        archive_kept = [p for p in selected if p.startswith("Packages/ArchiveLib/")]
+        self.assertEqual(len(archive_kept), 12)
+        self.assertGreater(omitted, 0)
+        # Guard max_paths <= 0 returns empty list cleanly
+        self.assertEqual(delegate_cli._select_repo_tree_paths(all_lines, ["src/billing_engine.py"], self.repo, max_paths=0), ([], len(all_lines)))
+
+    def test_repo_tree_normalizes_changed_paths_for_subdirectory_cwd(self):
+        sub_cwd = self.repo / "src"
+        all_lines = (
+            [f"submod/untouched/f{i}.py" for i in range(16)]
+            + [f"vendor/patched_pkg/file_{i}.py" for i in range(3)]
+            + ["billing_engine.py", "checkout_service.py"]
+        )
+        # git diff/status emit paths relative to repo_root ("src/..."), while git ls-files in sub_cwd emits paths relative to sub_cwd
+        selected, _ = delegate_cli._select_repo_tree_paths(
+            all_lines,
+            ["src/vendor/patched_pkg/file_0.py", "src/submod/untouched/f0.py"],
+            sub_cwd,
+            repo_root=self.repo,
+            max_paths=50,
+            max_untouched_subdir=12,
+        )
+        # Changed file in skipped vendor dir is preserved; changed subdir is not capped at 12 and gets priority 0
+        self.assertIn("vendor/patched_pkg/file_0.py", selected)
+        self.assertNotIn("vendor/patched_pkg/file_1.py", selected)
+        submod_kept = [p for p in selected if p.startswith("submod/untouched/")]
+        self.assertEqual(len(submod_kept), 16)
+        self.assertEqual(selected[0], "submod/untouched/f0.py")
+
+    def test_soft_limit_slims_optional_auto_context_without_truncating_explicit_files(self):
+        # Add a large caller file so auto_context exceeds 8 KiB while prompt exceeds a lowered soft limit
+        big_caller = self.repo / "src" / "huge_caller.py"
+        big_caller.write_text("from billing_engine import calculate_invoice_total\n" + ("# padding line\n" * 1200), encoding="utf-8")
+        subprocess.run(["git", "add", "src/huge_caller.py"], cwd=self.repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "add caller"], cwd=self.repo, check=True, capture_output=True)
+        explicit_ctx = self.repo / "spec.md"
+        explicit_ctx.write_text("EXPLICIT_SPEC_MARKER\n" + ("S" * 4000), encoding="utf-8")
+
+        captured_payloads = []
+        def fake_http(opener, method, url, origin, payload=None, timeout=30.0, secret="", extra_headers=None):
+            captured_payloads.append(payload)
+            return 200, {"ok": True, "text": json.dumps({"status": "passed", "summary": "slim ok"})}
+
+        args = delegate_cli.build_parser().parse_args(["--mode", "review", "--cwd", str(self.repo), "--no-rules"])
+        with mock.patch.object(delegate_cli, "SOFT_AISTUDIO_WEB_PROMPT_BYTES", 6000), \
+             mock.patch.object(delegate_cli, "_http_json", side_effect=fake_http):
+            code, out = delegate_cli._run_aistudio_web(
+                args=args, prompt_text="check billing", cwd=self.repo, validated_attachments=[],
+                context_files=[explicit_ctx], model="Pro", http_opener=None, secret="", extra_secrets=[],
+            )
+        self.assertEqual(code, delegate_cli.EXIT_PASSED)
+        sent_prompt = captured_payloads[0]["prompt"]
+        self.assertIn("EXPLICIT_SPEC_MARKER", sent_prompt)
+        self.assertIn("Use `read` tool as needed", sent_prompt)
+        self.assertIn("src/huge_caller.py", sent_prompt)
+        self.assertNotIn("# padding line\n# padding line", sent_prompt)
+
+    def test_failure_output_includes_structured_diagnosis_and_context_stats(self):
+        diag = delegate_cli._build_failure_diagnosis(
+            "aistudio_web_permission_denied",
+            "AI Studio 账号 acct-1 权限遭拒",
+            "unknown",
+            {"input_bytes": 320 * 1024, "soft_limit_bytes": 260 * 1024, "top_files": [{"path": "src/big.swift", "bytes": 90 * 1024}]},
+        )
+        self.assertEqual(diag["category"], "upstream_transient_rejection")
+        self.assertFalse(diag["is_local_permission_error"])
+        self.assertIn("NOT a local filesystem", diag["likely_cause"])
+        self.assertIn("src/big.swift", diag["likely_cause"])
+        self.assertTrue(any("--path" in a for a in diag["recommended_actions"]))
+
+        diag_403 = delegate_cli._build_failure_diagnosis("aistudio_web_forbidden", "forbidden", "unknown")
+        self.assertEqual(diag_403["category"], "local_mcp_auth_failed")
+        self.assertTrue(diag_403["is_local_permission_error"])
+
+        diag_off = delegate_cli._build_failure_diagnosis("aistudio_web_delegate_disabled", "disabled", "not_sent")
+        self.assertEqual(diag_off["category"], "delegate_disabled")
+        self.assertFalse(diag_off["is_local_permission_error"])
+
+        # Verify end-to-end CLI error output carries diagnosis + context_stats + next_actions
+        buf = io.StringIO()
+        def fake_post(*args, **kwargs):
+            return 502, {"ok": False, "reason": "permission_denied", "error": "permission denied", "submission_state": "unknown"}
+
+        with mock.patch.object(delegate_cli, "_http_json", side_effect=fake_post), \
+             mock.patch("sys.stdout", buf):
+            rc = delegate_cli.main([
+                "--backend", "aistudio-web", "--mode", "review", "--cwd", str(self.repo),
+                "--prompt", "check", "--no-rules", "--no-detach",
+            ])
+        self.assertEqual(rc, delegate_cli.EXIT_ERROR)
+        emitted = json.loads(buf.getvalue())
+        self.assertEqual(emitted.get("error"), "aistudio_web_permission_denied")
+        self.assertEqual(emitted.get("diagnosis", {}).get("category"), "upstream_transient_rejection")
+        self.assertFalse(emitted.get("diagnosis", {}).get("is_local_permission_error"))
+        self.assertIn("input_bytes", emitted.get("context_stats", {}))
+        self.assertTrue(emitted.get("next_actions"))
+
+        # Guard input_bytes == 0 omits misleading "(0 KiB)" and --format text prints diagnosis + recommended actions
+        diag_zero = delegate_cli._build_failure_diagnosis("aistudio_web_prompt_too_large", "too large", "not_sent", None)
+        self.assertNotIn("0 KiB", diag_zero["likely_cause"])
+        text_buf = io.StringIO()
+        with mock.patch("sys.stdout", text_buf):
+            delegate_cli._emit_output(
+                {
+                    "ok": False,
+                    "state": "failed",
+                    "error": "aistudio_web_quota_exceeded",
+                    "message": "quota hit",
+                    "diagnosis": delegate_cli._build_failure_diagnosis("aistudio_web_quota_exceeded", "quota hit", "rejected"),
+                },
+                "text",
+            )
+        text_out = text_buf.getvalue()
+        self.assertIn("Diagnosis (quota_exhausted):", text_out)
+        self.assertIn("Recommended actions:", text_out)
+
+    def test_context_stats_propagates_on_format_retry_and_session_replay_failure(self):
+        # 1) Turn-1 format-retry failure re-raises with context_stats attached
+        calls = []
+        def fake_retry_fail(opener, method, url, origin, payload=None, timeout=30.0, secret="", extra_headers=None):
+            calls.append(url)
+            if len(calls) == 1:
+                return 200, {"ok": True, "text": "not valid json prose"}
+            return 502, {"ok": False, "reason": "permission_denied", "error": "permission denied", "submission_state": "rejected"}
+
+        args = delegate_cli.build_parser().parse_args(["--mode", "review", "--cwd", str(self.repo), "--no-rules"])
+        with mock.patch.object(delegate_cli, "_http_json", side_effect=fake_retry_fail):
+            with self.assertRaises(delegate_cli.AiStudioFallbackError) as cm:
+                delegate_cli._run_aistudio_web(
+                    args=args, prompt_text="check retry", cwd=self.repo, validated_attachments=[],
+                    context_files=[], model="Pro", http_opener=None, secret="", extra_secrets=[],
+                )
+        self.assertIsInstance(cm.exception.context_stats, dict)
+        self.assertGreater(int(cm.exception.context_stats.get("input_bytes") or 0), 0)
+
+        # 2) Session-replay failure re-raises with replay prompt input_bytes attached
+        replay_calls = []
+        def fake_replay_fail(opener, method, url, origin, payload=None, timeout=30.0, secret="", extra_headers=None):
+            replay_calls.append((url, len(str((payload or {}).get("prompt") or "").encode("utf-8"))))
+            if len(replay_calls) == 1:
+                return 200, {
+                    "ok": True,
+                    "session_id": "s-test-1",
+                    "account_id": "acct-1",
+                    "submission_state": "confirmed",
+                    "text": json.dumps({"requests": [{"tool": "read", "path": "src/billing_engine.py", "start": 1, "end": 10}]}),
+                }
+            if url.endswith("/followup"):
+                return 410, {"ok": False, "reason": "session_gone", "error": "session gone", "submission_state": "not_sent"}
+            return 502, {"ok": False, "reason": "permission_denied", "error": "permission denied", "submission_state": "rejected"}
+
+        with mock.patch.object(delegate_cli, "_http_json", side_effect=fake_replay_fail):
+            with self.assertRaises(delegate_cli.AiStudioFallbackError) as cm2:
+                delegate_cli._run_aistudio_web(
+                    args=args, prompt_text="check replay", cwd=self.repo, validated_attachments=[],
+                    context_files=[], model="Pro", http_opener=None, secret="", extra_secrets=[],
+                )
+        self.assertIsInstance(cm2.exception.context_stats, dict)
+        self.assertEqual(cm2.exception.context_stats.get("input_bytes"), replay_calls[-1][1])
+
 
 class TestSimulatorAutoCapture(unittest.TestCase):
     def setUp(self):

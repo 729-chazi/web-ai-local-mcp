@@ -329,7 +329,7 @@ class TestDelegateDispatchAndCli(unittest.TestCase):
             if acct == "acct-1":
                 return {"ok": False, "reason": "model_lock_blocked", "status": "no_picker", "submission_state": "not_sent"}
             return {"ok": True, "chatUrl": chat_url, "attachedCount": 0}
-        with mock.patch.dict(os.environ, {"MCP_GEMINI_WEB_EXCLUDE_ACCOUNTS": "acct-3"}, clear=False), \
+        with mock.patch.dict(os.environ, {"MCP_GEMINI_WEB_EXCLUDE_ACCOUNTS": "acct-3", "MCP_GEMINI_WEB_ACCOUNTS": ""}, clear=False), \
              mock.patch.object(headless_resume, "_DEFAULT_ACCOUNT_ID", "acct-1"), \
              mock.patch.object(headless_resume, "_resolve_aistudio_account_order", return_value=["acct-3", "acct-1", "acct-2"]), \
              mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=object()), \
@@ -370,7 +370,7 @@ class TestDelegateDispatchAndCli(unittest.TestCase):
                 if acct == "acct-1":
                     return dict(_failure)
                 return {"ok": True, "chatUrl": chat_url, "attachedCount": 0}
-            with mock.patch.dict(os.environ, {"MCP_GEMINI_WEB_EXCLUDE_ACCOUNTS": "acct-3"}, clear=False), \
+            with mock.patch.dict(os.environ, {"MCP_GEMINI_WEB_EXCLUDE_ACCOUNTS": "acct-3", "MCP_GEMINI_WEB_ACCOUNTS": ""}, clear=False), \
                  mock.patch.object(headless_resume, "_DEFAULT_ACCOUNT_ID", "acct-1"), \
                  mock.patch.object(headless_resume, "_resolve_aistudio_account_order", return_value=["acct-3", "acct-1", "acct-2"]), \
                  mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=object()), \
