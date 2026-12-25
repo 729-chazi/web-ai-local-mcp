@@ -4,6 +4,12 @@ All notable changes to `web-ai-local-mcp` are documented in this file.
 
 ## [Unreleased]
 
+## [v2.8.2] - 2026-12-25
+
+### Fixed
+- **Gemini Web dispatch reliability & multi-account rotation timeout (`scripts/headless-resume-worker.mjs`, `scripts/delegate-to-gemini.py`, `tests/test_v2_4_parallel_explore.py`, `tests/test_v2_2_batch2.py`).** Scoped `inspectHomeExpr` `uploading` detection to visible indicators outside sidebar/message containers (preferring composer/upload scopes) and excluded sidebar spinners (`bard-sidenav`, `side-navigation-v2`, `mat-sidenav`, `nav`, `aside`) from `waitForGeminiSettled` with `button.input-area-switch` recognition — fixing hidden sidebar spinners that previously kept `uploading=true`, skipped `no_picker` reload recovery, and added 25s dead wait to attachment uploads. Added dynamic `totalDeadline` reserve for `loadDeadline` (preventing false `no_composer` on low remaining budget), unified the 8s reload reserve, and raised `delegate-to-gemini.py` task-creation dispatch POST timeout from hardcoded `100s` to bounded `15s–260s` so multi-account fallback rotation does not trigger premature `connection_failed`.
+- **Headless sidebar rendering, delegate stall anti-oscillation & orphan watch retirement (`scripts/headless-resume-worker.mjs`, `headless_resume.py`, `tests/test_v2_2_batch1.py`).** Removed the hardcoded default `384 MB` V8 heap cap (`MAX_OLD_SPACE_MB` defaults to `0`, honoring explicit `MCP_WATCHER_MAX_OLD_SPACE_MB` with a `512 MB` floor) so Gemini Web's lazy sidebar history bundle no longer stalls in headless Chrome. Updated auto-delete chat cleanup to support `side-navigation-v2` containers/scrollers, call `Page.bringToFront()`, extend sidebar wait/timeout budgets (`54s` worker / `60s` Python), distinguish `sidebar_not_loaded` from `not_found`, and retry once with backoff. Hardened delegate stall detection with a bounded seen-signature cache (cap 32), monotonic turn/char high-water marks, and unified state clearing across turn transitions (`resumed`, `delegate_nudged`, `pending_cleared`, `approved_permission`, `idle`), and added a 45-minute max age (`_DELEGATE_WATCH_MAX_AGE_SECONDS`) to auto-retire orphaned ephemeral delegate watches and close their isolated tabs.
+
 ## [v2.8.1] - 2026-12-25
 
 ### Added
