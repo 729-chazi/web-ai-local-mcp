@@ -31,6 +31,36 @@ const MAX_OLD_SPACE_MB = Number.isFinite(_parsedMaxOldSpace) && _parsedMaxOldSpa
   ? Math.max(512, _parsedMaxOldSpace)
   : 0;
 const GEMINI_URL_RE = /^https:\/\/gemini\.google\.com\/(?:u\/\d+\/)?app\/[A-Za-z0-9_-]+(?:[?#].*)?$/;
+const GEMINI_HOME_URL_RE = /^https:\/\/gemini\.google\.com\/(?:u\/\d+\/)?app\/?(?:[?#].*)?$/i;
+const GEMINI_COMPOSER_SELS = [
+  'rich-textarea div.ql-editor[contenteditable="true"]',
+  'input-container div.ql-editor[contenteditable="true"]',
+  'main div.ql-editor[contenteditable="true"]',
+  'rich-textarea [role="textbox"][contenteditable="true"]',
+  'input-area-v2 [role="textbox"][contenteditable="true"]',
+  'input-container [role="textbox"][contenteditable="true"]',
+  'main [role="textbox"][contenteditable="true"]',
+];
+const FIND_GEMINI_COMPOSER_EXPR = `(() => {
+  const isVis = (el) => {
+    if (!el || el.isConnected === false) return false;
+    const r = el.getBoundingClientRect();
+    if (!(r.width > 0 && r.height > 0)) return false;
+    if (typeof getComputedStyle === 'function') {
+      try {
+        const st = getComputedStyle(el);
+        if (st && (st.display === 'none' || st.visibility === 'hidden')) return false;
+      } catch {}
+    }
+    return true;
+  };
+  for (const sel of ${JSON.stringify(GEMINI_COMPOSER_SELS)}) {
+    for (const el of document.querySelectorAll(sel)) {
+      if (isVis(el)) return el;
+    }
+  }
+  return null;
+})()`;
 const ACCOUNT_ID_RE = /^[A-Za-z0-9_-]{1,32}$/;
 
 const BLOCKED_MEDIA_URL_PATTERNS = [
@@ -915,22 +945,9 @@ function buildInspectPageExpr(expectedConvId = '', expectedUserSuffix = '') {
     );
     break;
   }
-  const composerSelectors = [
-    'rich-textarea div.ql-editor[contenteditable="true"]',
-    'input-container div.ql-editor[contenteditable="true"]',
-    'main div.ql-editor[contenteditable="true"]',
-    'main [role="textbox"][contenteditable="true"]',
-  ];
-  let composerFound = false;
-  let composerText = '';
-  for (const sel of composerSelectors) {
-    const el = document.querySelector(sel);
-    if (el) {
-      composerFound = true;
-      composerText = (el.innerText || el.textContent || '').trim();
-      break;
-    }
-  }
+  const composerEl = ${FIND_GEMINI_COMPOSER_EXPR};
+  const composerFound = Boolean(composerEl);
+  const composerText = composerEl ? (composerEl.innerText || composerEl.textContent || '').trim() : '';
   const lines = latestText.split(/\\r?\\n/).map(s => s.trim()).filter(Boolean);
   const tailLines = lines.slice(-5);
   const stripDecor = (l) => l.replace(/^[\\s>*_\`~•\\-]+|[\\s*_\`~。！!.]+$/g, '').trim();
@@ -2102,20 +2119,15 @@ async function performResumeInHeadless({
       const clearUnsentLiveDraft = async () => {
         if (!useLiveTab) return;
         const cleared = await safe.evalJs(`(() => {
-          for (const sel of ['rich-textarea div.ql-editor[contenteditable="true"]',
-            'input-container div.ql-editor[contenteditable="true"]',
-            'main div.ql-editor[contenteditable="true"]']) {
-            const el = document.querySelector(sel);
-            if (!el || !el.isConnected) continue;
-            el.focus();
-            try { document.execCommand('selectAll', false); document.execCommand('delete', false); } catch {}
-            if ((el.innerText || el.textContent || '').trim()) {
-              el.innerHTML = '';
-              el.dispatchEvent(new Event('input', { bubbles: true }));
-            }
-            return !(el.innerText || el.textContent || '').trim();
+          const el = ${FIND_GEMINI_COMPOSER_EXPR};
+          if (!el) return false;
+          el.focus();
+          try { document.execCommand('selectAll', false); document.execCommand('delete', false); } catch {}
+          if ((el.innerText || el.textContent || '').trim()) {
+            el.innerHTML = '';
+            el.dispatchEvent(new Event('input', { bubbles: true }));
           }
-          return false;
+          return !(el.innerText || el.textContent || '').trim();
         })()`).catch(() => false);
         if (!cleared && cleanDelegateId) {
           await closeDelegateTab(cleanDelegateId);
@@ -2123,17 +2135,12 @@ async function performResumeInHeadless({
       };
 
       const insertText = async (text, requireEmpty) => safe.evalJs(`(() => {
-        for (const sel of ['rich-textarea div.ql-editor[contenteditable="true"]',
-          'input-container div.ql-editor[contenteditable="true"]',
-          'main div.ql-editor[contenteditable="true"]']) {
-          const el = document.querySelector(sel);
-          if (!el || !el.isConnected) continue;
-          if (${JSON.stringify(requireEmpty)} && (el.innerText || el.textContent || '').trim()) return false;
-          el.focus();
-          if (document.activeElement !== el && !el.contains(document.activeElement)) return false;
-          return document.execCommand('insertText', false, ${JSON.stringify(text)});
-        }
-        return false;
+        const el = ${FIND_GEMINI_COMPOSER_EXPR};
+        if (!el) return false;
+        if (${JSON.stringify(requireEmpty)} && (el.innerText || el.textContent || '').trim()) return false;
+        el.focus();
+        if (document.activeElement !== el && !el.contains(document.activeElement)) return false;
+        return document.execCommand('insertText', false, ${JSON.stringify(text)});
       })()`).catch(() => false);
       let wroteLiveDraft = false;
       let picked = false;
@@ -2350,16 +2357,6 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
         const href = location.href || '';
         const isLogin = /accounts\\.google\\.com/i.test(href)
           || !!document.querySelector('input[type="password"], a[href*="accounts.google.com/ServiceLogin"]');
-        const composerSels = [
-          'rich-textarea div.ql-editor[contenteditable="true"]',
-          'input-container div.ql-editor[contenteditable="true"]',
-          'main div.ql-editor[contenteditable="true"]',
-        ];
-        let composer = null;
-        for (const s of composerSels) {
-          const el = document.querySelector(s);
-          if (el) { composer = el; break; }
-        }
         const isVis = (el) => {
           if (!el) return false;
           const r = el.getBoundingClientRect();
@@ -2372,6 +2369,7 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
           }
           return true;
         };
+        const composer = ${FIND_GEMINI_COMPOSER_EXPR};
         const generating = Array.from(document.querySelectorAll(
           'button[aria-label*="Stop" i], button[aria-label*="停止"], button.stop-button'
         )).some(isVis);
@@ -2434,15 +2432,47 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
         }
         if (state.composerFound) break;
       }
+      let activeNavAt = geminiNavAt;
+      if ((!state || !state.composerFound) && !isTimedOut() && Date.now() + 20000 < totalDeadline) {
+        const useNavigate = !state || !GEMINI_HOME_URL_RE.test(String(state.href || ''));
+        const rec = await reloadGeminiHomeAndWait({
+          cdp,
+          inspectHomeExpr,
+          totalDeadline,
+          waitBudgetMs: 24000,
+          reserveMs: 14000,
+          useNavigate,
+        });
+        if (rec.authRequired) {
+          return {
+            ok: false,
+            needs_human: true,
+            reason: 'auth_required',
+            failure_stage: 'authentication',
+            submission_state: 'not_sent',
+            error: `账号 ${accountId} 无头浏览器未登录或登录态已失效，请在 /activity 设置面板点击「登录无头账号」完成一次登录`,
+          };
+        }
+        if (rec.state) state = rec.state;
+        if (rec.ok) activeNavAt = rec.reloadAt;
+      }
       if (isTimedOut()) {
-        return { ok: false, reason: 'dispatch_timeout', error: '等待 Gemini 页面就绪超时' };
+        return { ok: false, reason: 'dispatch_timeout', failure_stage: 'navigation', submission_state: 'not_sent', error: '等待 Gemini 页面就绪超时' };
       }
       if (!state || !state.composerFound) {
-        return { ok: false, needs_human: true, reason: 'no_composer', error: '未找到 Gemini 新对话输入框' };
+        const diagShot = await captureGeminiDebugScreenshot(cdp, 'gemini-no-composer-', accountId);
+        const urlNote = state?.href ? `（url=${String(state.href).slice(0, 120)}）` : '';
+        return {
+          ok: false,
+          reason: 'no_composer',
+          failure_stage: 'navigation',
+          submission_state: 'not_sent',
+          error: `未找到 Gemini 新对话输入框${urlNote}${diagShot}`,
+        };
       }
 
       // 输入框出现后页面还在加载模型列表与扩展：像人一样等到模型名出来、且导航后满 10 秒再操作
-      await waitForGeminiSettled(cdp, geminiNavAt, Math.min(totalDeadline - 28000, Date.now() + 25000));
+      await waitForGeminiSettled(cdp, activeNavAt, Math.min(totalDeadline - 28000, Date.now() + 25000));
 
       let modelLock = await ensureLockedModelInHeadless(cdp, lockModel).catch(() => ({
         ok: false,
@@ -2451,7 +2481,7 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
       // Only the never-submitted new conversation may recover a missing picker.
       // Recheck identity and the same exact lock; never pick a different model.
       const isFreshHome = (v) => Boolean(
-        v && /^https:\/\/gemini\.google\.com\/(?:u\/\d+\/)?app\/?(?:[?#].*)?$/.test(String(v.href || ''))
+        v && GEMINI_HOME_URL_RE.test(String(v.href || ''))
           && !v.isLogin && !v.generating && !v.uploading && !v.composerText
       );
       if (!modelLock.ok && modelLock.status === 'no_picker' && Date.now() + 18000 < totalDeadline) {
@@ -2460,22 +2490,21 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
           return { ok: false, needs_human: true, reason: 'auth_required', failure_stage: 'authentication', submission_state: 'not_sent', error: 'Gemini 登录态需要确认' };
         }
         if (isFreshHome(preReload)) {
-          // Reload once instead of waiting passively on a half-hydrated SPA shell.
-          const reloadAt = Date.now();
-          await cdp.send('Page.bringToFront').catch(() => {});
-          await cdp.send('Page.navigate', { url: 'https://gemini.google.com/app' }, Math.min(15000, Math.max(3000, totalDeadline - Date.now()))).catch(() => {});
-          const reloadWaitDeadline = Math.min(totalDeadline - 12000, Date.now() + 22000);
-          let reloaded = null;
-          while (Date.now() < reloadWaitDeadline) {
-            await sleep(700);
-            reloaded = await cdp.evalJs(inspectHomeExpr).catch(() => null);
-            if (reloaded?.isLogin) {
-              return { ok: false, needs_human: true, reason: 'auth_required', failure_stage: 'authentication', submission_state: 'not_sent', error: 'Gemini 登录态需要确认' };
-            }
-            if (reloaded?.composerFound) break;
+          // Hard-reload once with document-epoch tracking so we never accept stale pre-reload composerFound=true.
+          const rec = await reloadGeminiHomeAndWait({
+            cdp,
+            inspectHomeExpr,
+            totalDeadline,
+            waitBudgetMs: 22000,
+            reserveMs: 12000,
+            useNavigate: false,
+            requireNewDoc: true,
+          });
+          if (rec.authRequired) {
+            return { ok: false, needs_human: true, reason: 'auth_required', failure_stage: 'authentication', submission_state: 'not_sent', error: 'Gemini 登录态需要确认' };
           }
-          if (reloaded?.composerFound && Date.now() < totalDeadline - 8000) {
-            await waitForGeminiSettled(cdp, reloadAt, Math.min(totalDeadline - 8000, Date.now() + 20000));
+          if (rec.ok && rec.sawNewDoc && Date.now() < totalDeadline - 8000) {
+            await waitForGeminiSettled(cdp, rec.reloadAt, Math.min(totalDeadline - 8000, Date.now() + 20000));
             const fresh = await cdp.evalJs(inspectHomeExpr).catch(() => null);
             if (isFreshHome(fresh) && fresh.composerFound && Date.now() < totalDeadline - 3000) {
               modelLock = await ensureLockedModelInHeadless(cdp, lockModel).catch(() => ({ ok: false, status: 'error' }));
@@ -2484,28 +2513,9 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
         }
       }
       if (!modelLock.ok) {
-        let diagNote = '';
-        if (modelLock.status === 'no_picker') {
-          try {
-            const dir = path.join(os.homedir(), '.gemini-local-mcp', 'debug');
-            fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-            try { fs.chmodSync(dir, 0o700); } catch {}
-            const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }, 8000);
-            const file = path.join(dir, `gemini-no-picker-${accountId}-${Date.now()}.png`);
-            fs.writeFileSync(file, Buffer.from(shot.data, 'base64'), { mode: 0o600 });
-            diagNote = `；截图 ${file}`;
-            const old = fs
-              .readdirSync(dir)
-              .filter((n) => /^gemini-no-picker-.*\.png$/.test(n))
-              .map((n) => {
-                try { return { n, t: fs.statSync(path.join(dir, n)).mtimeMs }; } catch { return null; }
-              })
-              .filter(Boolean)
-              .sort((a, b) => b.t - a.t)
-              .slice(20);
-            for (const { n } of old) fs.rmSync(path.join(dir, n), { force: true });
-          } catch {}
-        }
+        const diagNote = modelLock.status === 'no_picker'
+          ? await captureGeminiDebugScreenshot(cdp, 'gemini-no-picker-', accountId)
+          : '';
         const quotaNote = modelLock.quotaHint ? `；${modelLock.quotaHint}` : '';
         return {
           ok: false,
@@ -2605,29 +2615,20 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
 
       // Focus composer, mention @<AppName>, insert task prompt, verify insertion, and submit
       const focused = await cdp.evalJs(`(() => {
-        const sels = [
-          'rich-textarea div.ql-editor[contenteditable="true"]',
-          'input-container div.ql-editor[contenteditable="true"]',
-          'main div.ql-editor[contenteditable="true"]',
-        ];
-        for (const s of sels) {
-          const el = document.querySelector(s);
-          if (el) {
-            el.focus();
-            el.click();
-            // 同一个标签页重试时上一轮没发出去的草稿还在：先清空，免得「@名字」越叠越多
-            if ((el.innerText || '').trim()) {
-              const range = document.createRange();
-              range.selectNodeContents(el);
-              const sel = window.getSelection();
-              sel.removeAllRanges();
-              sel.addRange(range);
-              document.execCommand('delete');
-            }
-            return true;
-          }
+        const el = ${FIND_GEMINI_COMPOSER_EXPR};
+        if (!el) return false;
+        el.focus();
+        el.click();
+        // 同一个标签页重试时上一轮没发出去的草稿还在：先清空，免得「@名字」越叠越多
+        if ((el.innerText || '').trim()) {
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          const sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+          document.execCommand('delete');
         }
-        return false;
+        return true;
       })()`);
       if (!focused) return { ok: false, reason: 'focus_failed', error: '无法聚焦 Gemini 输入框' };
 
@@ -3602,12 +3603,13 @@ function buildAiStudioInspectExpr() {
       href.includes('accounts.google.com') ||
       href.includes('ServiceLogin') ||
       Boolean(document.querySelector('input[type="password"]'));
-    const actuallyVisible = el => {
+    const actuallyVisible = (el, { allowSelfAriaHidden = false } = {}) => {
       if (!el || el.isConnected === false) return false;
       const rect = el.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return false;
       for (let n = el; n; n = n.parentElement || n.getRootNode?.()?.host || null) {
-        if (n.hidden || n.getAttribute?.('aria-hidden') === 'true') return false;
+        if (n.hidden) return false;
+        if (!(allowSelfAriaHidden && n === el) && n.getAttribute?.('aria-hidden') === 'true') return false;
         const style = getComputedStyle(n);
         if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse'
             || (style.opacity !== '' && style.opacity != null && Number(style.opacity) <= 0)) return false;
@@ -3718,7 +3720,7 @@ function buildAiStudioInspectExpr() {
             'ms-thought-chunk, .thought-container, .thinking-container, [data-test-id*="thought" i], ' +
               'mat-expansion-panel, .turn-footer, ms-turn-footer, .turn-timestamp, .model-run-time-pill, ' +
               '[data-test-id*="timestamp" i], [data-test-id*="elapsed" i], .actions-container, button, ' +
-              'mat-icon, .material-symbols-outlined, .material-icons, svg'
+              'mat-icon, .material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons, .google-symbols, svg'
           )
           .forEach((n) => n.remove());
         return (clone.innerText || clone.textContent || '').trim();
@@ -3734,8 +3736,8 @@ function buildAiStudioInspectExpr() {
             'ms-thought-chunk, .thought-container, .thinking-container, [data-test-id*="thought" i], ' +
               'mat-expansion-panel, .turn-footer, ms-turn-footer, .turn-timestamp, .model-run-time-pill, ' +
               '[data-test-id*="timestamp" i], [data-test-id*="elapsed" i], .actions-container, button, ' +
-              'mat-icon, .material-symbols-outlined, .material-icons, svg, ' +
-              '.error-message, .turn-error, ms-error-banner, ms-error-message, [role="alert"]'
+              'mat-icon, .material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons, .google-symbols, svg, ' +
+              '.error-message, .turn-error, .model-error, ms-error-banner, ms-error-message, [role="alert"]'
           )
           .forEach((n) => n.remove());
         return (clone.innerText || clone.textContent || '').trim();
@@ -3786,27 +3788,37 @@ function buildAiStudioInspectExpr() {
     const latestTurnText = latestTurnEl ? extractModelTurnText(latestTurnEl) : '';
     const latestNonErrorTurnText = latestTurnEl ? extractModelNonErrorTurnText(latestTurnEl) : '';
     const hasModelThought = latestTurnEl ? extractHasModelThought(latestTurnEl) : false;
-    const visibleErrorNode = actuallyVisible;
+    const visibleErrorNode = (el) => actuallyVisible(el);
+    const visibleErrorIcon = (el) => actuallyVisible(el, { allowSelfAriaHidden: true });
     const hasTurnErrorDom = Boolean(latestTurnEl && (
-      Array.from(latestTurnEl.querySelectorAll('.error-message, .turn-error, ms-error-banner, ms-error-message, [role="alert"]')).some(visibleErrorNode)
-      || Array.from(latestTurnEl.querySelectorAll('mat-icon, .material-symbols-outlined, .material-icons')).some(ic =>
-        visibleErrorNode(ic)
+      Array.from(latestTurnEl.querySelectorAll('.error-message, .turn-error, .model-error, ms-error-banner, ms-error-message, [role="alert"]')).some(visibleErrorNode)
+      || Array.from(latestTurnEl.querySelectorAll('mat-icon, .material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons, .google-symbols')).some(ic =>
+        visibleErrorIcon(ic)
         && !ic.closest('button, [role="button"], .turn-footer, ms-turn-footer, .actions-container, ms-thought-chunk, .thought-container, .thinking-container, mat-expansion-panel')
         && /^(?:error|error_outline|warning|warning_amber|report)$/i.test((ic.innerText || ic.textContent || '').trim()))));
     const trimmedTurn = latestTurnText.trim();
     let inlineGenerationError = '';
     const visibleChatTurns = Array.from(document.querySelectorAll('ms-chat-turn')).filter(visibleErrorNode);
     const latestChatTurn = visibleChatTurns[visibleChatTurns.length - 1] || latestTurnEl;
-    const latestRole = String(latestChatTurn?.getAttribute('data-turn-role') || '').toLowerCase();
+    const latestRole = String(
+      latestChatTurn?.getAttribute('data-turn-role')
+      || latestChatTurn?.querySelector?.('[data-turn-role]')?.getAttribute('data-turn-role')
+      || ''
+    ).toLowerCase();
+    const isLatestModelTurn = Boolean(
+      latestTurnEl
+      && latestChatTurn
+      && (latestChatTurn === latestTurnEl || Boolean(latestChatTurn.contains?.(latestTurnEl)))
+    );
     if (latestChatTurn && latestRole !== 'user' && latestRole !== 'human') {
       const markers = Array.from(latestChatTurn.querySelectorAll(
-        '.error-message, .turn-error, ms-error-banner, ms-error-message, [role="alert"]'));
+        '.error-message, .turn-error, .model-error, ms-error-banner, ms-error-message, [role="alert"]'));
       for (const node of markers) {
         if (!actuallyVisible(node)) continue;
         inlineGenerationError = classifyGenerationError(node.innerText || node.textContent || '');
         if (inlineGenerationError) break;
       }
-      if (!inlineGenerationError && latestChatTurn === latestTurnEl && hasTurnErrorDom)
+      if (!inlineGenerationError && isLatestModelTurn && hasTurnErrorDom)
         inlineGenerationError = classifyGenerationError(trimmedTurn);
     }
     // Inline errors must belong to the most recent chat turn, not a
@@ -3816,12 +3828,12 @@ function buildAiStudioInspectExpr() {
       const onlyUiError = text => text.length < 240 && !text.startsWith('{')
         && !text.startsWith('\`\`\`') && re.test(text);
       for (const node of latestChatTurn.querySelectorAll(
-        '.error-message, .turn-error, ms-error-banner, ms-error-message, [role="alert"]')) {
+        '.error-message, .turn-error, .model-error, ms-error-banner, ms-error-message, [role="alert"]')) {
         if (!actuallyVisible(node)) continue;
         const text = String(node.innerText || node.textContent || '').trim();
         if (text && onlyUiError(text)) return text;
       }
-      return latestChatTurn === latestTurnEl && hasTurnErrorDom && trimmedTurn
+      return isLatestModelTurn && hasTurnErrorDom && trimmedTurn
         && onlyUiError(trimmedTurn) ? trimmedTurn : '';
     };
     const rawTurnPermHit = turnSignal(permRe);
@@ -5089,6 +5101,90 @@ async function waitForGeminiSettled(cdp, navStartedAt, deadline) {
     await sleep(800);
   }
   return false;
+}
+
+async function captureGeminiDebugScreenshot(cdp, prefix, accountId) {
+  try {
+    const dir = path.join(os.homedir(), '.gemini-local-mcp', 'debug');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    try { fs.chmodSync(dir, 0o700); } catch {}
+    const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }, 8000);
+    const file = path.join(dir, `${prefix}${accountId}-${Date.now()}.png`);
+    fs.writeFileSync(file, Buffer.from(shot.data, 'base64'), { mode: 0o600 });
+    const re = new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}.*\\.png$`);
+    const old = fs
+      .readdirSync(dir)
+      .filter((n) => re.test(n))
+      .map((n) => {
+        try { return { n, t: fs.statSync(path.join(dir, n)).mtimeMs }; } catch { return null; }
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.t - a.t)
+      .slice(20);
+    for (const { n } of old) fs.rmSync(path.join(dir, n), { force: true });
+    return `；截图 ${file}`;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * 在旧文档打 epoch 标记后再硬刷新/重新导航 Gemini 首页，确保同 URL 导航完成前不会误读到旧 DOM 的 composerFound=true。
+ */
+async function reloadGeminiHomeAndWait({
+  cdp,
+  inspectHomeExpr,
+  totalDeadline,
+  waitBudgetMs = 22000,
+  reserveMs = 12000,
+  useNavigate = false,
+  requireNewDoc = false,
+  sleepFn = sleep,
+}) {
+  const token = `mcp-reload-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const stamped = await cdp
+    .evalJs(`(() => { globalThis.__mcpGeminiReloadToken = ${JSON.stringify(token)}; return true; })()`, 3000)
+    .catch(() => false);
+  await cdp.send('Page.bringToFront').catch(() => {});
+  const navTimeout = Math.min(15000, Math.max(3000, totalDeadline - Date.now()));
+  if (useNavigate) {
+    await cdp.send('Page.navigate', { url: 'https://gemini.google.com/app' }, navTimeout).catch(() => {});
+  } else {
+    await cdp.send('Page.reload', { ignoreCache: true }, navTimeout).catch(() => {});
+  }
+  let reloadAt = Date.now();
+  const waitDeadline = Math.min(totalDeadline - reserveMs, reloadAt + waitBudgetMs);
+  const unloadGraceDeadline = Math.min(waitDeadline, reloadAt + 8000);
+  const inspectWithEpoch = `(() => {
+    const res = ${inspectHomeExpr};
+    return res ? Object.assign({}, res, { __reloadCleared: globalThis.__mcpGeminiReloadToken !== ${JSON.stringify(token)} }) : null;
+  })()`;
+  let state = null;
+  let sawNewDoc = !stamped;
+  while (Date.now() < waitDeadline) {
+    await sleepFn(700);
+    if (Date.now() >= waitDeadline) break;
+    const probe = await cdp
+      .evalJs(inspectWithEpoch, Math.min(5000, Math.max(1000, waitDeadline - Date.now())))
+      .catch(() => null);
+    if (!probe) {
+      // evalJs 失败可能是旧页短暂卡顿，不提前置 sawNewDoc；等新文档上下文出现后再由 __reloadCleared 确认
+      continue;
+    }
+    if (!sawNewDoc && probe.__reloadCleared) {
+      sawNewDoc = true;
+      reloadAt = Date.now();
+    }
+    state = probe;
+    if (state.isLogin) {
+      return { ok: false, authRequired: true, reloadAt, state, sawNewDoc };
+    }
+    if (!sawNewDoc && (requireNewDoc || Date.now() < unloadGraceDeadline)) continue;
+    if (state.composerFound) {
+      return { ok: true, authRequired: false, reloadAt, state, sawNewDoc };
+    }
+  }
+  return { ok: false, authRequired: false, reloadAt, state, sawNewDoc };
 }
 
 /** 权限遭拒时留证：截图存到 ~/.gemini-local-mcp/debug/，并带回失败请求的状态码与正文开头 */

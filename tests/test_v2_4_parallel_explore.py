@@ -1737,6 +1737,7 @@ assert.strictEqual(PURE_AISTUDIO_UI_ERROR_NOTICE_RE.test('生成内容失败：�
       });
     }
     closest(sel) { let n = this; while (n) { if (n.matches(sel)) return n; n = n.parentElement; } return null; }
+    contains(node) { let n = node; while (n) { if (n === this) return true; n = n.parentElement; } return false; }
     querySelectorAll(sel) {
       const out = [];
       const walk = (n) => { for (const c of n.children) { if (c.matches(sel)) out.push(c); walk(c); } };
@@ -1804,6 +1805,68 @@ assert.strictEqual(PURE_AISTUDIO_UI_ERROR_NOTICE_RE.test('生成内容失败：�
     const snap = runInspect(doc);
     assert.strictEqual(snap.generationError, null);
     assert(snap.bannerPermHit.includes('permission denied'));
+  }
+
+  // 27d) Real AI Studio DOM: nested <ms-chat-turn><div data-turn-role="Model"> + aria-hidden="true" Material icon + Chinese card + English banner -> rejected
+  {
+    const doc = new El('DOCUMENT');
+    doc.append(new El('DIV', { attrs: { role: 'alert' }, text: 'Failed to generate content: permission denied. Please try again.' }));
+    const innerModel = new El('DIV', {
+      className: 'chat-turn-container model',
+      attrs: { 'data-turn-role': 'Model' },
+      children: [
+        new El('SPAN', { className: 'material-symbols-outlined', attrs: { 'aria-hidden': 'true' }, text: 'error_outline' }),
+        new El('DIV', { text: '权限遭拒。请检查您的账号权限和项目设置。' }),
+        new El('SPAN', { text: '7:42 PM • 13.8s' }),
+      ],
+    });
+    doc.append(new El('MS-CHAT-TURN', { children: [innerModel] }));
+    const snap = runInspect(doc);
+    assert.strictEqual(snap.hasTurnErrorDom, true, 'aria-hidden=true on Material icon itself must still count as visible error DOM');
+    assert(snap.turnPermHit.includes('权限遭拒。请检查您的账号权限和项目设置。'), 'nested data-turn-role=Model must populate turnPermHit');
+    assert.strictEqual(hasRealModelTurnOutput(snap, 0, snap.turnPermHit), false, 'pure Chinese error card must not count as real model output');
+    const cls = classifyAistudioPermissionFailure({
+      cur: snap,
+      preCount: 0,
+      currentPerm: snap.turnPermHit,
+      currentBannerPerm: snap.bannerPermHit,
+      netFailuresSlice: [{ status: 403, url: 'https://example.invalid/GenerateContent' }],
+      sawActivity: true,
+      sawModelOutput: false,
+      submissionUnknown: false,
+    });
+    assert.strictEqual(cls.reason, 'permission_denied');
+    assert.strictEqual(cls.submission_state, 'rejected');
+  }
+
+  // 27e) Hidden aria-hidden="true" ancestor MUST still hide icon, and trailing nested User turn MUST block stale Model turn errors
+  {
+    const doc = new El('DOCUMENT');
+    const hiddenWrap = new El('DIV', {
+      attrs: { 'aria-hidden': 'true' },
+      children: [new El('SPAN', { className: 'material-symbols-outlined', text: 'error_outline' })],
+    });
+    doc.append(new El('MS-CHAT-TURN', {
+      children: [new El('DIV', { attrs: { 'data-turn-role': 'Model' }, children: [hiddenWrap, new El('DIV', { text: '权限遭拒。请检查您的账号权限和项目设置。' })] })],
+    }));
+    const snapHiddenAncestor = runInspect(doc);
+    assert.strictEqual(snapHiddenAncestor.hasTurnErrorDom, false, 'aria-hidden=true on ancestor must remain hidden');
+
+    const docUserLatest = new El('DOCUMENT');
+    docUserLatest.append(new El('MS-CHAT-TURN', {
+      children: [new El('DIV', {
+        attrs: { 'data-turn-role': 'Model' },
+        children: [
+          new El('SPAN', { className: 'material-symbols-outlined', attrs: { 'aria-hidden': 'true' }, text: 'error_outline' }),
+          new El('DIV', { text: '权限遭拒。请检查您的账号权限和项目设置。' }),
+        ],
+      })],
+    }));
+    docUserLatest.append(new El('MS-CHAT-TURN', {
+      children: [new El('DIV', { attrs: { 'data-turn-role': 'User' }, text: 'Retry this please' })],
+    }));
+    const snapUserLatest = runInspect(docUserLatest);
+    assert.strictEqual(snapUserLatest.turnPermHit, '', 'nested User turn must block stale prior Model error');
   }
 }
 
@@ -2136,8 +2199,19 @@ function extractTemplate(source, anchor) {
   throw new Error('unterminated template for: ' + anchor);
 }
 
-const inspectHomeCode = vm.runInNewContext('`' + extractTemplate(src, 'const inspectHomeExpr = `') + '`');
+const composerBlockStart = src.indexOf('const GEMINI_HOME_URL_RE =');
+const composerBlockEnd = src.indexOf('const ACCOUNT_ID_RE =', composerBlockStart);
+assert(composerBlockStart >= 0 && composerBlockEnd > composerBlockStart, 'missing GEMINI composer shared constants');
+const sharedGemini = new Function(src.slice(composerBlockStart, composerBlockEnd) + '\nreturn { GEMINI_HOME_URL_RE, GEMINI_COMPOSER_SELS, FIND_GEMINI_COMPOSER_EXPR };')();
+const { GEMINI_HOME_URL_RE, FIND_GEMINI_COMPOSER_EXPR } = sharedGemini;
+
+const inspectHomeCode = vm.runInNewContext('`' + extractTemplate(src, 'const inspectHomeExpr = `') + '`', { FIND_GEMINI_COMPOSER_EXPR });
 const settledProbeCode = vm.runInNewContext('`' + extractTemplate(src, 'async function waitForGeminiSettled(') + '`');
+const inspectPageFnStart = src.indexOf('function buildInspectPageExpr(');
+const inspectPageFnEnd = src.indexOf('async function ensureLockedModelInHeadless(', inspectPageFnStart);
+assert(inspectPageFnStart >= 0 && inspectPageFnEnd > inspectPageFnStart, 'missing buildInspectPageExpr');
+const buildInspectPageExpr = new Function('SENTINEL', 'APP_MENTION_NAME', 'FIND_GEMINI_COMPOSER_EXPR', src.slice(inspectPageFnStart, inspectPageFnEnd) + '\nreturn buildInspectPageExpr;')('[NEED_MCP_RESUME]', 'Web AI Local MCP', FIND_GEMINI_COMPOSER_EXPR);
+const inspectPageCode = buildInspectPageExpr('conv123', '');
 
 function matchSingle(el, sel) {
   const s = sel.trim();
@@ -2322,7 +2396,150 @@ function evalExpr(code, doc) {
   assert.strictEqual(settled.loading, true);
 }
 
-console.log('HOME_INSPECT_SETTLED_DOM_OK');
+// 3) Hidden ql-editor MUST NOT count as composerFound in BOTH inspectHomeExpr and buildInspectPageExpr, while visible [role="textbox"][contenteditable="true"] fallback DOES and exposes composerText
+{
+  const doc = new El('DOCUMENT');
+  const hiddenQl = new El('DIV', { className: 'ql-editor', attrs: { contenteditable: 'true' }, style: { display: 'none', visibility: 'visible' }, text: '' });
+  const visHiddenQl = new El('DIV', { className: 'ql-editor', attrs: { contenteditable: 'true' }, style: { display: 'block', visibility: 'hidden' }, text: 'hidden-draft' });
+  const visibleTb = new El('DIV', { attrs: { role: 'textbox', contenteditable: 'true' }, text: '@Web AI Local MCP 继续' });
+  doc.append(new El('RICH-TEXTAREA', { children: [hiddenQl, visHiddenQl] }));
+  assert.strictEqual(evalExpr(inspectHomeCode, doc).composerFound, false, 'display:none / visibility:hidden ql-editor must not set composerFound=true');
+  const pageSandbox = {
+    document: doc,
+    location: { href: 'https://' + 'gemini.google.com/app/conv123', pathname: '/app/conv123' },
+    getComputedStyle: (el) => el.style || {},
+    Array, Boolean, String, RegExp,
+  };
+  const pageBefore = vm.runInNewContext(inspectPageCode, pageSandbox);
+  assert.strictEqual(pageBefore.composerFound, false, 'buildInspectPageExpr must also reject hidden ql-editor');
+  doc.children[0].append(visibleTb);
+  assert.strictEqual(evalExpr(inspectHomeCode, doc).composerFound, true, 'visible role=textbox fallback must set composerFound=true');
+  const pageAfter = vm.runInNewContext(inspectPageCode, pageSandbox);
+  assert.strictEqual(pageAfter.composerFound, true, 'buildInspectPageExpr must find visible role=textbox outside <main>');
+  assert.strictEqual(pageAfter.composerText, '@Web AI Local MCP 继续', 'buildInspectPageExpr must read text from visible textbox rather than hidden ql-editor');
+}
+
+// 3b) GEMINI_HOME_URL_RE matches bare /app home (with optional /u/N, query, hash) and rejects conversation sub-paths
+assert.strictEqual(GEMINI_HOME_URL_RE.test('https://gemini.google.com/app'), true);
+assert.strictEqual(GEMINI_HOME_URL_RE.test('https://gemini.google.com/u/1/app/?hl=zh-CN#top'), true);
+assert.strictEqual(GEMINI_HOME_URL_RE.test('https://gemini.google.com/app/abc123def'), false, 'conversation sub-path must force useNavigate=true');
+
+// 4) reloadGeminiHomeAndWait enforces document epoch strictly: transient eval errors do NOT flip sawNewDoc, requireNewDoc rejects stale DOM, and useNavigate + isLogin work
+const reloadStart = src.indexOf('async function reloadGeminiHomeAndWait(');
+const reloadEnd = src.indexOf('async function captureAistudioEvidence(', reloadStart);
+assert(reloadStart >= 0 && reloadEnd > reloadStart, 'missing reloadGeminiHomeAndWait');
+const reloadGeminiHomeAndWait = new Function('sleep', src.slice(reloadStart, reloadEnd) + '\nreturn reloadGeminiHomeAndWait;')(async () => {});
+
+(async () => {
+  // 4a) Transient eval error while OLD doc is still alive MUST NOT set sawNewDoc=true; only __reloadCleared=true on fresh doc unlocks return
+  {
+    const sent = [];
+    const pageCtx = { globalThis: {} };
+    let tick = 0;
+    const fakeCdp = {
+      async send(method, params) { sent.push({ method, params }); return {}; },
+      async evalJs(expr) {
+        if (expr.includes('__mcpGeminiReloadToken =')) {
+          return vm.runInNewContext(expr, pageCtx);
+        }
+        tick += 1;
+        if (tick === 1) {
+          // Transient eval timeout on old doc (still alive, globalThis NOT cleared)
+          throw new Error('CDP eval timeout');
+        }
+        if (tick === 2) {
+          // Still on OLD doc with stale token and composerFound=true -> must NOT return yet!
+          return vm.runInNewContext(expr, { ...pageCtx, __mockHome: { href: 'https://gemini.google.com/app', isLogin: false, composerFound: true } });
+        }
+        if (tick === 3) {
+          // Old doc actually unloads now -> new context created
+          pageCtx.globalThis = {};
+          throw new Error('Execution context was destroyed');
+        }
+        if (tick === 4) {
+          return vm.runInNewContext(expr, { ...pageCtx, __mockHome: { href: 'https://gemini.google.com/app', isLogin: false, composerFound: false } });
+        }
+        return vm.runInNewContext(expr, { ...pageCtx, __mockHome: { href: 'https://gemini.google.com/app', isLogin: false, composerFound: true } });
+      },
+    };
+    const res = await reloadGeminiHomeAndWait({
+      cdp: fakeCdp,
+      inspectHomeExpr: '__mockHome',
+      totalDeadline: Date.now() + 60000,
+      useNavigate: false,
+      requireNewDoc: true,
+      sleepFn: async () => {},
+    });
+    assert.strictEqual(res.ok, true);
+    assert.strictEqual(res.sawNewDoc, true);
+    assert.strictEqual(tick, 5, 'transient eval error at tick 1 must not allow stale tick 2 to pass');
+    assert.deepStrictEqual(sent.map((s) => s.method), ['Page.bringToFront', 'Page.reload']);
+    assert.strictEqual(sent[1].params.ignoreCache, true);
+  }
+
+  // 4b) requireNewDoc=true MUST reject stale old doc even if unloadGraceDeadline expires before waitDeadline
+  {
+    const pageCtx = { globalThis: {} };
+    let ticks = 0;
+    const fakeCdp = {
+      async send() { return {}; },
+      async evalJs(expr) {
+        if (expr.includes('__mcpGeminiReloadToken =')) return vm.runInNewContext(expr, pageCtx);
+        ticks += 1;
+        return vm.runInNewContext(expr, { ...pageCtx, __mockHome: { href: 'https://gemini.google.com/app', isLogin: false, composerFound: true } });
+      },
+    };
+    const origNow = Date.now;
+    let fakeNow = 1_700_000_000_000;
+    Date.now = () => fakeNow;
+    try {
+      const res = await reloadGeminiHomeAndWait({
+        cdp: fakeCdp,
+        inspectHomeExpr: '__mockHome',
+        totalDeadline: fakeNow + 60000,
+        waitBudgetMs: 12000,
+        reserveMs: 1000,
+        useNavigate: false,
+        requireNewDoc: true,
+        sleepFn: async () => { fakeNow += 4500; },
+      });
+      assert.strictEqual(res.ok, false, 'requireNewDoc=true must never return ok:true on stale pre-reload DOM');
+      assert.strictEqual(res.sawNewDoc, false);
+      assert(ticks >= 2, 'must have polled past unloadGraceDeadline');
+    } finally {
+      Date.now = origNow;
+    }
+  }
+
+  // 4c) useNavigate=true calls Page.navigate and surfaces authRequired immediately when redirected to login
+  {
+    const sent = [];
+    const fakeCdp = {
+      async send(method, params) { sent.push({ method, params }); return {}; },
+      async evalJs(expr) {
+        if (expr.includes('__mcpGeminiReloadToken =')) return true;
+        return { href: 'https://accounts.google.com/ServiceLogin', isLogin: true, composerFound: false, __reloadCleared: false };
+      },
+    };
+    const res = await reloadGeminiHomeAndWait({
+      cdp: fakeCdp,
+      inspectHomeExpr: '({})',
+      totalDeadline: Date.now() + 60000,
+      useNavigate: true,
+      sleepFn: async () => {},
+    });
+    assert.strictEqual(res.ok, false);
+    assert.strictEqual(res.authRequired, true);
+    assert.deepStrictEqual(sent.map((s) => s.method), ['Page.bringToFront', 'Page.navigate']);
+  }
+
+  assert(src.includes('gemini-no-composer-'), 'missing no_composer diagnostic screenshot prefix');
+  assert(!src.includes("needs_human: true, reason: 'no_composer'"), 'no_composer must not force needs_human=true when not on login page');
+  console.log('HOME_INSPECT_SETTLED_DOM_OK');
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
 """
         proc = subprocess.run([node_bin, "-e", harness, str(worker_path)], capture_output=True, text=True, timeout=15)
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
