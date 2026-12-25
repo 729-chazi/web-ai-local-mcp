@@ -4,6 +4,12 @@ All notable changes to `web-ai-local-mcp` are documented in this file.
 
 ## [Unreleased]
 
+## [v2.8.4] - 2026-12-25
+
+### Fixed
+- **AI Studio Material-icon `aria-hidden` & nested `<ms-chat-turn>` rejection detection (`scripts/headless-resume-worker.mjs`, `tests/test_v2_4_parallel_explore.py`).** Added `allowSelfAriaHidden` to `actuallyVisible` exclusively for Material icon nodes in `hasTurnErrorDom` (preserving strict bounding-box, computed-style, and ancestor-visibility checks), expanded icon/error selectors (`.google-symbols`, `.material-symbols-rounded`, `.material-symbols-sharp`, `.model-error`), and fixed nested `<ms-chat-turn><div data-turn-role="Model|User">` resolution (`latestRole` fallback + `latestChatTurn.contains(latestTurnEl)`). Localized inline permission-denied cards are now accurately classified as `turnPermHit` / `submission_state="rejected"` (enabling retry/rotation) while nested user turns block stale errors and real model output/thought stays `unknown`.
+- **Gemini Web dispatch hard-reload epoch guard, `no_composer` recovery & unified composer selectors (`scripts/headless-resume-worker.mjs`, `tests/test_v2_4_parallel_explore.py`).** Extracted `reloadGeminiHomeAndWait` (document-epoch token stamping, `Page.bringToFront`, cache-bypassing `Page.reload` / `Page.navigate`, post-reload `reloadAt`/`unloadGraceDeadline` timing, immediate login-redirect return, and strict `requireNewDoc` verification on `no_picker` recovery so stale pre-reload DOM is never accepted), extracted `captureGeminiDebugScreenshot` (adding `gemini-no-composer-*.png` diagnostics), removed incorrect `needs_human=true` on non-login `no_composer` timeouts, and unified shared `GEMINI_HOME_URL_RE` (end-anchored) and `FIND_GEMINI_COMPOSER_EXPR` (with `getComputedStyle` visibility + `[role="textbox"][contenteditable="true"]` fallbacks) across all 5 dispatch/resume composer paths.
+
 ## [v2.8.3] - 2026-12-25
 
 ### Fixed
