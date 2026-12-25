@@ -244,7 +244,7 @@ class TestV23OrchestratorGuard(unittest.TestCase):
             "headless_resume.run_aistudio_web_task",
             return_value={"ok": False, "reason": "quota_exceeded", "error": "配额已满"},
         ) as m_rt, mock.patch.dict(os.environ, {"MCP_REDTEAM_TIMEOUT": ""}, clear=False):
-            self.assertEqual(orch_redteam.get_redteam_timeout(), 55.0)
+            self.assertEqual(orch_redteam.get_redteam_timeout(), 85.0)
             res = _run(
                 server.work_gate(
                     action="submit_plan",

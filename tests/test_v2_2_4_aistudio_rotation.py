@@ -807,6 +807,42 @@ class TestAiStudioMultiAccountRotation(unittest.TestCase):
         self.assertEqual(res_ff["reason"], "account_busy")
         self.assertEqual(m_single.call_count, 0)
 
+    def test_short_fail_fast_budget_and_cooled_tail_do_not_starve_attempt_timeout(self) -> None:
+        # 1. fail_fast_if_busy with 85s total budget gives the first healthy account full budget (no 0.75 chop to ~63s/41s)
+        seen_timeouts: list[float] = []
+
+        def fake_single(**kw):
+            seen_timeouts.append(float(kw["timeout_seconds"]))
+            return {"ok": True, "text": '{"verdict":"pass"}', "account_id": kw["acct"]}
+
+        with mock.patch.dict(os.environ, {"MCP_AISTUDIO_ACCOUNTS": "acct-3,acct-2"}, clear=False), \
+             mock.patch.object(headless_resume, "_aistudio_account_quota_hold", return_value=None), \
+             mock.patch.object(headless_resume, "_run_aistudio_web_single", side_effect=fake_single), \
+             mock.patch.object(headless_resume, "_emit_activity"):
+            res = headless_resume.run_aistudio_web_task(
+                prompt_text="redteam", timeout_seconds=85.0, model="Pro", fail_fast_if_busy=True
+            )
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(seen_timeouts), 1)
+        self.assertGreaterEqual(seen_timeouts[0], 83.0)
+
+        # 2. Regular rotation where remaining tail account is quota-cooled gives the only usable account full budget
+        seen_timeouts.clear()
+        with mock.patch.dict(os.environ, {"MCP_AISTUDIO_ACCOUNTS": "acct-2,acct-1"}, clear=False), \
+             mock.patch.object(
+                 headless_resume,
+                 "_aistudio_account_quota_hold",
+                 side_effect=lambda acct, *_a: {"quota_kind": "daily"} if acct == "acct-1" else None,
+             ), \
+             mock.patch.object(headless_resume, "_run_aistudio_web_single", side_effect=fake_single), \
+             mock.patch.object(headless_resume, "_emit_activity"):
+            res2 = headless_resume.run_aistudio_web_task(
+                prompt_text="review", timeout_seconds=120.0, model="Pro", fail_fast_if_busy=False
+            )
+        self.assertTrue(res2["ok"])
+        self.assertEqual(len(seen_timeouts), 1)
+        self.assertGreaterEqual(seen_timeouts[0], 118.0)
+
 
 if __name__ == "__main__":
     unittest.main()

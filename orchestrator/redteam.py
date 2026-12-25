@@ -9,7 +9,7 @@ from typing import Any
 
 from secrets_guard import redact_secrets
 
-_DEFAULT_REDTEAM_TIMEOUT = 55.0
+_DEFAULT_REDTEAM_TIMEOUT = 85.0
 _MIN_REDTEAM_TIMEOUT = 15.0
 _MAX_REDTEAM_TIMEOUT = 120.0
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)

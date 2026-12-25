@@ -4,6 +4,11 @@ All notable changes to `web-ai-local-mcp` are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Concurrent Gemini Web dispatch account spreading, per-account serialization & `Page.navigate` timeout rotation (`headless_resume.py`, `scripts/headless-resume-worker.mjs`, `tests/test_v2_2_batch1.py`).** Unnamed `dispatch_delegate_task` calls now dynamically prefer idle accounts (sorting by in-flight dispatch count, active delegate sessions, and AI Studio busy count), serialize same-account dispatches via per-account locks, yield `delete_delegate_chat` while a dispatch is in-flight, and catch initial `Page.navigate` timeouts (30s cap + 12s post-timeout poll cap) returning `navigate_timeout` / `dispatch_timeout` with `submission_state="not_sent"` for safe pre-send account rotation.
+- **Post-delegate sidebar cleanup fallback (`scripts/headless-resume-worker.mjs`, `tests/test_v2_2_batch1.py`).** Added a single-shot `forceClickToggle` fallback (guarded by `forcedToggle` to prevent double-toggling) in `deleteGeminiChatInHeadless` when `expanded` stays `true` with `0` links after initial wait, plus diagnostic fields (`sidebarDiag`) on `sidebar_not_loaded`.
+- **AI Studio short-budget timeout starvation & red-team default timeout (`headless_resume.py`, `orchestrator/redteam.py`, `tests/test_v2_2_4_aistudio_rotation.py`, `tests/test_v2_3_orchestrator.py`).** Raised `_DEFAULT_REDTEAM_TIMEOUT` from `55s` to `85s`, checked `has_usable_next` (skipping quota-cooled or busy accounts) before slicing 25% off per-attempt timeout, and raised the `fail_fast_if_busy` slice floor to `95s` so short-budget reviews are no longer starved down to `41s`.
+
 ### Changed
 - **License updated to `MITNC-1.1` (`LICENSE`, `README.md`, `README.zh-CN.md`).** Updated from `MITNC-1.0` to the MIT + No Capture License (`LicenseRef-MITNC-1.1`).
 

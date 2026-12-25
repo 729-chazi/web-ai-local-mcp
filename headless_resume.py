@@ -3111,6 +3111,44 @@ def get_watcher_snapshot() -> dict[str, Any]:
         }
 
 
+_GEMINI_WEB_DISPATCH_BUSY: dict[str, int] = {}
+_GEMINI_WEB_DISPATCH_LOCKS = weakref.WeakValueDictionary()
+
+
+def _active_delegate_account_counts_locked() -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for s in _WATCHED_SESSIONS.values():
+        if s.get("delegate_task_id") and _is_delegate_task_active(str(s.get("delegate_task_id") or "")):
+            acct = str(s.get("account_id") or _DEFAULT_ACCOUNT_ID).strip()
+            counts[acct] = counts.get(acct, 0) + 1
+    return counts
+
+
+def _order_gemini_web_candidates_locked(candidates: list[str]) -> list[str]:
+    """优先选择无并发投递占用、无活跃委派页、无 AI Studio 占用的空闲号；同级别保持原有先后。"""
+    _expire_stale_sessions_locked()
+    delegate_counts = _active_delegate_account_counts_locked()
+    return sorted(
+        candidates,
+        key=lambda a: (
+            max(0, _GEMINI_WEB_DISPATCH_BUSY.get(a, 0)),
+            delegate_counts.get(a, 0),
+            max(0, _AISTUDIO_BUSY.get(a, 0)),
+        ),
+    )
+
+
+def _gemini_dispatch_busy_add(acct: str, delta: int) -> None:
+    if not acct:
+        return
+    with _LOCK:
+        n = _GEMINI_WEB_DISPATCH_BUSY.get(acct, 0) + delta
+        if n > 0:
+            _GEMINI_WEB_DISPATCH_BUSY[acct] = n
+        else:
+            _GEMINI_WEB_DISPATCH_BUSY.pop(acct, None)
+
+
 def dispatch_delegate_task(
     *,
     task_id: str,
@@ -3167,6 +3205,11 @@ def dispatch_delegate_task(
         if reason in ("account_busy", "auth_required", "login_in_progress", "no_composer"):
             return True
         if (
+            reason in ("navigate_timeout", "dispatch_timeout")
+            and str(result.get("submission_state") or "") == "not_sent"
+        ):
+            return True
+        if (
             reason == "model_lock_blocked"
             and str(result.get("status") or "") in ("no_picker", "quota_exhausted", "option_not_found")
             and str(result.get("submission_state") or "") == "not_sent"
@@ -3180,42 +3223,71 @@ def dispatch_delegate_task(
         return False
 
     last_res: dict[str, Any] = {}
-    for idx, acct in enumerate(candidates):
-        has_next = idx + 1 < len(candidates)
-        if _login_launching(acct):
-            res: dict[str, Any] = {"ok": False, "reason": "account_busy", "error": "这个号正在打开登录窗口", "account_id": acct}
-        else:
-            proc = None
-            try:
-                with _LOCK:
-                    proc = _ensure_worker_locked()
-            except Exception as exc:
-                err_text = redact_secrets(str(exc))
-                with _LOCK:
-                    _record_event("error", "https://gemini.google.com/app", f"无头浏览器启动失败：{err_text}", acct)
-                return {"ok": False, "reason": "worker_unavailable", "error": err_text}
+    remaining_candidates = list(candidates)
+    while remaining_candidates:
+        with _LOCK:
+            if not explicit_pinned and len(remaining_candidates) > 1:
+                ordered_rem = _order_gemini_web_candidates_locked(remaining_candidates)
+            else:
+                ordered_rem = list(remaining_candidates)
+            acct = ordered_rem[0]
+            remaining_candidates.remove(acct)
+            _GEMINI_WEB_DISPATCH_BUSY[acct] = _GEMINI_WEB_DISPATCH_BUSY.get(acct, 0) + 1
+            acct_lock = _GEMINI_WEB_DISPATCH_LOCKS.get(acct)
+            if acct_lock is None:
+                acct_lock = threading.Lock()
+                _GEMINI_WEB_DISPATCH_LOCKS[acct] = acct_lock
+        has_next = bool(remaining_candidates)
+        lock_acquired = False
+        try:
+            if _login_launching(acct):
+                res: dict[str, Any] = {"ok": False, "reason": "account_busy", "error": "这个号正在打开登录窗口", "account_id": acct}
+            else:
+                lock_acquired = acct_lock.acquire(timeout=45.0)
+                if not lock_acquired:
+                    res = {
+                        "ok": False,
+                        "reason": "account_busy",
+                        "submission_state": "not_sent",
+                        "error": f"账号 {acct} 正在执行另一路委派投递，等待超时",
+                        "account_id": acct,
+                    }
+                else:
+                    proc = None
+                    try:
+                        with _LOCK:
+                            proc = _ensure_worker_locked()
+                    except Exception as exc:
+                        err_text = redact_secrets(str(exc))
+                        with _LOCK:
+                            _record_event("error", "https://gemini.google.com/app", f"无头浏览器启动失败：{err_text}", acct)
+                        return {"ok": False, "reason": "worker_unavailable", "error": err_text}
 
-            cmd_payload = {
-                "id": uuid.uuid4().hex[:10],
-                "cmd": "dispatch",
-                "task_id": tid_clean,
-                "prompt_text": clean_prompt,
-                "mention": clean_mention,
-                "attachments": clean_attachments,
-                "account_id": acct,
-                "lock_model": effective_lock_model,
-            }
-            try:
-                res = _worker_rpc(cmd_payload, 125.0, proc=proc, guard_account=acct)
-            except (_AccountBusy, _WorkerRestarting):
-                res = {"ok": False, "reason": "account_busy", "error": "这个号正在打开登录窗口", "account_id": acct}
-            except Exception as exc:
-                err_text = redact_secrets(str(exc))
-                with _LOCK:
-                    _record_event("error", "https://gemini.google.com/app", f"委派投递失败：{err_text}", acct)
-                if not isinstance(exc, TimeoutError):
-                    _drop_dead_worker(proc)
-                return {"ok": False, "reason": "worker_error", "error": err_text}
+                    cmd_payload = {
+                        "id": uuid.uuid4().hex[:10],
+                        "cmd": "dispatch",
+                        "task_id": tid_clean,
+                        "prompt_text": clean_prompt,
+                        "mention": clean_mention,
+                        "attachments": clean_attachments,
+                        "account_id": acct,
+                        "lock_model": effective_lock_model,
+                    }
+                    try:
+                        res = _worker_rpc(cmd_payload, 125.0, proc=proc, guard_account=acct)
+                    except (_AccountBusy, _WorkerRestarting):
+                        res = {"ok": False, "reason": "account_busy", "error": "这个号正在打开登录窗口", "account_id": acct}
+                    except Exception as exc:
+                        err_text = redact_secrets(str(exc))
+                        with _LOCK:
+                            _record_event("error", "https://gemini.google.com/app", f"委派投递失败：{err_text}", acct)
+                        if not isinstance(exc, TimeoutError):
+                            _drop_dead_worker(proc)
+                        return {"ok": False, "reason": "worker_error", "error": err_text}
+        finally:
+            if lock_acquired:
+                acct_lock.release()
+            _gemini_dispatch_busy_add(acct, -1)
 
         if res.get("error"):
             res["error"] = redact_secrets(str(res["error"]))
@@ -3273,7 +3345,11 @@ def dispatch_delegate_task(
         last_res = res
         err_brief = str(res.get("error") or res.get("reason") or "error")[:120]
         if has_next and _is_presend_rotatable(res):
-            next_acct = candidates[idx + 1]
+            with _LOCK:
+                if not explicit_pinned and len(remaining_candidates) > 1:
+                    next_acct = _order_gemini_web_candidates_locked(remaining_candidates)[0]
+                else:
+                    next_acct = remaining_candidates[0]
             _emit_activity(
                 "delegate_task",
                 tid_clean,
@@ -3337,7 +3413,7 @@ def delete_delegate_chat(
             if _POLLER_STOP.is_set():
                 return {"ok": False, "deleted": False, "reason": "shutting_down", "account_id": acct}
             _expire_stale_sessions_locked()
-            if acct in _LOGIN_LAUNCHING or _AISTUDIO_BUSY.get(acct, 0) > 0:
+            if acct in _LOGIN_LAUNCHING or _AISTUDIO_BUSY.get(acct, 0) > 0 or _GEMINI_WEB_DISPATCH_BUSY.get(acct, 0) > 0:
                 return {"ok": False, "deleted": False, "reason": "account_busy", "account_id": acct}
             proc = _ensure_worker_locked()
     except Exception as exc:
@@ -4020,9 +4096,22 @@ def _run_aistudio_web_rotation(
             all_quota = False
             break
 
+        has_usable_next = False
+        if has_next:
+            with _LOCK:
+                rem_snapshot = list(remaining_accts)
+                busy_snapshot = dict(_AISTUDIO_BUSY)
+            for cand in rem_snapshot:
+                if _aistudio_account_quota_hold(cand, model) is not None:
+                    continue
+                if fail_fast_if_busy and busy_snapshot.get(cand, 0) > 0:
+                    continue
+                has_usable_next = True
+                break
+        slice_floor = 95.0 if fail_fast_if_busy else 45.0
         if not multi_account:
             per_attempt_timeout = clamped_timeout
-        elif has_next and remaining >= 45.0:
+        elif has_usable_next and remaining >= slice_floor:
             # Reserve at least 15s (up to 25% of remaining) so a hanging account can still rotate on timeout
             per_attempt_timeout = min(clamped_timeout, max(30.0, remaining * 0.75))
         else:

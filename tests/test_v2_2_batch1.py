@@ -1565,6 +1565,187 @@ const makeWin = () => ({
             else:
                 headless_resume._POLLER_STOP.clear()
 
+    def test_v2_8_5_concurrent_dispatch_spread_serialize_nav_rotate_and_sidebar_fallback(self) -> None:
+        import os
+        import subprocess
+        import threading
+        import time
+        from pathlib import Path
+        import headless_resume
+
+        gem_base = "https://" + "gemini.google.com"
+        orig_sessions = dict(headless_resume._WATCHED_SESSIONS)
+        orig_busy = dict(headless_resume._GEMINI_WEB_DISPATCH_BUSY)
+        orig_ai_busy = dict(headless_resume._AISTUDIO_BUSY)
+        try:
+            headless_resume._WATCHED_SESSIONS.clear()
+            headless_resume._GEMINI_WEB_DISPATCH_BUSY.clear()
+            headless_resume._AISTUDIO_BUSY.clear()
+
+            # 1. Two concurrent unnamed dispatches spread across acct-2 and acct-1 instead of colliding on acct-2
+            started_gate = threading.Event()
+            release_gate = threading.Event()
+            picked_accounts: list[str] = []
+            picked_lock = threading.Lock()
+
+            def fake_spread_rpc(payload, timeout_s, proc=None, guard_account=None, **_kw):
+                acct = payload["account_id"]
+                with picked_lock:
+                    picked_accounts.append(acct)
+                    if len(picked_accounts) == 1:
+                        started_gate.set()
+                if acct == "acct-2":
+                    release_gate.wait(timeout=3.0)
+                return {"ok": True, "reason": "dispatched", "chatUrl": f"{gem_base}/app/spread_{acct}"}
+
+            res_map: dict[str, dict] = {}
+            with mock.patch.dict(
+                os.environ,
+                {"MCP_GEMINI_WEB_ACCOUNTS": "acct-2,acct-1", "MCP_GEMINI_WEB_EXCLUDE_ACCOUNTS": "acct-3"},
+                clear=False,
+            ), mock.patch.object(headless_resume, "_resolve_aistudio_account_order", return_value=["acct-1", "acct-2", "acct-3"]), \
+                 mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=object()), \
+                 mock.patch.object(headless_resume, "_worker_rpc", side_effect=fake_spread_rpc), \
+                 mock.patch.object(headless_resume, "_register_delegate_watch"), \
+                 mock.patch.object(headless_resume, "_record_event"), \
+                 mock.patch.object(headless_resume, "_emit_activity"):
+                t1 = threading.Thread(
+                    target=lambda: res_map.__setitem__(
+                        "t1", headless_resume.dispatch_delegate_task(task_id="dt-sp1", prompt_text="p1")
+                    )
+                )
+                t2 = threading.Thread(
+                    target=lambda: (
+                        started_gate.wait(timeout=3.0),
+                        res_map.__setitem__(
+                            "t2", headless_resume.dispatch_delegate_task(task_id="dt-sp2", prompt_text="p2")
+                        ),
+                        release_gate.set(),
+                    )
+                )
+                t1.start()
+                t2.start()
+                t1.join(timeout=5.0)
+                t2.join(timeout=5.0)
+            self.assertTrue(res_map["t1"]["ok"])
+            self.assertTrue(res_map["t2"]["ok"])
+            self.assertEqual(set(picked_accounts), {"acct-2", "acct-1"})
+            self.assertEqual(headless_resume._GEMINI_WEB_DISPATCH_BUSY, {})
+
+            # 2. navigate_timeout with submission_state='not_sent' rotates to next candidate account
+            rot_seen: list[str] = []
+
+            def fake_nav_timeout_rpc(payload, timeout_s, proc=None, guard_account=None, **_kw):
+                rot_seen.append(payload["account_id"])
+                if payload["account_id"] == "acct-2":
+                    return {
+                        "ok": False,
+                        "reason": "navigate_timeout",
+                        "failure_stage": "navigation",
+                        "submission_state": "not_sent",
+                        "error": "CDP 导航超时（Page.navigate）",
+                    }
+                return {"ok": True, "reason": "dispatched", "chatUrl": f"{gem_base}/app/rot_ok1"}
+
+            with mock.patch.dict(
+                os.environ,
+                {"MCP_GEMINI_WEB_ACCOUNTS": "acct-2,acct-1", "MCP_GEMINI_WEB_EXCLUDE_ACCOUNTS": "acct-3"},
+                clear=False,
+            ), mock.patch.object(headless_resume, "_resolve_aistudio_account_order", return_value=["acct-1", "acct-2", "acct-3"]), \
+                 mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=object()), \
+                 mock.patch.object(headless_resume, "_worker_rpc", side_effect=fake_nav_timeout_rpc), \
+                 mock.patch.object(headless_resume, "_register_delegate_watch"), \
+                 mock.patch.object(headless_resume, "_record_event"), \
+                 mock.patch.object(headless_resume, "_emit_activity"):
+                r_rot = headless_resume.dispatch_delegate_task(task_id="dt-navrot", prompt_text="hi")
+            self.assertTrue(r_rot["ok"])
+            self.assertEqual(rot_seen, ["acct-2", "acct-1"])
+
+            # 3. Single-account concurrent dispatches serialize (max concurrency = 1 on same account)
+            active_now = 0
+            max_active = 0
+            active_lock = threading.Lock()
+
+            def fake_serial_rpc(payload, timeout_s, proc=None, guard_account=None, **_kw):
+                nonlocal active_now, max_active
+                with active_lock:
+                    active_now += 1
+                    max_active = max(max_active, active_now)
+                time.sleep(0.15)
+                with active_lock:
+                    active_now -= 1
+                return {"ok": True, "reason": "dispatched", "chatUrl": f"{gem_base}/app/ser_{payload['task_id']}"}
+
+            with mock.patch.dict(
+                os.environ,
+                {"MCP_GEMINI_WEB_ACCOUNTS": "acct-2", "MCP_GEMINI_WEB_EXCLUDE_ACCOUNTS": "acct-1,acct-3"},
+                clear=False,
+            ), mock.patch.object(headless_resume, "_resolve_aistudio_account_order", return_value=["acct-2"]), \
+                 mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=object()), \
+                 mock.patch.object(headless_resume, "_worker_rpc", side_effect=fake_serial_rpc), \
+                 mock.patch.object(headless_resume, "_register_delegate_watch"), \
+                 mock.patch.object(headless_resume, "_record_event"), \
+                 mock.patch.object(headless_resume, "_emit_activity"):
+                ts = [
+                    threading.Thread(target=headless_resume.dispatch_delegate_task, kwargs={"task_id": f"dt-s{i}", "prompt_text": "p"})
+                    for i in range(2)
+                ]
+                for t in ts:
+                    t.start()
+                for t in ts:
+                    t.join(timeout=5.0)
+            self.assertEqual(max_active, 1)
+
+            # 4. delete_delegate_chat yields account_busy while a Gemini Web dispatch is in-flight on that account
+            headless_resume._gemini_dispatch_busy_add("acct-2", 1)
+            try:
+                busy_del = headless_resume.delete_delegate_chat(f"{gem_base}/app/busycheck12", account_id="acct-2")
+            finally:
+                headless_resume._gemini_dispatch_busy_add("acct-2", -1)
+            self.assertFalse(busy_del["ok"])
+            self.assertEqual(busy_del["reason"], "account_busy")
+
+            # 5. Worker source guards & Node test for forceClickToggle on false-positive expanded sidebar
+            worker_path = Path(__file__).resolve().parent.parent / "scripts" / "headless-resume-worker.mjs"
+            worker_src = worker_path.read_text(encoding="utf-8")
+            self.assertIn("initialNavTimedOut", worker_src)
+            self.assertIn("reason: initialNavTimedOut ? 'navigate_timeout'", worker_src)
+            self.assertIn("inspectSidebarExpr(false, true)", worker_src)
+            node_script = (
+                "const fs = require('fs');\n"
+                f"const src = fs.readFileSync({str(worker_path)!r}, 'utf8');\n"
+                "const start = src.indexOf('function inspectGeminiSidebarStateInPage(');\n"
+                "let depth = 0, end = -1, inBody = false;\n"
+                "for (let i = start; i < src.length; i++) {\n"
+                "  if (src[i] === '{') { depth++; inBody = true; }\n"
+                "  else if (src[i] === '}') { depth--; if (inBody && depth === 0) { end = i + 1; break; } }\n"
+                "}\n"
+                "const fn = new Function(src.slice(start, end) + '; return inspectGeminiSidebarStateInPage;')();\n"
+                "let clicks = 0;\n"
+                "const toggleBtn = { tagName: 'BUTTON', getAttribute: (k) => k === 'data-test-id' ? 'side-nav-menu-button' : '', getBoundingClientRect: () => ({ left: 10, width: 32, height: 32 }), click: () => { clicks++; } };\n"
+                "const navBox = { tagName: 'SIDE-NAVIGATION-V2', getAttribute: () => '', getBoundingClientRect: () => ({ left: 0, width: 220, height: 800 }) };\n"
+                "const doc = { querySelectorAll: (sel) => sel.includes('a[href') ? [] : sel.includes('side-nav-menu-button') ? [toggleBtn] : sel.includes('side-navigation-v2') ? [navBox] : [] };\n"
+                "const win = { getComputedStyle: () => ({ display: 'block', visibility: 'visible' }) };\n"
+                "const r1 = fn(doc, win, true, false);\n"
+                "const r2 = fn(doc, win, false, true);\n"
+                "console.log(JSON.stringify({ r1, r2, clicks }));\n"
+            )
+            proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, timeout=10)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            import json as _json
+            parsed = _json.loads(proc.stdout.strip())
+            self.assertTrue(parsed["r1"]["expanded"])
+            self.assertFalse(parsed["r1"]["clicked"])
+            self.assertTrue(parsed["r2"]["clicked"])
+            self.assertEqual(parsed["clicks"], 1)
+        finally:
+            headless_resume._WATCHED_SESSIONS.clear()
+            headless_resume._WATCHED_SESSIONS.update(orig_sessions)
+            headless_resume._GEMINI_WEB_DISPATCH_BUSY.clear()
+            headless_resume._GEMINI_WEB_DISPATCH_BUSY.update(orig_busy)
+            headless_resume._AISTUDIO_BUSY.clear()
+            headless_resume._AISTUDIO_BUSY.update(orig_ai_busy)
+
 
 
 

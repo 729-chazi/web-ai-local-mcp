@@ -2301,7 +2301,13 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
 
   const runAttempt = async (forceCookieSync) => {
     if (isTimedOut()) {
-      return { ok: false, reason: 'dispatch_timeout', error: 'CDP 投递超出总时间预算（110s）' };
+      return {
+        ok: false,
+        reason: 'dispatch_timeout',
+        failure_stage: 'transport',
+        submission_state: 'not_sent',
+        error: 'CDP 投递超出总时间预算（110s）',
+      };
     }
     let entry;
     try {
@@ -2351,7 +2357,16 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
       await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
       await cdp.send('Page.bringToFront').catch(() => {});
       const geminiNavAt = Date.now();
-      await cdp.send('Page.navigate', { url: 'https://gemini.google.com/app' }, Math.min(20000, Math.max(3000, totalDeadline - Date.now())));
+      let initialNavTimedOut = false;
+      try {
+        await cdp.send('Page.navigate', { url: 'https://gemini.google.com/app' }, Math.min(30000, Math.max(3000, totalDeadline - Date.now())));
+      } catch (navErr) {
+        if (/超时|timeout/i.test(String(navErr?.message || navErr || ''))) {
+          initialNavTimedOut = true;
+        } else {
+          throw navErr;
+        }
+      }
 
       const inspectHomeExpr = `(() => {
         const href = location.href || '';
@@ -2410,9 +2425,16 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
 
       let state = null;
       const loadReserve = totalDeadline - Date.now() > 43000 ? 35000 : 12000;
-      const loadDeadline = Math.min(totalDeadline - loadReserve, Date.now() + 28000);
+      const loadWaitCap = initialNavTimedOut ? 12000 : 28000;
+      const loadDeadline = Math.min(totalDeadline - loadReserve, Date.now() + loadWaitCap);
       if (Date.now() >= loadDeadline) {
-        return { ok: false, reason: 'dispatch_timeout', error: '等待 Gemini 页面就绪超时' };
+        return {
+          ok: false,
+          reason: initialNavTimedOut ? 'navigate_timeout' : 'dispatch_timeout',
+          failure_stage: 'navigation',
+          submission_state: 'not_sent',
+          error: initialNavTimedOut ? 'CDP 导航超时（Page.navigate）' : '等待 Gemini 页面就绪超时',
+        };
       }
       while (Date.now() < loadDeadline) {
         await sleep(700);
@@ -2457,17 +2479,23 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
         if (rec.ok) activeNavAt = rec.reloadAt;
       }
       if (isTimedOut()) {
-        return { ok: false, reason: 'dispatch_timeout', failure_stage: 'navigation', submission_state: 'not_sent', error: '等待 Gemini 页面就绪超时' };
+        return {
+          ok: false,
+          reason: initialNavTimedOut ? 'navigate_timeout' : 'dispatch_timeout',
+          failure_stage: 'navigation',
+          submission_state: 'not_sent',
+          error: initialNavTimedOut ? 'CDP 导航超时（Page.navigate）' : '等待 Gemini 页面就绪超时',
+        };
       }
       if (!state || !state.composerFound) {
         const diagShot = await captureGeminiDebugScreenshot(cdp, 'gemini-no-composer-', accountId);
         const urlNote = state?.href ? `（url=${String(state.href).slice(0, 120)}）` : '';
         return {
           ok: false,
-          reason: 'no_composer',
+          reason: initialNavTimedOut ? 'navigate_timeout' : 'no_composer',
           failure_stage: 'navigation',
           submission_state: 'not_sent',
-          error: `未找到 Gemini 新对话输入框${urlNote}${diagShot}`,
+          error: `${initialNavTimedOut ? 'CDP 导航超时且重试后仍未找到 Gemini 新对话输入框' : '未找到 Gemini 新对话输入框'}${urlNote}${diagShot}`,
         };
       }
 
@@ -2892,7 +2920,7 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
 
 const GEMINI_CONCRETE_CHAT_ID_RE = /^https:\/\/gemini\.google\.com\/(?:u\/\d+\/)?app\/([A-Za-z0-9_-]{6,})(?:[?#].*)?$/;
 
-function inspectGeminiSidebarStateInPage(doc, win, clickIfCollapsed = false) {
+function inspectGeminiSidebarStateInPage(doc, win, clickIfCollapsed = false, forceClickToggle = false) {
   function isVis(el) {
     if (!el || typeof el.getBoundingClientRect !== 'function') return false;
     const r = el.getBoundingClientRect();
@@ -2966,7 +2994,7 @@ function inspectGeminiSidebarStateInPage(doc, win, clickIfCollapsed = false) {
     (navWidth > 120 && toggleAriaExpanded !== 'false' && !labelSaysOpen);
 
   let clicked = false;
-  if (clickIfCollapsed && !expanded && toggleBtn) {
+  if (((clickIfCollapsed && !expanded) || forceClickToggle) && toggleBtn) {
     toggleBtn.click();
     clicked = true;
   }
@@ -3294,15 +3322,16 @@ async function deleteGeminiChatInHeadless({ url, accountId }) {
     }
 
     // Inspect sidebar state first: if already expanded, wait briefly for async list render instead of collapsing it
-    const inspectSidebarExpr = (clickIfCollapsed) =>
-      `(${inspectGeminiSidebarStateInPage.toString()})(document, window, ${Boolean(clickIfCollapsed)})`;
+    const inspectSidebarExpr = (clickIfCollapsed, forceClickToggle = false) =>
+      `(${inspectGeminiSidebarStateInPage.toString()})(document, window, ${Boolean(clickIfCollapsed)}, ${Boolean(forceClickToggle)})`;
 
     let sideState = null;
     const preBudget = remainingEvalMs(5000);
     if (preBudget >= 1000) {
-      sideState = await cdp.evalJs(inspectSidebarExpr(false), preBudget).catch(() => null);
+      sideState = await cdp.evalJs(inspectSidebarExpr(false, false), preBudget).catch(() => null);
     }
 
+    let forcedToggle = false;
     if (sideState && sideState.expanded && sideState.linkCount === 0) {
       // Cold /app loads hydrate the composer & sidebar container ~4-6s before async history links appear.
       const waitExpandedDeadline = Math.min(totalDeadline - 9500, Date.now() + 12000);
@@ -3310,23 +3339,41 @@ async function deleteGeminiChatInHeadless({ url, accountId }) {
         await sleep(400);
         const b = remainingEvalMs(4000);
         if (b < 1000) break;
-        const st = await cdp.evalJs(inspectSidebarExpr(false), b).catch(() => null);
+        const st = await cdp.evalJs(inspectSidebarExpr(false, false), b).catch(() => null);
         if (st) sideState = st;
         if (st && (st.linkCount > 0 || !st.expanded)) break;
       }
+      // Fallback: if expanded stayed true with 0 links (e.g. collapsed wrapper > 120px misread as expanded
+      // or lazy history didn't trigger), force-click the sidebar toggle once and poll for history links.
+      if (sideState && sideState.expanded && sideState.linkCount === 0 && sideState.hasToggle) {
+        const forceBudget = remainingEvalMs(5000);
+        if (forceBudget >= 1000) {
+          forcedToggle = true;
+          await cdp.evalJs(inspectSidebarExpr(false, true), forceBudget).catch(() => null);
+        }
+        const forceDeadline = Math.min(totalDeadline - 8500, Date.now() + 8000);
+        while (Date.now() < forceDeadline) {
+          await sleep(400);
+          const b = remainingEvalMs(4000);
+          if (b < 1000) break;
+          const st = await cdp.evalJs(inspectSidebarExpr(false, false), b).catch(() => null);
+          if (st) sideState = st;
+          if (st && st.linkCount > 0) break;
+        }
+      }
     }
 
-    if (!sideState || (sideState.linkCount === 0 && !sideState.expanded)) {
+    if (!forcedToggle && (!sideState || (sideState.linkCount === 0 && !sideState.expanded))) {
       const clickBudget = remainingEvalMs(5000);
       if (clickBudget >= 1000) {
-        await cdp.evalJs(inspectSidebarExpr(true), clickBudget).catch(() => null);
+        await cdp.evalJs(inspectSidebarExpr(true, false), clickBudget).catch(() => null);
       }
       const listDeadline = Math.min(totalDeadline - 8500, Date.now() + 10000);
       while (Date.now() < listDeadline) {
         await sleep(400);
         const b = remainingEvalMs(4000);
         if (b < 1000) break;
-        const st = await cdp.evalJs(inspectSidebarExpr(false), b).catch(() => null);
+        const st = await cdp.evalJs(inspectSidebarExpr(false, false), b).catch(() => null);
         if (st) sideState = st;
         if (st && st.linkCount > 0) break;
       }
@@ -3339,6 +3386,7 @@ async function deleteGeminiChatInHeadless({ url, accountId }) {
         reason: 'sidebar_not_loaded',
         error: 'Gemini 侧边栏历史列表尚未加载完成，暂不判定为不存在',
         chatId,
+        sidebarDiag: sideState ? { expanded: sideState.expanded, navWidth: sideState.navWidth, hasToggle: sideState.hasToggle } : null,
       };
     }
 
