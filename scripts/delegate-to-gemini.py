@@ -4245,10 +4245,15 @@ def _run_gemini_web(
     if scope is None:
         return _incomplete("run_scope_changed", "The requested working directory could not be verified; no task was sent.")
     _record_delegate_progress(args,"dispatching","gemini-web")
+    dispatch_timeout = (
+        max(15.0, min(260.0, float(getattr(args, "timeout", 0) or 260.0)))
+        if create_payload["dispatch"]
+        else 15.0
+    )
     try:
         status_code, resp = _http_json(
             http_opener, "POST", f"{base_url}/activity/delegate/tasks", origin,
-            payload=create_payload, timeout=100.0 if create_payload["dispatch"] else 15.0, secret=secret,
+            payload=create_payload, timeout=dispatch_timeout, secret=secret,
         )
     except (Exception, KeyboardInterrupt):
         # A lost create response is *not* proof the POST was never received.

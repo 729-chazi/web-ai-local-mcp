@@ -1667,6 +1667,224 @@ vm.runInContext(
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
         self.assertIn("LIVE_TAB_RUNTIME_OK", proc.stdout)
 
+    def test_gemini_home_inspect_and_settled_ignore_sidebar_and_hidden_spinners(self):
+        import shutil
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node binary not available")
+        worker_path = REPO_ROOT / "scripts" / "headless-resume-worker.mjs"
+        harness = r"""
+const fs = require('fs');
+const assert = require('assert');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+
+function extractTemplate(source, anchor) {
+  const idx = source.indexOf(anchor);
+  assert(idx >= 0, 'missing anchor: ' + anchor);
+  const startTick = source.indexOf('`', idx);
+  assert(startTick >= 0, 'missing opening backtick for: ' + anchor);
+  let i = startTick + 1;
+  while (i < source.length) {
+    if (source[i] === '\\') { i += 2; continue; }
+    if (source[i] === '`') return source.slice(startTick + 1, i);
+    i++;
+  }
+  throw new Error('unterminated template for: ' + anchor);
+}
+
+const inspectHomeCode = vm.runInNewContext('`' + extractTemplate(src, 'const inspectHomeExpr = `') + '`');
+const settledProbeCode = vm.runInNewContext('`' + extractTemplate(src, 'async function waitForGeminiSettled(') + '`');
+
+function matchSingle(el, sel) {
+  const s = sel.trim();
+  if (!s) return false;
+  const parts = s.match(/(?:\[[^\]]*\]|[^\s])+/g) || [];
+  if (parts.length > 1) {
+    if (!matchSingle(el, parts[parts.length - 1])) return false;
+    let cur = el.parentElement;
+    for (let i = parts.length - 2; i >= 0; i--) {
+      let ok = false;
+      while (cur) {
+        if (matchSingle(cur, parts[i])) { ok = true; cur = cur.parentElement; break; }
+        cur = cur.parentElement;
+      }
+      if (!ok) return false;
+    }
+    return true;
+  }
+  let rest = s;
+  const tagM = rest.match(/^([A-Za-z0-9_-]+)/);
+  if (tagM) {
+    if (el.tagName !== tagM[1].toUpperCase()) return false;
+    rest = rest.slice(tagM[0].length);
+  }
+  while (rest) {
+    if (rest.startsWith('.')) {
+      const m = rest.match(/^\.([A-Za-z0-9_-]+)/);
+      if (!m || !el.classList.includes(m[1])) return false;
+      rest = rest.slice(m[0].length);
+    } else if (rest.startsWith('[')) {
+      const m = rest.match(/^\[([A-Za-z0-9_-]+)(?:(\*?=)"([^"]*)"(\s+i)?)?\]/);
+      if (!m) return false;
+      const [, attr, op, val, ci] = m;
+      const actual = el.getAttribute(attr);
+      if (actual === null) return false;
+      if (op === '=') {
+        if (ci ? actual.toLowerCase() !== val.toLowerCase() : actual !== val) return false;
+      } else if (op === '*=') {
+        if (ci ? !actual.toLowerCase().includes(val.toLowerCase()) : !actual.includes(val)) return false;
+      }
+      rest = rest.slice(m[0].length);
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+function matchesSelector(el, sel) {
+  return sel.split(',').some((p) => matchSingle(el, p));
+}
+
+class El {
+  constructor(tag, opts = {}) {
+    this.tagName = tag.toUpperCase();
+    this.attrs = { ...(opts.attrs || {}) };
+    this.classList = String(opts.className || '').split(/\s+/).filter(Boolean);
+    this.rect = opts.rect || { width: 100, height: 30 };
+    this.style = opts.style || { display: 'block', visibility: 'visible' };
+    this.innerText = opts.text || '';
+    this.textContent = opts.text || '';
+    this.disabled = Boolean(opts.disabled);
+    this.children = [];
+    this.parentElement = null;
+    for (const ch of (opts.children || [])) this.append(ch);
+  }
+  append(ch) { ch.parentElement = this; this.children.push(ch); return ch; }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? String(this.attrs[k]) : null; }
+  getBoundingClientRect() { return this.rect; }
+  matches(sel) { return matchesSelector(this, sel); }
+  closest(sel) {
+    let cur = this;
+    while (cur) {
+      if (matchesSelector(cur, sel)) return cur;
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+  contains(node) {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (n) => {
+      for (const ch of n.children) {
+        if (matchesSelector(ch, sel)) out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+function evalExpr(code, doc) {
+  const sandbox = {
+    document: doc,
+    location: { href: 'https://' + 'gemini.google.com/app' },
+    getComputedStyle: (el) => el.style || {},
+    Array,
+    Boolean,
+    String,
+    RegExp,
+  };
+  return vm.runInNewContext(code, sandbox);
+}
+
+// 1) Hidden & visible spinners inside bard-sidenav / side-navigation-v2 / mat-sidenav / model-response / user-query and hidden stop button MUST NOT trigger uploading/generating/loading
+{
+  const doc = new El('DOCUMENT');
+  const sidenav = new El('BARD-SIDENAV', {
+    children: [
+      new El('MAT-PROGRESS-SPINNER', { rect: { width: 0, height: 0 } }),
+      new El('MAT-PROGRESS-SPINNER', { rect: { width: 24, height: 24 } }),
+    ],
+  });
+  const sidenavV2 = new El('SIDE-NAVIGATION-V2', {
+    children: [new El('MAT-PROGRESS-SPINNER', { rect: { width: 20, height: 20 } })],
+  });
+  const matSidenav = new El('MAT-SIDENAV', {
+    children: [new El('MAT-PROGRESS-SPINNER', { rect: { width: 20, height: 20 } })],
+  });
+  const modelResp = new El('MODEL-RESPONSE', {
+    children: [new El('MAT-PROGRESS-SPINNER', { rect: { width: 20, height: 20 } })],
+  });
+  const userQuery = new El('USER-QUERY', {
+    children: [new El('MAT-PROGRESS-SPINNER', { rect: { width: 20, height: 20 } })],
+  });
+  const composer = new El('DIV', { className: 'ql-editor', attrs: { contenteditable: 'true' } });
+  const rich = new El('RICH-TEXTAREA', { children: [composer] });
+  const picker = new El('BUTTON', { className: 'input-area-switch', text: 'Pro' });
+  const hiddenStop = new El('BUTTON', { attrs: { 'aria-label': '停止' }, rect: { width: 0, height: 0 } });
+  const displayNoneSpin = new El('MAT-PROGRESS-SPINNER', { rect: { width: 16, height: 16 }, style: { display: 'none', visibility: 'visible' } });
+  const visHiddenSpin = new El('MAT-PROGRESS-SPINNER', { rect: { width: 16, height: 16 }, style: { display: 'block', visibility: 'hidden' } });
+  const inputContainer = new El('INPUT-CONTAINER', { children: [rich, picker, hiddenStop, displayNoneSpin, visHiddenSpin] });
+  // Visible generic spinner in <main> outside uploadScopes MUST NOT trigger uploading when uploadScopes exist
+  const unrelatedMainSpin = new El('MAT-PROGRESS-SPINNER', { rect: { width: 18, height: 18 } });
+  const mainBanner = new El('MAIN', { children: [unrelatedMainSpin, modelResp, userQuery, inputContainer] });
+  doc.append(sidenav);
+  doc.append(sidenavV2);
+  doc.append(matSidenav);
+  doc.append(mainBanner);
+
+  const home = evalExpr(inspectHomeCode, doc);
+  assert.strictEqual(home.composerFound, true);
+  assert.strictEqual(home.uploading, false, 'sidebar/message/hidden/out-of-scope spinners must not set uploading=true');
+  assert.strictEqual(home.generating, false, 'hidden stop button must not set generating=true');
+
+  // Remove unrelatedMainSpin to verify waitForGeminiSettled ignores mat-sidenav/model-response/user-query spinners
+  mainBanner.children = mainBanner.children.filter((c) => c !== unrelatedMainSpin);
+  const settled = evalExpr(settledProbeCode, doc);
+  assert.strictEqual(settled.label, 'Pro', 'button.input-area-switch must be recognized as picker');
+  assert.strictEqual(settled.loading, false, 'sidebar & message spinners must not block waitForGeminiSettled');
+
+  // Explicit .uploading fallback outside uploadScopes still sets uploading=true
+  mainBanner.append(new El('DIV', { className: 'uploading', rect: { width: 20, height: 20 } }));
+  const homeUploadingFallback = evalExpr(inspectHomeCode, doc);
+  assert.strictEqual(homeUploadingFallback.uploading, true, '.uploading element must trigger uploading=true');
+}
+
+// 2) Visible spinner inside input-container DOES set uploading=true, and visible Stop button DOES set generating=true
+{
+  const doc = new El('DOCUMENT');
+  const composer = new El('DIV', { className: 'ql-editor', attrs: { contenteditable: 'true' } });
+  const rich = new El('RICH-TEXTAREA', { children: [composer] });
+  const uploadSpin = new El('MAT-PROGRESS-SPINNER', { rect: { width: 18, height: 18 } });
+  const stopBtn = new El('BUTTON', { attrs: { 'aria-label': 'Stop' }, rect: { width: 32, height: 32 } });
+  const inputContainer = new El('INPUT-CONTAINER', { children: [rich, uploadSpin, stopBtn] });
+  doc.append(inputContainer);
+
+  const home = evalExpr(inspectHomeCode, doc);
+  assert.strictEqual(home.uploading, true);
+  assert.strictEqual(home.generating, true);
+
+  const settled = evalExpr(settledProbeCode, doc);
+  assert.strictEqual(settled.loading, true);
+}
+
+console.log('HOME_INSPECT_SETTLED_DOM_OK');
+"""
+        proc = subprocess.run([node_bin, "-e", harness, str(worker_path)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn("HOME_INSPECT_SETTLED_DOM_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

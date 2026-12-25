@@ -422,6 +422,57 @@ class TestDelegateDispatchAndCli(unittest.TestCase):
         self.assertEqual(opener_pass.calls[0]["headers"]["origin"], "http://127.0.0.1:8765")
         self.assertEqual(opener_pass.calls[0]["headers"]["content-type"], "application/json")
         self.assertTrue(opener_pass.calls[0]["body"]["dispatch"])
+        self.assertEqual(opener_pass.calls[0]["timeout"], 260.0)
+
+        opener_short = _ScriptedOpener(
+            [
+                (201, {"ok": True, "task": {"task_id": "dlg_short", "state": "pending"}}),
+                (
+                    200,
+                    {
+                        "ok": True,
+                        "task": {
+                            "task_id": "dlg_short",
+                            "state": "passed",
+                            "report": {"status": "passed", "summary": "OK", "issues": []},
+                        },
+                    },
+                ),
+            ]
+        )
+        buf_short = io.StringIO()
+        with mock.patch.object(sys, "stdout", buf_short):
+            code_short = cli.main(
+                ["--backend", "gemini-web", "--mode", "verify", "--prompt", "Quick", "--timeout", "45"],
+                opener=opener_short,
+            )
+        self.assertEqual(code_short, 0)
+        self.assertEqual(opener_short.calls[0]["timeout"], 45.0)
+
+        opener_min = _ScriptedOpener(
+            [
+                (201, {"ok": True, "task": {"task_id": "dlg_min", "state": "pending"}}),
+                (
+                    200,
+                    {
+                        "ok": True,
+                        "task": {
+                            "task_id": "dlg_min",
+                            "state": "passed",
+                            "report": {"status": "passed", "summary": "OK", "issues": []},
+                        },
+                    },
+                ),
+            ]
+        )
+        buf_min = io.StringIO()
+        with mock.patch.object(sys, "stdout", buf_min):
+            code_min = cli.main(
+                ["--backend", "gemini-web", "--mode", "verify", "--prompt", "Tiny", "--timeout", "5"],
+                opener=opener_min,
+            )
+        self.assertEqual(code_min, 0)
+        self.assertEqual(opener_min.calls[0]["timeout"], 15.0)
 
         opener_fail = _ScriptedOpener(
             [
@@ -455,6 +506,7 @@ class TestDelegateDispatchAndCli(unittest.TestCase):
             )
         self.assertEqual(code2, 1)
         self.assertFalse(opener_fail.calls[0]["body"]["dispatch"])
+        self.assertEqual(opener_fail.calls[0]["timeout"], 15.0)
         self.assertEqual(opener_fail.calls[0]["headers"]["x-mcp-secret"], "tok123")
         txt_out = buf2.getvalue()
         self.assertIn("Blockers:", txt_out)

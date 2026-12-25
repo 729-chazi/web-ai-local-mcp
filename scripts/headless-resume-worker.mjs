@@ -2360,12 +2360,34 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
           const el = document.querySelector(s);
           if (el) { composer = el; break; }
         }
-        const generating = !!document.querySelector(
+        const isVis = (el) => {
+          if (!el) return false;
+          const r = el.getBoundingClientRect();
+          if (!(r.width > 0 && r.height > 0)) return false;
+          if (typeof getComputedStyle === 'function') {
+            try {
+              const st = getComputedStyle(el);
+              if (st && (st.display === 'none' || st.visibility === 'hidden')) return false;
+            } catch {}
+          }
+          return true;
+        };
+        const generating = Array.from(document.querySelectorAll(
           'button[aria-label*="Stop" i], button[aria-label*="停止"], button.stop-button'
-        );
-        const uploading = !!document.querySelector(
-          'mat-progress-spinner, [role="progressbar"], [aria-busy="true"], .uploading, .upload-progress'
-        );
+        )).some(isVis);
+        const uploadScopes = Array.from(document.querySelectorAll(
+          'input-container, input-area-v2, rich-textarea, uploader, [data-test-id*="upload" i], [data-test-id*="attachment" i], [data-test-id*="file" i], .file-preview, .attachment-preview'
+        ));
+        const uploading = Array.from(document.querySelectorAll(
+          'mat-progress-spinner, mat-spinner, [role="progressbar"], [aria-busy="true"], .uploading, .upload-progress'
+        )).some((el) => {
+          if (!isVis(el)) return false;
+          if (el.closest('bard-sidenav, side-navigation-v2, mat-sidenav, nav, aside, model-response, user-query')) return false;
+          if (uploadScopes.length > 0) {
+            return uploadScopes.some((scope) => scope.contains(el)) || el.matches('.uploading, .upload-progress');
+          }
+          return true;
+        });
         const sendSels = [
           'button.send-button',
           'button[aria-label*="Send" i]',
@@ -2389,7 +2411,11 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
       })()`;
 
       let state = null;
-      const loadDeadline = Math.min(totalDeadline, Date.now() + 20000);
+      const loadReserve = totalDeadline - Date.now() > 43000 ? 35000 : 12000;
+      const loadDeadline = Math.min(totalDeadline - loadReserve, Date.now() + 28000);
+      if (Date.now() >= loadDeadline) {
+        return { ok: false, reason: 'dispatch_timeout', error: '等待 Gemini 页面就绪超时' };
+      }
       while (Date.now() < loadDeadline) {
         await sleep(700);
         try {
@@ -2416,7 +2442,7 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
       }
 
       // 输入框出现后页面还在加载模型列表与扩展：像人一样等到模型名出来、且导航后满 10 秒再操作
-      await waitForGeminiSettled(cdp, geminiNavAt, Math.min(totalDeadline - 30000, Date.now() + 20000));
+      await waitForGeminiSettled(cdp, geminiNavAt, Math.min(totalDeadline - 28000, Date.now() + 25000));
 
       let modelLock = await ensureLockedModelInHeadless(cdp, lockModel).catch(() => ({
         ok: false,
@@ -2449,7 +2475,7 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
             if (reloaded?.composerFound) break;
           }
           if (reloaded?.composerFound && Date.now() < totalDeadline - 8000) {
-            await waitForGeminiSettled(cdp, reloadAt, Math.min(totalDeadline - 8000, Date.now() + 15000));
+            await waitForGeminiSettled(cdp, reloadAt, Math.min(totalDeadline - 8000, Date.now() + 20000));
             const fresh = await cdp.evalJs(inspectHomeExpr).catch(() => null);
             if (isFreshHome(fresh) && fresh.composerFound && Date.now() < totalDeadline - 3000) {
               modelLock = await ensureLockedModelInHeadless(cdp, lockModel).catch(() => ({ ok: false, status: 'error' }));
@@ -4927,13 +4953,24 @@ async function ensureGeminiThinkingHigh(cdp) {
 /** Gemini 网页「真正就绪」：导航后满 10 秒、模型切换按钮有名字、没有加载圈，连续两次检查都满足 */
 async function waitForGeminiSettled(cdp, navStartedAt, deadline) {
   const probe = `(() => {
-    const visible = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+    const visible = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      if (!(r.width > 0 && r.height > 0)) return false;
+      if (typeof getComputedStyle === 'function') {
+        try {
+          const st = getComputedStyle(el);
+          if (st && (st.display === 'none' || st.visibility === 'hidden')) return false;
+        } catch {}
+      }
+      return true;
+    };
     const picker = Array.from(document.querySelectorAll(
-      '[data-test-id="bard-mode-menu-button"], bard-mode-switcher button, [data-test-id*="mode-switcher" i] button'
+      '[data-test-id="bard-mode-menu-button"], bard-mode-switcher button, [data-test-id*="mode-switcher" i] button, button.input-area-switch'
     )).find(visible);
     const label = picker ? (picker.innerText || picker.textContent || '').replace(/\\s+/g, ' ').trim() : '';
     const loading = Array.from(document.querySelectorAll('mat-progress-bar, mat-spinner, mat-progress-spinner'))
-      .some((el) => visible(el) && !el.closest('model-response, user-query'));
+      .some((el) => visible(el) && !el.closest('model-response, user-query, bard-sidenav, side-navigation-v2, mat-sidenav, nav, aside'));
     return { label, loading };
   })()`;
   let readyTicks = 0;
