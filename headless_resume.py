@@ -1306,6 +1306,7 @@ _WATCHER_CONFIG_DIR = _DEFAULT_WATCHER_CONFIG_DIR
 _WATCHER_CONFIG_FILE = _WATCHER_CONFIG_DIR / "headless_watcher_config.json"
 _POLL_INTERVAL_SECONDS = 12.0
 _POLL_SESSION_MAX_AGE_SECONDS = 12 * 3600
+_DELEGATE_WATCH_MAX_AGE_SECONDS = 45 * 60
 _POLL_MAX_SESSIONS_PER_TICK = 3
 _POLL_DRAFT_BACKOFF_SECONDS = 120.0
 _POLL_ERROR_BACKOFF_SECONDS = 180.0
@@ -1621,7 +1622,10 @@ def _next_watcher_candidate_locked(now: float, visited: set[str], slots_left: in
     """Choose due work, preserving a slot for ordinary observations if both classes are busy."""
     stale_delegates = [
         u for u, s in _WATCHED_SESSIONS.items()
-        if s.get("delegate_task_id") and not _is_delegate_task_active(str(s.get("delegate_task_id") or ""))
+        if s.get("delegate_task_id") and (
+            not _is_delegate_task_active(str(s.get("delegate_task_id") or ""))
+            or (now - float(s.get("delegate_dispatched_at") or s.get("last_seen") or 0.0)) > _DELEGATE_WATCH_MAX_AGE_SECONDS
+        )
     ]
     for u in stale_delegates:
         _retire_delegate_locked(u)
@@ -2679,6 +2683,17 @@ def _safe_resume_ack(res: dict[str, Any], pending: dict[str, Any],
               (reason == "delegate_nudged" and attempt["kind"] == "nudge"))))
 
 
+def _clear_delegate_stall_state_locked(sess: dict[str, Any] | None) -> None:
+    if not isinstance(sess, dict):
+        return
+    sess.pop("visible_progress_signature", None)
+    sess.pop("visible_progress_seen", None)
+    sess.pop("visible_progress_max_turns", None)
+    sess.pop("visible_progress_max_chars", None)
+    sess.pop("last_visible_progress_at", None)
+    sess.pop("visible_stall_reported", None)
+
+
 def _apply_resume_reply(*, norm_url: str, bound_record: dict[str, Any], target_account: str,
                         effective_lock_model: str, bound_task_id: str, req_id: str,
                         pending: dict[str, Any], attempt_record: dict[str, Any], fp: str,
@@ -2742,6 +2757,7 @@ def _apply_resume_reply(*, norm_url: str, bound_record: dict[str, Any], target_a
                 sess["headless_turn_active"] = False
                 sess["next_poll_at"] = 0.0
                 sess["idle_streak"] = 0
+                _clear_delegate_stall_state_locked(sess)
                 _refresh_global_last_error_locked()
                 if not sess.get("delegate_task_id"):
                     _save_watcher_config_locked()
@@ -2774,6 +2790,7 @@ def _apply_resume_reply(*, norm_url: str, bound_record: dict[str, Any], target_a
                 sess["last_status"] = reason_code
                 sess["last_error"] = ""
                 sess["delegate_transient_error_streak"] = 0
+                _clear_delegate_stall_state_locked(sess)
                 if not is_delegate:
                     sess["headless_turn_active"] = True
                 sess["resume_count"] = int(sess.get("resume_count") or 0) + 1
@@ -2802,11 +2819,15 @@ def _apply_resume_reply(*, norm_url: str, bound_record: dict[str, Any], target_a
                     ordinary_resume_event = f"{mode_txt}（账号 {target_account}）"
         elif res.get("ok") and reason_code == "approved_permission":
             if sess is not None:
+                now_f = time.time()
                 sess["last_status"] = "approved_permission"
                 sess["last_error"] = ""
                 sess["delegate_transient_error_streak"] = 0
                 sess["idle_streak"] = 0
-                sess["next_poll_at"] = time.time() + (4.0 if res.get("live_tab") else 15.0)
+                sess["next_poll_at"] = now_f + (4.0 if res.get("live_tab") else 15.0)
+                if sess.get("delegate_task_id"):
+                    sess["last_visible_progress_at"] = now_f
+                    sess.pop("visible_stall_reported", None)
             _refresh_global_last_error_locked()
             btn_lbl = str(res.get("label") or "允许")
             _record_event("resumed", norm_url, f"已自动点击权限弹窗「{btn_lbl}」（账号 {target_account}）", target_account)
@@ -2841,8 +2862,37 @@ def _apply_resume_reply(*, norm_url: str, bound_record: dict[str, Any], target_a
                             sig = (*nums, digest)
                     if sig:
                         observed_at = time.time()
-                        if sess.get("visible_progress_signature") != sig:
+                        turns = (sig[0], sig[1])
+                        chars = sig[2]
+                        seen_sigs = sess.get("visible_progress_seen")
+                        if not isinstance(seen_sigs, list):
+                            seen_sigs = []
+                            sess["visible_progress_seen"] = seen_sigs
+                        first_obs = "visible_progress_signature" not in sess
+                        prev_max_turns = sess.get("visible_progress_max_turns") or (0, 0)
+                        prev_max_chars = int(sess.get("visible_progress_max_chars") or 0)
+                        monotonic_advance = (
+                            turns > prev_max_turns
+                            or (turns == prev_max_turns and chars > prev_max_chars)
+                        )
+                        is_unseen = sig not in seen_sigs
+                        if first_obs:
                             sess["visible_progress_signature"] = sig
+                            seen_sigs.append(sig)
+                            sess["visible_progress_max_turns"] = turns
+                            sess["visible_progress_max_chars"] = chars
+                            sess["last_visible_progress_at"] = observed_at
+                        elif (is_unseen and not sess.get("visible_stall_reported")) or monotonic_advance:
+                            sess["visible_progress_signature"] = sig
+                            if is_unseen:
+                                seen_sigs.append(sig)
+                                if len(seen_sigs) > 32:
+                                    del seen_sigs[:-32]
+                            if turns > prev_max_turns:
+                                sess["visible_progress_max_turns"] = turns
+                                sess["visible_progress_max_chars"] = chars
+                            elif turns == prev_max_turns and chars > prev_max_chars:
+                                sess["visible_progress_max_chars"] = chars
                             sess["last_visible_progress_at"] = observed_at
                             if sess.pop("visible_stall_reported", False):
                                 delegate_activity = (d_tid, f"{d_tag}观察到目标会话可见进展恢复", "ok", d_proj, d_group)
@@ -2853,9 +2903,7 @@ def _apply_resume_reply(*, norm_url: str, bound_record: dict[str, Any], target_a
                                 sess["visible_stall_reported"] = True
                                 delegate_activity = (d_tid, f"{d_tag}疑似停滞：仍显示生成中，{age} 秒未观察到可见回复/轮次变化；不能排除后台工作，未停止或重发", "error", d_proj, d_group)
                     elif reason_code != "still_generating":
-                        sess.pop("visible_progress_signature", None)
-                        sess.pop("last_visible_progress_at", None)
-                        sess.pop("visible_stall_reported", None)
+                        _clear_delegate_stall_state_locked(sess)
                 elif reason_code == "still_generating":
                     sess["last_status"] = "generating"
                     sess["next_poll_at"] = 0.0
@@ -3264,7 +3312,7 @@ def delete_delegate_chat(
     url: str,
     *,
     account_id: str = "",
-    timeout_seconds: float = 48.0,
+    timeout_seconds: float = 60.0,
 ) -> dict[str, Any]:
     """Delete a specific delegated Gemini Web /app/<chat_id> conversation via headless Chrome CDP."""
     try:
@@ -3367,7 +3415,7 @@ def schedule_delegate_chat_cleanup(
             if _POLLER_STOP.is_set():
                 return
             res = delete_delegate_chat(info["url"], account_id=info.get("account_id") or _DEFAULT_ACCOUNT_ID)
-            if not res.get("ok") and res.get("reason") == "account_busy":
+            if not res.get("ok") and res.get("reason") in ("account_busy", "sidebar_not_loaded"):
                 if retry_wait > 0 and _POLLER_STOP.wait(retry_wait):
                     return
                 if _POLLER_STOP.is_set():

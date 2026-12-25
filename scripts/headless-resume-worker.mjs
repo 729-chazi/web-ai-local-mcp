@@ -26,7 +26,10 @@ const IDLE_SHUTDOWN_MS = Math.max(
   Number(process.env.MCP_WATCHER_IDLE_EXIT_MS) || 3 * 60 * 1000
 );
 const _parsedMaxOldSpace = Number.parseInt(process.env.MCP_WATCHER_MAX_OLD_SPACE_MB || '', 10);
-const MAX_OLD_SPACE_MB = Number.isFinite(_parsedMaxOldSpace) ? Math.max(256, _parsedMaxOldSpace) : 384;
+// Do not force a low V8 heap cap by default: 384 MB stalls Gemini Web's lazy sidebar history bundle.
+const MAX_OLD_SPACE_MB = Number.isFinite(_parsedMaxOldSpace) && _parsedMaxOldSpace > 0
+  ? Math.max(512, _parsedMaxOldSpace)
+  : 0;
 const GEMINI_URL_RE = /^https:\/\/gemini\.google\.com\/(?:u\/\d+\/)?app\/[A-Za-z0-9_-]+(?:[?#].*)?$/;
 const ACCOUNT_ID_RE = /^[A-Za-z0-9_-]{1,32}$/;
 
@@ -211,7 +214,7 @@ function buildHeadlessLaunchArgs({ binaryPath, port, userDataDir, windowSize = '
     '--metrics-recording-only',
     '--mute-audio',
     '--renderer-process-limit=2',
-    `--js-flags=--max-old-space-size=${MAX_OLD_SPACE_MB}`,
+    ...(MAX_OLD_SPACE_MB > 0 ? [`--js-flags=--max-old-space-size=${MAX_OLD_SPACE_MB}`] : []),
     '--disable-blink-features=AutomationControlled',
     `--user-agent=${humanUserAgent(binaryPath).userAgent}`,
     `--window-size=${windowSize}`,
@@ -2921,7 +2924,7 @@ function inspectGeminiSidebarStateInPage(doc, win, clickIfCollapsed = false) {
 
   const navBox = queryAllDeep(
     doc,
-    'bard-sidenav, mat-sidenav, [data-test-id="overflow-container"], nav[aria-label]'
+    'bard-sidenav, side-navigation-v2, mat-sidenav, [data-test-id="overflow-container"], nav[aria-label]'
   ).find((el) => isVis(el) && el.getBoundingClientRect().left < 40) || null;
   const navWidth = navBox ? Math.round(navBox.getBoundingClientRect().width) : 0;
   const toggleAriaExpanded = toggleBtn ? String(toggleBtn.getAttribute('aria-expanded') || '').toLowerCase() : '';
@@ -3076,7 +3079,7 @@ async function runDeleteGeminiChatInPage(doc, win, targetId, budgetMs = 12000, s
   for (let scrollStep = 0; !link && scrollStep < 3 && Date.now() < deadline; scrollStep++) {
     const scroller = queryAllDeep(
       doc,
-      'bard-sidenav infinite-scroller, bard-sidenav .overflow-container, [data-test-id="overflow-container"]'
+      'bard-sidenav infinite-scroller, bard-sidenav .overflow-container, side-navigation-v2 infinite-scroller, side-navigation-v2 .overflow-container, [data-test-id="overflow-container"]'
     ).find((el) => isVis(el));
     if (scroller) scroller.scrollTop = (scroller.scrollTop || 0) + 600;
     await sleep(Math.min(550, baseStep * 2 + 50));
@@ -3202,7 +3205,7 @@ async function deleteGeminiChatInHeadless({ url, accountId }) {
     return { ok: false, deleted: false, reason: 'invalid_url', error: '仅支持删除具体 /app/<chat_id> 委派会话' };
   }
   const chatId = match[1];
-  const totalDeadline = Date.now() + 42000;
+  const totalDeadline = Date.now() + 54000;
   const remainingEvalMs = (capMs = 15000) => Math.min(capMs, totalDeadline - Date.now() - 4500);
 
   let entry;
@@ -3225,6 +3228,7 @@ async function deleteGeminiChatInHeadless({ url, accountId }) {
     await cdp.send('Network.enable');
     await cdp.send('Network.setBlockedURLs', { urls: BLOCKED_MEDIA_URL_PATTERNS }).catch(() => {});
     await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
+    await cdp.send('Page.bringToFront').catch(() => {});
     const navBudget = remainingEvalMs(20000);
     if (navBudget < 3000) {
       return { ok: false, deleted: false, reason: 'load_timeout', error: '打开浏览器耗时过长，跳过自动删除', chatId };
@@ -3273,13 +3277,15 @@ async function deleteGeminiChatInHeadless({ url, accountId }) {
     }
 
     if (sideState && sideState.expanded && sideState.linkCount === 0) {
-      const waitExpandedDeadline = Math.min(totalDeadline - 9500, Date.now() + 4000);
+      // Cold /app loads hydrate the composer & sidebar container ~4-6s before async history links appear.
+      const waitExpandedDeadline = Math.min(totalDeadline - 9500, Date.now() + 12000);
       while (Date.now() < waitExpandedDeadline) {
         await sleep(400);
         const b = remainingEvalMs(4000);
         if (b < 1000) break;
-        sideState = await cdp.evalJs(inspectSidebarExpr(false), b).catch(() => null);
-        if (sideState && (sideState.linkCount > 0 || !sideState.expanded)) break;
+        const st = await cdp.evalJs(inspectSidebarExpr(false), b).catch(() => null);
+        if (st) sideState = st;
+        if (st && (st.linkCount > 0 || !st.expanded)) break;
       }
     }
 
@@ -3288,14 +3294,25 @@ async function deleteGeminiChatInHeadless({ url, accountId }) {
       if (clickBudget >= 1000) {
         await cdp.evalJs(inspectSidebarExpr(true), clickBudget).catch(() => null);
       }
-      const listDeadline = Math.min(totalDeadline - 8500, Date.now() + 8000);
+      const listDeadline = Math.min(totalDeadline - 8500, Date.now() + 10000);
       while (Date.now() < listDeadline) {
         await sleep(400);
         const b = remainingEvalMs(4000);
         if (b < 1000) break;
         const st = await cdp.evalJs(inspectSidebarExpr(false), b).catch(() => null);
+        if (st) sideState = st;
         if (st && st.linkCount > 0) break;
       }
+    }
+
+    if (!sideState || sideState.linkCount === 0) {
+      return {
+        ok: false,
+        deleted: false,
+        reason: 'sidebar_not_loaded',
+        error: 'Gemini 侧边栏历史列表尚未加载完成，暂不判定为不存在',
+        chatId,
+      };
     }
 
     const deleteEvalBudget = remainingEvalMs(14000);

@@ -925,6 +925,31 @@ const makeWin = () => ({
     assert.equal(toggle.clicked, 0);
   }
 
+  // Case 1b: Expanded SIDE-NAVIGATION-V2 (width=288, no aria-expanded, linkCount=0) MUST NOT be collapsed
+  {
+    const doc = new El('DOCUMENT');
+    const toggle = new El('BUTTON', { attrs: { 'data-test-id': 'side-nav-menu-button' } });
+    const nav = new El('SIDE-NAVIGATION-V2', { rect: { left: 0, top: 0, width: 288, height: 900 }, children: [toggle] });
+    doc.append(nav);
+    const st = inspectGeminiSidebarStateInPage(doc, makeWin(), true);
+    assert.equal(st.expanded, true);
+    assert.equal(st.navWidth, 288);
+    assert.equal(st.clicked, false);
+    assert.equal(toggle.clicked, 0);
+  }
+
+  // Case 1c: runDeleteGeminiChatInPage scrolls SIDE-NAVIGATION-V2 infinite-scroller when searching for target link
+  {
+    const doc = new El('DOCUMENT');
+    const scroller = new El('INFINITE-SCROLLER', { rect: { left: 0, top: 60, width: 280, height: 700 } });
+    scroller.scrollTop = 0;
+    const nav = new El('SIDE-NAVIGATION-V2', { rect: { left: 0, top: 0, width: 288, height: 900 }, children: [scroller] });
+    doc.append(nav);
+    const res = await runDeleteGeminiChatInPage(doc, makeWin(), 'scrollmiss12', 2600, 1);
+    assert.equal(res.reason, 'not_found');
+    assert.ok(scroller.scrollTop > 0, 'expected side-navigation-v2 infinite-scroller to be scrolled');
+  }
+
   // Case 2: Collapsed sidebar (width=52, linkCount=0) MUST click toggle once
   {
     const doc = new El('DOCUMENT');
@@ -1208,6 +1233,337 @@ const makeWin = () => ({
         )
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
         self.assertIn("ALL_DELETE_DOM_TESTS_PASSED", proc.stdout)
+
+    def test_delegate_sidebar_retry_stall_anti_oscillation_and_max_age_retire(self) -> None:
+        import os
+        import threading
+        import time
+        import headless_resume
+        import task_bus
+
+        gem_base = "https://" + "gemini.google.com"
+        orig_sessions = dict(headless_resume._WATCHED_SESSIONS)
+        orig_by_task = dict(headless_resume._DELEGATE_CHAT_BY_TASK)
+        orig_retired = dict(headless_resume._RETIRED_DELEGATE_DIGESTS)
+        orig_events = list(headless_resume._RECENT_EVENTS)
+        orig_stop = headless_resume._POLLER_STOP.is_set()
+        orig_thread_cls = headless_resume.threading.Thread
+        created_task_ids: list[str] = []
+        stall_keys = (
+            "visible_progress_signature",
+            "visible_progress_seen",
+            "visible_progress_max_turns",
+            "visible_progress_max_chars",
+            "last_visible_progress_at",
+            "visible_stall_reported",
+        )
+        try:
+            headless_resume._WATCHED_SESSIONS.clear()
+            headless_resume._DELEGATE_CHAT_BY_TASK.clear()
+            headless_resume._RECENT_EVENTS.clear()
+            headless_resume._POLLER_STOP.clear()
+
+            # 1. Worker source guards for sidebar_not_loaded, bringToFront, side-navigation-v2 & no forced 384MB V8 cap
+            worker_src = (Path(__file__).resolve().parent.parent / "scripts" / "headless-resume-worker.mjs").read_text(encoding="utf-8")
+            self.assertIn("reason: 'sidebar_not_loaded'", worker_src)
+            self.assertIn("await cdp.send('Page.bringToFront').catch(() => {});", worker_src)
+            self.assertIn("side-navigation-v2 infinite-scroller", worker_src)
+            self.assertIn("bard-sidenav, side-navigation-v2", worker_src)
+            self.assertIn("...(MAX_OLD_SPACE_MB > 0 ? [`--js-flags=--max-old-space-size=${MAX_OLD_SPACE_MB}`] : [])", worker_src)
+            self.assertNotIn("? Math.max(256, _parsedMaxOldSpace) : 384", worker_src)
+
+            # 1b. delete_delegate_chat default timeout_seconds is 60.0s
+            timeout_seen: list[float] = []
+            with mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=object()), \
+                 mock.patch.object(
+                     headless_resume,
+                     "_worker_rpc",
+                     side_effect=lambda payload, timeout_s, **_kw: (
+                         timeout_seen.append(timeout_s),
+                         {"ok": True, "deleted": True, "reason": "deleted"},
+                     )[1],
+                 ):
+                del_default = headless_resume.delete_delegate_chat(f"{gem_base}/app/defaulttm1234", account_id="acct-2")
+            self.assertTrue(del_default["ok"])
+            self.assertEqual(timeout_seen, [60.0])
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                # 2a. schedule_delegate_chat_cleanup retries once on sidebar_not_loaded and succeeds
+                t_del = task_bus.create_task(mode="review", prompt="Check sidebar retry", cwd=tmpdir)
+                tid_del = t_del["task_id"]
+                created_task_ids.append(tid_del)
+                url_del = f"{gem_base}/app/sidebarretry12"
+                with mock.patch.object(headless_resume, "_ensure_poller_thread_locked"):
+                    headless_resume._register_delegate_watch(url_del, task_id=tid_del, account_id="acct-2", lock_model="Pro")
+
+                rpc_calls: list[dict] = []
+                threads: list[threading.Thread] = []
+
+                def _track_threads(*a, **kw):
+                    t = orig_thread_cls(*a, **kw)
+                    threads.append(t)
+                    return t
+
+                def fake_sidebar_retry(payload, timeout_s, proc=None, guard_account=""):
+                    rpc_calls.append(payload)
+                    if len(rpc_calls) == 1:
+                        return {"ok": False, "deleted": False, "reason": "sidebar_not_loaded"}
+                    return {"ok": True, "deleted": True, "reason": "deleted", "chatId": "sidebarretry12"}
+
+                with mock.patch.dict(os.environ, {"MCP_DELEGATE_AUTO_DELETE_CHAT": "1"}), \
+                     mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=object()), \
+                     mock.patch.object(headless_resume, "_worker_rpc", side_effect=fake_sidebar_retry), \
+                     mock.patch.object(headless_resume, "_save_watcher_config_locked", return_value=True), \
+                     mock.patch.object(headless_resume, "_emit_activity"), \
+                     mock.patch.object(headless_resume._POLLER_STOP, "wait", return_value=False), \
+                     mock.patch.object(headless_resume.threading, "Thread", side_effect=_track_threads):
+                    self.assertTrue(
+                        headless_resume.schedule_delegate_chat_cleanup(task_id=tid_del, task_state="passed", delay_seconds=0.0)
+                    )
+                    for t in threads:
+                        t.join(timeout=3.0)
+                self.assertEqual(len(rpc_calls), 2)
+
+                # 2b. Consecutive sidebar_not_loaded strictly retries once (2 total RPCs) and logs skip
+                t_del2 = task_bus.create_task(mode="review", prompt="Check sidebar cap", cwd=tmpdir)
+                tid_del2 = t_del2["task_id"]
+                created_task_ids.append(tid_del2)
+                url_del2 = f"{gem_base}/app/sidebarfail123"
+                with mock.patch.object(headless_resume, "_ensure_poller_thread_locked"):
+                    headless_resume._register_delegate_watch(url_del2, task_id=tid_del2, account_id="acct-2", lock_model="Pro")
+                rpc_calls2: list[dict] = []
+                threads2: list[threading.Thread] = []
+                emitted2: list[str] = []
+
+                def _track_threads2(*a, **kw):
+                    t = orig_thread_cls(*a, **kw)
+                    threads2.append(t)
+                    return t
+
+                with mock.patch.dict(os.environ, {"MCP_DELEGATE_AUTO_DELETE_CHAT": "1"}), \
+                     mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=object()), \
+                     mock.patch.object(
+                         headless_resume,
+                         "_worker_rpc",
+                         side_effect=lambda payload, *_a, **_kw: (
+                             rpc_calls2.append(payload),
+                             {"ok": False, "deleted": False, "reason": "sidebar_not_loaded"},
+                         )[1],
+                     ), \
+                     mock.patch.object(headless_resume, "_save_watcher_config_locked", return_value=True), \
+                     mock.patch.object(headless_resume, "_emit_activity", side_effect=lambda _a, _t, s, **_k: emitted2.append(s)), \
+                     mock.patch.object(headless_resume._POLLER_STOP, "wait", return_value=False), \
+                     mock.patch.object(headless_resume.threading, "Thread", side_effect=_track_threads2):
+                    self.assertTrue(
+                        headless_resume.schedule_delegate_chat_cleanup(task_id=tid_del2, task_state="passed", delay_seconds=0.0)
+                    )
+                    for t in threads2:
+                        t.join(timeout=3.0)
+                self.assertEqual(len(rpc_calls2), 2)
+                self.assertTrue(any("sidebar_not_loaded" in m for m in emitted2), emitted2)
+
+                # 3. Stall detection resists A<->B transient oscillation, handles multi-turn switch, caps seen<=32,
+                #    refreshes timer on approved_permission, and clears all 6 keys on idle/resumed/delegate_nudged/pending_cleared
+                t_osc = task_bus.create_task(mode="review", prompt="Check oscillation", cwd=tmpdir)
+                tid_osc = t_osc["task_id"]
+                created_task_ids.append(tid_osc)
+                url_osc = f"{gem_base}/app/oscillate12345"
+                with mock.patch.object(headless_resume, "_ensure_poller_thread_locked"):
+                    headless_resume._register_delegate_watch(url_osc, task_id=tid_osc, account_id="acct-2", lock_model="Pro")
+                sess_osc = headless_resume._WATCHED_SESSIONS[url_osc]
+                emitted_msgs: list[str] = []
+
+                def _emit_rec(_act, _tid, summary, **_kw):
+                    emitted_msgs.append(summary)
+
+                def _apply_reply_rpc(now_ts: float, reply_payload: dict) -> dict:
+                    with mock.patch.object(headless_resume.time, "time", return_value=now_ts), \
+                         mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=object()), \
+                         mock.patch.object(headless_resume, "_worker_rpc", return_value=reply_payload), \
+                         mock.patch.object(headless_resume, "_emit_activity", side_effect=_emit_rec), \
+                         mock.patch.object(headless_resume, "_save_watcher_config_locked", return_value=True):
+                        return headless_resume.trigger_headless_resume(url_osc, source="poll")
+
+                def _apply_meter(now_ts: float, u_t: int, m_t: int, chars: int, digest_seed: str) -> None:
+                    h = (digest_seed * 64)[:64]
+                    res = _apply_reply_rpc(
+                        now_ts,
+                        {
+                            "ok": True,
+                            "reason": "still_generating",
+                            "live_tab": True,
+                            "progress_meter": {
+                                "user_turns": u_t,
+                                "model_turns": m_t,
+                                "visible_chars": chars,
+                                "fingerprint_hash": h,
+                            },
+                        },
+                    )
+                    self.assertTrue(res["ok"], res)
+
+                t0 = time.time() + 20.0
+                _apply_meter(t0, 1, 1, 5, "a")        # initial state A
+                _apply_meter(t0 + 20.0, 1, 1, 9, "b")  # unseen state B -> updates last_visible_progress_at = t0+20
+                _apply_meter(t0 + 100.0, 1, 1, 5, "a")  # repeat A -> MUST NOT reset timer
+                self.assertEqual(sess_osc["last_visible_progress_at"], t0 + 20.0)
+                _apply_meter(t0 + 210.0, 1, 1, 9, "b")  # >=180s since t0+20 -> report stall once
+                self.assertTrue(sess_osc.get("visible_stall_reported"))
+                self.assertEqual(sum("疑似停滞" in m for m in emitted_msgs), 1)
+                # Repeating A or swapping to same-char transient C MUST NOT trigger fake recovery
+                _apply_meter(t0 + 240.0, 1, 1, 5, "a")
+                _apply_meter(t0 + 270.0, 1, 1, 9, "c")
+                self.assertTrue(sess_osc.get("visible_stall_reported"))
+                self.assertEqual(sum("可见进展恢复" in m for m in emitted_msgs), 0)
+                # Genuine monotonic text growth recovers cleanly
+                _apply_meter(t0 + 300.0, 1, 1, 120, "d")
+                self.assertFalse(sess_osc.get("visible_stall_reported", False))
+                self.assertEqual(sum("可见进展恢复" in m for m in emitted_msgs), 1)
+
+                # Multi-turn switch: stall again, then advance turns (1,1,120)->(2,2,10) with fewer chars MUST recover
+                _apply_meter(t0 + 500.0, 1, 1, 120, "d")
+                self.assertTrue(sess_osc.get("visible_stall_reported"))
+                _apply_meter(t0 + 520.0, 2, 2, 10, "e")
+                self.assertFalse(sess_osc.get("visible_stall_reported", False))
+                self.assertEqual(sess_osc["visible_progress_max_turns"], (2, 2))
+                self.assertEqual(sess_osc["visible_progress_max_chars"], 10)
+                self.assertEqual(sum("可见进展恢复" in m for m in emitted_msgs), 2)
+
+                # visible_progress_seen is capped at 32 entries
+                for idx in range(36):
+                    _apply_meter(t0 + 530.0 + idx, 2, 2, 20 + idx, f"{idx:02x}")
+                self.assertLessEqual(len(sess_osc["visible_progress_seen"]), 32)
+
+                # approved_permission refreshes last_visible_progress_at and clears visible_stall_reported
+                sess_osc["visible_stall_reported"] = True
+                sess_osc["last_visible_progress_at"] = t0
+                perm_res = _apply_reply_rpc(
+                    t0 + 600.0,
+                    {"ok": True, "reason": "approved_permission", "label": "始终允许", "live_tab": True},
+                )
+                self.assertTrue(perm_res["ok"], perm_res)
+                self.assertEqual(sess_osc["last_visible_progress_at"], t0 + 600.0)
+                self.assertFalse(sess_osc.get("visible_stall_reported", False))
+
+                # idle clears all 6 stall tracking keys
+                _apply_reply_rpc(t0 + 610.0, {"ok": True, "reason": "idle", "live_tab": True})
+                for k in stall_keys:
+                    self.assertNotIn(k, sess_osc, f"idle must clear {k}")
+
+                # resumed & delegate_nudged clear all 6 stall tracking keys
+                for turn_idx, (turn_reason, kind) in enumerate((("resumed", "sentinel"), ("delegate_nudged", "nudge"))):
+                    base_ts = t0 + 700.0 + turn_idx * 120.0
+                    _apply_meter(base_ts, 2, 2, 80, "f")
+                    sess_osc["visible_stall_reported"] = True
+                    attempt_stub = {"id": "a" * 10, "kind": kind, "user_turns": 2, "fingerprint_hash": "0" * 64}
+                    with mock.patch.object(headless_resume.time, "time", return_value=base_ts + 10.0), \
+                         mock.patch.object(headless_resume, "_emit_activity", side_effect=_emit_rec), \
+                         mock.patch.object(headless_resume, "_save_watcher_config_locked", return_value=True):
+                        with headless_resume._LOCK:
+                            sess_osc["resume_rpc_id"] = "rpc_clr"
+                            sess_osc["resume_pending"] = attempt_stub
+                        clr_res = headless_resume._apply_resume_reply(
+                            norm_url=url_osc,
+                            bound_record=sess_osc,
+                            target_account="acct-2",
+                            effective_lock_model="Pro",
+                            bound_task_id=tid_osc,
+                            req_id="rpc_clr",
+                            pending=attempt_stub,
+                            attempt_record=attempt_stub,
+                            fp="",
+                            is_poll=True,
+                            res={"ok": True, "reason": "resume_observed", "resume_attempt": attempt_stub},
+                        )
+                    self.assertTrue(clr_res["ok"], clr_res)
+                    for k in stall_keys:
+                        self.assertNotIn(k, sess_osc, f"{turn_reason} must clear {k}")
+
+                # pending_cleared also clears all 6 stall tracking keys
+                _apply_meter(t0 + 960.0, 2, 2, 90, "1")
+                sess_osc["visible_stall_reported"] = True
+                unk_stub = {"id": "b" * 10, "kind": "unknown"}
+                with mock.patch.object(headless_resume.time, "time", return_value=t0 + 970.0), \
+                     mock.patch.object(headless_resume, "_save_watcher_config_locked", return_value=True):
+                    with headless_resume._LOCK:
+                        sess_osc["resume_rpc_id"] = "rpc_unk"
+                        sess_osc["resume_pending"] = unk_stub
+                    pc_res = headless_resume._apply_resume_reply(
+                        norm_url=url_osc,
+                        bound_record=sess_osc,
+                        target_account="acct-2",
+                        effective_lock_model="Pro",
+                        bound_task_id=tid_osc,
+                        req_id="rpc_unk",
+                        pending=unk_stub,
+                        attempt_record=unk_stub,
+                        fp="",
+                        is_poll=True,
+                        res={"ok": True, "reason": "resume_observed", "resume_attempt": unk_stub, "cleared_without_resume": True},
+                    )
+                self.assertEqual(pc_res.get("reason"), "pending_cleared")
+                for k in stall_keys:
+                    self.assertNotIn(k, sess_osc, f"pending_cleared must clear {k}")
+
+                # 4. Orphaned delegate session (>45m) auto-retires & closes tab;
+                #    fresh delegate (<45m) and older ordinary session (>45m, <12h) MUST stay untouched
+                t_old = task_bus.create_task(mode="review", prompt="Orphan watch", cwd=tmpdir)
+                tid_old = t_old["task_id"]
+                created_task_ids.append(tid_old)
+                url_old = f"{gem_base}/app/orphanwatch123"
+                t_fresh = task_bus.create_task(mode="review", prompt="Fresh watch", cwd=tmpdir)
+                tid_fresh = t_fresh["task_id"]
+                created_task_ids.append(tid_fresh)
+                url_fresh = f"{gem_base}/app/freshwatch1234"
+                url_ord = f"{gem_base}/app/ordinarychat12"
+                with mock.patch.object(headless_resume, "_ensure_poller_thread_locked"), \
+                     mock.patch.object(headless_resume, "_save_watcher_config_locked", return_value=True):
+                    headless_resume._register_delegate_watch(url_old, task_id=tid_old, account_id="acct-2", lock_model="Pro")
+                    headless_resume._register_delegate_watch(url_fresh, task_id=tid_fresh, account_id="acct-2", lock_model="Pro")
+                    headless_resume.register_watched_session(url_ord, title="Ordinary chat", account_id="acct-2")
+                now_val = time.time()
+                headless_resume._WATCHED_SESSIONS[url_old]["delegate_dispatched_at"] = (
+                    now_val - headless_resume._DELEGATE_WATCH_MAX_AGE_SECONDS - 30.0
+                )
+                headless_resume._WATCHED_SESSIONS[url_fresh]["delegate_dispatched_at"] = now_val - 600.0
+                headless_resume._WATCHED_SESSIONS[url_ord]["last_seen"] = int(now_val - 7200.0)
+                closed_tabs: list[dict] = []
+                with mock.patch.object(
+                    headless_resume,
+                    "_schedule_close_delegate_tab_async",
+                    side_effect=lambda **kw: closed_tabs.append(kw),
+                ), mock.patch.object(headless_resume, "_save_watcher_config_locked", return_value=True):
+                    with headless_resume._LOCK:
+                        headless_resume._next_watcher_candidate_locked(now_val, set(), 2, False)
+                self.assertNotIn(url_old, headless_resume._WATCHED_SESSIONS)
+                self.assertIn(url_fresh, headless_resume._WATCHED_SESSIONS)
+                self.assertIn(url_ord, headless_resume._WATCHED_SESSIONS)
+                self.assertTrue(any(c.get("task_id") == tid_old for c in closed_tabs))
+                self.assertFalse(any(c.get("task_id") == tid_fresh for c in closed_tabs))
+        finally:
+            for tid in created_task_ids:
+                try:
+                    task_bus.cancel_task(tid, reason="test cleanup")
+                except Exception:
+                    pass
+                with task_bus._LOCK:
+                    task_bus._TASKS.pop(tid, None)
+                    try:
+                        task_bus._TASK_ORDER.remove(tid)
+                    except ValueError:
+                        pass
+            headless_resume._WATCHED_SESSIONS.clear()
+            headless_resume._WATCHED_SESSIONS.update(orig_sessions)
+            headless_resume._DELEGATE_CHAT_BY_TASK.clear()
+            headless_resume._DELEGATE_CHAT_BY_TASK.update(orig_by_task)
+            headless_resume._RETIRED_DELEGATE_DIGESTS.clear()
+            headless_resume._RETIRED_DELEGATE_DIGESTS.update(orig_retired)
+            headless_resume._RECENT_EVENTS.clear()
+            headless_resume._RECENT_EVENTS.extend(orig_events)
+            if orig_stop:
+                headless_resume._POLLER_STOP.set()
+            else:
+                headless_resume._POLLER_STOP.clear()
 
 
 
