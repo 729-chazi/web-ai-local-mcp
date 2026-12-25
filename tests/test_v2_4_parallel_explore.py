@@ -1140,9 +1140,11 @@ class TestWorkerSource(unittest.TestCase):
         self.assertIn("if (hasRealModelTurnOutput(cur, preCount)) {", fn)
         self.assertIn("sawModelOutput = true;", fn)
         self.assertIn("const classified = classifyAistudioPermissionFailure({", fn)
+        self.assertIn("currentBannerPerm: finalBannerPerm,", fn)
         self.assertIn("submission_state: classified.submission_state,", fn)
         self.assertIn("const classifiedQuota = classifyAistudioQuotaFailure({", fn)
         self.assertIn("submission_state: classifiedQuota.submission_state,", fn)
+        self.assertIn("settleGeneratingBeforeErrorReturn", fn)
 
         worker_path = REPO_ROOT / "scripts" / "headless-resume-worker.mjs"
         harness = r"""
@@ -1157,7 +1159,7 @@ const extractBlock = (anchor, endAnchor) => {
 };
 const inspectFnBlock = extractBlock('function buildAiStudioInspectExpr()', 'function normalizeUiNoticeText(');
 const helpersBlock = extractBlock('function normalizeUiNoticeText(', 'async function runAiStudioWebInHeadless(');
-const loaded = new Function(inspectFnBlock + '\n' + helpersBlock + '\nreturn { buildAiStudioInspectExpr, hasRealModelTurnOutput, classifyAistudioPermissionFailure, classifyAistudioQuotaFailure };')();
+const loaded = new Function('sleep', inspectFnBlock + '\n' + helpersBlock + '\nreturn { buildAiStudioInspectExpr, TURN_META_ONLY_RE, PURE_AISTUDIO_UI_ERROR_NOTICE_RE, stripTrailingTurnUiMeta, hasRealModelTurnOutput, settleAistudioGeneratingBeforeError, classifyAistudioPermissionFailure, classifyAistudioQuotaFailure };')(async () => {});
 
 // 0) Verify buildAiStudioInspectExpr produces syntactically valid JS and exposes new fields
 const exprStr = loaded.buildAiStudioInspectExpr();
@@ -1166,7 +1168,15 @@ assert(exprStr.includes('latestNonErrorTurnText'), 'missing latestNonErrorTurnTe
 assert(exprStr.includes('hasTurnErrorDom'), 'missing hasTurnErrorDom');
 assert(exprStr.includes('hasModelThought'), 'missing hasModelThought');
 
-const { hasRealModelTurnOutput, classifyAistudioPermissionFailure, classifyAistudioQuotaFailure } = loaded;
+const {
+  TURN_META_ONLY_RE,
+  PURE_AISTUDIO_UI_ERROR_NOTICE_RE,
+  stripTrailingTurnUiMeta,
+  hasRealModelTurnOutput,
+  settleAistudioGeneratingBeforeError,
+  classifyAistudioPermissionFailure,
+  classifyAistudioQuotaFailure,
+} = loaded;
 
 // 1) Zero-output + retryable "permission denied. Please try again." after sawActivity -> rejected
 let r = classifyAistudioPermissionFailure({
@@ -1474,11 +1484,444 @@ qr = classifyAistudioQuotaFailure({
 });
 assert.strictEqual(qr.submission_state, 'unknown');
 
-console.log('ALL_18_CASES_OK');
+// 19) Chinese inline permission card with trailing timestamp (real AI Studio DOM) -> no real output, rejected
+const zhPermCard = '权限遭拒。请检查您的账号权限和项目设置。';
+const zhPermCardWithMeta = zhPermCard + '\n:\n5:41 PM • 31.2s';
+const zhPermCur = {
+  generating: false,
+  modelTurnCount: 1,
+  latestTurnText: zhPermCardWithMeta,
+  latestNonErrorTurnText: zhPermCardWithMeta,
+  hasTurnErrorDom: true,
+  hasModelThought: false,
+  turnPermHit: zhPermCard,
+};
+assert.strictEqual(hasRealModelTurnOutput(zhPermCur, 0, zhPermCard), false);
+r = classifyAistudioPermissionFailure({
+  cur: zhPermCur,
+  preCount: 0,
+  currentPerm: zhPermCard,
+  netFailuresSlice: [],
+  sawActivity: true,
+  sawModelOutput: false,
+  submissionUnknown: false,
+});
+assert.strictEqual(r.reason, 'permission_denied');
+assert.strictEqual(r.submission_state, 'rejected');
+
+// 20) English account-permissions card -> rejected; trailing model prose after Chinese card -> MUST stay unknown
+const enPermCard = 'Permission denied. Please check your account permissions and project settings.';
+const enPermCur = {
+  generating: false,
+  modelTurnCount: 1,
+  latestTurnText: enPermCard,
+  latestNonErrorTurnText: enPermCard,
+  hasTurnErrorDom: true,
+  hasModelThought: false,
+  turnPermHit: enPermCard,
+};
+assert.strictEqual(hasRealModelTurnOutput(enPermCur, 0, enPermCard), false);
+r = classifyAistudioPermissionFailure({
+  cur: enPermCur,
+  preCount: 0,
+  currentPerm: enPermCard,
+  netFailuresSlice: [],
+  sawActivity: true,
+  sawModelOutput: false,
+  submissionUnknown: false,
+});
+assert.strictEqual(r.reason, 'permission_denied');
+assert.strictEqual(r.submission_state, 'rejected');
+
+const zhPermPlusProse = zhPermCard + ' 这里是模型已经写出的正文结论';
+const zhPermProseCur = {
+  generating: false,
+  modelTurnCount: 1,
+  latestTurnText: zhPermPlusProse,
+  latestNonErrorTurnText: zhPermPlusProse,
+  hasTurnErrorDom: true,
+  hasModelThought: false,
+  turnPermHit: zhPermPlusProse,
+};
+assert.strictEqual(hasRealModelTurnOutput(zhPermProseCur, 0, zhPermPlusProse), true);
+r = classifyAistudioPermissionFailure({
+  cur: zhPermProseCur,
+  preCount: 0,
+  currentPerm: zhPermPlusProse,
+  currentBannerPerm: 'Failed to generate content: permission denied. Please try again.',
+  netFailuresSlice: [],
+  sawActivity: true,
+  sawModelOutput: false,
+  submissionUnknown: false,
+});
+assert.strictEqual(r.submission_state, 'unknown');
+
+// 21) Bare inline 权限遭拒 combined with fresh retryable English banner -> rejected
+const bareInlineWithBannerCur = {
+  generating: false,
+  modelTurnCount: 1,
+  latestTurnText: '权限遭拒。',
+  latestNonErrorTurnText: '',
+  hasTurnErrorDom: true,
+  hasModelThought: false,
+  turnPermHit: '权限遭拒。',
+};
+r = classifyAistudioPermissionFailure({
+  cur: bareInlineWithBannerCur,
+  preCount: 0,
+  currentPerm: '权限遭拒。',
+  currentBannerPerm: 'Failed to generate content: permission denied. Please try again.',
+  netFailuresSlice: [],
+  sawActivity: true,
+  sawModelOutput: false,
+  submissionUnknown: false,
+});
+assert.strictEqual(r.reason, 'permission_denied');
+assert.strictEqual(r.submission_state, 'rejected');
+
+// 22) Timestamp/elapsed-only UI chrome does NOT count as real model output, while prose mentioning duration DOES
+assert.strictEqual(hasRealModelTurnOutput({
+  modelTurnCount: 1,
+  latestNonErrorTurnText: '5:41 PM • 31.2s',
+  hasTurnErrorDom: true,
+  hasModelThought: false,
+}, 0), false);
+assert.strictEqual(hasRealModelTurnOutput({
+  modelTurnCount: 1,
+  latestNonErrorTurnText: '5:41 PM • 1m 12.3s',
+  hasTurnErrorDom: true,
+  hasModelThought: false,
+}, 0), false);
+assert.strictEqual(hasRealModelTurnOutput({
+  modelTurnCount: 1,
+  latestNonErrorTurnText: '31.2s',
+  hasTurnErrorDom: false,
+  hasModelThought: false,
+}, 0), false);
+assert.strictEqual(hasRealModelTurnOutput({
+  modelTurnCount: 1,
+  latestNonErrorTurnText: 'The latency is 31.2s',
+  hasTurnErrorDom: false,
+  hasModelThought: false,
+}, 0), true);
+
+// 23) Chinese quota limit notice -> no real output, rejected
+const zhQuotaCard = '已达到此模型的每日请求上限（将在17小时后重置）';
+const zhQuotaCur = {
+  generating: false,
+  modelTurnCount: 1,
+  latestTurnText: zhQuotaCard + ' 5:40 PM • 43.6s',
+  latestNonErrorTurnText: zhQuotaCard + ' 5:40 PM • 43.6s',
+  hasTurnErrorDom: true,
+  hasModelThought: false,
+  turnQuotaHit: zhQuotaCard,
+};
+assert.strictEqual(hasRealModelTurnOutput(zhQuotaCur, 0, zhQuotaCard), false);
+qr = classifyAistudioQuotaFailure({
+  cur: zhQuotaCur,
+  preCount: 0,
+  currentQuota: zhQuotaCard,
+  netFailuresSlice: [],
+  sawActivity: true,
+  sawModelOutput: false,
+  submissionUnknown: false,
+});
+assert.strictEqual(qr.submission_state, 'rejected');
+
+// 24) classifyGenerationError inside buildAiStudioInspectExpr matches service_unavailable / model_unavailable without hijacking permission denied or positive prose
+const genErrMatch = exprStr.match(/const classifyGenerationError = value => \{[\s\S]*?\n    \};/);
+assert(genErrMatch, 'classifyGenerationError not found in inspect expr');
+const classifyGenerationError = new Function(genErrMatch[0] + '\nreturn classifyGenerationError;')();
+assert.strictEqual(classifyGenerationError('Failed to generate content: service is unavailable. Please try again later.'), 'service_unavailable');
+assert.strictEqual(classifyGenerationError("Model isn't available right now. Please wait a minute and try again."), 'service_unavailable');
+assert.strictEqual(classifyGenerationError('Model is currently unavailable.'), 'service_unavailable');
+assert.strictEqual(classifyGenerationError('Model is available right now.'), '');
+assert.strictEqual(classifyGenerationError('Backend error handling in Swift'), '');
+assert.strictEqual(classifyGenerationError('Failed to generate content: permission denied. Please try again.'), '');
+assert.strictEqual(classifyGenerationError('An internal error has occurred.'), 'internal_error');
+
+// 25) ReDoS & unbounded-input resistance on TURN_META_ONLY_RE, stripTrailingTurnUiMeta & hasRealModelTurnOutput
+{
+  const evilInputs = [
+    '5:41 PM • 1s '.repeat(40) + '!',
+    '5:41 PM • 1s '.repeat(15) + '!',
+    ':'.repeat(2000) + '1s!',
+    ':'.repeat(200) + '1s!',
+  ];
+  const t0 = Date.now();
+  for (const s of evilInputs) {
+    assert.strictEqual(TURN_META_ONLY_RE.test(s), false);
+    assert(stripTrailingTurnUiMeta(s).length > 0);
+    assert.strictEqual(hasRealModelTurnOutput({
+      modelTurnCount: 1,
+      latestNonErrorTurnText: s,
+      hasTurnErrorDom: true,
+      hasModelThought: false,
+    }, 0), true);
+  }
+  assert(Date.now() - t0 < 200, 'ReDoS guard exceeded 200ms');
+}
+
+// 26) Chinese prefix + quota limit alignment on PURE_AISTUDIO_UI_ERROR_NOTICE_RE
+assert.strictEqual(PURE_AISTUDIO_UI_ERROR_NOTICE_RE.test('无法生成内容：已达到此模型的每日请求上限（将在17小时后重置）'), true);
+assert.strictEqual(PURE_AISTUDIO_UI_ERROR_NOTICE_RE.test('生成内容失败：每日限额。请稍后重试。'), true);
+
+// 27) DOM behavior of buildAiStudioInspectExpr: hasTurnErrorDom ignores action button/footer icons; permHit skips service_unavailable
+{
+  const vm = require('vm');
+  class El {
+    constructor(tag, { className = '', attrs = {}, text = '', children = [], rect = { width: 100, height: 24 }, style = {} } = {}) {
+      this.tagName = tag.toUpperCase();
+      this.className = className;
+      this.attrs = { ...attrs };
+      this._text = text;
+      this.children = [];
+      this.parentElement = null;
+      this.rect = rect;
+      this.style = { display: 'block', visibility: 'visible', opacity: '1', ...style };
+      this.hidden = false;
+      this.isConnected = true;
+      for (const c of children) this.append(c);
+    }
+    append(c) { c.parentElement = this; this.children.push(c); return c; }
+    remove() { if (this.parentElement) this.parentElement.children = this.parentElement.children.filter((x) => x !== this); }
+    cloneNode(deep) {
+      return new El(this.tagName, {
+        className: this.className,
+        attrs: this.attrs,
+        text: this._text,
+        children: deep ? this.children.map((c) => c.cloneNode(true)) : [],
+        rect: this.rect,
+        style: this.style,
+      });
+    }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+    getBoundingClientRect() { return this.rect; }
+    get innerText() { return this.children.length ? [this._text, ...this.children.map((c) => c.innerText)].filter(Boolean).join(' ') : this._text; }
+    get textContent() { return this.innerText; }
+    matches(sel) {
+      return sel.split(',').map((s) => s.trim()).filter(Boolean).some((part) => {
+        if (part.includes(' ')) {
+          const tokens = part.split(/\s+/);
+          if (!this.matches(tokens[tokens.length - 1])) return false;
+          let p = this.parentElement;
+          for (let i = tokens.length - 2; i >= 0; i--) {
+            while (p && !p.matches(tokens[i])) p = p.parentElement;
+            if (!p) return false;
+            p = p.parentElement;
+          }
+          return true;
+        }
+        let m = part.match(/^([a-z0-9-]+)?((?:\.[a-z0-9_-]+)*)((?:\[[^\]]+\])*)$/i);
+        if (!m) return false;
+        const [, tag, clsStr, attrStr] = m;
+        if (tag && this.tagName !== tag.toUpperCase()) return false;
+        if (clsStr) {
+          const classes = this.className.split(/\s+/).filter(Boolean);
+          for (const c of clsStr.slice(1).split('.')) {
+            if (!classes.includes(c)) return false;
+          }
+        }
+        if (attrStr) {
+          const re = /\[([a-z0-9_-]+)(?:(\*?=)"([^"]*)"(?:\s+i)?)?\]/gi;
+          let am;
+          while ((am = re.exec(attrStr)) !== null) {
+            const [, k, op, v] = am;
+            const actual = this.getAttribute(k);
+            if (actual == null) return false;
+            if (op === '=' && actual !== v) return false;
+            if (op === '*=' && !actual.toLowerCase().includes(v.toLowerCase())) return false;
+          }
+        }
+        return true;
+      });
+    }
+    closest(sel) { let n = this; while (n) { if (n.matches(sel)) return n; n = n.parentElement; } return null; }
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (n) => { for (const c of n.children) { if (c.matches(sel)) out.push(c); walk(c); } };
+      walk(this);
+      return out;
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  }
+  const runInspect = (doc) => vm.runInNewContext(exprStr, {
+    document: doc,
+    location: { href: 'https://' + 'aistudio.google.com/prompts/new_chat' },
+    getComputedStyle: (el) => el.style || {},
+    Array, Boolean, String, Number, RegExp,
+  });
+
+  // 27a) Normal reply with report/warning icons inside action button & turn footer MUST NOT set hasTurnErrorDom or abort
+  {
+    const doc = new El('DOCUMENT');
+    const turn = new El('MS-CHAT-TURN', {
+      attrs: { 'data-turn-role': 'Model' },
+      children: [
+        new El('DIV', { text: 'Backend error handling in Swift' }),
+        new El('DIV', {
+          className: 'actions-container',
+          children: [new El('BUTTON', { children: [new El('MAT-ICON', { text: 'report' })] })],
+        }),
+        new El('DIV', {
+          className: 'turn-footer',
+          children: [new El('SPAN', { className: 'material-symbols-outlined', text: 'warning' })],
+        }),
+      ],
+    });
+    doc.append(turn);
+    const snap = runInspect(doc);
+    assert.strictEqual(snap.hasTurnErrorDom, false);
+    assert.strictEqual(snap.generationError, null);
+    assert.strictEqual(snap.turnPermHit, '');
+    assert.strictEqual(hasRealModelTurnOutput(snap, 0), true);
+  }
+
+  // 27b) Banner + inline service_unavailable MUST route to generationError and NOT permHit/turnPermHit
+  {
+    const doc = new El('DOCUMENT');
+    doc.append(new El('DIV', { attrs: { role: 'alert' }, text: 'Failed to generate content: service is unavailable. Please try again later.' }));
+    doc.append(new El('MS-CHAT-TURN', {
+      attrs: { 'data-turn-role': 'Model' },
+      children: [
+        new El('SPAN', { className: 'material-symbols-outlined', text: 'error_outline' }),
+        new El('DIV', { text: 'Failed to generate content: service is unavailable. Please try again later.' }),
+      ],
+    }));
+    const snap = runInspect(doc);
+    assert.strictEqual(snap.hasTurnErrorDom, true);
+    assert.strictEqual(snap.generationError?.code, 'service_unavailable');
+    assert.strictEqual(snap.generationError?.scope, 'turn');
+    assert.strictEqual(snap.bannerPermHit, '');
+    assert.strictEqual(snap.turnPermHit, '');
+    assert.strictEqual(snap.permHit, '');
+  }
+
+  // 27c) Explicit permission denied banner MUST still hit bannerPermHit and NOT generationError
+  {
+    const doc = new El('DOCUMENT');
+    doc.append(new El('DIV', { attrs: { role: 'alert' }, text: 'Failed to generate content: permission denied. Please try again.' }));
+    const snap = runInspect(doc);
+    assert.strictEqual(snap.generationError, null);
+    assert(snap.bannerPermHit.includes('permission denied'));
+  }
+}
+
+// 28) settleAistudioGeneratingBeforeError preserves initialCur sawActivity/sawModelOutput & clamps deadline
+(async () => {
+  // 28a) initialCur had real model thought while generating=true; next cleared DOM to error card -> MUST stay unknown
+  {
+    const initialCur = {
+      generating: true,
+      modelTurnCount: 1,
+      latestTurnText: '',
+      latestNonErrorTurnText: '',
+      hasTurnErrorDom: false,
+      hasModelThought: true,
+    };
+    const nextCur = {
+      generating: false,
+      modelTurnCount: 1,
+      latestTurnText: '权限遭拒。请检查您的账号权限和项目设置。',
+      latestNonErrorTurnText: '权限遭拒。请检查您的账号权限和项目设置。',
+      hasTurnErrorDom: true,
+      hasModelThought: false,
+      turnPermHit: '权限遭拒。请检查您的账号权限和项目设置。',
+    };
+    const settled = await settleAistudioGeneratingBeforeError({
+      initialCur,
+      initialNotice: 'Failed to generate content: permission denied. Please try again.',
+      preCount: 0,
+      totalDeadline: Date.now() + 10000,
+      inspect: async () => nextCur,
+      sleepFn: async () => {},
+      sawActivity: false,
+      sawModelOutput: false,
+    });
+    assert.strictEqual(settled.sawActivity, true);
+    assert.strictEqual(settled.sawModelOutput, true);
+    const cls = classifyAistudioPermissionFailure({
+      cur: settled.snap,
+      preCount: 0,
+      currentPerm: settled.snap.turnPermHit,
+      currentBannerPerm: 'Failed to generate content: permission denied. Please try again.',
+      netFailuresSlice: [],
+      sawActivity: settled.sawActivity,
+      sawModelOutput: settled.sawModelOutput,
+      submissionUnknown: false,
+    });
+    assert.strictEqual(cls.submission_state, 'unknown');
+  }
+
+  // 28b) Tick 1: initialCur generating=true with bare permission denied; next flips generating=false -> sawActivity=true keeps submission_state=unknown
+  {
+    const settled = await settleAistudioGeneratingBeforeError({
+      initialCur: { generating: true, modelTurnCount: 0, latestTurnText: '', latestNonErrorTurnText: '', hasTurnErrorDom: false, hasModelThought: false },
+      initialNotice: 'permission denied',
+      preCount: 0,
+      totalDeadline: Date.now() + 10000,
+      inspect: async () => ({ generating: false, modelTurnCount: 0, latestTurnText: '', latestNonErrorTurnText: '', hasTurnErrorDom: false, hasModelThought: false }),
+      sleepFn: async () => {},
+      sawActivity: false,
+      sawModelOutput: false,
+    });
+    assert.strictEqual(settled.sawActivity, true);
+    assert.strictEqual(settled.sawModelOutput, false);
+    const cls = classifyAistudioPermissionFailure({
+      cur: settled.snap,
+      preCount: 0,
+      currentPerm: 'permission denied',
+      netFailuresSlice: [],
+      sawActivity: settled.sawActivity,
+      sawModelOutput: settled.sawModelOutput,
+      submissionUnknown: false,
+    });
+    assert.strictEqual(cls.submission_state, 'unknown');
+  }
+
+  // 28c) Zero-output pure retryable rejection settles cleanly to rejected, and clamps sleep/inspect timeouts to totalDeadline
+  {
+    const sleeps = [];
+    const inspectTimeouts = [];
+    const settled = await settleAistudioGeneratingBeforeError({
+      initialCur: { generating: true, modelTurnCount: 1, latestTurnText: '5:41 PM • 1.2s', latestNonErrorTurnText: '5:41 PM • 1.2s', hasTurnErrorDom: true, hasModelThought: false },
+      initialNotice: 'Failed to generate content: permission denied. Please try again.',
+      preCount: 0,
+      totalDeadline: Date.now() + 300,
+      inspect: async (t) => {
+        inspectTimeouts.push(t);
+        return { generating: false, modelTurnCount: 1, latestTurnText: '', latestNonErrorTurnText: '', hasTurnErrorDom: true, hasModelThought: false };
+      },
+      sleepFn: async (ms) => { sleeps.push(ms); },
+      sawActivity: false,
+      sawModelOutput: false,
+    });
+    assert.strictEqual(sleeps.length, 1);
+    assert(sleeps[0] > 0 && sleeps[0] <= 300, 'sleep must be clamped to totalDeadline');
+    assert.strictEqual(inspectTimeouts.length, 1);
+    assert(inspectTimeouts[0] >= 1 && inspectTimeouts[0] <= 300, 'inspect timeout must be clamped to totalDeadline');
+    assert.strictEqual(settled.sawModelOutput, false);
+    const cls = classifyAistudioPermissionFailure({
+      cur: settled.snap,
+      preCount: 0,
+      currentPerm: 'Failed to generate content: permission denied. Please try again.',
+      netFailuresSlice: [],
+      sawActivity: settled.sawActivity,
+      sawModelOutput: settled.sawModelOutput,
+      submissionUnknown: false,
+    });
+    assert.strictEqual(cls.submission_state, 'rejected');
+  }
+
+  console.log('ALL_28_CASES_OK');
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
 """
         proc = subprocess.run([node_bin, "-e", harness, str(worker_path)], capture_output=True, text=True, timeout=15)
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
-        self.assertIn("ALL_18_CASES_OK", proc.stdout)
+        self.assertIn("ALL_28_CASES_OK", proc.stdout)
 
     def test_delegate_live_tab_isolation_and_lifecycle_guards(self):
         wait_fn = self._function("waitForTarget")

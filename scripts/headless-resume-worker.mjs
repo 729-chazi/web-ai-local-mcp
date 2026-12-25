@@ -3614,7 +3614,7 @@ function buildAiStudioInspectExpr() {
       }
       return true;
     };
-    const quotaRe = /(?:quota\\s*exceeded|rate\\s*limit|resource\\s*exhausted|daily\\s*limit|too\\s*many\\s*requests|reached\\s*(?:your|the)\\s*limit|exceeded\\s*your\\s*current\\s*quota|超出配额|额度已用完|今日额度|请求过于频繁)/i;
+    const quotaRe = /(?:quota\\s*exceeded|rate\\s*limit|resource\\s*exhausted|daily\\s*limit|too\\s*many\\s*requests|reached\\s*(?:your|the)\\s*limit|exceeded\\s*your\\s*current\\s*quota|超出配额|额度已用完|今日额度|请求过于频繁|已达到(?:此模型的)?(?:每日|速率)?(?:请求)?上限|每日限额)/i;
     const errorBanners = Array.from(
       document.querySelectorAll(
         '[role="alert"], .mat-mdc-snack-bar-label, .error-message, ms-error-banner, mat-dialog-container'
@@ -3627,18 +3627,23 @@ function buildAiStudioInspectExpr() {
       .map((el) => (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim())
       .filter(Boolean);
     const quotaHit = errorBanners.find((t) => quotaRe.test(t)) || '';
-    const permRe = /(?:permission\\s*denied|权限遭拒|failed\\s*to\\s*generate\\s*content)/i;
-    const permHit = errorBanners.find((t) => permRe.test(t)) || '';
     // Match only short UI failure notices, never arbitrary model prose or
     // pasted code. The visible inline internal-error turn is not a quota hit.
     const classifyGenerationError = value => {
-      const text = String(value || '').replace(/\\s+/g,' ').replace(/^error(?:_outline)?\\s+/i,'').trim();
+      const text = String(value || '')
+        .replace(/\\s+/g, ' ')
+        .replace(/^error(?:_outline)?\\s+/i, '')
+        .replace(/^(?:failed\\s+to\\s+generate\\s+content|无法生成内容|生成内容失败)(?:\\s*[,，:：\\-]\\s*)/i, '')
+        .trim();
       if (text.length > 240 || text.startsWith('{') || text.startsWith('\`\`\`')) return '';
       if (/^(?:an internal error has occurred|internal server error|发生内部错误|内部错误)(?:[.!。！]|$)/i.test(text)) return 'internal_error';
-      if (/^(?:service unavailable|the service is temporarily unavailable|temporarily unavailable|backend error|服务暂不可用)(?:[.!。！]|$)/i.test(text)) return 'service_unavailable';
+      if (/^(?:service(?:\\s+is)?\\s+unavailable|the service is temporarily unavailable|temporarily unavailable|backend error|model\\s+(?:(?:isn['’]t|is\\s+not)\\s+available|is\\s+(?:currently\\s+)?unavailable)(?:\\s+right\\s+now)?|服务暂不可用|模型当前不可用)(?:[.!。！,，:：]|$)/i.test(text)) return 'service_unavailable';
       return '';
     };
     const bannerGenerationError = errorBanners.map(classifyGenerationError).find(Boolean) || '';
+    const permRe = /(?:permission\\s*denied|权限遭拒|failed\\s*to\\s*generate\\s*content)/i;
+    const explicitPermOnlyRe = /(?:permission\\s*denied|权限遭拒)/i;
+    const permHit = errorBanners.find((t) => permRe.test(t) && (!classifyGenerationError(t) || explicitPermOnlyRe.test(t))) || '';
 
     const composerSels = [
       'textarea[aria-label="Enter a prompt"]',
@@ -3711,7 +3716,9 @@ function buildAiStudioInspectExpr() {
         clone
           .querySelectorAll(
             'ms-thought-chunk, .thought-container, .thinking-container, [data-test-id*="thought" i], ' +
-              'mat-expansion-panel, .turn-footer, .actions-container, button, mat-icon, svg'
+              'mat-expansion-panel, .turn-footer, ms-turn-footer, .turn-timestamp, .model-run-time-pill, ' +
+              '[data-test-id*="timestamp" i], [data-test-id*="elapsed" i], .actions-container, button, ' +
+              'mat-icon, .material-symbols-outlined, .material-icons, svg'
           )
           .forEach((n) => n.remove());
         return (clone.innerText || clone.textContent || '').trim();
@@ -3725,7 +3732,9 @@ function buildAiStudioInspectExpr() {
         clone
           .querySelectorAll(
             'ms-thought-chunk, .thought-container, .thinking-container, [data-test-id*="thought" i], ' +
-              'mat-expansion-panel, .turn-footer, .actions-container, button, mat-icon, svg, ' +
+              'mat-expansion-panel, .turn-footer, ms-turn-footer, .turn-timestamp, .model-run-time-pill, ' +
+              '[data-test-id*="timestamp" i], [data-test-id*="elapsed" i], .actions-container, button, ' +
+              'mat-icon, .material-symbols-outlined, .material-icons, svg, ' +
               '.error-message, .turn-error, ms-error-banner, ms-error-message, [role="alert"]'
           )
           .forEach((n) => n.remove());
@@ -3780,8 +3789,10 @@ function buildAiStudioInspectExpr() {
     const visibleErrorNode = actuallyVisible;
     const hasTurnErrorDom = Boolean(latestTurnEl && (
       Array.from(latestTurnEl.querySelectorAll('.error-message, .turn-error, ms-error-banner, ms-error-message, [role="alert"]')).some(visibleErrorNode)
-      || Array.from(latestTurnEl.querySelectorAll('mat-icon')).some(ic =>
-        visibleErrorNode(ic) && /^(?:error|error_outline|warning)$/i.test((ic.innerText || ic.textContent || '').trim()))));
+      || Array.from(latestTurnEl.querySelectorAll('mat-icon, .material-symbols-outlined, .material-icons')).some(ic =>
+        visibleErrorNode(ic)
+        && !ic.closest('button, [role="button"], .turn-footer, ms-turn-footer, .actions-container, ms-thought-chunk, .thought-container, .thinking-container, mat-expansion-panel')
+        && /^(?:error|error_outline|warning|warning_amber|report)$/i.test((ic.innerText || ic.textContent || '').trim()))));
     const trimmedTurn = latestTurnText.trim();
     let inlineGenerationError = '';
     const visibleChatTurns = Array.from(document.querySelectorAll('ms-chat-turn')).filter(visibleErrorNode);
@@ -3813,7 +3824,10 @@ function buildAiStudioInspectExpr() {
       return latestChatTurn === latestTurnEl && hasTurnErrorDom && trimmedTurn
         && onlyUiError(trimmedTurn) ? trimmedTurn : '';
     };
-    const turnPermHit = turnSignal(permRe);
+    const rawTurnPermHit = turnSignal(permRe);
+    const turnPermHit = rawTurnPermHit && (!classifyGenerationError(rawTurnPermHit) || explicitPermOnlyRe.test(rawTurnPermHit))
+      ? rawTurnPermHit
+      : '';
     const turnQuotaHit = turnSignal(quotaRe);
     return {
       href,
@@ -3841,8 +3855,24 @@ function normalizeUiNoticeText(text) {
   return String(text || '').replace(/\s+/g, ' ').trim();
 }
 
+const TURN_META_ONLY_RE =
+  /^(?:[:：•·\s]+|[:：•·\s]*(?:\d{1,2}:\d{2}(?:\s*[AP]M)?(?:\s*[•·\-]\s*(?:\d+m\s*)?\d+(?:\.\d+)?\s*(?:s|ms|sec|secs))?|(?:\d+m\s*)?\d+(?:\.\d+)?\s*(?:s|ms|sec|secs))[:：•·\s]*)$/i;
+
+function stripTrailingTurnUiMeta(text) {
+  const norm = normalizeUiNoticeText(text);
+  if (!norm || norm.length >= 300) return norm;
+  if (TURN_META_ONLY_RE.test(norm)) return '';
+  return norm
+    .replace(
+      /(?:(?<=[.。!！?？:：•·])[:：•·\s]{0,16}(?:\d{1,2}:\d{2}(?:\s*[AP]M)?\s*[•·\-]\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?\s*(?:s|ms|sec|secs)|\s+\d{1,2}:\d{2}(?:\s*[AP]M)?\s*[•·\-]\s*(?:\d+m\s*)?\d+(?:\.\d+)?\s*(?:s|ms|sec|secs))$/i,
+      ''
+    )
+    .replace(/[\s:：•·]+$/, '')
+    .trim();
+}
+
 const PURE_AISTUDIO_UI_ERROR_NOTICE_RE =
-  /^(?:(?:error|error_outline)\s+)?(?:failed\s+to\s+generate\s+content(?:\s*[,，:：\-]\s*(?:permission\s+denied|the\s+caller\s+does\s+not\s+have\s+permission|quota\s+exceeded(?:\s*[:：\-]\s*you(?:'ve|\s+have)\s+reached\s+(?:your|the)\s+(?:daily|rate)?\s*limit(?:\s+of\s+requests)?(?:\s+for\s+this\s+model)?(?:\s*[（(]resets?\s+in\s+[\w\s\u4e00-\u9fff:：-]{1,36}[)）])?)?|rate\s+limit(?:\s+exceeded)?|resource\s+exhausted|权限遭拒|超出配额|额度已用完|今日额度已用完|请求过于频繁|资源已耗尽))?|permission\s+denied|权限遭拒|无法生成内容(?:\s*[,，:：\-]\s*(?:权限遭拒|超出配额|额度已用完))?|生成内容失败(?:\s*[,，:：\-]\s*(?:权限遭拒|超出配额|额度已用完))?|quota\s+exceeded(?:\s*[:：\-]\s*you(?:'ve|\s+have)\s+reached\s+(?:your|the)\s+(?:daily|rate)?\s*limit(?:\s+of\s+requests)?(?:\s+for\s+this\s+model)?(?:\s*[（(]resets?\s+in\s+[\w\s\u4e00-\u9fff:：-]{1,36}[)）])?)?|rate\s+limit(?:\s+exceeded)?|resource\s+exhausted|too\s+many\s+requests|you(?:'ve|\s+have)\s+(?:reached\s+(?:your|the)\s+(?:rate\s+|daily\s+)?limit(?:\s+of\s+requests)?(?:\s+for\s+this\s+model)?(?:\s*[（(]resets?\s+in\s+[\w\s\u4e00-\u9fff:：-]{1,36}[)）])?|exceeded\s+your\s+current\s+quota(?:\s*,?\s*please\s+check\s+your\s+plan(?:\s+and\s+billing\s+details)?)?)|超出配额|额度已用完|今日额度已用完|请求过于频繁)(?:[.,!，。！:：\s]*(?:please\s+(?:try\s+again(?:\s+later)?|select\s+a\s+different\s+model(?:\s*,?\s*or\s+try\s+again\s+(?:later|tomorrow))?)|try\s+again(?:\s+(?:later|tomorrow))?|请稍后重试|请重试|请切换(?:其他)?模型或明天再试))*[.,!，。！\s]*(?:\s+(?:close|dismiss))?$/i;
+  /^(?:(?:error|error_outline)\s+)?(?:failed\s+to\s+generate\s+content(?:\s*[,，:：\-]\s*(?:permission\s+denied|the\s+caller\s+does\s+not\s+have\s+permission|quota\s+exceeded(?:\s*[:：\-]\s*you(?:'ve|\s+have)\s+reached\s+(?:your|the)\s+(?:daily|rate)?\s*limit(?:\s+of\s+requests)?(?:\s+for\s+this\s+model)?(?:\s*[（(]resets?\s+in\s+[\w\s\u4e00-\u9fff:：-]{1,36}[)）])?)?|rate\s+limit(?:\s+exceeded)?|resource\s+exhausted|权限遭拒|超出配额|额度已用完|今日额度已用完|请求过于频繁|资源已耗尽|已达到(?:此模型的)?(?:每日|速率)?(?:请求)?上限(?:\s*[（(][\w\s\u4e00-\u9fff:：-]{1,36}[)）])?|每日限额))?|permission\s+denied|权限遭拒|(?:无法生成内容|生成内容失败)(?:\s*[,，:：\-]\s*(?:权限遭拒|超出配额|额度已用完|今日额度已用完|请求过于频繁|资源已耗尽|已达到(?:此模型的)?(?:每日|速率)?(?:请求)?上限(?:\s*[（(][\w\s\u4e00-\u9fff:：-]{1,36}[)）])?|每日限额))?|quota\s+exceeded(?:\s*[:：\-]\s*you(?:'ve|\s+have)\s+reached\s+(?:your|the)\s+(?:daily|rate)?\s*limit(?:\s+of\s+requests)?(?:\s+for\s+this\s+model)?(?:\s*[（(]resets?\s+in\s+[\w\s\u4e00-\u9fff:：-]{1,36}[)）])?)?|rate\s+limit(?:\s+exceeded)?|resource\s+exhausted|too\s+many\s+requests|you(?:'ve|\s+have)\s+(?:reached\s+(?:your|the)\s+(?:rate\s+|daily\s+)?limit(?:\s+of\s+requests)?(?:\s+for\s+this\s+model)?(?:\s*[（(]resets?\s+in\s+[\w\s\u4e00-\u9fff:：-]{1,36}[)）])?|exceeded\s+your\s+current\s+quota(?:\s*,?\s*please\s+check\s+your\s+plan(?:\s+and\s+billing\s+details)?)?)|超出配额|额度已用完|今日额度已用完|请求过于频繁|已达到(?:此模型的)?(?:每日|速率)?(?:请求)?上限(?:\s*[（(][\w\s\u4e00-\u9fff:：-]{1,36}[)）])?|每日限额)(?:[.,!，。！:：\s]*(?:please\s+(?:try\s+again(?:\s+later)?|select\s+a\s+different\s+model(?:\s*,?\s*or\s+try\s+again\s+(?:later|tomorrow))?|check\s+your\s+(?:account\s+)?permissions?(?:\s+and\s+project\s+settings)?)|try\s+again(?:\s+(?:later|tomorrow))?|请稍后重试|请重试|请切换(?:其他)?模型或明天再试|请检查您的账号权限(?:和项目设置)?))*[.,!，。！\s]*(?:\s+(?:close|dismiss))?$/i;
 
 function hasRealModelTurnOutput(cur, preCount, extraNotice = '') {
   if (!cur || Number(cur.modelTurnCount || 0) <= Number(preCount || 0)) return false;
@@ -3850,35 +3880,86 @@ function hasRealModelTurnOutput(cur, preCount, extraNotice = '') {
   const rawNonError = cur.latestNonErrorTurnText !== undefined ? cur.latestNonErrorTurnText : cur.latestTurnText;
   const normText = normalizeUiNoticeText(rawNonError);
   if (!normText) return false;
+  if (normText.length >= 300) return true;
+  if (TURN_META_ONLY_RE.test(normText)) return false;
+  const strippedText = stripTrailingTurnUiMeta(normText);
+  if (!strippedText) return false;
   // 仅在当前回合明确带有错误 DOM、文本在 UI 提示长度上限内且严格匹配首尾锚定的纯 UI 报错提示、
-  // 且与捕获到的 UI 报错提示完全一致时，才视作纯报错而非模型回复（阻断 mat-icon 兜底路径下混入模型正文）
-  if (cur.hasTurnErrorDom && normText.length < 240 && PURE_AISTUDIO_UI_ERROR_NOTICE_RE.test(normText)) {
+  // 且与捕获到的 UI 报错提示（剥离尾部时间戳后）完全一致时，才视作纯报错而非模型回复（阻断 mat-icon 兜底路径下混入模型正文）
+  if (cur.hasTurnErrorDom && strippedText.length < 240 && PURE_AISTUDIO_UI_ERROR_NOTICE_RE.test(strippedText)) {
     const notices = [cur.turnPermHit, cur.turnQuotaHit, extraNotice]
-      .map(normalizeUiNoticeText)
+      .map(stripTrailingTurnUiMeta)
       .filter(Boolean);
-    if (notices.some((n) => normText === n)) return false;
+    if (notices.some((n) => strippedText === n)) return false;
   }
   return true;
+}
+
+async function settleAistudioGeneratingBeforeError({
+  initialCur,
+  initialNotice = '',
+  preCount = 0,
+  totalDeadline,
+  inspect,
+  sleepFn = sleep,
+  sawActivity = false,
+  sawModelOutput = false,
+}) {
+  let snap = initialCur;
+  let activity = Boolean(sawActivity);
+  let modelOutput = Boolean(sawModelOutput);
+  const observe = (candidate) => {
+    if (!candidate) return;
+    if (candidate.generating || Number(candidate.modelTurnCount || 0) > Number(preCount || 0)) {
+      activity = true;
+    }
+    if (hasRealModelTurnOutput(candidate, preCount, initialNotice)) {
+      modelOutput = true;
+    }
+  };
+  observe(initialCur);
+  for (let s = 0; s < 4 && snap?.generating && Date.now() < totalDeadline; s++) {
+    const waitMs = Math.min(900, Math.max(0, totalDeadline - Date.now()));
+    if (waitMs > 0) await sleepFn(waitMs);
+    if (Date.now() >= totalDeadline) break;
+    let next = null;
+    try {
+      next = await inspect(Math.min(5000, Math.max(1, totalDeadline - Date.now())));
+    } catch {
+      break;
+    }
+    if (!next) break;
+    snap = next;
+    observe(next);
+    if (!next.generating) break;
+  }
+  return { snap, sawActivity: activity, sawModelOutput: modelOutput };
 }
 
 function classifyAistudioPermissionFailure({
   cur,
   preCount,
   currentPerm,
+  currentBannerPerm = '',
   netFailuresSlice = [],
   sawActivity = false,
   sawModelOutput = false,
   submissionUnknown = false,
 }) {
   const permText = String(currentPerm || '');
+  const bannerPermText = String(currentBannerPerm || '');
+  const combinedPermText = [permText, bannerPermText].filter(Boolean).join(' | ');
   const hasAuthHttpError = (netFailuresSlice || []).some(
     (f) =>
       (f?.status === 401 || f?.status === 403) &&
       /(?:generateaccesstoken|streamgeneratecontent|generatecontent)/i.test(String(f?.url || ''))
   );
-  const denied = /permission\s*denied|权限遭拒/i.test(permText) || hasAuthHttpError;
+  const denied = /permission\s*denied|权限遭拒/i.test(combinedPermText) || hasAuthHttpError;
   const noModelReply = !sawModelOutput && !hasRealModelTurnOutput(cur, preCount, permText);
-  const explicitRetryableDenial = /please\s+try\s+again|请重试/i.test(permText) || hasAuthHttpError;
+  const explicitRetryableDenial =
+    /(?:please\s+try\s+again|请重试|请检查您的账号权限(?:和项目设置)?|please\s+check\s+your\s+(?:account\s+)?permissions?(?:\s+and\s+project\s+settings)?)/i.test(
+      combinedPermText
+    ) || hasAuthHttpError;
   const hadActivity = Boolean(
     sawActivity || (cur && Number(cur.modelTurnCount || 0) > Number(preCount || 0))
   );
@@ -3911,7 +3992,7 @@ function classifyAistudioQuotaFailure({
   );
   const noModelReply = !sawModelOutput && !hasRealModelTurnOutput(cur, preCount, quotaText);
   const explicitQuotaRejection =
-    /(?:failed\s+to\s+generate\s+content|quota\s*exceeded|daily\s*limit|rate\s*limit|resource\s*exhausted|too\s*many\s*requests|reached\s*(?:your|the)\s*limit|exceeded\s*your\s*current\s*quota|超出配额|额度已用完|今日额度|请求过于频繁)/i.test(
+    /(?:failed\s+to\s+generate\s+content|quota\s*exceeded|daily\s*limit|rate\s*limit|resource\s*exhausted|too\s*many\s*requests|reached\s*(?:your|the)\s*limit|exceeded\s*your\s*current\s*quota|超出配额|额度已用完|今日额度|请求过于频繁|已达到(?:此模型的)?(?:每日|速率)?(?:请求)?上限|每日限额)/i.test(
       quotaText
     ) || hasQuotaHttpError;
   const hadActivity = Boolean(
@@ -4700,12 +4781,29 @@ async function sendAistudioTurn({
   const beforeBanner = {Perm: bannerSignal(beforeTurn,'Perm'), Quota: bannerSignal(beforeTurn,'Quota')};
   const beforeInline = {Perm: turnSignal(beforeTurn,'Perm'), Quota: turnSignal(beforeTurn,'Quota')};
   const cleared = {Perm: !beforeBanner.Perm, Quota: !beforeBanner.Quota};
-  const currentSignal = (snapshot, kind) => {
-    const banner = bannerSignal(snapshot,kind);
-    const inline = turnSignal(snapshot,kind);
+  const readSignal = (snapshot, kind) => {
+    const banner = bannerSignal(snapshot, kind);
+    const inline = turnSignal(snapshot, kind);
     if (!banner) cleared[kind] = true;
-    if (inline && (inline !== beforeInline[kind] || snapshot.modelTurnCount > preCount)) return inline;
-    return banner && (banner !== beforeBanner[kind] || cleared[kind]) ? banner : '';
+    const freshBanner = banner && (banner !== beforeBanner[kind] || cleared[kind]) ? banner : '';
+    const freshInline = inline && (inline !== beforeInline[kind] || snapshot.modelTurnCount > preCount) ? inline : '';
+    return { primary: freshInline || freshBanner, banner: freshBanner, inline: freshInline };
+  };
+  // Toast/card errors can render 1-2 frames before Angular flips Stop back to Run; wait briefly for generating to settle.
+  const settleGeneratingBeforeErrorReturn = async (initialCur, initialNotice = '') => {
+    const settled = await settleAistudioGeneratingBeforeError({
+      initialCur,
+      initialNotice,
+      preCount,
+      totalDeadline,
+      inspect: (timeoutMs) => cdp.evalJs(inspectExpr, timeoutMs),
+      sawActivity,
+      sawModelOutput,
+    });
+    lastCur = settled.snap;
+    sawActivity = settled.sawActivity;
+    sawModelOutput = settled.sawModelOutput;
+    return settled.snap;
   };
   const startGraceDeadline = Math.min(totalDeadline, Date.now() + 25000);
   while (!isTimedOut()) {
@@ -4743,13 +4841,17 @@ async function sendAistudioTurn({
     const mediaStatus = await handleMediaTermsDialog(cdp);
     if (isTimedOut()) break;
     if (mediaStatus === 'blocked') return { ...MEDIA_TERMS_FAILURE, failure_stage: 'attachments', submission_state: 'unknown' };
-    const currentQuota = currentSignal(cur,'Quota');
-    const currentPerm = currentSignal(cur,'Perm');
+    const quotaSig = readSignal(cur, 'Quota');
+    const permSig = readSignal(cur, 'Perm');
+    const currentQuota = quotaSig.primary;
+    const currentPerm = permSig.primary;
     if (currentQuota) {
+      cur = await settleGeneratingBeforeErrorReturn(cur, currentQuota);
+      const settledQuota = readSignal(cur, 'Quota').primary || currentQuota;
       const classifiedQuota = classifyAistudioQuotaFailure({
         cur,
         preCount,
-        currentQuota,
+        currentQuota: settledQuota,
         netFailuresSlice: netFailures.slice(netStart),
         sawActivity,
         sawModelOutput,
@@ -4758,17 +4860,22 @@ async function sendAistudioTurn({
       return { ok: false, reason: 'quota_exceeded', failure_stage: 'quota',
         failure_observed_after_ms: Math.max(0,Date.now()-turnStartedAt),
         submission_state: classifiedQuota.submission_state,
-        error: `AI Studio 网页端配额受限：${currentQuota}` };
+        error: `AI Studio 网页端配额受限：${settledQuota}` };
     }
     if (currentPerm) {
       const observedAt = Math.max(0,Date.now()-turnStartedAt);
+      cur = await settleGeneratingBeforeErrorReturn(cur, currentPerm);
+      const settledPermSig = readSignal(cur, 'Perm');
+      const finalPerm = settledPermSig.primary || currentPerm;
+      const finalBannerPerm = settledPermSig.banner || permSig.banner;
       const evidence = await captureAistudioEvidence(cdp, accountId, netFailures);
       // 页面上的「Failed to generate content」不一定是权限问题：只有原文写明 permission denied
       // 或网络记录里有 401/403 才叫权限遭拒，其余如实报「生成失败」加页面原文
       const classified = classifyAistudioPermissionFailure({
         cur,
         preCount,
-        currentPerm,
+        currentPerm: finalPerm,
+        currentBannerPerm: finalBannerPerm,
         netFailuresSlice: netFailures.slice(netStart),
         sawActivity,
         sawModelOutput,
@@ -4780,8 +4887,8 @@ async function sendAistudioTurn({
         failure_stage: 'generation', failure_observed_after_ms: observedAt,
         submission_state: classified.submission_state,
         error: classified.denied
-          ? `AI Studio 账号 ${accountId} 权限遭拒：${currentPerm}${evidence}`
-          : `AI Studio 账号 ${accountId} 生成失败（页面原文）：${currentPerm}${evidence}`,
+          ? `AI Studio 账号 ${accountId} 权限遭拒：${finalPerm}${evidence}`
+          : `AI Studio 账号 ${accountId} 生成失败（页面原文）：${finalPerm}${evidence}`,
       };
     }
     const pageError = cur.generationError;
