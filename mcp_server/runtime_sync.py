@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import py_compile
+import re
 import secrets
 import shutil
 import stat
@@ -65,6 +66,64 @@ RUNTIME_SYNC_ALLOWLIST: frozenset[str] = frozenset(
     }
 )
 
+# Controlled single-level subdirectory sync rules: (dir_rel_prefix, required_suffix).
+# Only plain non-hidden filenames directly inside these directories are allowed.
+RUNTIME_SYNC_DIR_RULES: tuple[tuple[str, str], ...] = (
+    ("mcp_server", ".py"),
+    ("orchestrator", ".py"),
+    ("scripts/worker", ".mjs"),
+)
+_SAFE_CHILD_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
+def is_allowed_sync_relpath(rel_path: str) -> bool:
+    """Return True iff rel_path matches RUNTIME_SYNC_ALLOWLIST or a controlled subdir rule."""
+    rel = str(rel_path or "").strip().replace("\\", "/")
+    if not rel or rel.startswith("/") or ".." in Path(rel).parts:
+        return False
+    if rel in RUNTIME_SYNC_ALLOWLIST:
+        return True
+    for dir_prefix, suffix in RUNTIME_SYNC_DIR_RULES:
+        prefix = f"{dir_prefix}/"
+        if rel.startswith(prefix):
+            child = rel[len(prefix) :]
+            if "/" not in child and child.endswith(suffix) and _SAFE_CHILD_NAME_RE.match(child):
+                return True
+    return False
+
+
+def discover_sync_files(src_root: Path | None = None) -> list[str]:
+    """Return sorted allowlisted files plus any valid regular files in controlled subdirs."""
+    items: set[str] = set(RUNTIME_SYNC_ALLOWLIST)
+    if src_root is not None:
+        for dir_prefix, suffix in RUNTIME_SYNC_DIR_RULES:
+            sub = src_root / dir_prefix
+            if sub.is_symlink() or not sub.is_dir():
+                continue
+            try:
+                for child in sub.iterdir():
+                    name = child.name
+                    if not name.endswith(suffix) or not _SAFE_CHILD_NAME_RE.match(name):
+                        continue
+                    rel = f"{dir_prefix}/{name}"
+                    if is_allowed_sync_relpath(rel):
+                        items.add(rel)
+            except OSError:
+                continue
+    return sorted(items)
+
+
+def iter_runtime_python_files(runtime_dir: Path) -> list[Path]:
+    """Return existing allowlisted Python files under runtime_dir for pre-restart syntax checks."""
+    out: list[Path] = []
+    for rel in discover_sync_files(runtime_dir):
+        if not rel.endswith(".py"):
+            continue
+        p = runtime_dir / rel
+        if p.is_file() and not p.is_symlink():
+            out.append(p)
+    return out
+
 
 def resolve_sync_source_dir(
     runtime_dir: Path,
@@ -111,10 +170,11 @@ def resolve_sync_source_dir(
 
 def select_sync_files(
     requested_files: list[str] | None,
+    src_root: Path | None = None,
 ) -> tuple[list[str], str | None, str]:
-    """Validate requested relative paths strictly against RUNTIME_SYNC_ALLOWLIST."""
+    """Validate requested relative paths strictly against allowlist & controlled subdir rules."""
     if requested_files is None:
-        return sorted(RUNTIME_SYNC_ALLOWLIST), None, ""
+        return discover_sync_files(src_root), None, ""
     if not isinstance(requested_files, list) or not requested_files:
         return [], "invalid_file", "files 必须是非空相对路径列表。"
 
@@ -124,7 +184,7 @@ def select_sync_files(
         if not isinstance(item, str):
             return [], "invalid_file", "files 中存在非字符串路径。"
         rel = item.strip().replace("\\", "/")
-        if rel not in RUNTIME_SYNC_ALLOWLIST:
+        if not is_allowed_sync_relpath(rel):
             return [], "invalid_file", f"文件不在运行时同步白名单中：{rel or '<empty>'}"
         if rel not in seen:
             seen.add(rel)
@@ -227,7 +287,7 @@ def sync_runtime_files(
     if err_code or src_root is None:
         return {"ok": False, "error": err_code or "source_invalid", "message": err_msg}
 
-    selected, file_err, file_msg = select_sync_files(requested_files)
+    selected, file_err, file_msg = select_sync_files(requested_files, src_root=src_root)
     if file_err:
         return {"ok": False, "error": file_err, "message": file_msg}
 

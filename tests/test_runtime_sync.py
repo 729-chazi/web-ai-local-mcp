@@ -140,6 +140,47 @@ class TestRuntimeSync(unittest.TestCase):
             self.assertEqual(res["updated"], ["server.py"])
             self.assertEqual((dst / "server.py").read_text(encoding="utf-8"), "SERVER_VERSION = '2.8.3'\n")
 
+    def test_controlled_subdir_rules_sync_new_modules_and_block_abuse(self):
+        from mcp_server.runtime_sync import is_allowed_sync_relpath, iter_runtime_python_files
+
+        for allowed in (
+            "mcp_server/soft_cooldown.py",
+            "orchestrator/new_rule.py",
+            "scripts/worker/cdp-client.mjs",
+        ):
+            self.assertTrue(is_allowed_sync_relpath(allowed), allowed)
+
+        for forbidden in (
+            "mcp_server/.env",
+            "mcp_server/.hidden.py",
+            "mcp_server/sub/nested.py",
+            "scripts/worker/hack.sh",
+            "scripts/worker/../evil.mjs",
+            "scripts/worker/nested/a.mjs",
+        ):
+            self.assertFalse(is_allowed_sync_relpath(forbidden), forbidden)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src, dst = self._make_pair(tmpdir)
+            (src / "mcp_server").mkdir()
+            (src / "mcp_server" / "soft_cooldown.py").write_text("TTL = 600\n", encoding="utf-8")
+            (src / "scripts" / "worker").mkdir(parents=True)
+            (src / "scripts" / "worker" / "cdp-client.mjs").write_text("export const ok = true;\n", encoding="utf-8")
+
+            res = sync_runtime_files(dst, source_dir=str(src))
+            self.assertTrue(res["ok"], res)
+            self.assertIn("mcp_server/soft_cooldown.py", res["updated"])
+            self.assertIn("scripts/worker/cdp-client.mjs", res["updated"])
+            self.assertEqual((dst / "mcp_server" / "soft_cooldown.py").read_text(encoding="utf-8"), "TTL = 600\n")
+            self.assertEqual(
+                (dst / "scripts" / "worker" / "cdp-client.mjs").read_text(encoding="utf-8"),
+                "export const ok = true;\n",
+            )
+
+            py_files = {p.relative_to(dst).as_posix() for p in iter_runtime_python_files(dst)}
+            self.assertIn("server.py", py_files)
+            self.assertIn("mcp_server/soft_cooldown.py", py_files)
+
 
 if __name__ == "__main__":
     unittest.main()

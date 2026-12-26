@@ -2067,27 +2067,20 @@ async def activity_restart_server(request: Request) -> JSONResponse:
         return JSONResponse({"ok": False, "error": "delegate_io_active",
             "running_count": max(_delegate_io_active(),worker_rpc_pending_count()), "message": "网页委派仍在执行或收尾，暂不能安全热重启。"}, status_code=409)
 
-    # Syntax preflight across core modules before execv so a broken file never kills the live server
+    # Syntax preflight across all allowlisted runtime Python modules before execv
+    # so a broken file never kills the live server.
     try:
         import py_compile
+        from mcp_server.runtime_sync import iter_runtime_python_files
 
-        for mod_path in (
-            _START_SCRIPT,
-            str(BASE_DIR / "activity_monitor.py"),
-            str(BASE_DIR / "activity_scope.py"),
-            str(BASE_DIR / "delegate_records.py"),
-            str(BASE_DIR / "task_bus.py"),
-            str(BASE_DIR / "skills_scanner.py"),
-            str(BASE_DIR / "safety.py"),
-            str(BASE_DIR / "secrets_guard.py"),
-            str(BASE_DIR / "project_memory.py"),
-            str(BASE_DIR / "code_outline.py"),
-            str(BASE_DIR / "local_subagent.py"),
-            str(BASE_DIR / "interactive_handoff.py"),
-            str(BASE_DIR / "headless_resume.py"),
-            str(BASE_DIR / "remote_view.py"),
-            str(BASE_DIR / "mcp_server" / "runtime_sync.py"),
-        ):
+        preflight_paths: list[str] = [_START_SCRIPT]
+        seen_preflight = {str(Path(_START_SCRIPT).resolve())} if Path(_START_SCRIPT).exists() else set()
+        for p in iter_runtime_python_files(BASE_DIR):
+            key = str(p.resolve())
+            if key not in seen_preflight:
+                seen_preflight.add(key)
+                preflight_paths.append(str(p))
+        for mod_path in preflight_paths:
             if Path(mod_path).is_file():
                 py_compile.compile(mod_path, doraise=True)
     except Exception as exc:
