@@ -355,11 +355,16 @@ def build_context_pack(
         if callers:
             caller_summary = "\n".join(f"- {c}" for c in callers)
             candidates.append((2, "callers", "", 0, 0, "### 上游调用点列表（codegraph）", redact_secrets(caller_summary)))
+            root_resolved = project_root.resolve()
             for hit in callers[:4]:
                 m = _CALLER_HIT_RE.match(hit)
                 if not m:
                     continue
                 cf = (project_root / m.group("file")).resolve()
+                try:
+                    cf.relative_to(root_resolved)
+                except ValueError:
+                    continue
                 cline = int(m.group("line"))
                 loaded = _load_file(cf)
                 if loaded is None:

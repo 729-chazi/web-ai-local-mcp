@@ -749,14 +749,16 @@ def read_memory_content(entry: MemoryEntry) -> str:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(str(entry.file_path), flags)
     try:
-        with os.fdopen(fd, "rb") as f:
+        f = os.fdopen(fd, "rb")
+        fd = -1  # ownership transferred to file object
+        with f:
             raw = f.read(_MAX_MEMORY_READ_BYTES + 1)
-    except Exception:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-        raise
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     truncated = len(raw) > _MAX_MEMORY_READ_BYTES
     body_bytes = raw[:_MAX_MEMORY_READ_BYTES]
     text = body_bytes.decode("utf-8", errors="ignore" if truncated else "replace")

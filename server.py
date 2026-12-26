@@ -1277,8 +1277,8 @@ async def activity_events(request: Request) -> JSONResponse:
         sessions = list(by_group.values())
     if not can_edit:
         events = [dict(ev, can_rollback=False) for ev in events]
-    running_jobs = _get_running_bg_jobs_summary()
-    pending_approvals = _get_pending_approvals_summary()
+    running_jobs = _get_running_bg_jobs_summary() if can_edit else []
+    pending_approvals = _get_pending_approvals_summary() if can_edit else []
     swarm_snap = get_swarm_snapshot()
     live_summary = await asyncio.to_thread(
         build_live_summary,
@@ -1287,6 +1287,12 @@ async def activity_events(request: Request) -> JSONResponse:
         pending_approvals,
         swarm_snap,
     )
+    watcher_snap = get_watcher_snapshot()
+    if not can_edit:
+        watcher_snap = {
+            "connected": bool(watcher_snap.get("connected")),
+            "paused": bool(watcher_snap.get("paused")),
+        }
     access_mode = "local" if is_local else ("lan_edit" if is_lan_edit else "readonly")
     return JSONResponse(
         {
@@ -1302,7 +1308,7 @@ async def activity_events(request: Request) -> JSONResponse:
                 j for j in running_jobs if j.get("session_id") == session_id
             ],
             "pending_approvals": pending_approvals,
-            "watcher": get_watcher_snapshot(),
+            "watcher": watcher_snap,
             "high_risk_confirm": get_high_risk_confirm(),
             "live_summary": live_summary,
             "permission_mode": get_permission_mode(),
@@ -1467,15 +1473,17 @@ async def activity_watcher_handoff_prepare(request: Request) -> JSONResponse:
     if not isinstance(payload, dict):
         payload = {}
     title = str(payload.get("title") or "").strip()[:120]
-    gate_sid = get_latest_active_gate_sid()
+    req_sid = str(payload.get("session_id") or "").strip()[:120]
+    gate_sid = req_sid or get_latest_active_gate_sid()
     saved_proj = await asyncio.to_thread(
         auto_save_compact_handoff,
         gate_sid=gate_sid,
         title_hint=title,
         reason="一键换新窗自动保存接力快照",
     )
-    reset_session_budget()
-    reset_read_cache()
+    if gate_sid:
+        reset_session_budget(gate_sid)
+        reset_read_cache(gate_sid)
     return JSONResponse({
         "ok": True,
         "saved": bool(saved_proj),
@@ -2233,26 +2241,17 @@ async def activity_sync_runtime(request: Request) -> JSONResponse:
                     return JSONResponse(result, status_code=200)
             try:
                 import py_compile
+                from mcp_server.runtime_sync import iter_runtime_python_files
 
-                for mod_path in (
-                    _START_SCRIPT,
-                    str(BASE_DIR / "activity_monitor.py"),
-                    str(BASE_DIR / "activity_scope.py"),
-                    str(BASE_DIR / "delegate_records.py"),
-                    str(BASE_DIR / "task_bus.py"),
-                    str(BASE_DIR / "skills_scanner.py"),
-                    str(BASE_DIR / "safety.py"),
-                    str(BASE_DIR / "secrets_guard.py"),
-                    str(BASE_DIR / "project_memory.py"),
-                    str(BASE_DIR / "code_outline.py"),
-                    str(BASE_DIR / "local_subagent.py"),
-                    str(BASE_DIR / "interactive_handoff.py"),
-                    str(BASE_DIR / "headless_resume.py"),
-                    str(BASE_DIR / "remote_view.py"),
-                    str(BASE_DIR / "mcp_server" / "runtime_sync.py"),
-                ):
-                    if Path(mod_path).is_file():
-                        py_compile.compile(mod_path, doraise=True)
+                py_files = [Path(_START_SCRIPT), *iter_runtime_python_files(BASE_DIR)]
+                seen_py: set[str] = set()
+                for mod_path in py_files:
+                    key = str(mod_path.resolve())
+                    if key in seen_py:
+                        continue
+                    seen_py.add(key)
+                    if mod_path.is_file():
+                        py_compile.compile(str(mod_path), doraise=True)
             except Exception as exc:
                 result["restarting"] = False
                 result["restart_error"] = f"重启前语法检查未通过：{exc}"
@@ -6520,6 +6519,10 @@ def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: 
     old_content = ""
     old_raw_bytes: bytes | None = None
     with _get_file_lock(target):
+        if is_protected_write_path(target):
+            return f"安全拦截：禁止写入系统目录：{target}"
+        if is_protected_secret_file(target):
+            return f"安全拦截：禁止修改或覆盖隔离密钥文件：{target}"
         existed = target.is_file()
         if existed and not overwrite:
             return f"错误：文件已存在且 overwrite=False：{target}"
@@ -8936,19 +8939,30 @@ async def run_command(
                         delete=False,
                     )
                     log_path = log_fp.name
-                    init_out = out_sink.snapshot_bytes()
-                    init_err = err_sink.snapshot_bytes()
-                    if init_out:
-                        log_fp.write(init_out)
-                    if init_err:
-                        if init_out and not init_out.endswith(b"\n"):
-                            log_fp.write(b"\n")
-                        log_fp.write(init_err)
-                    log_fp.flush()
-                    file_lock = threading.Lock()
-                    init_total = len(init_out) + len(init_err)
-                    out_sink.attach_log_file(log_fp, file_lock, initial_bytes=init_total)
-                    err_sink.attach_log_file(log_fp, file_lock, initial_bytes=init_total)
+                    try:
+                        init_out = out_sink.snapshot_bytes()
+                        init_err = err_sink.snapshot_bytes()
+                        if init_out:
+                            log_fp.write(init_out)
+                        if init_err:
+                            if init_out and not init_out.endswith(b"\n"):
+                                log_fp.write(b"\n")
+                            log_fp.write(init_err)
+                        log_fp.flush()
+                        file_lock = threading.Lock()
+                        init_total = len(init_out) + len(init_err)
+                        out_sink.attach_log_file(log_fp, file_lock, initial_bytes=init_total)
+                        err_sink.attach_log_file(log_fp, file_lock, initial_bytes=init_total)
+                    except Exception:
+                        try:
+                            log_fp.close()
+                        except OSError:
+                            pass
+                        try:
+                            os.unlink(log_path)
+                        except OSError:
+                            pass
+                        raise
 
                     now_wall = time.time()
                     now_mono = time.monotonic()
@@ -12341,10 +12355,16 @@ _PROXY_HEADER_NAMES = frozenset(
         b"cf-connecting-ip",
         b"cf-ray",
         b"cf-visitor",
+        b"tailscale-user-login",
+        b"tailscale-user-name",
+        b"tailscale-user-profile-pic",
         b"x-forwarded-for",
         b"x-forwarded-host",
+        b"x-forwarded-proto",
         b"x-real-ip",
+        b"true-client-ip",
         b"forwarded",
+        b"via",
     }
 )
 

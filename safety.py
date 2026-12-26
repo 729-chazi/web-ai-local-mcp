@@ -675,7 +675,7 @@ def _check_power_segments(command: str, _depth: int = 0) -> str | None:
     return None
 
 
-def _check_rm_segments(command: str, cwd: Path) -> str | None:
+def _check_rm_segments(command: str, cwd: Path, _depth: int = 0) -> str | None:
     segments = _split_top_level_segments(command)
     for seg in segments:
         seg = seg.strip().lstrip("($` ").rstrip(")` ")
@@ -691,16 +691,156 @@ def _check_rm_segments(command: str, cwd: Path) -> str | None:
         idx = 0
         while idx < len(tokens):
             tok = tokens[idx]
-            if tok in {"command", "env", "nohup"} or (
-                "=" in tok and not tok.startswith("-") and not tok.startswith("/")
-            ):
+            if "=" in tok and not tok.startswith("-") and not tok.startswith("/"):
                 idx += 1
+                continue
+            wrapper = Path(tok.lstrip("\\")).name
+            if wrapper == "command":
+                idx += 1
+                while idx < len(tokens) and tokens[idx].startswith("-"):
+                    flag = tokens[idx]
+                    idx += 1
+                    if flag == "--":
+                        break
+                continue
+            if wrapper in {"nohup", "time"}:
+                idx += 1
+                if idx < len(tokens) and tokens[idx] == "--":
+                    idx += 1
+                continue
+            if wrapper == "exec":
+                idx += 1
+                while idx < len(tokens) and tokens[idx].startswith("-"):
+                    flag = tokens[idx]
+                    idx += 1
+                    if flag == "--":
+                        break
+                    if flag == "-a" and idx < len(tokens):
+                        idx += 1
+                continue
+            if wrapper == "env":
+                idx += 1
+                while idx < len(tokens):
+                    etok = tokens[idx]
+                    if etok == "--":
+                        idx += 1
+                        break
+                    if etok in {"-u", "-C", "-S", "--unset", "--chdir", "--split-string"}:
+                        idx += 2
+                        continue
+                    if etok.startswith("-") or ("=" in etok and not etok.startswith("/")):
+                        idx += 1
+                        continue
+                    break
+                continue
+            if wrapper == "nice":
+                idx += 1
+                while idx < len(tokens) and tokens[idx].startswith("-"):
+                    flag = tokens[idx]
+                    idx += 1
+                    if flag == "--":
+                        break
+                    if flag in {"-n", "--adjustment"} and idx < len(tokens):
+                        idx += 1
+                continue
+            if wrapper == "timeout":
+                idx += 1
+                while idx < len(tokens) and tokens[idx].startswith("-"):
+                    flag = tokens[idx]
+                    idx += 1
+                    if flag == "--":
+                        break
+                    if flag in {"-k", "-s", "--kill-after", "--signal"} and idx < len(tokens):
+                        idx += 1
+                if idx < len(tokens):
+                    idx += 1  # skip positional duration
+                continue
+            if wrapper == "stdbuf":
+                idx += 1
+                while idx < len(tokens) and tokens[idx].startswith("-"):
+                    flag = tokens[idx]
+                    idx += 1
+                    if flag == "--":
+                        break
+                    if flag in {"-i", "-o", "-e", "--input", "--output", "--error"} and idx < len(tokens):
+                        idx += 1
+                continue
+            if wrapper == "sudo":
+                idx += 1
+                while idx < len(tokens) and tokens[idx].startswith("-"):
+                    flag = tokens[idx]
+                    idx += 1
+                    if flag == "--":
+                        break
+                    if flag in {"-u", "-g", "-C", "-p", "-h", "-t", "-r"} and idx < len(tokens):
+                        idx += 1
+                continue
+            if wrapper == "xargs":
+                idx += 1
+                while idx < len(tokens) and tokens[idx].startswith("-"):
+                    flag = tokens[idx]
+                    idx += 1
+                    if flag == "--":
+                        break
+                    if flag in {"-n", "-I", "-L", "-P", "-d", "-E", "-J", "-s"} and idx < len(tokens):
+                        idx += 1
                 continue
             break
         if idx >= len(tokens):
             continue
 
         cmd_name = Path(tokens[idx].lstrip("\\")).name
+        if _depth < 3 and cmd_name in {"sh", "bash", "zsh", "dash", "ksh", "ash"}:
+            s_args = tokens[idx + 1 :]
+            for si, sarg in enumerate(s_args):
+                if sarg == "--":
+                    break
+                if sarg == "-c" or (sarg.startswith("-") and not sarg.startswith("--") and "c" in sarg[1:]):
+                    if si + 1 < len(s_args):
+                        nested = _check_rm_segments(s_args[si + 1], cwd, _depth=_depth + 1)
+                        if nested:
+                            return nested
+                    break
+            continue
+
+        if _depth < 3 and cmd_name == "eval" and idx + 1 < len(tokens):
+            nested = _check_rm_segments(" ".join(tokens[idx + 1 :]), cwd, _depth=_depth + 1)
+            if nested:
+                return nested
+            continue
+
+        if cmd_name == "find":
+            f_args = tokens[idx + 1 :]
+            find_roots: list[str] = []
+            fi = 0
+            while fi < len(f_args) and not f_args[fi].startswith("-") and f_args[fi] not in {"(", "!", ","}:
+                find_roots.append(f_args[fi])
+                fi += 1
+            for ej in range(fi, len(f_args)):
+                if f_args[ej] in {"-exec", "-execdir"} and ej + 1 < len(f_args):
+                    exec_cmd = Path(f_args[ej + 1].lstrip("\\")).name
+                    if exec_cmd in {"rm", "srm", "unlink"}:
+                        exec_tokens: list[str] = []
+                        for ek in range(ej + 2, len(f_args)):
+                            if f_args[ek] in {";", "+"}:
+                                break
+                            exec_tokens.append(f_args[ek])
+                        has_rf = any(
+                            t.startswith("-") and ("r" in t.lower() or "f" in t.lower() or t == "--recursive")
+                            for t in exec_tokens
+                        )
+                        if has_rf:
+                            snap = get_workspace_protection_snapshot()
+                            check_targets = [
+                                t for t in [*find_roots, *[x for x in exec_tokens if not x.startswith("-") and x != "{}"]]
+                            ]
+                            for target in check_targets:
+                                if target in {".", "./", "..", "../"} and cwd.resolve() in snap.sensitive_rm_cwd:
+                                    return f"安全拦截：禁止在关键目录 ({cwd}) 下递归删除 '{target}'。"
+                                if _normalize_target_token(target, cwd, snap):
+                                    return f"安全拦截：禁止对关键路径 '{target}' 执行递归/强制删除。"
+            continue
+
         if cmd_name not in {"rm", "srm", "unlink"}:
             continue
 
@@ -1130,7 +1270,20 @@ def _is_windows_protected_delete_target(raw: str) -> bool:
     return False
 
 
-def _check_windows_delete_segments(command: str) -> str | None:
+_WIN_PS_VALUE_FLAGS = frozenset({
+    "-executionpolicy", "-ep", "-windowstyle", "-w",
+    "-inputformat", "-outputformat", "-version", "-v",
+    "-configurationname", "-custompipename", "-workingdirectory", "-wd",
+    "-settingsfile",
+})
+_WIN_PS_BOOL_FLAGS = frozenset({
+    "-noprofile", "-nop", "-noninteractive", "-noni",
+    "-nologo", "-nol", "-sta", "-mta", "-noexit", "-noe",
+    "-command", "-c",
+})
+
+
+def _check_windows_delete_segments(command: str, _depth: int = 0) -> str | None:
     """Order-independent check for Windows recursive delete commands (PowerShell & cmd)."""
     segments = _split_top_level_segments(command)
     for seg in segments:
@@ -1145,10 +1298,57 @@ def _check_windows_delete_segments(command: str) -> str | None:
             continue
 
         idx = 0
-        while idx < len(tokens) and tokens[idx].lstrip("(").lower() in {"cmd", "cmd.exe", "/c", "powershell", "powershell.exe", "pwsh", "-command"}:
-            idx += 1
+        saw_shell_wrapper = False
+        while idx < len(tokens):
+            t_low = tokens[idx].strip("\"'").lstrip("(").lower()
+            t_base = t_low.rsplit("\\", 1)[-1].rsplit("/", 1)[-1]
+            if t_base in {"cmd", "cmd.exe"}:
+                saw_shell_wrapper = True
+                idx += 1
+                while idx < len(tokens):
+                    cf = tokens[idx].strip("\"'").lower()
+                    if cf in {"/c", "/k"}:
+                        idx += 1
+                        break
+                    if cf.startswith("/") and len(cf) >= 2:
+                        idx += 1
+                        continue
+                    break
+                continue
+            if t_base in {"powershell", "powershell.exe", "pwsh", "pwsh.exe"}:
+                saw_shell_wrapper = True
+                idx += 1
+                while idx < len(tokens):
+                    pf = tokens[idx].strip("\"'").lower()
+                    if pf in {"-command", "-c"}:
+                        idx += 1
+                        break
+                    if pf in _WIN_PS_VALUE_FLAGS:
+                        idx += 2
+                        continue
+                    if pf in _WIN_PS_BOOL_FLAGS or pf.startswith("-executionpolicy:") or pf.startswith("-ep:") or pf.startswith("-windowstyle:"):
+                        idx += 1
+                        continue
+                    break
+                continue
+            if t_low in {"/c", "/k", "-command", "-c"}:
+                saw_shell_wrapper = True
+                idx += 1
+                continue
+            break
         if idx >= len(tokens):
             continue
+
+        # If a shell wrapper passed the inner command as a single quoted string, recurse into it.
+        if saw_shell_wrapper and _depth < 3:
+            raw_inner = tokens[idx]
+            if len(raw_inner) >= 2 and raw_inner[0] == raw_inner[-1] and raw_inner[0] in {'"', "'"}:
+                unquoted = raw_inner[1:-1].strip()
+                if " " in unquoted or "\t" in unquoted:
+                    nested = _check_windows_delete_segments(unquoted, _depth=_depth + 1)
+                    if nested:
+                        return nested
+                    continue
 
         cmd_tok = tokens[idx].strip("\"'").lstrip("(").lower()
         cmd_base = cmd_tok.rsplit("\\", 1)[-1].rsplit("/", 1)[-1]

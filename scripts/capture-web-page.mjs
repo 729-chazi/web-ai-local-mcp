@@ -17,6 +17,7 @@ import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const CHROME_CANDIDATES = [
   process.env.MCP_CHROME_PATH,
@@ -52,23 +53,77 @@ function isIpv4Disallowed(ip, allowLoopback) {
   return false;
 }
 
-function isIpDisallowed(addr, allowLoopback) {
-  const clean = String(addr || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+function parseIpv6Groups(ip) {
+  let raw = String(ip || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const zoneIdx = raw.indexOf('%');
+  if (zoneIdx >= 0) raw = raw.slice(0, zoneIdx);
+  if (net.isIP(raw) !== 6) return null;
+
+  // Handle embedded IPv4 dotted-quad suffix (e.g. ::ffff:169.254.169.254)
+  const lastColon = raw.lastIndexOf(':');
+  if (lastColon >= 0 && raw.slice(lastColon + 1).includes('.')) {
+    const v4Part = raw.slice(lastColon + 1);
+    const octets = v4Part.split('.').map((n) => parseInt(n, 10));
+    if (octets.length !== 4 || octets.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
+      return null;
+    }
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    raw = `${raw.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+
+  const halves = raw.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':').filter(Boolean) : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':').filter(Boolean) : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 && missing !== 0) return null;
+  if (halves.length === 2 && missing < 1) return null;
+
+  const full = [...left, ...Array(Math.max(0, missing)).fill('0'), ...right];
+  if (full.length !== 8) return null;
+  const groups = full.map((g) => parseInt(g, 16));
+  if (groups.some((n) => Number.isNaN(n) || n < 0 || n > 0xffff)) return null;
+  return groups;
+}
+
+export function isIpDisallowed(addr, allowLoopback) {
+  let clean = String(addr || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const zoneIdx = clean.indexOf('%');
+  if (zoneIdx >= 0) clean = clean.slice(0, zoneIdx);
   if (!clean) return true;
   const v = net.isIP(clean);
   if (v === 4) return isIpv4Disallowed(clean, allowLoopback);
   if (v === 6) {
-    if (clean === '::1') return !allowLoopback;
-    if (clean === '::') return true;
-    // IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1 or ::ffff:169.254.169.254)
-    if (clean.startsWith('::ffff:')) {
-      const mapped = clean.slice(7);
-      if (net.isIP(mapped) === 4) return isIpv4Disallowed(mapped, allowLoopback);
+    const g = parseIpv6Groups(clean);
+    if (!g) return true;
+    const isAllZeroPrefix6 = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0;
+    // Unspecified ::
+    if (isAllZeroPrefix6 && g[6] === 0 && g[7] === 0) return true;
+    // Loopback ::1
+    if (isAllZeroPrefix6 && g[6] === 0 && g[7] === 1) return !allowLoopback;
+    // Deprecated IPv4-compatible ::/96
+    if (isAllZeroPrefix6) return true;
+    // IPv4-mapped IPv6 ::ffff:0:0/96 (covers both ::ffff:169.254.169.254 and hex ::ffff:a9fe:a9fe)
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff) {
+      const mapped = `${(g[6] >> 8) & 0xff}.${g[6] & 0xff}.${(g[7] >> 8) & 0xff}.${g[7] & 0xff}`;
+      return isIpv4Disallowed(mapped, allowLoopback);
     }
-    // Unique local fc00::/7, link-local fe80::/10, multicast ff00::/8
-    if (clean.startsWith('fc') || clean.startsWith('fd') || clean.startsWith('fe8') || clean.startsWith('fe9') || clean.startsWith('fea') || clean.startsWith('feb') || clean.startsWith('ff')) {
+    // IPv4-translated ::ffff:0:0:0/96
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) return true;
+    // NAT64 well-known 64:ff9b::/96 and local 64:ff9b:1::/48
+    if (g[0] === 0x0064 && g[1] === 0xff9b && ((g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) || g[2] === 0x0001)) {
       return true;
     }
+    // 6to4 2002::/16
+    if (g[0] === 0x2002) return true;
+    // Teredo 2001:0000::/32 and Documentation 2001:db8::/32
+    if (g[0] === 0x2001 && (g[1] === 0x0000 || g[1] === 0x0db8)) return true;
+    // Unique local fc00::/7, link-local fe80::/10, deprecated site-local fec0::/10, multicast ff00::/8
+    if ((g[0] & 0xfe00) === 0xfc00) return true;
+    if ((g[0] & 0xffc0) === 0xfe80) return true;
+    if ((g[0] & 0xffc0) === 0xfec0) return true;
+    if ((g[0] & 0xff00) === 0xff00) return true;
     return false;
   }
   return true;
@@ -76,7 +131,7 @@ function isIpDisallowed(addr, allowLoopback) {
 
 const dnsCache = new Map();
 
-async function isRequestUrlAllowed(reqUrl, allowLoopback) {
+export async function isRequestUrlAllowed(reqUrl, allowLoopback) {
   let parsed;
   try {
     parsed = new URL(reqUrl);
@@ -145,20 +200,51 @@ async function fetchPageWsUrl(port, timeoutMs) {
   throw new Error('Timed out waiting for CDP page target');
 }
 
-function createCdpClient(wsUrl) {
+export function createCdpClient(wsUrl, connectTimeoutMs = 10000) {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(wsUrl);
     let nextId = 1;
+    let opened = false;
     const pending = new Map();
     const listeners = new Map();
 
+    const failAllPending = (err) => {
+      for (const { rej, timer } of pending.values()) {
+        clearTimeout(timer);
+        rej(err);
+      }
+      pending.clear();
+    };
+
+    const connectTimer = setTimeout(() => {
+      if (!opened) {
+        try { ws.close(); } catch {}
+        reject(new Error('CDP WebSocket connect timeout'));
+      }
+    }, connectTimeoutMs);
+
     ws.addEventListener('open', () => {
+      opened = true;
+      clearTimeout(connectTimer);
       resolve({
-        send(method, params = {}) {
+        send(method, params = {}, timeoutMs = 15000) {
+          if (ws.readyState !== WebSocket.OPEN) {
+            return Promise.reject(new Error('CDP WebSocket is not open'));
+          }
           const id = nextId++;
           return new Promise((res, rej) => {
-            pending.set(id, { res, rej });
-            ws.send(JSON.stringify({ id, method, params }));
+            const timer = setTimeout(() => {
+              pending.delete(id);
+              rej(new Error(`CDP method timeout: ${method}`));
+            }, timeoutMs);
+            pending.set(id, { res, rej, timer });
+            try {
+              ws.send(JSON.stringify({ id, method, params }));
+            } catch (sendErr) {
+              clearTimeout(timer);
+              pending.delete(id);
+              rej(sendErr);
+            }
           });
         },
         on(event, fn) {
@@ -166,6 +252,7 @@ function createCdpClient(wsUrl) {
           listeners.get(event).push(fn);
         },
         close() {
+          failAllPending(new Error('CDP WebSocket closed'));
           try { ws.close(); } catch {}
         },
       });
@@ -175,7 +262,8 @@ function createCdpClient(wsUrl) {
       try {
         const msg = JSON.parse(String(ev.data));
         if (msg.id && pending.has(msg.id)) {
-          const { res, rej } = pending.get(msg.id);
+          const { res, rej, timer } = pending.get(msg.id);
+          clearTimeout(timer);
           pending.delete(msg.id);
           if (msg.error) rej(new Error(msg.error.message || JSON.stringify(msg.error)));
           else res(msg.result);
@@ -187,8 +275,21 @@ function createCdpClient(wsUrl) {
       } catch {}
     });
 
+    ws.addEventListener('close', () => {
+      clearTimeout(connectTimer);
+      const err = new Error('CDP WebSocket closed');
+      if (!opened) reject(err);
+      failAllPending(err);
+    });
+
     ws.addEventListener('error', (err) => {
-      reject(new Error('CDP WebSocket error: ' + (err?.message || 'connection failed')));
+      clearTimeout(connectTimer);
+      const wrapped = new Error('CDP WebSocket error: ' + (err?.message || 'connection failed'));
+      if (!opened) {
+        try { ws.close(); } catch {}
+        reject(wrapped);
+      }
+      failAllPending(wrapped);
     });
   });
 }
@@ -303,14 +404,16 @@ async function main() {
 
     const loadPromise = new Promise((resolve) => {
       let settled = false;
+      let loadTimer = null;
       const done = () => {
         if (!settled) {
           settled = true;
+          if (loadTimer !== null) clearTimeout(loadTimer);
           resolve();
         }
       };
       cdp.on('Page.loadEventFired', done);
-      setTimeout(done, 12000);
+      loadTimer = setTimeout(done, 12000);
     });
 
     const nav = await cdp.send('Page.navigate', { url: targetUrl });
@@ -359,4 +462,6 @@ async function main() {
   }
 }
 
-main();
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main();
+}

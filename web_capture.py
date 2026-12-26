@@ -104,20 +104,16 @@ def validate_capture_url(url: str) -> tuple[bool, str, bool]:
     if not infos:
         return False, redact_secrets(f"主机名 {host} 无可用 IP 记录。"), False
 
-    saw_loopback = False
     for info in infos:
         addr = info[4][0]
         try:
             ip_obj = _normalize_ip(ipaddress.ip_address(addr))
         except ValueError:
             continue
-        if ip_obj.is_loopback:
-            saw_loopback = True
-            continue
-        if _is_disallowed_ip(ip_obj):
+        if ip_obj.is_loopback or _is_disallowed_ip(ip_obj):
             return False, redact_secrets(f"安全拦截：{host} 解析到受限内网地址 {addr}。"), False
 
-    return True, raw, saw_loopback
+    return True, raw, False
 
 
 def _clean_err_list(items: Any) -> list[str]:
