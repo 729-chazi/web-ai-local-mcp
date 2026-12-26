@@ -2086,6 +2086,7 @@ async def activity_restart_server(request: Request) -> JSONResponse:
             str(BASE_DIR / "interactive_handoff.py"),
             str(BASE_DIR / "headless_resume.py"),
             str(BASE_DIR / "remote_view.py"),
+            str(BASE_DIR / "mcp_server" / "runtime_sync.py"),
         ):
             if Path(mod_path).is_file():
                 py_compile.compile(mod_path, doraise=True)
@@ -2125,6 +2126,169 @@ async def activity_restart_server(request: Request) -> JSONResponse:
             "message": "正在原地热重启 MCP 服务，隧道保持在线",
         }
     )
+
+
+_RUNTIME_SYNC_LOCK = threading.Lock()
+
+
+@mcp.custom_route("/activity/sync-runtime", methods=["POST"])
+async def activity_sync_runtime(request: Request) -> JSONResponse:
+    """Minimal-privilege local-only sync from LOCAL_MCP_SYNC_SOURCE_DIR into BASE_DIR."""
+    global _RESTART_PENDING
+    if not is_local_only_request(request, require_same_origin_post=True):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+
+    req_files = payload.get("files")
+    if req_files is not None and (not isinstance(req_files, list) or not all(isinstance(x, str) for x in req_files)):
+        return JSONResponse({"ok": False, "error": "invalid_file", "message": "files 必须是相对路径字符串数组。"}, status_code=400)
+    dry_run = payload.get("dry_run") is True
+    want_restart = payload.get("restart") is True
+    restart_if_unchanged = payload.get("restart_if_unchanged") is True
+    force = payload.get("force") is True
+
+    from mcp_server.runtime_sync import resolve_sync_source_dir, sync_runtime_files
+
+    # Fail-closed before leaking busy state when runtime sync is not enabled.
+    _, src_err, src_msg = resolve_sync_source_dir(BASE_DIR)
+    if src_err == "sync_source_not_configured":
+        return JSONResponse({"ok": False, "error": src_err, "message": src_msg}, status_code=403)
+
+    if not _RUNTIME_SYNC_LOCK.acquire(blocking=False):
+        return JSONResponse(
+            {"ok": False, "error": "sync_in_progress", "message": "已有运行目录同步任务正在执行，请稍后再试。"},
+            status_code=409,
+        )
+
+    try:
+        if not dry_run and not force:
+            running = _get_running_bg_jobs_summary()
+            if running:
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "error": "running_jobs_active",
+                        "running_count": len(running),
+                        "message": f"当前还有 {len(running)} 个后台任务正在运行，暂不能安全同步运行目录。",
+                    },
+                    status_code=409,
+                )
+            if _delegate_io_active() or worker_rpc_pending_count():
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "error": "delegate_io_active",
+                        "running_count": max(_delegate_io_active(), worker_rpc_pending_count()),
+                        "message": "网页委派仍在执行或收尾，暂不能安全同步运行目录。",
+                    },
+                    status_code=409,
+                )
+            active_writes = _get_active_write_ops_count()
+            if active_writes:
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "error": "write_ops_active",
+                        "running_count": active_writes,
+                        "message": f"当前有 {active_writes} 个活跃写入操作，暂不能安全同步运行目录。",
+                    },
+                    status_code=409,
+                )
+            with _RESTART_LOCK:
+                if _RESTART_PENDING:
+                    return JSONResponse(
+                        {"ok": False, "error": "restart_pending", "message": "服务正在热重启中，请稍后再试。"},
+                        status_code=409,
+                    )
+
+        result = await asyncio.to_thread(
+            sync_runtime_files,
+            BASE_DIR,
+            requested_files=req_files,
+            dry_run=dry_run,
+        )
+        if not result.get("ok"):
+            err_code = str(result.get("error") or "sync_failed")
+            status = 403 if err_code == "sync_source_not_configured" else 400
+            return JSONResponse(result, status_code=status)
+
+        updated = result.get("updated") or []
+        if not dry_run and updated:
+            record_activity(
+                "sync_runtime",
+                ", ".join(updated[:6]) + (" ..." if len(updated) > 6 else ""),
+                f"本机白名单同步运行目录：更新 {len(updated)} 个文件",
+                category="mutation",
+            )
+
+        restarting = False
+        if want_restart and not dry_run and (updated or restart_if_unchanged):
+            if not force:
+                running_after = _get_running_bg_jobs_summary()
+                if running_after:
+                    result["restarting"] = False
+                    result["restart_error"] = "running_jobs_active"
+                    return JSONResponse(result, status_code=200)
+                if _get_active_write_ops_count():
+                    result["restarting"] = False
+                    result["restart_error"] = "write_ops_active"
+                    return JSONResponse(result, status_code=200)
+            try:
+                import py_compile
+
+                for mod_path in (
+                    _START_SCRIPT,
+                    str(BASE_DIR / "activity_monitor.py"),
+                    str(BASE_DIR / "activity_scope.py"),
+                    str(BASE_DIR / "delegate_records.py"),
+                    str(BASE_DIR / "task_bus.py"),
+                    str(BASE_DIR / "skills_scanner.py"),
+                    str(BASE_DIR / "safety.py"),
+                    str(BASE_DIR / "secrets_guard.py"),
+                    str(BASE_DIR / "project_memory.py"),
+                    str(BASE_DIR / "code_outline.py"),
+                    str(BASE_DIR / "local_subagent.py"),
+                    str(BASE_DIR / "interactive_handoff.py"),
+                    str(BASE_DIR / "headless_resume.py"),
+                    str(BASE_DIR / "remote_view.py"),
+                    str(BASE_DIR / "mcp_server" / "runtime_sync.py"),
+                ):
+                    if Path(mod_path).is_file():
+                        py_compile.compile(mod_path, doraise=True)
+            except Exception as exc:
+                result["restarting"] = False
+                result["restart_error"] = f"重启前语法检查未通过：{exc}"
+                return JSONResponse(result, status_code=200)
+
+            with _RESTART_LOCK:
+                if not force and _DELEGATE_IO_ACTIVE:
+                    result["restarting"] = False
+                    result["restart_error"] = "delegate_io_active"
+                    return JSONResponse(result, status_code=200)
+                if not _RESTART_PENDING and (force or try_freeze_worker_rpc()):
+                    _RESTART_PENDING = True
+                    restarting = True
+            if restarting:
+                record_activity(
+                    "hot_restart",
+                    "server.py",
+                    "本机白名单同步后触发不断隧道热重启",
+                    category="mutation",
+                )
+                timer = threading.Timer(0.25, _perform_hot_restart)
+                timer.daemon = True
+                timer.start()
+
+        result["restarting"] = restarting
+        result["previous_boot_id"] = _SERVER_BOOT_ID
+        return JSONResponse(result)
+    finally:
+        _RUNTIME_SYNC_LOCK.release()
 
 
 def _run_environment_doctor() -> dict[str, Any]:

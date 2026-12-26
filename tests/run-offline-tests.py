@@ -28,7 +28,7 @@ SOURCE_FILES = (
     "interactive_handoff.py", "local_subagent.py", "mcp_server/__init__.py",
     "mcp_server/code_mode.py", "mcp_server/context_pack.py", "mcp_server/diagnostics.py",
     "mcp_server/doctor.py", "mcp_server/file_utils.py", "mcp_server/read_cache.py",
-    "mcp_server/session_budget.py", "mcp_server/work_gate_tool.py",
+    "mcp_server/runtime_sync.py", "mcp_server/session_budget.py", "mcp_server/work_gate_tool.py",
     "orchestrator/__init__.py", "orchestrator/guard.py", "orchestrator/redteam.py",
     "orchestrator/sibling_radar.py", "project_memory.py", "remote_view.py",
     "requirements.txt", "safety.py", "sandbox_mac.py", "scripts/capture-web-page.mjs",
@@ -45,6 +45,7 @@ SOURCE_FILES = (
 TEST_FILES = (
     'test_code_graph.py',
     'test_delegate_round_policy.py',
+    'test_runtime_sync.py',
     'test_v2_1_batch1.py',
     'test_v2_1_batch2.py',
     'test_v2_2_1_ai_studio.py',
