@@ -12492,6 +12492,23 @@ def main() -> None:
     set_activity_hook(record_activity)
     restore_watcher_config()
 
+    from mcp_server.toolsets import apply_toolset_filter
+
+    toolset_info = apply_toolset_filter(mcp)
+    if toolset_info.get("unknown"):
+        print(
+            f"[web-ai-local-mcp] WARNING: unknown MCP_TOOLSETS ignored (fail-closed): "
+            f"{','.join(toolset_info['unknown'])}",
+            flush=True,
+        )
+    if toolset_info.get("removed"):
+        print(
+            f"[web-ai-local-mcp] Active toolsets={toolset_info['spec']} "
+            f"(readonly={toolset_info['readonly']}, enabled={len(toolset_info['enabled'])}, "
+            f"removed={len(toolset_info['removed'])})",
+            flush=True,
+        )
+
     mcp_path = f"/mcp/{secret}"
     masked_secret = f"{secret[:4]}****{secret[-4:]}" if len(secret) >= 8 else "****"
     print(f"[web-ai-local-mcp] Listening on http://{args.host}:{args.port}/mcp/{masked_secret}", flush=True)
