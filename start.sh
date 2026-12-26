@@ -48,6 +48,93 @@ ACTIVITY_LOG="$SCRIPT_DIR/activity.log"
 MCP_PID=""
 CF_PID=""
 TAIL_PID=""
+LOCK_DIR="$SCRIPT_DIR/.start.lock.d"
+OWNS_LOCK=0
+
+FORCE_RESTART=0
+case "$(printf '%s' "${MCP_FORCE_RESTART:-0}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" in
+  1|true|yes|on) FORCE_RESTART=1 ;;
+esac
+for arg in ${@+"$@"}; do
+  case "$arg" in
+    --force|-f) FORCE_RESTART=1 ;;
+  esac
+done
+
+pause_before_exit() {
+  if [ -t 0 ] && [ "${MCP_NO_PAUSE:-0}" != "1" ]; then
+    read -r -p "按回车键关闭此窗口..." || true
+  fi
+}
+
+is_active_launcher_pid() {
+  local pid="$1"
+  if [ -z "$pid" ] || ! [[ "$pid" =~ ^[0-9]+$ ]] || [ "$pid" = "$$" ]; then
+    return 1
+  fi
+  if ! kill -0 "$pid" 2>/dev/null; then
+    return 1
+  fi
+  local cmd=""
+  cmd="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+  case "$cmd" in
+    *start.sh*|*bash*|*zsh*|*/sh\ *|sh\ *|*.command*) return 0 ;;
+  esac
+  return 1
+}
+
+acquire_launcher_lock() {
+  if mkdir "$LOCK_DIR" 2>/dev/null; then
+    printf '%s\n' "$$" > "$LOCK_DIR/pid"
+    printf '%s\n' "$PORT" > "$LOCK_DIR/port"
+    OWNS_LOCK=1
+    return 0
+  fi
+
+  local lock_pid=""
+  lock_pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+  if [ -z "$lock_pid" ]; then
+    sleep 0.2
+    lock_pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+  fi
+
+  if [ -z "$lock_pid" ]; then
+    # Guard against TOCTOU race on slow/waking external drives: only reclaim an
+    # empty lock directory if it is at least 10 seconds old.
+    if ! python3 -c 'import os, sys, time; sys.exit(0 if (time.time() - os.path.getmtime(sys.argv[1])) >= 10 else 1)' "$LOCK_DIR" 2>/dev/null; then
+      echo "ℹ️  检测到另一个启动窗口正在初始化，已取消重复启动。"
+      pause_before_exit
+      exit 0
+    fi
+    rm -rf "$LOCK_DIR" 2>/dev/null || true
+  elif is_active_launcher_pid "$lock_pid"; then
+    if [ "$FORCE_RESTART" -eq 1 ]; then
+      echo "ℹ️  检测到已有启动窗口 (PID ${lock_pid})，按 --force 模式正在优雅关闭旧实例..."
+      kill_with_fallback "$lock_pid"
+      rm -rf "$LOCK_DIR" 2>/dev/null || true
+    else
+      echo "ℹ️  本地 MCP 服务已在另一个终端窗口中运行（启动进程 PID ${lock_pid}，端口 ${PORT}）。"
+      echo "   为避免中断现有连接或引发 502，已取消重复启动；请直接切回原有终端窗口。"
+      echo "   本机监控页：http://127.0.0.1:${PORT}/activity"
+      echo "   如需强制重启替换旧实例，请运行：./start.sh --force"
+      pause_before_exit
+      exit 0
+    fi
+  else
+    rm -rf "$LOCK_DIR" 2>/dev/null || true
+  fi
+
+  if mkdir "$LOCK_DIR" 2>/dev/null; then
+    printf '%s\n' "$$" > "$LOCK_DIR/pid"
+    printf '%s\n' "$PORT" > "$LOCK_DIR/port"
+    OWNS_LOCK=1
+    return 0
+  fi
+
+  echo "ℹ️  检测到另一个启动窗口正在初始化，已取消重复启动。"
+  pause_before_exit
+  exit 0
+}
 
 kill_with_fallback() {
   local pid="$1"
@@ -78,7 +165,18 @@ cleanup() {
     kill_with_fallback "$TAIL_PID"
     kill_with_fallback "$CF_PID"
     kill_with_fallback "$MCP_PID"
+    TAIL_PID=""
+    CF_PID=""
+    MCP_PID=""
     echo "已断开连接，可以安全关闭窗口。"
+  fi
+  if [ "$OWNS_LOCK" -eq 1 ] && [ -d "$LOCK_DIR" ]; then
+    local lock_pid=""
+    lock_pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+    if [ -z "$lock_pid" ] || [ "$lock_pid" = "$$" ]; then
+      rm -rf "$LOCK_DIR" 2>/dev/null || true
+    fi
+    OWNS_LOCK=0
   fi
 }
 
@@ -99,9 +197,12 @@ echo ""
 # Validate PORT
 if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
   echo "❌ 无效端口号：$PORT（请在 .env 中设置 1-65535 之间的整数）"
-  read -r -p "按回车键关闭此窗口..."
+  pause_before_exit
   exit 1
 fi
+
+# 0. 单实例互斥锁（防止双击重复启动暗杀旧后端或留下僵尸隧道导致 502）
+acquire_launcher_lock
 
 # 1. 检查工作目录是否存在（支持外接硬盘挂载检测）
 if [ ! -d "$WORKSPACE_DIR" ]; then
@@ -109,7 +210,8 @@ if [ ! -d "$WORKSPACE_DIR" ]; then
   echo "   $WORKSPACE_DIR"
   echo ""
   echo "💡 可在 .env 中设置 LOCAL_MCP_WORKSPACE=/你的项目路径"
-  read -r -p "按回车键关闭此窗口..."
+  cleanup
+  pause_before_exit
   exit 1
 fi
 echo "✅ 已检测到工作目录：$WORKSPACE_DIR"
@@ -118,7 +220,8 @@ echo "✅ 已检测到工作目录：$WORKSPACE_DIR"
 if [ ! -x "$PYTHON_BIN" ] || ! "$PYTHON_BIN" -c "import mcp" >/dev/null 2>&1; then
   if ! python3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >/dev/null 2>&1; then
     echo "❌ 需要 Python 3.10 或更高版本，请先安装（例如：brew install python@3.12）"
-    read -r -p "按回车键关闭此窗口..."
+    cleanup
+    pause_before_exit
     exit 1
   fi
   echo "📦 正在准备 Python 虚拟环境并安装依赖..."
@@ -126,13 +229,15 @@ if [ ! -x "$PYTHON_BIN" ] || ! "$PYTHON_BIN" -c "import mcp" >/dev/null 2>&1; th
     python3 -m venv "$SCRIPT_DIR/.venv" || {
       rm -rf "$SCRIPT_DIR/.venv"
       echo "❌ 创建虚拟环境失败，请确认 Python 3.10+ 环境正常"
-      read -r -p "按回车键关闭此窗口..."
+      cleanup
+      pause_before_exit
       exit 1
     }
   fi
   "$SCRIPT_DIR/.venv/bin/pip" install -r "$SCRIPT_DIR/requirements.txt" || {
     echo "❌ 安装依赖失败，请检查网络连接后重试"
-    read -r -p "按回车键关闭此窗口..."
+    cleanup
+    pause_before_exit
     exit 1
   }
 fi
@@ -150,21 +255,39 @@ fi
 
 if [ -z "$CLOUDFLARED_BIN" ]; then
   echo "❌ 未找到 cloudflared，请先安装：brew install cloudflared"
-  read -r -p "按回车键关闭此窗口..."
+  cleanup
+  pause_before_exit
   exit 1
 fi
 
-# 4. 清理同端口旧实例（等待端口彻底释放）
+# 4. 检查同端口是否已有本地 MCP 实例（默认拒绝重复启动，仅 --force 时替换）
 EXISTING_PIDS="$(lsof -tiTCP:"$PORT" -sTCP:LISTEN 2>/dev/null || true)"
 if [ -n "$EXISTING_PIDS" ]; then
   for pid in $EXISTING_PIDS; do
     CMD_LINE="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+    IS_MCP_PROC=0
     if echo "$CMD_LINE" | grep -Fq "$SERVER_SCRIPT"; then
-      echo "ℹ️  检测到旧的本地 MCP 服务 (PID $pid)，正在重启..."
-      kill_with_fallback "$pid"
+      IS_MCP_PROC=1
+    elif echo "$CMD_LINE" | grep -Fq "server.py" && curl --noproxy '*' -fsS "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
+      IS_MCP_PROC=1
+    fi
+    if [ "$IS_MCP_PROC" -eq 1 ]; then
+      if [ "$FORCE_RESTART" -eq 1 ]; then
+        echo "ℹ️  检测到旧的本地 MCP 服务 (PID $pid)，按 --force 模式正在重启..."
+        kill_with_fallback "$pid"
+      else
+        echo "ℹ️  检测到本地 MCP 服务已在运行（PID ${pid}，端口 ${PORT}）。"
+        echo "   为避免中断已有连接或引发 502，已取消重复启动；请直接切回原有终端窗口。"
+        echo "   本机监控页：http://127.0.0.1:${PORT}/activity"
+        echo "   如需强制重启替换旧实例，请运行：./start.sh --force"
+        cleanup
+        pause_before_exit
+        exit 0
+      fi
     else
       echo "❌ 本地端口 $PORT 已被其他程序占用（PID: $pid - $CMD_LINE）。"
-      read -r -p "按回车键关闭此窗口..."
+      cleanup
+      pause_before_exit
       exit 1
     fi
   done
@@ -174,7 +297,8 @@ fi
 SECRET="$(LOCAL_MCP_WORKSPACE="$WORKSPACE_DIR" "$PYTHON_BIN" "$SERVER_SCRIPT" --print-secret)"
 if [ -z "$SECRET" ]; then
   echo "❌ 生成或读取 32 位随机密钥失败。"
-  read -r -p "按回车键关闭此窗口..."
+  cleanup
+  pause_before_exit
   exit 1
 fi
 
@@ -207,7 +331,8 @@ done
 if [ "$SERVER_READY" -ne 1 ]; then
   echo "❌ 本地 MCP 服务启动失败，日志如下："
   tail -n 20 "$MCP_LOG" 2>/dev/null || true
-  read -r -p "按回车键关闭此窗口..."
+  cleanup
+  pause_before_exit
   exit 1
 fi
 echo "✅ 本地 MCP 服务已就绪"
@@ -235,7 +360,8 @@ done
 if [ -z "$TUNNEL_BASE" ]; then
   echo "❌ 未能获取到 Cloudflare 隧道网址，请检查网络或代理后重试。日志如下："
   tail -n 20 "$CF_LOG" 2>/dev/null || true
-  read -r -p "按回车键关闭此窗口..."
+  cleanup
+  pause_before_exit
   exit 1
 fi
 
@@ -288,4 +414,5 @@ while true; do
   fi
   sleep 2
 done
-read -r -p "按回车键关闭此窗口..."
+cleanup
+pause_before_exit

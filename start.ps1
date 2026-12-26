@@ -1,6 +1,10 @@
 # One-click Windows launcher for web-ai-local-mcp
 # Double-click start.bat or run: powershell -ExecutionPolicy Bypass -File .\start.ps1
 
+param(
+    [switch]$Force
+)
+
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
@@ -155,6 +159,128 @@ $CfLog = Join-Path $ScriptDir "cloudflared.log"
 $CfErrLog = Join-Path $ScriptDir "cloudflared.err.log"
 $ActivityLog = Join-Path $ScriptDir "activity.log"
 
+$ForceRestart = $Force.IsPresent -or ($env:MCP_FORCE_RESTART -and $env:MCP_FORCE_RESTART.Trim().ToLowerInvariant() -in @("1", "true", "yes", "on"))
+$LockFile = Join-Path $ScriptDir ".start.lock"
+$LockStream = $null
+
+function Acquire-LauncherLock {
+    try {
+        # Allow shared read so a -Force invocation can inspect the holder PID cleanly
+        $script:LockStream = [System.IO.File]::Open(
+            $LockFile,
+            [System.IO.FileMode]::OpenOrCreate,
+            [System.IO.FileAccess]::ReadWrite,
+            [System.IO.FileShare]::Read
+        )
+        $script:LockStream.SetLength(0)
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes("$PID`n")
+        $script:LockStream.Write($bytes, 0, $bytes.Length)
+        $script:LockStream.Flush()
+        return $true
+    } catch [System.IO.IOException] {
+        return $false
+    }
+}
+
+function Read-LockHolderPid {
+    try {
+        $fs = [System.IO.File]::Open(
+            $LockFile,
+            [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::Read,
+            [System.IO.FileShare]::ReadWrite
+        )
+        try {
+            $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8)
+            $raw = $sr.ReadToEnd().Trim()
+            if ($raw -match '^\d+$') { return [int]$raw }
+        } finally {
+            $fs.Close()
+        }
+    } catch {}
+    return $null
+}
+
+function Stop-ExistingPortListener([int]$ListenPort) {
+    $stopped = $false
+    try {
+        $conns = Get-NetTCPConnection -LocalPort $ListenPort -State Listen -ErrorAction SilentlyContinue
+        foreach ($c in $conns) {
+            if ($c.OwningProcess -and $c.OwningProcess -ne $PID) {
+                Stop-ProcessTree $c.OwningProcess
+                $stopped = $true
+            }
+        }
+    } catch {}
+    if (-not $stopped) {
+        try {
+            $lines = & netstat.exe -ano -p TCP 2>$null
+            foreach ($line in $lines) {
+                if ($line -match "^\s*TCP\s+\S+:$ListenPort\s+\S+\s+LISTENING\s+(\d+)\s*$") {
+                    $ownerPid = [int]$Matches[1]
+                    if ($ownerPid -gt 0 -and $ownerPid -ne $PID) {
+                        Stop-ProcessTree $ownerPid
+                        $stopped = $true
+                    }
+                }
+            }
+        } catch {}
+    }
+    return $stopped
+}
+
+if (-not (Acquire-LauncherLock)) {
+    if ($ForceRestart) {
+        $holderPid = Read-LockHolderPid
+        if ($holderPid -and $holderPid -ne $PID) {
+            Write-Host "[INFO] Stopping existing launcher window (PID $holderPid) due to -Force..." -ForegroundColor Yellow
+            Stop-ProcessTree $holderPid
+        }
+        $acquired = $false
+        for ($i = 0; $i -lt 20; $i++) {
+            Start-Sleep -Milliseconds 200
+            if (Acquire-LauncherLock) {
+                $acquired = $true
+                break
+            }
+        }
+        if (-not $acquired) {
+            Write-Host "[ERROR] Existing launcher still holds .start.lock; close it manually and retry." -ForegroundColor Red
+            Read-Host "Press Enter to exit"
+            exit 1
+        }
+    } else {
+        Write-Host "[INFO] Another web-ai-local-mcp launcher window is already running (port $Port)." -ForegroundColor Yellow
+        Write-Host "       Switch back to the existing window instead of opening a second one." -ForegroundColor Yellow
+        Write-Host "       Local monitor: http://127.0.0.1:$Port/activity" -ForegroundColor Cyan
+        Write-Host "       Pass -Force (or set MCP_FORCE_RESTART=1) only if you intentionally want to replace it." -ForegroundColor Gray
+        Read-Host "Press Enter to exit"
+        exit 0
+    }
+}
+
+if (Test-LocalHealth "http://127.0.0.1:$Port/health") {
+    if ($ForceRestart) {
+        Write-Host "[INFO] Stopping existing local MCP server on port $Port due to -Force..." -ForegroundColor Yellow
+        Stop-ExistingPortListener ([int]$Port) | Out-Null
+        for ($i = 0; $i -lt 20; $i++) {
+            if (-not (Test-LocalHealth "http://127.0.0.1:$Port/health")) { break }
+            Start-Sleep -Milliseconds 200
+        }
+    } else {
+        Write-Host "[INFO] Local MCP server is already running on http://127.0.0.1:$Port ." -ForegroundColor Yellow
+        Write-Host "       Duplicate launch cancelled to avoid interrupting active sessions or causing 502." -ForegroundColor Yellow
+        Write-Host "       Local monitor: http://127.0.0.1:$Port/activity" -ForegroundColor Cyan
+        Write-Host "       Pass -Force (or set MCP_FORCE_RESTART=1) only if you intentionally want to override." -ForegroundColor Gray
+        if ($LockStream) {
+            try { $LockStream.Close() } catch {}
+            $LockStream = $null
+        }
+        Read-Host "Press Enter to exit"
+        exit 0
+    }
+}
+
 $McpProc = $null
 $CfProc = $null
 
@@ -178,6 +304,8 @@ try {
         Start-Sleep -Milliseconds 300
     }
     if (-not $ready) {
+        if ($McpProc -and -not $McpProc.HasExited) { Stop-ProcessTree $McpProc.Id }
+        $McpProc = $null
         Write-Host "[ERROR] Local MCP server failed to start. Check $McpErrLog" -ForegroundColor Red
         if (Test-Path $McpErrLog) { Get-Content $McpErrLog -Tail 20 }
         Read-Host "Press Enter to exit"
@@ -213,6 +341,10 @@ try {
     }
 
     if (-not $TunnelBase) {
+        if ($CfProc -and -not $CfProc.HasExited) { Stop-ProcessTree $CfProc.Id }
+        if ($McpProc -and -not $McpProc.HasExited) { Stop-ProcessTree $McpProc.Id }
+        $CfProc = $null
+        $McpProc = $null
         Write-Host "[ERROR] Could not obtain Cloudflare tunnel URL. Check network/proxy." -ForegroundColor Red
         if (Test-Path $CfErrLog) { Get-Content $CfErrLog -Tail 20 }
         Read-Host "Press Enter to exit"
@@ -258,9 +390,18 @@ try {
     }
 }
 finally {
-    Write-Host ""
-    Write-Host "[INFO] Shutting down tunnel and local MCP server..." -ForegroundColor Yellow
-    if ($CfProc -and -not $CfProc.HasExited) { Stop-ProcessTree $CfProc.Id }
-    if ($McpProc -and -not $McpProc.HasExited) { Stop-ProcessTree $McpProc.Id }
-    Write-Host "[OK] Disconnected safely." -ForegroundColor Green
+    if ($CfProc -or $McpProc) {
+        Write-Host ""
+        Write-Host "[INFO] Shutting down tunnel and local MCP server..." -ForegroundColor Yellow
+        if ($CfProc -and -not $CfProc.HasExited) { Stop-ProcessTree $CfProc.Id }
+        if ($McpProc -and -not $McpProc.HasExited) { Stop-ProcessTree $McpProc.Id }
+        Write-Host "[OK] Disconnected safely." -ForegroundColor Green
+    }
+    if ($LockStream) {
+        try { $LockStream.Close() } catch {}
+        $LockStream = $null
+    }
+    if (Test-Path -LiteralPath $LockFile) {
+        Remove-Item -LiteralPath $LockFile -Force -ErrorAction SilentlyContinue
+    }
 }

@@ -18,6 +18,8 @@ logs/
 session_names.json
 group_names.json
 .web-ai-memory/
+.start.lock
+.start.lock.d/
 
 # macOS junk
 .DS_Store

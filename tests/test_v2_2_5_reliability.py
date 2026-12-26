@@ -1,5 +1,9 @@
 import importlib.util
 import os
+import shutil
+import signal
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -314,6 +318,131 @@ class TestV225Reliability(unittest.TestCase):
         self.assertGreaterEqual(headless_resume._DELEGATE_INITIAL_POLL_DELAY_SECONDS, 15.0)
         src = (REPO_ROOT / "scripts" / "headless-resume-worker.mjs").read_text(encoding="utf-8")
         self.assertIn("retryTargetCount < 2", src)
+
+
+class TestLauncherSingleInstance(unittest.TestCase):
+    def test_start_sh_syntax_and_zombie_tunnel_cleanup_order(self):
+        start_sh = REPO_ROOT / "start.sh"
+        res = subprocess.run(["bash", "-n", str(start_sh)], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+
+        src = start_sh.read_text(encoding="utf-8")
+        self.assertIn("acquire_launcher_lock", src)
+        self.assertIn('if [ "$FORCE_RESTART" -eq 1 ]; then', src)
+        # Monitor loop must run cleanup BEFORE pausing for Enter so a dead server.py
+        # never leaves a zombie cloudflared tunnel returning HTTP 502.
+        tail = src[src.rfind("while true; do"):]
+        done_idx = tail.find("\ndone\n")
+        cleanup_idx = tail.find("\ncleanup\n", done_idx)
+        pause_idx = tail.find("\npause_before_exit", cleanup_idx)
+        self.assertGreater(done_idx, 0)
+        self.assertGreater(cleanup_idx, done_idx)
+        self.assertGreater(pause_idx, cleanup_idx)
+
+    def test_start_sh_blocks_duplicate_launch_and_recovers_stale_lock(self):
+        start_sh_src = REPO_ROOT / "start.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            script_copy = tmp_dir / "start.sh"
+            shutil.copy2(start_sh_src, script_copy)
+            lock_dir = tmp_dir / ".start.lock.d"
+            lock_dir.mkdir()
+
+            # 1) Active launcher PID holds the lock: duplicate launch must exit cleanly
+            #    without killing the holder or deleting its lock.
+            holder = subprocess.Popen(
+                ["bash", "-c", "sleep 20; :"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            try:
+                (lock_dir / "pid").write_text(f"{holder.pid}\n", encoding="utf-8")
+                env = os.environ.copy()
+                env["MCP_NO_PAUSE"] = "1"
+                env["MCP_PORT"] = "18765"
+                env["LOCAL_MCP_WORKSPACE"] = str(tmp_dir)
+                dup = subprocess.run(
+                    ["bash", str(script_copy)],
+                    cwd=str(tmp_dir),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(dup.returncode, 0, msg=dup.stderr)
+                self.assertIn("已取消重复启动", dup.stdout)
+                self.assertIsNone(holder.poll(), "duplicate launch must not kill active launcher")
+                self.assertEqual((lock_dir / "pid").read_text(encoding="utf-8").strip(), str(holder.pid))
+            finally:
+                try:
+                    os.killpg(holder.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                holder.wait(timeout=5)
+
+            # 2) Fresh empty lock dir (initializing launcher race): must NOT delete or steal lock
+            (lock_dir / "pid").unlink()
+            env = os.environ.copy()
+            env["MCP_NO_PAUSE"] = "1"
+            env["MCP_PORT"] = "18765"
+            env["LOCAL_MCP_WORKSPACE"] = str(tmp_dir)
+            init_race = subprocess.run(
+                ["bash", str(script_copy)],
+                cwd=str(tmp_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(init_race.returncode, 0, msg=init_race.stderr)
+            self.assertIn("正在初始化", init_race.stdout)
+            self.assertTrue(lock_dir.exists(), "fresh empty lock dir must not be deleted during init race")
+
+            # 3) Stale lock (dead PID): launcher must reclaim lock, fail on missing workspace,
+            #    and release the lock cleanly before exiting.
+            (lock_dir / "pid").write_text("999999\n", encoding="utf-8")
+            env = os.environ.copy()
+            env["MCP_NO_PAUSE"] = "1"
+            env["MCP_PORT"] = "18765"
+            env["LOCAL_MCP_WORKSPACE"] = str(tmp_dir / "does-not-exist")
+            stale = subprocess.run(
+                ["bash", str(script_copy)],
+                cwd=str(tmp_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(stale.returncode, 1)
+            self.assertIn("未检测到项目目录", stale.stdout)
+            self.assertFalse(lock_dir.exists(), "lock dir should be cleaned up after exit")
+
+    def test_start_ps1_single_instance_guard_and_cleanup_before_pause(self):
+        src = (REPO_ROOT / "start.ps1").read_text(encoding="utf-8")
+        self.assertIn("[switch]$Force", src)
+        self.assertIn("function Acquire-LauncherLock", src)
+        self.assertIn("function Stop-ExistingPortListener", src)
+        self.assertIn("[System.IO.IOException]", src)
+        self.assertIn(".start.lock", src)
+        self.assertIn('if (Test-LocalHealth "http://127.0.0.1:$Port/health")', src)
+        self.assertIn("if ($ForceRestart)", src)
+        self.assertIn("if ($CfProc -or $McpProc)", src)
+        # Ensure startup failures stop child processes before Read-Host
+        ready_fail_idx = src.find("if (-not $ready)")
+        ready_stop_idx = src.find("Stop-ProcessTree $McpProc.Id", ready_fail_idx)
+        ready_read_idx = src.find('Read-Host "Press Enter to exit"', ready_fail_idx)
+        self.assertGreater(ready_fail_idx, 0)
+        self.assertGreater(ready_stop_idx, ready_fail_idx)
+        self.assertGreater(ready_read_idx, ready_stop_idx)
+
+        tunnel_fail_idx = src.find("if (-not $TunnelBase)")
+        stop_idx = src.find("Stop-ProcessTree $CfProc.Id", tunnel_fail_idx)
+        read_idx = src.find('Read-Host "Press Enter to exit"', tunnel_fail_idx)
+        self.assertGreater(tunnel_fail_idx, 0)
+        self.assertGreater(stop_idx, tunnel_fail_idx)
+        self.assertGreater(read_idx, stop_idx)
 
 
 if __name__ == "__main__":
