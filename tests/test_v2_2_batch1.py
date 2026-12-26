@@ -1859,6 +1859,24 @@ const makeWin = () => ({
             self.assertTrue(parsed_zh["clicked"])
             self.assertEqual(parsed_zh["convCount"], 1)
             self.assertEqual(parsed_zh["toggleAria"], "主菜单")
+
+            # 8. Cross-dispatch stale composer draft hygiene: clearGeminiComposerDraft enforces totalDeadline,
+            #    in-page /app + non-generating guards, and clears leftover drafts pre-lock and on bounce-back.
+            worker_src = worker_path.read_text(encoding="utf-8")
+            self.assertIn("const clearGeminiComposerDraft = async () =>", worker_src)
+            self.assertIn("const remaining = totalDeadline - Date.now() - 1500;", worker_src)
+            self.assertIn("if (remaining < 1000) return false;", worker_src)
+            self.assertIn("if (!(${GEMINI_HOME_URL_RE.toString()}).test(location.href || '')) return false;", worker_src)
+            self.assertIn("el.dispatchEvent(new Event('input', { bubbles: true }));", worker_src)
+            clear_def_idx = worker_src.find("const clearGeminiComposerDraft = async () =>")
+            settled_idx = worker_src.find("await waitForGeminiSettled(cdp, activeNavAt", clear_def_idx)
+            pre_lock_clear_idx = worker_src.find("if (await clearGeminiComposerDraft()) await sleep(300);", clear_def_idx)
+            self.assertGreater(pre_lock_clear_idx, clear_def_idx)
+            self.assertLess(pre_lock_clear_idx, settled_idx)
+            bounce_idx = worker_src.find("if (promptStillInComposer)")
+            bounce_clear_idx = worker_src.find("await clearGeminiComposerDraft();", bounce_idx)
+            self.assertGreater(bounce_idx, 0)
+            self.assertGreater(bounce_clear_idx, bounce_idx)
         finally:
             headless_resume._WATCHED_SESSIONS.clear()
             headless_resume._WATCHED_SESSIONS.update(orig_sessions)

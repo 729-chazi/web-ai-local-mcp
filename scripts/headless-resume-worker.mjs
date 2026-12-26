@@ -2499,6 +2499,55 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
         };
       }
 
+      const clearGeminiComposerDraft = async () => {
+        const remaining = totalDeadline - Date.now() - 1500;
+        if (remaining < 1000) return false;
+        const clearBudget = Math.min(4000, remaining);
+        return cdp.evalJs(`(() => {
+          if (!(${GEMINI_HOME_URL_RE.toString()}).test(location.href || '')) return false;
+          const isVis = (node) => {
+            if (!node) return false;
+            const r = node.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          };
+          const generating = Array.from(document.querySelectorAll(
+            'button[aria-label*="Stop" i], button[aria-label*="停止"], button.stop-button'
+          )).some(isVis);
+          if (generating) return false;
+          const el = ${FIND_GEMINI_COMPOSER_EXPR};
+          if (!el) return false;
+          const text = (el.innerText || el.textContent || '').trim();
+          if (!text) return false;
+          el.focus();
+          el.click();
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          const sel = window.getSelection();
+          if (sel) {
+            sel.removeAllRanges();
+            sel.addRange(range);
+            document.execCommand('delete');
+          }
+          if ((el.innerText || el.textContent || '').trim()) {
+            el.textContent = '';
+          }
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          return true;
+        })()`, clearBudget).catch(() => false);
+      };
+
+      // Clear any stale unsent draft auto-restored by Gemini Web on /app before touching model picker
+      // (we have not typed the current task's prompt yet, so any composerText here is from an earlier failed attempt).
+      if (
+        GEMINI_HOME_URL_RE.test(String(state.href || '')) &&
+        !state.isLogin &&
+        !state.generating &&
+        !state.uploading &&
+        state.composerText
+      ) {
+        if (await clearGeminiComposerDraft()) await sleep(300);
+      }
+
       // 输入框出现后页面还在加载模型列表与扩展：像人一样等到模型名出来、且导航后满 10 秒再操作
       await waitForGeminiSettled(cdp, activeNavAt, Math.min(totalDeadline - 28000, Date.now() + 25000));
 
@@ -2513,9 +2562,21 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
           && !v.isLogin && !v.generating && !v.uploading && !v.composerText
       );
       if (!modelLock.ok && modelLock.status === 'no_picker' && Date.now() + 18000 < totalDeadline) {
-        const preReload = await cdp.evalJs(inspectHomeExpr).catch(() => null);
+        let preReload = await cdp.evalJs(inspectHomeExpr).catch(() => null);
         if (preReload?.isLogin) {
           return { ok: false, needs_human: true, reason: 'auth_required', failure_stage: 'authentication', submission_state: 'not_sent', error: 'Gemini 登录态需要确认' };
+        }
+        if (
+          preReload &&
+          GEMINI_HOME_URL_RE.test(String(preReload.href || '')) &&
+          !preReload.generating &&
+          !preReload.uploading &&
+          preReload.composerText
+        ) {
+          if (await clearGeminiComposerDraft()) {
+            await sleep(250);
+            preReload = await cdp.evalJs(inspectHomeExpr).catch(() => preReload);
+          }
         }
         if (isFreshHome(preReload)) {
           // Hard-reload once with document-epoch tracking so we never accept stale pre-reload composerFound=true.
@@ -2533,7 +2594,20 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
           }
           if (rec.ok && rec.sawNewDoc && Date.now() < totalDeadline - 8000) {
             await waitForGeminiSettled(cdp, rec.reloadAt, Math.min(totalDeadline - 8000, Date.now() + 20000));
-            const fresh = await cdp.evalJs(inspectHomeExpr).catch(() => null);
+            let fresh = await cdp.evalJs(inspectHomeExpr).catch(() => null);
+            if (
+              fresh &&
+              GEMINI_HOME_URL_RE.test(String(fresh.href || '')) &&
+              !fresh.isLogin &&
+              !fresh.generating &&
+              !fresh.uploading &&
+              fresh.composerText
+            ) {
+              if (await clearGeminiComposerDraft()) {
+                await sleep(250);
+                fresh = await cdp.evalJs(inspectHomeExpr).catch(() => fresh);
+              }
+            }
             if (isFreshHome(fresh) && fresh.composerFound && Date.now() < totalDeadline - 3000) {
               modelLock = await ensureLockedModelInHeadless(cdp, lockModel).catch(() => ({ ok: false, status: 'error' }));
             }
@@ -2740,6 +2814,9 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
       // Verify prompt was actually inserted into the composer before clicking Send
       const preSend = await cdp.evalJs(inspectHomeExpr).catch(() => null);
       if (!preSend || !preSend.composerText || (cleanTaskId && !preSend.composerText.includes(cleanTaskId))) {
+        if (preSend && GEMINI_HOME_URL_RE.test(String(preSend.href || '')) && !preSend.generating) {
+          await clearGeminiComposerDraft();
+        }
         return {
           ok: false,
           reason: 'prompt_not_inserted',
@@ -2899,6 +2976,11 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
           lastPost?.composerText &&
           lastPost.composerText.includes(cleanTaskId)
         );
+        if (promptStillInComposer) {
+          // Clear bounced-back draft after screenshot capture so Gemini Web's profile
+          // draft auto-save does not restore this task's prompt into the next dispatch's /app tab.
+          await clearGeminiComposerDraft();
+        }
         const reportedUrl = lastHref || 'https://gemini.google.com/app';
         return {
           ok: false,
