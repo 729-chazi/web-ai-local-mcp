@@ -3124,14 +3124,46 @@ def _active_delegate_account_counts_locked() -> dict[str, int]:
     return counts
 
 
+_SOFT_COOLDOWN: dict[tuple[str, str], dict[str, float | int]] = {}
+_SOFT_COOLDOWN_TTL_S = 600.0
+
+
+def _record_soft_failure_locked(backend: str, acct: str, *, threshold: int = 2, ttl_s: float = _SOFT_COOLDOWN_TTL_S) -> None:
+    if not backend or not acct:
+        return
+    key = (backend, acct)
+    now = time.monotonic()
+    rec = _SOFT_COOLDOWN.get(key)
+    count = (int(rec["count"]) + 1) if (rec and now - float(rec.get("last_at", 0.0)) <= ttl_s) else 1
+    until = (now + ttl_s) if count >= threshold else float(rec.get("until", 0.0) if rec else 0.0)
+    _SOFT_COOLDOWN[key] = {"count": count, "last_at": now, "until": until}
+
+
+def _clear_soft_cooldown_locked(backend: str, acct: str) -> None:
+    _SOFT_COOLDOWN.pop((backend, acct), None)
+
+
+def _is_soft_cooled_down_locked(backend: str, acct: str) -> bool:
+    rec = _SOFT_COOLDOWN.get((backend, acct))
+    if not rec:
+        return False
+    now = time.monotonic()
+    if float(rec.get("until", 0.0)) > now:
+        return True
+    if now - float(rec.get("last_at", 0.0)) > _SOFT_COOLDOWN_TTL_S:
+        _SOFT_COOLDOWN.pop((backend, acct), None)
+    return False
+
+
 def _order_gemini_web_candidates_locked(candidates: list[str]) -> list[str]:
-    """优先选择无并发投递占用、无活跃委派页、无 AI Studio 占用的空闲号；同级别保持原有先后。"""
+    """优先选择无并发投递占用、未触发软降权、无活跃委派页、无 AI Studio 占用的空闲号；同级别保持原有先后。"""
     _expire_stale_sessions_locked()
     delegate_counts = _active_delegate_account_counts_locked()
     return sorted(
         candidates,
         key=lambda a: (
             max(0, _GEMINI_WEB_DISPATCH_BUSY.get(a, 0)),
+            1 if _is_soft_cooled_down_locked("gemini-web", a) else 0,
             delegate_counts.get(a, 0),
             max(0, _AISTUDIO_BUSY.get(a, 0)),
         ),
@@ -3293,6 +3325,8 @@ def dispatch_delegate_task(
             res["error"] = redact_secrets(str(res["error"]))
         res["account_id"] = acct
         if res.get("ok"):
+            with _LOCK:
+                _clear_soft_cooldown_locked("gemini-web", acct)
             chat_url = str(res.get("chatUrl") or "https://gemini.google.com/app")
             concrete = bool(_GEMINI_URL_RE.match(chat_url))
             with _LOCK:
@@ -3361,6 +3395,13 @@ def dispatch_delegate_task(
             return res
 
         last_res = res
+        if (
+            str(res.get("reason") or "") == "model_lock_blocked"
+            and str(res.get("status") or "") == "no_picker"
+            and str(res.get("submission_state") or "") == "not_sent"
+        ):
+            with _LOCK:
+                _record_soft_failure_locked("gemini-web", acct, threshold=2)
         err_brief = str(res.get("error") or res.get("reason") or "error")[:120]
         if has_next and _is_presend_rotatable(res):
             with _LOCK:
@@ -3994,7 +4035,10 @@ def aistudio_followup(
         with _LOCK:
             if _AISTUDIO_SESSIONS.get(sid) is not sess:
                 return
-            if res.get("ok") or (res.get("keep_session") and res.get("reason") == "media_terms_required"):
+            if res.get("ok") or (
+                res.get("keep_session")
+                and (res.get("reason") == "media_terms_required" or res.get("resumable"))
+            ):
                 sess["last_used"] = time.monotonic()
                 return
         aistudio_close_session(session_id=sid)
@@ -4006,6 +4050,8 @@ def aistudio_followup(
         res["error"] = redact_secrets(str(res["error"]))
     if res.get("text"):
         res["text"] = redact_secrets(str(res["text"]))
+    if res.get("partial_reply"):
+        res["partial_reply"] = redact_secrets(str(res["partial_reply"]))
     res["account_id"] = acct
     return res
 
@@ -4072,7 +4118,14 @@ def _run_aistudio_web_rotation(
     all_quota = True
     last_res: dict[str, Any] = {}
     multi_account = len(candidates) > 1
-    remaining_accts = list(candidates)
+    if multi_account:
+        with _LOCK:
+            remaining_accts = sorted(
+                candidates,
+                key=lambda a: 1 if _is_soft_cooled_down_locked("aistudio-web", a) else 0,
+            )
+    else:
+        remaining_accts = list(candidates)
 
     while remaining_accts:
         if fail_fast_if_busy:
@@ -4189,7 +4242,10 @@ def _run_aistudio_web_rotation(
         try:
             res = _aistudio_guarded_turn(acct, model, per_attempt_timeout, send)
             owner = res.pop("_proc", None)
-            sid = str(res.get("session_id") or "") if res.get("ok") else ""
+            if res.get("partial_reply"):
+                res["partial_reply"] = redact_secrets(str(res["partial_reply"]))
+            keep_resumable = bool(res.get("keep_session") and res.get("resumable") and res.get("partial_reply"))
+            sid = str(res.get("session_id") or "") if (res.get("ok") or keep_resumable) else ""
             if sid and owner is not None and owner.poll() is None:
                 # 留着的对话继续占着这个号，关掉或过期时再放开；这期间号被拿去开登录窗口，对话已被关掉，不再记
                 with _LOCK:
@@ -4198,8 +4254,10 @@ def _run_aistudio_web_rotation(
                         kept = True
                 if not kept:
                     res.pop("session_id", None)
+                    res.pop("resumable", None)
             elif sid:
                 res.pop("session_id", None)  # 跑它的工作进程已经没了，这个对话不能再追问
+                res.pop("resumable", None)
         finally:
             if not kept:
                 _aistudio_busy_add(acct, -1)
@@ -4208,12 +4266,17 @@ def _run_aistudio_web_rotation(
             record_skip(res)
             continue
         if res.get("ok"):
+            with _LOCK:
+                _clear_soft_cooldown_locked("aistudio-web", acct)
             attempts.append({"account_id": acct, "status": "ok"})
             res["account_id"] = acct
             res["attempts"] = attempts
             return res
 
         reason = str(res.get("reason") or "error")
+        if reason == "permission_denied":
+            with _LOCK:
+                _record_soft_failure_locked("aistudio-web", acct, threshold=1)
         failure_meta = _aistudio_failure_meta(res)
         res.update(failure_meta)
         observed = res.get("failure_observed_after_ms")
@@ -4303,7 +4366,7 @@ def _run_aistudio_web_rotation(
             )
 
     if attempts and all_quota:
-        return {
+        quota_out: dict[str, Any] = {
             "ok": False,
             "reason": "quota_exceeded",
             "submission_state": "rejected",
@@ -4312,6 +4375,11 @@ def _run_aistudio_web_rotation(
             "error": f"所有 AI Studio 账号（{', '.join(candidates)}）当前均在配额冷却中",
             "attempts": attempts,
         }
+        if last_res.get("partial_reply"):
+            quota_out["partial_reply"] = last_res["partial_reply"]
+            if last_res.get("partial_reply_chars"):
+                quota_out["partial_reply_chars"] = last_res["partial_reply_chars"]
+        return quota_out
 
     out = dict(last_res or {"ok": False, "reason": "all_accounts_failed", "error": "所有 AI Studio 账号均执行失败"})
     out["attempts"] = attempts

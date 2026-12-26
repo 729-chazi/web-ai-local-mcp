@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import os
 import shutil
 import signal
@@ -699,6 +700,322 @@ class TestLauncherSingleInstance(unittest.TestCase):
         self.assertFalse(activity_monitor.is_local_only_request(_req({"Host": "dev-box.tail9999.ts.net"})))
         self.assertFalse(activity_monitor.is_local_only_request(_req({"Host": "127.0.0.1:8765", "X-Forwarded-For": "203.0.113.5"})))
         self.assertFalse(activity_monitor.is_local_only_request(_req({"Host": "127.0.0.1:8765", "Tailscale-User-Login": "user@example.com"})))
+
+    def test_headless_worker_disk_cache_partial_reply_and_skeleton_early_exit(self):
+        worker_path = REPO_ROOT / "scripts" / "headless-resume-worker.mjs"
+        js_harness = f"""
+import fs from 'node:fs';
+const src = fs.readFileSync({json.dumps(str(worker_path))}, 'utf8');
+
+function extractFn(name) {{
+  const rx = new RegExp(`(?:async\\\\s+)?function\\\\s+${{name}}\\\\s*\\\\(`);
+  const m = rx.exec(src);
+  if (!m) throw new Error('missing fn ' + name);
+  const start = m.index;
+  let i = src.indexOf('(', start);
+  let pDepth = 0;
+  for (; i < src.length; i++) {{
+    if (src[i] === '(') pDepth++;
+    else if (src[i] === ')') {{ pDepth--; if (pDepth === 0) break; }}
+  }}
+  i = src.indexOf('{{', i);
+  let depth = 0;
+  let inStr = null;
+  let esc = false;
+  for (; i < src.length; i++) {{
+    const ch = src[i];
+    if (inStr) {{
+      if (esc) {{ esc = false; continue; }}
+      if (ch === '\\\\') {{ esc = true; continue; }}
+      if (ch === inStr) inStr = null;
+      continue;
+    }}
+    if (ch === "'" || ch === '"' || ch === '`') {{ inStr = ch; continue; }}
+    if (ch === '{{') depth++;
+    else if (ch === '}}') {{ depth--; if (depth === 0) return src.slice(start, i + 1); }}
+  }}
+  throw new Error('unbalanced fn ' + name);
+}}
+
+const code = [
+  extractFn('buildHeadlessLaunchArgs'),
+  extractFn('hasRealModelTurnOutput'),
+  extractFn('extractAistudioPartialReply'),
+  extractFn('waitForGeminiSettled'),
+  'export {{ buildHeadlessLaunchArgs, hasRealModelTurnOutput, extractAistudioPartialReply, waitForGeminiSettled }};',
+].join('\\n\\n');
+
+const mod = await import('data:text/javascript;base64,' + Buffer.from(
+  'const MAX_OLD_SPACE_MB = 0;\\n' +
+  'const isChromeHeadlessShellBinary = () => false;\\n' +
+  'const humanUserAgent = () => ({{ userAgent: "TestUA/1.0" }});\\n' +
+  'const sleep = async () => {{}};\\n' +
+  'const normalizeUiNoticeText = (s) => String(s || "").replace(/\\\\s+/g, " ").trim();\\n' +
+  'const stripTrailingTurnUiMeta = normalizeUiNoticeText;\\n' +
+  'const TURN_META_ONLY_RE = /^$/;\\n' +
+  'const PURE_AISTUDIO_UI_ERROR_NOTICE_RE = /quota|limit|permission/i;\\n' +
+  code,
+  'utf8'
+).toString('base64'));
+
+// 1. Disk cache & media cache caps
+process.env.MCP_HEADLESS_DISK_CACHE_MB = '200';
+const args200 = mod.buildHeadlessLaunchArgs({{ binaryPath: '/usr/bin/chrome', port: 9222, userDataDir: '/tmp/u' }});
+if (!args200.includes('--disk-cache-size=209715200')) throw new Error('missing 200MB disk cache arg: ' + args200.join(' '));
+if (!args200.includes('--media-cache-size=16777216')) throw new Error('missing 16MB media cache arg');
+process.env.MCP_HEADLESS_DISK_CACHE_MB = '4';
+const argsMin = mod.buildHeadlessLaunchArgs({{ binaryPath: '/usr/bin/chrome', port: 9222, userDataDir: '/tmp/u' }});
+if (!argsMin.includes('--disk-cache-size=16777216')) throw new Error('expected clamp to 16MB');
+
+// 2. Partial reply extraction & UTF-8 safe cap
+const realSnap = {{
+  modelTurnCount: 1,
+  latestTurnText: 'quota exceeded',
+  latestNonErrorTurnText: '第一段分析内容',
+}};
+const p1 = mod.extractAistudioPartialReply(realSnap, 0, 'quota exceeded');
+if (p1 !== '第一段分析内容') throw new Error('unexpected partial reply: ' + p1);
+const errOnlySnap = {{
+  modelTurnCount: 1,
+  latestTurnText: 'You have reached your quota limit',
+  latestNonErrorTurnText: '',
+}};
+const p2 = mod.extractAistudioPartialReply(errOnlySnap, 0, 'You have reached your quota limit');
+if (p2 !== '') throw new Error('error-only notice must not be salvaged: ' + p2);
+const longCn = '测'.repeat(50); // 150 bytes UTF-8
+const p3 = mod.extractAistudioPartialReply({{ modelTurnCount: 1, latestNonErrorTurnText: longCn }}, 0, '', 10);
+if (Buffer.byteLength(p3, 'utf8') > 10 || p3.includes('\\uFFFD') || p3 !== '测测测') {{
+  throw new Error('UTF-8 boundary truncation failed: ' + JSON.stringify(p3));
+}}
+
+// 3. waitForGeminiSettled early-exits on 2 skeleton ticks after 10s, but keeps waiting when loading=true
+let callsSkeleton = 0;
+const cdpSkeleton = {{
+  async evalJs() {{
+    callsSkeleton++;
+    return {{ label: '', loading: false, hasChrome: false }};
+  }},
+}};
+const okSkeleton = await mod.waitForGeminiSettled(cdpSkeleton, Date.now() - 15000, Date.now() + 30000);
+if (okSkeleton !== false || callsSkeleton !== 2) {{
+  throw new Error(`expected skeleton early exit in 2 ticks, got ok=${{okSkeleton}} calls=${{callsSkeleton}}`);
+}}
+let callsLoading = 0;
+const cdpLoadingThenReady = {{
+  async evalJs() {{
+    callsLoading++;
+    if (callsLoading <= 3) return {{ label: '', loading: true, hasChrome: false }};
+    return {{ label: 'Pro', loading: false, hasChrome: true }};
+  }},
+}};
+const okLoaded = await mod.waitForGeminiSettled(cdpLoadingThenReady, Date.now() - 15000, Date.now() + 30000);
+if (okLoaded !== true || callsLoading !== 5) {{
+  throw new Error(`expected loading->ready in 5 ticks, got ok=${{okLoaded}} calls=${{callsLoading}}`);
+}}
+console.log('OK');
+"""
+        res = subprocess.run(
+            ["node", "--input-type=module", "-e", js_harness],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr or res.stdout)
+        self.assertIn("OK", res.stdout)
+
+    def test_soft_cooldown_deprioritizes_and_clears_without_emptying(self):
+        import headless_resume as hr
+
+        with hr._LOCK:
+            orig_soft = dict(hr._SOFT_COOLDOWN)
+            orig_busy = dict(hr._GEMINI_WEB_DISPATCH_BUSY)
+            orig_as_busy = dict(hr._AISTUDIO_BUSY)
+            hr._SOFT_COOLDOWN.clear()
+            hr._GEMINI_WEB_DISPATCH_BUSY.clear()
+            hr._AISTUDIO_BUSY.clear()
+        try:
+            with mock.patch.object(hr, "_active_delegate_account_counts_locked", return_value={}):
+                with hr._LOCK:
+                    hr._record_soft_failure_locked("gemini-web", "acct-1", threshold=2)
+                    self.assertFalse(hr._is_soft_cooled_down_locked("gemini-web", "acct-1"))
+                    self.assertEqual(hr._order_gemini_web_candidates_locked(["acct-1", "acct-2"]), ["acct-1", "acct-2"])
+
+                    hr._record_soft_failure_locked("gemini-web", "acct-1", threshold=2)
+                    self.assertTrue(hr._is_soft_cooled_down_locked("gemini-web", "acct-1"))
+                    self.assertEqual(hr._order_gemini_web_candidates_locked(["acct-1", "acct-2"]), ["acct-2", "acct-1"])
+
+                    # Cooling down all candidates must never empty the candidate list
+                    hr._record_soft_failure_locked("gemini-web", "acct-2", threshold=1)
+                    self.assertEqual(len(hr._order_gemini_web_candidates_locked(["acct-1", "acct-2"])), 2)
+
+                    hr._clear_soft_cooldown_locked("gemini-web", "acct-1")
+                    self.assertFalse(hr._is_soft_cooled_down_locked("gemini-web", "acct-1"))
+                    self.assertEqual(hr._order_gemini_web_candidates_locked(["acct-1", "acct-2"]), ["acct-1", "acct-2"])
+
+                    # aistudio-web threshold=1 cools down immediately
+                    hr._record_soft_failure_locked("aistudio-web", "acct-1", threshold=1)
+                    self.assertTrue(hr._is_soft_cooled_down_locked("aistudio-web", "acct-1"))
+        finally:
+            with hr._LOCK:
+                hr._SOFT_COOLDOWN.clear()
+                hr._SOFT_COOLDOWN.update(orig_soft)
+                hr._GEMINI_WEB_DISPATCH_BUSY.clear()
+                hr._GEMINI_WEB_DISPATCH_BUSY.update(orig_busy)
+                hr._AISTUDIO_BUSY.clear()
+                hr._AISTUDIO_BUSY.update(orig_as_busy)
+
+    def test_aistudio_partial_reply_redaction_and_resumable_session_keeps_busy_balanced(self):
+        import headless_resume as hr
+
+        class _FakeProc:
+            def poll(self):
+                return None
+
+        acct = "acct-test-resumable"
+        sid = "s-resumable-test"
+        fake_secret = "AIzaSyA1234567890abcdef1234567890abcdef"
+        with hr._LOCK:
+            hr._AISTUDIO_SESSIONS.pop(sid, None)
+            hr._AISTUDIO_BUSY.pop(acct, None)
+        try:
+            def _fake_guarded(_acct, _model, _timeout, _send):
+                return {
+                    "ok": False,
+                    "reason": "timeout",
+                    "submission_state": "unknown",
+                    "failure_stage": "generation",
+                    "partial_reply": f"已输出前半段 {fake_secret}",
+                    "partial_reply_chars": 45,
+                    "keep_session": True,
+                    "resumable": True,
+                    "session_id": sid,
+                    "_proc": _FakeProc(),
+                    "error": "AI Studio 网页端生成超时",
+                }
+
+            with mock.patch.object(hr, "_resolve_aistudio_account_order", return_value=[acct]), \
+                 mock.patch.object(hr, "_aistudio_guarded_turn", side_effect=_fake_guarded), \
+                 mock.patch.object(hr, "redact_secrets", side_effect=lambda s: s.replace(fake_secret, "<MASKED>")), \
+                 mock.patch.object(hr, "_emit_activity"):
+                out = hr._run_aistudio_web_rotation(
+                    prompt_text="请分析架构",
+                    account_id=acct,
+                    model="Pro",
+                    thinking="high",
+                    timeout_seconds=60,
+                    keep_session=True,
+                )
+            self.assertFalse(out["ok"])
+            self.assertTrue(out.get("resumable"))
+            self.assertEqual(out.get("session_id"), sid)
+            self.assertIn("已输出前半段", out.get("partial_reply", ""))
+            self.assertNotIn(fake_secret, out.get("partial_reply", ""))
+            with hr._LOCK:
+                self.assertIn(sid, hr._AISTUDIO_SESSIONS)
+                self.assertEqual(hr._AISTUDIO_BUSY.get(acct, 0), 1)
+
+            # Followup fails with resumable partial_reply -> session stays open & redacted
+            with mock.patch.object(hr, "redact_secrets", side_effect=lambda s: s.replace(fake_secret, "<MASKED>")), \
+                 mock.patch.object(hr, "_worker_rpc", return_value={
+                "ok": False,
+                "reason": "generation_internal_error",
+                "keep_session": True,
+                "resumable": True,
+                "partial_reply": f"续接半段 {fake_secret}",
+                "error": "internal error",
+            }):
+                f_out = hr.aistudio_followup(session_id=sid, prompt_text="继续", timeout_seconds=30)
+            self.assertFalse(f_out["ok"])
+            self.assertTrue(f_out.get("resumable"))
+            self.assertNotIn(fake_secret, f_out.get("partial_reply", ""))
+            with hr._LOCK:
+                self.assertIn(sid, hr._AISTUDIO_SESSIONS)
+                self.assertEqual(hr._AISTUDIO_BUSY.get(acct, 0), 1)
+        finally:
+            with hr._LOCK:
+                hr._AISTUDIO_SESSIONS.pop(sid, None)
+                hr._AISTUDIO_BUSY.pop(acct, None)
+
+    def test_userscript_passive_dedup_skips_duplicate_and_allows_immediate_calls(self):
+        user_js = (REPO_ROOT / "scripts" / "gemini-mcp-auto-resume.user.js").read_text(encoding="utf-8")
+        start = user_js.index("let lastPassiveDefaultsAt = 0;")
+        end = user_js.index("function isVisible(", start)
+        snippet = user_js[start:end]
+        js_harness = f"""
+let posts = [];
+let nowMs = 100000;
+Date.now = () => nowMs;
+let handoffRecommended = false;
+let handoffSessionKb = 0;
+let autoApproveEnabled = false;
+let autoApproveOverridden = false;
+let autoMentionEnabled = false;
+let autoMentionOverridden = false;
+let ownershipEpoch = 0;
+let bridgeOwnership = {{ route: '', mode: 'unknown', pending: false, headlessPhase: 'idle' }};
+const document = {{ hidden: false, title: 'Chat A' }};
+const location = {{ href: 'https://gemini.google.com/app/abc123' }};
+const currentResumeRoute = () => '/app/abc123';
+const detectCurrentGoogleEmail = () => 'u@example.com';
+const isCurrentRouteAutoResumeEnabled = () => true;
+const getBridgeReportedLockModel = () => 'Pro';
+const applyServerDefaultLockModel = () => {{}};
+const resetHeadlessSyncState = () => {{}};
+const syncHeadlessProgressFromSession = () => {{}};
+const canManualPageAutomation = () => false;
+const scheduleApproveCheck = () => {{}};
+const updateHandoffBtn = () => {{}};
+const localBridgePost = async (path, body) => {{
+  posts.push({{ path, body }});
+  return {{
+    ok: true,
+    watcher_enabled: true,
+    session: {{ delegate_managed: false, resume_pending: false, delegate_retired: false, headless_phase: 'idle' }},
+  }};
+}};
+
+{snippet}
+
+(async () => {{
+  // First passive call runs because bridgeOwnership.mode === 'unknown'
+  await reportCurrentSession({{ passive: true }});
+  if (posts.length !== 1) throw new Error('expected 1st passive call to post');
+
+  // Second passive call within 15s with same state is skipped
+  nowMs += 5000;
+  await reportCurrentSession({{ passive: true }});
+  if (posts.length !== 1) throw new Error('expected duplicate passive call within 15s to be skipped');
+
+  // Immediate non-passive call is NEVER skipped
+  await reportCurrentSession();
+  if (posts.length !== 2) throw new Error('expected non-passive call to always post');
+
+  // Passive call after 15s window expires runs again
+  nowMs += 16000;
+  await reportCurrentSession({{ passive: true }});
+  if (posts.length !== 3) throw new Error('expected passive call after 15s to post');
+
+  // fetchBridgeDefaults passive dedup within 15s
+  posts = [];
+  await fetchBridgeDefaults({{ passive: true }});
+  nowMs += 5000;
+  await fetchBridgeDefaults({{ passive: true }});
+  if (posts.length !== 1) throw new Error('expected passive fetchBridgeDefaults to dedup within 15s');
+  await fetchBridgeDefaults();
+  if (posts.length !== 2) throw new Error('expected non-passive fetchBridgeDefaults to run immediately');
+  console.log('OK');
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+        res = subprocess.run(
+            ["node", "-e", js_harness],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr or res.stdout)
+        self.assertIn("OK", res.stdout)
 
 
 if __name__ == "__main__":

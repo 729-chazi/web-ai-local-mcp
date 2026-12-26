@@ -229,6 +229,9 @@ function buildHeadlessLaunchArgs({ binaryPath, port, userDataDir, windowSize = '
   if (!isShell) {
     args.push('--headless=new');
   }
+  const diskCacheMb = Math.max(16, Math.min(1024, Number(process.env.MCP_HEADLESS_DISK_CACHE_MB || 100) || 100));
+  const diskCacheBytes = Math.round(diskCacheMb * 1024 * 1024);
+  const mediaCacheBytes = 16 * 1024 * 1024;
   args.push(
     `--remote-debugging-port=${port}`,
     `--user-data-dir=${userDataDir}`,
@@ -244,6 +247,8 @@ function buildHeadlessLaunchArgs({ binaryPath, port, userDataDir, windowSize = '
     '--metrics-recording-only',
     '--mute-audio',
     '--renderer-process-limit=2',
+    `--disk-cache-size=${diskCacheBytes}`,
+    `--media-cache-size=${mediaCacheBytes}`,
     ...(MAX_OLD_SPACE_MB > 0 ? [`--js-flags=--max-old-space-size=${MAX_OLD_SPACE_MB}`] : []),
     '--disable-blink-features=AutomationControlled',
     `--user-agent=${humanUserAgent(binaryPath).userAgent}`,
@@ -4865,8 +4870,15 @@ async function runAiStudioWebInHeadless({
         targetThinking,
         attachedCount,
       });
-      if (turnRes.ok && keepSession) {
-        // 留住这个对话页，委派方可以接着追问（要文件、要搜索结果），不必每轮重开对话
+      const resumablePartial = Boolean(
+        !turnRes.ok &&
+        keepSession &&
+        turnRes.can_resume_session &&
+        turnRes.partial_reply &&
+        ['timeout', 'generation_internal_error', 'generation_service_unavailable'].includes(turnRes.reason)
+      );
+      if ((turnRes.ok || resumablePartial) && keepSession) {
+        // 留住这个对话页，委派方可以接着追问（要文件、要搜索结果）或在中断后同会话续接，不必每轮重开对话
         const sessionId = `s-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
         aistudioSessions.set(sessionId, {
           cdp,
@@ -4879,7 +4891,9 @@ async function runAiStudioWebInHeadless({
         });
         activeAccounts.add(accountId);
         keptSession = true;
-        return { ...turnRes, session_id: sessionId };
+        return resumablePartial
+          ? { ...turnRes, session_id: sessionId, keep_session: true, resumable: true }
+          : { ...turnRes, session_id: sessionId };
       }
       return turnRes;
     } catch {
@@ -4933,6 +4947,19 @@ async function runAiStudioWebInHeadless({
     }
   }
   return first;
+}
+
+function extractAistudioPartialReply(snap, preCount, extraNotice = '', maxBytes = 65536) {
+  if (!snap || !hasRealModelTurnOutput(snap, preCount, extraNotice)) return '';
+  const raw = String(
+    snap.latestNonErrorTurnText !== undefined ? snap.latestNonErrorTurnText : (snap.latestTurnText || '')
+  ).trim();
+  if (!raw) return '';
+  const buf = Buffer.from(raw, 'utf8');
+  if (buf.length <= maxBytes) return raw;
+  let end = maxBytes;
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
+  return buf.subarray(0, end).toString('utf8');
 }
 
 /**
@@ -5277,9 +5304,11 @@ async function sendAistudioTurn({
         sawModelOutput,
         submissionUnknown,
       });
+      const partial = extractAistudioPartialReply(cur, preCount, settledQuota);
       return { ok: false, reason: 'quota_exceeded', failure_stage: 'quota',
         failure_observed_after_ms: Math.max(0,Date.now()-turnStartedAt),
         submission_state: classifiedQuota.submission_state,
+        ...(partial ? { partial_reply: partial, partial_reply_chars: partial.length } : {}),
         error: `AI Studio 网页端配额受限：${settledQuota}` };
     }
     if (currentPerm) {
@@ -5301,11 +5330,13 @@ async function sendAistudioTurn({
         sawModelOutput,
         submissionUnknown,
       });
+      const partial = extractAistudioPartialReply(cur, preCount, finalPerm);
       return {
         ok: false,
         reason: classified.reason,
         failure_stage: 'generation', failure_observed_after_ms: observedAt,
         submission_state: classified.submission_state,
+        ...(partial ? { partial_reply: partial, partial_reply_chars: partial.length } : {}),
         error: classified.denied
           ? `AI Studio 账号 ${accountId} 权限遭拒：${finalPerm}${evidence}`
           : `AI Studio 账号 ${accountId} 生成失败（页面原文）：${finalPerm}${evidence}`,
@@ -5323,8 +5354,12 @@ async function sendAistudioTurn({
       // claim completion or ask the same/other account to repeat a sent turn.
       const observedAt = Math.max(0,Date.now()-turnStartedAt);
       const evidence = await captureAistudioEvidence(cdp, accountId, []);
+      const partial = extractAistudioPartialReply(cur, preCount, String(pageError.text || ''));
+      const canResume = Boolean(partial && !cur.generating);
       return {ok:false, reason:pageError.code === 'internal_error' ? 'generation_internal_error' : 'generation_service_unavailable',
         failure_stage:'generation', submission_state:'unknown', failure_observed_after_ms:observedAt,
+        ...(partial ? { partial_reply: partial, partial_reply_chars: partial.length } : {}),
+        ...(canResume ? { can_resume_session: true } : {}),
         error:pageError.code === 'internal_error' ? 'AI Studio returned an internal error.' + evidence : 'AI Studio service unavailable.' + evidence};
     }
     if (cur.generating || cur.modelTurnCount > preCount) {
@@ -5404,12 +5439,16 @@ async function sendAistudioTurn({
   // A single non-generating-looking read at the deadline is not a completed
   // turn. Only two stable, in-budget reads can produce success above.
   const evidence = await captureAistudioEvidence(cdp, accountId, netFailures);
+  const partial = extractAistudioPartialReply(lastCur, preCount);
+  const canResume = Boolean(partial && lastCur && !lastCur.generating);
   const where = lastCur
     ? `生成中=${Boolean(lastCur.generating)}，模型回合 ${lastCur.modelTurnCount}（发送前 ${preCount}），已出字 ${String(lastCur.latestTurnText || '').length}`
     : '页面无状态';
   return {
     ok: false,
     reason: 'timeout', failure_stage: 'generation', submission_state: 'unknown',
+    ...(partial ? { partial_reply: partial, partial_reply_chars: partial.length } : {}),
+    ...(canResume ? { can_resume_session: true } : {}),
     error: `AI Studio 网页端生成超时（>${Math.round(clampedTimeout / 1000)}s，${where}）${evidence}`,
   };
 }
@@ -5498,14 +5537,20 @@ async function waitForGeminiSettled(cdp, navStartedAt, deadline) {
     const label = picker ? (picker.innerText || picker.textContent || '').replace(/\\s+/g, ' ').trim() : '';
     const loading = Array.from(document.querySelectorAll('mat-progress-bar, mat-spinner, mat-progress-spinner'))
       .some((el) => visible(el) && !el.closest('model-response, user-query, bard-sidenav, side-navigation-v2, mat-sidenav, nav, aside'));
-    return { label, loading };
+    const hasChrome = Array.from(document.querySelectorAll('bard-sidenav, side-navigation-v2, top-bar-actions, header'))
+      .some(visible);
+    return { label, loading, hasChrome };
   })()`;
   let readyTicks = 0;
+  let skeletonTicks = 0;
   while (Date.now() < deadline) {
     const st = await cdp.evalJs(probe, Math.min(5000, Math.max(1,deadline-Date.now()))).catch(() => null);
     const ready = st && st.label && !st.loading;
     readyTicks = ready ? readyTicks + 1 : 0;
     if (readyTicks >= 2 && Date.now() - navStartedAt >= 10000) return true;
+    const isSkeleton = Boolean(st && !st.label && !st.loading && st.hasChrome === false);
+    skeletonTicks = isSkeleton && Date.now() - navStartedAt >= 10000 ? skeletonTicks + 1 : 0;
+    if (skeletonTicks >= 2) return false;
     await sleep(800);
   }
   return false;
@@ -5842,6 +5887,14 @@ async function followupAistudioSession({ sessionId, promptText, timeoutMs = 1800
   if (!res.ok && res.reason === 'media_terms_required' && res.submission_state === 'not_sent') {
     // 条款框已被取消、这轮没发出去：对话还能用，留给上层不带图再问
     return { ...res, session_id: sessionId, account_id: sess.accountId, keep_session: true };
+  }
+  if (
+    !res.ok &&
+    res.can_resume_session &&
+    res.partial_reply &&
+    ['timeout', 'generation_internal_error', 'generation_service_unavailable'].includes(res.reason)
+  ) {
+    return { ...res, session_id: sessionId, account_id: sess.accountId, keep_session: true, resumable: true };
   }
   if (!res.ok) await closeAistudioSession(sessionId);
   return { ...res, session_id: res.ok ? sessionId : '', account_id: sess.accountId };

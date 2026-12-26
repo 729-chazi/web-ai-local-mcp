@@ -335,8 +335,18 @@
     }
   }
 
-  async function fetchBridgeDefaults() {
+  let lastPassiveDefaultsAt = 0;
+  let lastPassiveRegisterSig = '';
+  let lastPassiveRegisterAt = 0;
+
+  async function fetchBridgeDefaults(opts = {}) {
+    if (opts && opts.passive && Date.now() - lastPassiveDefaultsAt < 15000) {
+      return null;
+    }
     const reply = await localBridgePost('/activity/watcher/defaults', {}, 3000);
+    if (reply?.ok) {
+      lastPassiveDefaultsAt = Date.now();
+    }
     if (reply?.ok && typeof reply.handoff_recommended === 'boolean') {
       handoffRecommended = reply.handoff_recommended;
       handoffSessionKb = Number.isFinite(Number(reply.session_kb)) ? Number(reply.session_kb) : 0;
@@ -390,10 +400,9 @@
   async function reportCurrentSession(opts = {}) {
     const route = currentResumeRoute();
     if (!route) {
-      await fetchBridgeDefaults();
+      await fetchBridgeDefaults(opts);
       return 'unknown';
     }
-    const epoch = ++ownershipEpoch;
     const isVisiblePage = typeof document !== 'undefined' ? !document.hidden : true;
     const fgVisible = typeof opts.foregroundVisible === 'boolean' ? opts.foregroundVisible : isVisiblePage;
     const registerPayload = {
@@ -406,7 +415,33 @@
     };
     const reportedModel = getBridgeReportedLockModel(true);
     if (reportedModel !== null) registerPayload.lock_model = reportedModel;
+    const passiveSig = JSON.stringify([
+      route,
+      registerPayload.title,
+      registerPayload.account_email,
+      registerPayload.foreground_visible,
+      registerPayload.auto_resume_enabled,
+      registerPayload.lock_model ?? '',
+    ]);
+    if (
+      opts &&
+      opts.passive &&
+      !registerPayload.reset_backoff &&
+      bridgeOwnership.route === route &&
+      bridgeOwnership.mode !== 'unknown' &&
+      !bridgeOwnership.pending &&
+      bridgeOwnership.headlessPhase !== 'running' &&
+      passiveSig === lastPassiveRegisterSig &&
+      Date.now() - lastPassiveRegisterAt < 15000
+    ) {
+      return bridgeOwnership.mode;
+    }
+    const epoch = ++ownershipEpoch;
     const reply = await localBridgePost('/activity/watcher/register', registerPayload, 3500);
+    if (reply?.ok) {
+      lastPassiveRegisterSig = passiveSig;
+      lastPassiveRegisterAt = Date.now();
+    }
     if (currentResumeRoute() !== route || epoch !== ownershipEpoch) return 'changed';
     const previous = bridgeOwnership.route === route
       ? bridgeOwnership
@@ -2857,7 +2892,7 @@
     startBackgroundHeartbeat();
     reportCurrentSession();
     tryConsumePendingHandoffPrefill();
-    setInterval(() => reportCurrentSession(), 45000);
+    setInterval(() => reportCurrentSession({ passive: true }), 45000);
     if (document.body) {
       const observer = new MutationObserver(() => {
         if (autoApproveEnabled) scheduleApproveCheck();
