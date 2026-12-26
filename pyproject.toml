@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "web-ai-local-mcp"
+version = "2.9.0"
+description = "Local MCP bridge connecting Web AI assistants (Gemini, Claude, ChatGPT, AI Studio) to your local codebase, terminal, diagnostics, and multi-account automation."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "mcp>=2.3.0",
+    "pydantic-monty>=1.0.0",
+    "starlette>=0.37.0",
+    "uvicorn>=0.29.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/729-chazi/web-ai-local-mcp"
+Repository = "https://github.com/729-chazi/web-ai-local-mcp"
+
+[project.scripts]
+web-ai-local-mcp = "server:main"
+
+[tool.setuptools]
+packages = ["mcp_server", "orchestrator"]
+py-modules = [
+    "activity_monitor",
+    "activity_scope",
+    "checkpoints",
+    "code_graph",
+    "code_outline",
+    "delegate_records",
+    "headless_resume",
+    "hooks_engine",
+    "interactive_handoff",
+    "local_subagent",
+    "project_memory",
+    "remote_view",
+    "safety",
+    "sandbox_mac",
+    "secrets_guard",
+    "server",
+    "skills_scanner",
+    "task_bus",
+    "web_capture",
+]

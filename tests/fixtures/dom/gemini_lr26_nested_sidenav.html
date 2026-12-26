@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>Gemini lr26 nested sidenav fixture</title></head>
+<body class="ia-redesign lr26">
+  <main class="chat-app">
+    <bard-sidenav>
+      <side-navigation-v2>
+        <button data-test-id="side-nav-menu-button" aria-label="主菜单">
+          <mat-icon fonticon="menu">menu</mat-icon>
+        </button>
+        <nav class="conversations-container">
+          <a href="/app/abc1234567890def" data-test-id="conversation">示例对话一</a>
+          <a href="/app/fed0987654321cba" data-test-id="conversation">示例对话二</a>
+        </nav>
+      </side-navigation-v2>
+    </bard-sidenav>
+    <div class="chat-window">
+      <div class="chat-history">
+        <a href="/app/should-ignore-in-main-content">正文里的历史链接</a>
+      </div>
+    </div>
+  </main>
+</body>
+</html>

@@ -1,0 +1,49 @@
+{
+  "cases": [
+    {
+      "name": "quota_mid_generation_with_real_partial",
+      "preCount": 1,
+      "extraNotice": "You have reached your quota limit for this model.",
+      "snap": {
+        "modelTurnCount": 2,
+        "generating": false,
+        "hasTurnErrorDom": true,
+        "turnQuotaHit": "You have reached your quota limit for this model.",
+        "latestTurnText": "You have reached your quota limit for this model.",
+        "latestNonErrorTurnText": "1. 首先检查数据库索引覆盖率，避免全表扫描。\n2. 其次拆分热点事务，缩短行锁持有时间。"
+      },
+      "expectNonEmpty": true,
+      "expectSubstring": "检查数据库索引覆盖率"
+    },
+    {
+      "name": "quota_error_only_no_real_text",
+      "preCount": 1,
+      "extraNotice": "You have reached your quota limit.",
+      "snap": {
+        "modelTurnCount": 2,
+        "generating": false,
+        "hasTurnErrorDom": true,
+        "turnQuotaHit": "You have reached your quota limit.",
+        "latestTurnText": "You have reached your quota limit.",
+        "latestNonErrorTurnText": ""
+      },
+      "expectNonEmpty": false,
+      "expectSubstring": ""
+    },
+    {
+      "name": "permission_denied_with_partial",
+      "preCount": 0,
+      "extraNotice": "Permission denied.",
+      "snap": {
+        "modelTurnCount": 1,
+        "generating": false,
+        "hasTurnErrorDom": true,
+        "turnPermHit": "Permission denied.",
+        "latestTurnText": "Permission denied.",
+        "latestNonErrorTurnText": "已定位到核心根因：缓存键未包含版本号。"
+      },
+      "expectNonEmpty": true,
+      "expectSubstring": "缓存键未包含版本号"
+    }
+  ]
+}
