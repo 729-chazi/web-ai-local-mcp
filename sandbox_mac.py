@@ -1,12 +1,14 @@
 """macOS native Seatbelt (sandbox-exec) wrapper for run_command / start_background_command.
 
-Uses an opt-in deny-list Seatbelt profile so standard developer tools (git, python, node,
-swift, xcodebuild) run normally while kernel-blocking writes and hardlinks to sensitive locations:
-- ~/.ssh, ~/.gnupg, ~/.aws, ~/.kube, ~/.docker, ~/.web-ai-local-mcp
-- Shell RC files (~/.zshrc, ~/.zprofile, ~/.zshenv, ~/.bashrc, ~/.bash_profile, ~/.profile)
-- System directories (/System, /Library, /usr, /bin, /sbin, /etc, /private/etc)
-- Any .git/hooks and .git/config (case-insensitive POSIX ERE for APFS)
-- Optional extra paths from LOCAL_MCP_EXTRA_PROTECTED_DIRS (colon-separated)
+Supports two opt-in Seatbelt profiles (selected via MCP_MAC_SANDBOX_MODE):
+- ``denylist`` (default): allows standard developer tools while kernel-blocking writes and
+  hardlinks to sensitive locations (~/.ssh, ~/.gnupg, ~/.aws, ~/.kube, ~/.docker,
+  ~/.web-ai-local-mcp, shell RC files, system dirs, any .git/hooks and .git/config, and
+  LOCAL_MCP_EXTRA_PROTECTED_DIRS).
+- ``workspace``: default-deny ALL filesystem writes/hardlinks, allowing writes ONLY inside the
+  target workspace directory, standard temp/device paths, and optional
+  MCP_MAC_SANDBOX_EXTRA_WRITE_DIRS — while still kernel-blocking sensitive targets and
+  .git/hooks + .git/config even inside the workspace.
 """
 
 from __future__ import annotations
@@ -34,6 +36,13 @@ def is_sandbox_supported() -> bool:
     return sys.platform == "darwin" and os.path.isfile(_SANDBOX_EXEC_BIN) and os.access(_SANDBOX_EXEC_BIN, os.X_OK)
 
 
+def get_sandbox_mode() -> str:
+    raw = os.environ.get("MCP_MAC_SANDBOX_MODE", "").strip().lower()
+    if raw == "workspace":
+        return "workspace"
+    return "denylist"
+
+
 def _escape_sbpl_literal(path_str: str) -> str:
     """Escape a filesystem path for a Seatbelt Scheme double-quoted string literal."""
     if "\x00" in path_str or "\n" in path_str or "\r" in path_str:
@@ -48,8 +57,25 @@ def _parse_extra_protected_dirs() -> list[str]:
     return get_extra_protected_dirs()
 
 
-def build_seatbelt_profile() -> str:
-    """Build a deterministic macOS Seatbelt profile protecting sensitive paths from writes & hardlinks."""
+def _parse_extra_write_dirs() -> list[str]:
+    raw = os.environ.get("MCP_MAC_SANDBOX_EXTRA_WRITE_DIRS", "").strip()
+    if not raw:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in raw.split(":"):
+        p = part.strip()
+        if not p:
+            continue
+        expanded = os.path.expanduser(p)
+        for cand in (expanded, os.path.realpath(expanded)):
+            if cand and cand != "/" and cand not in seen:
+                seen.add(cand)
+                out.append(cand)
+    return out
+
+
+def _collect_sensitive_deny_clauses() -> list[str]:
     home = Path.home()
     try:
         home_real = home.resolve()
@@ -107,12 +133,75 @@ def build_seatbelt_profile() -> str:
     for lit in literal_denies:
         target_clauses.append(f'  (literal "{_escape_sbpl_literal(lit)}")')
     target_clauses.append(f'  (regex #"{git_regex}")')
+    return target_clauses
 
+
+def build_seatbelt_profile(*, mode: str | None = None, workspace_dir: str | None = None) -> str:
+    """Build a deterministic macOS Seatbelt profile protecting sensitive paths from writes & hardlinks."""
+    eff_mode = (mode or get_sandbox_mode()).strip().lower()
+    deny_clauses = _collect_sensitive_deny_clauses()
+
+    if eff_mode != "workspace":
+        lines = [
+            "(version 1)",
+            "(allow default)",
+            "(deny file-write* file-link",
+            *deny_clauses,
+            ")",
+        ]
+        return "\n".join(lines)
+
+    raw_ws = str(workspace_dir or "").strip()
+    if not raw_ws:
+        raise ValueError("workspace_dir is required in workspace sandbox mode")
+    ws_expanded = os.path.abspath(os.path.expanduser(raw_ws))
+    ws_real = os.path.realpath(ws_expanded)
+    if ws_expanded == "/" or ws_real == "/":
+        raise ValueError("Refusing to allow writes to filesystem root '/' in workspace sandbox mode")
+
+    allow_subpaths: list[str] = []
+    seen_sp: set[str] = set()
+    candidates = [
+        ws_expanded,
+        ws_real,
+        "/tmp",
+        "/private/tmp",
+        "/var/folders",
+        "/private/var/folders",
+    ]
+    tmpdir = os.environ.get("TMPDIR", "").strip()
+    if tmpdir:
+        td_abs = os.path.abspath(tmpdir)
+        candidates.extend([td_abs, os.path.realpath(td_abs)])
+    candidates.extend(_parse_extra_write_dirs())
+
+    for cand in candidates:
+        if cand and cand != "/" and cand not in seen_sp:
+            seen_sp.add(cand)
+            allow_subpaths.append(cand)
+
+    allow_literals = [
+        "/dev/null",
+        "/dev/tty",
+        "/dev/ptmx",
+        "/dev/dtracehelper",
+        "/dev/stdout",
+        "/dev/stderr",
+    ]
+
+    allow_clauses = [f'  (subpath "{_escape_sbpl_literal(sp)}")' for sp in allow_subpaths]
+    allow_clauses.extend(f'  (literal "{_escape_sbpl_literal(lit)}")' for lit in allow_literals)
+
+    # Seatbelt applies last-match-wins: default-deny writes -> allow workspace/temp -> deny sensitive targets last.
     lines = [
         "(version 1)",
         "(allow default)",
+        "(deny file-write* file-link)",
+        "(allow file-write* file-link",
+        *allow_clauses,
+        ")",
         "(deny file-write* file-link",
-        *target_clauses,
+        *deny_clauses,
         ")",
     ]
     return "\n".join(lines)
@@ -154,6 +243,10 @@ def _load_config_locked() -> None:
     env_val = os.environ.get("MCP_MAC_SANDBOX", "").strip().lower()
     if env_val in ("1", "true", "yes", "on"):
         _ENABLED = True
+        return
+    if env_val in ("0", "false", "no", "off"):
+        _ENABLED = False
+        return
     data = _read_config_safe()
     if data is not None and isinstance(data.get("enabled"), bool):
         _ENABLED = data["enabled"]
@@ -211,6 +304,7 @@ def get_sandbox_status() -> dict[str, Any]:
     with _LOCK:
         _load_config_locked()
         active = bool(_ENABLED and supported)
+    mode = get_sandbox_mode()
     extra_dirs = _parse_extra_protected_dirs()
     targets = [
         "~/.ssh / ~/.gnupg / ~/.aws / ~/.kube / ~/.docker",
@@ -219,19 +313,24 @@ def get_sandbox_status() -> dict[str, Any]:
         "/System / /Library / /usr / /bin / /sbin / /etc",
         "~/.web-ai-local-mcp",
     ]
+    if mode == "workspace":
+        targets.insert(0, "工作区白名单模式（仅允许写入当前工作区与系统临时目录，其余路径内核拒绝）")
     if extra_dirs:
         targets.append("自定义保护目录（LOCAL_MCP_EXTRA_PROTECTED_DIRS）")
     return {
         "supported": supported,
         "enabled": active,
+        "mode": mode,
         "protected_targets": targets,
     }
 
 
-def wrap_command_argv(argv: list[str]) -> list[str]:
+def wrap_command_argv(argv: list[str], *, workspace_dir: str | None = None) -> list[str]:
     """Wrap command argv with macOS sandbox-exec when Seatbelt sandbox is enabled (fail-closed)."""
     if not argv or not is_sandbox_enabled():
         return argv
     # Fail-closed: never silently fall back to unsandboxed execution if profile construction fails
-    profile = build_seatbelt_profile()
+    mode = get_sandbox_mode()
+    ws = workspace_dir or (os.getcwd() if mode == "workspace" else None)
+    profile = build_seatbelt_profile(mode=mode, workspace_dir=ws)
     return [_SANDBOX_EXEC_BIN, "-p", profile, "--", *argv]

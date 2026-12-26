@@ -8823,7 +8823,7 @@ async def run_command(
 
     try:
         proc = await asyncio.create_subprocess_exec(
-            *_shell_argv(command),
+            *_shell_argv(command, cwd=str(workdir)),
             cwd=str(workdir),
             env=env,
             stdout=asyncio.subprocess.PIPE,
@@ -9119,7 +9119,7 @@ async def _execute_command_structured(
     t0 = time.monotonic()
     try:
         proc = await asyncio.create_subprocess_exec(
-            *_shell_argv(command),
+            *_shell_argv(command, cwd=str(workdir)),
             cwd=str(workdir),
             env=env,
             stdout=asyncio.subprocess.PIPE,
@@ -9593,7 +9593,7 @@ def _cleanup_bg_jobs_on_exit() -> None:
 atexit.register(_cleanup_bg_jobs_on_exit)
 
 
-def _shell_argv(command: str) -> list[str]:
+def _shell_argv(command: str, *, cwd: str | None = None) -> list[str]:
     """Return platform-appropriate shell argv for running a local command."""
     if sys.platform == "win32":
         ps = shutil.which("pwsh") or shutil.which("powershell") or shutil.which("powershell.exe")
@@ -9608,8 +9608,8 @@ def _shell_argv(command: str) -> list[str]:
         return [comspec, "/c", command]
     for sh in ("/bin/zsh", "/bin/bash", "/bin/sh"):
         if Path(sh).is_file():
-            return wrap_command_argv([sh, "-c", command])
-    return wrap_command_argv(["sh", "-c", command])
+            return wrap_command_argv([sh, "-c", command], workspace_dir=cwd)
+    return wrap_command_argv(["sh", "-c", command], workspace_dir=cwd)
 
 
 def _subprocess_group_kwargs() -> dict[str, Any]:
@@ -9839,7 +9839,7 @@ async def start_background_command(
             )
             log_path = log_fp.name
             proc = await asyncio.create_subprocess_exec(
-                *_shell_argv(command),
+                *_shell_argv(command, cwd=str(workdir)),
                 cwd=str(workdir),
                 env=_build_dev_env(),
                 stdin=asyncio.subprocess.PIPE if interactive else None,
@@ -12289,28 +12289,67 @@ class _BodyTooLargeError(Exception):
     pass
 
 
-async def _send_plain_response(send: Any, status: int, body: bytes, *, head_only: bool = False) -> None:
+async def _send_plain_response(
+    send: Any,
+    status: int,
+    body: bytes,
+    *,
+    head_only: bool = False,
+    extra_headers: list[tuple[bytes, bytes]] | None = None,
+    content_type: bytes = b"text/plain; charset=utf-8",
+) -> None:
+    headers = [
+        (b"content-type", content_type),
+        (b"cache-control", b"no-store"),
+        (b"content-length", str(len(body)).encode("ascii")),
+    ]
+    if extra_headers:
+        headers.extend(extra_headers)
     await send(
         {
             "type": "http.response.start",
             "status": status,
-            "headers": [
-                (b"content-type", b"text/plain; charset=utf-8"),
-                (b"cache-control", b"no-store"),
-                (b"content-length", str(len(body)).encode("ascii")),
-            ],
+            "headers": headers,
         }
     )
     await send({"type": "http.response.body", "body": b"" if head_only else body, "more_body": False})
 
 
-class _LanReadOnlyGateMiddleware:
-    """Enforce ASGI allowlists, constant-time /mcp/<secret> check, and 16 MiB HTTP body cap."""
+_READONLY_ALLOWED_RPC_METHODS = frozenset(
+    {
+        "initialize",
+        "ping",
+        "tools/list",
+        "resources/list",
+        "prompts/list",
+    }
+)
 
-    def __init__(self, app: Any, *, mcp_path: str = "", max_body_bytes: int = _MAX_HTTP_BODY_BYTES) -> None:
+
+class _LanReadOnlyGateMiddleware:
+    """Enforce ASGI allowlists, constant-time /mcp/<secret> or Bearer auth, read-only token gating, and 16 MiB body cap."""
+
+    def __init__(
+        self,
+        app: Any,
+        *,
+        mcp_path: str = "",
+        secret: str = "",
+        readonly_secret: str = "",
+        max_body_bytes: int = _MAX_HTTP_BODY_BYTES,
+    ) -> None:
         self.app = app
         self.mcp_path = str(mcp_path or "")
         self._mcp_path_bytes = self.mcp_path.encode("utf-8")
+        derived_secret = self.mcp_path[len("/mcp/") :] if self.mcp_path.startswith("/mcp/") else ""
+        eff_secret = str(secret or derived_secret).strip()
+        self._secret_bytes = eff_secret.encode("utf-8") if eff_secret else b""
+        eff_ro = str(readonly_secret or "").strip()
+        # Prevent accidental collision if readonly_secret equals full secret
+        if eff_ro and self._secret_bytes and hmac.compare_digest(eff_ro.encode("utf-8"), self._secret_bytes):
+            eff_ro = ""
+        self._readonly_secret_bytes = eff_ro.encode("utf-8") if eff_ro else b""
+        self._readonly_mcp_path_bytes = f"/mcp/{eff_ro}".encode("utf-8") if eff_ro else b""
         self.max_body_bytes = max(1024, int(max_body_bytes))
         self._too_large_body = (
             f"413 Payload Too Large: request body exceeds {self.max_body_bytes} bytes limit"
@@ -12320,6 +12359,149 @@ class _LanReadOnlyGateMiddleware:
         if not self._mcp_path_bytes:
             return False
         return hmac.compare_digest(path.encode("utf-8"), self._mcp_path_bytes)
+
+    @staticmethod
+    def _extract_bearer_token(raw_headers: Any) -> bytes | None:
+        found: list[bytes] = []
+        for k, v in raw_headers or ():
+            if isinstance(k, (bytes, bytearray)) and bytes(k).lower() == b"authorization":
+                found.append(bytes(v).strip())
+        if len(found) != 1:
+            return None
+        val = found[0]
+        parts = val.split(None, 1)
+        if len(parts) != 2 or parts[0].lower() != b"bearer":
+            return None
+        tok = parts[1].strip()
+        return tok if tok else None
+
+    def _classify_mcp_auth(self, path: str, raw_headers: Any) -> tuple[str, bool]:
+        """Classify /mcp* request into (role, rewrite_to_mcp_path)."""
+        if self._matches_mcp_path(path):
+            return ("full", False)
+        path_bytes = path.encode("utf-8")
+        if self._readonly_mcp_path_bytes and hmac.compare_digest(path_bytes, self._readonly_mcp_path_bytes):
+            return ("readonly", True)
+        if path in ("/mcp", "/mcp/"):
+            tok = self._extract_bearer_token(raw_headers)
+            if tok and self._secret_bytes and hmac.compare_digest(tok, self._secret_bytes):
+                return ("full", True)
+            if tok and self._readonly_secret_bytes and hmac.compare_digest(tok, self._readonly_secret_bytes):
+                return ("readonly", True)
+            return ("unauthorized", False)
+        return ("forbidden", False)
+
+    @staticmethod
+    def _check_readonly_rpc_payload(body: bytes) -> tuple[bool, Any, str]:
+        """Validate JSON-RPC payload for read-only token (fail-closed)."""
+        from mcp_server.toolsets import READONLY_TOOLS
+
+        try:
+            parsed = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return False, None, "Forbidden: invalid JSON-RPC body for read-only token"
+
+        items = parsed if isinstance(parsed, list) else [parsed]
+        if not items:
+            return False, None, "Forbidden: empty JSON-RPC batch for read-only token"
+
+        for item in items:
+            if not isinstance(item, dict):
+                return False, None, "Forbidden: malformed JSON-RPC entry for read-only token"
+            rpc_id = item.get("id")
+            method = item.get("method")
+            if not isinstance(method, str) or not method:
+                return False, rpc_id, "Forbidden: missing JSON-RPC method for read-only token"
+            if method in _READONLY_ALLOWED_RPC_METHODS or method.startswith("notifications/"):
+                continue
+            if method == "tools/call":
+                params = item.get("params")
+                tool_name = params.get("name") if isinstance(params, dict) else None
+                if isinstance(tool_name, str) and tool_name in READONLY_TOOLS:
+                    continue
+                return (
+                    False,
+                    rpc_id,
+                    f"Forbidden: read-only token cannot invoke tool '{tool_name or ''}'",
+                )
+            return False, rpc_id, f"Forbidden: read-only token cannot invoke method '{method}'"
+        return True, None, ""
+
+    async def _call_readonly_mcp(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        method = str(scope.get("method") or "").upper()
+        head_only = method == "HEAD"
+        if method != "POST":
+            await self._call_with_body_limit(scope, receive, send)
+            return
+
+        raw_headers = scope.get("headers") or ()
+        seen_cl: int | None = None
+        for k, v in raw_headers:
+            if isinstance(k, (bytes, bytearray)) and bytes(k).lower() == b"content-length":
+                try:
+                    cl_val = int(bytes(v).strip())
+                except ValueError:
+                    await _send_plain_response(send, 400, b"400 Bad Request: invalid Content-Length", head_only=head_only)
+                    return
+                if cl_val < 0:
+                    await _send_plain_response(send, 400, b"400 Bad Request: invalid Content-Length", head_only=head_only)
+                    return
+                if seen_cl is not None and seen_cl != cl_val:
+                    await _send_plain_response(
+                        send, 400, b"400 Bad Request: conflicting Content-Length headers", head_only=head_only
+                    )
+                    return
+                seen_cl = cl_val
+                if cl_val > self.max_body_bytes:
+                    await _send_plain_response(send, 413, self._too_large_body, head_only=head_only)
+                    return
+
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            msg = await receive()
+            if msg.get("type") == "http.disconnect":
+                return
+            if msg.get("type") == "http.request":
+                chunk = msg.get("body") or b""
+                total += len(chunk)
+                if total > self.max_body_bytes:
+                    await _send_plain_response(send, 413, self._too_large_body, head_only=head_only)
+                    return
+                chunks.append(chunk)
+                if not msg.get("more_body", False):
+                    break
+        full_body = b"".join(chunks)
+
+        allowed, rpc_id, reason = self._check_readonly_rpc_payload(full_body)
+        if not allowed:
+            err_payload = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "error": {"code": -32003, "message": reason},
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+            await _send_plain_response(
+                send,
+                403,
+                err_payload,
+                head_only=head_only,
+                content_type=b"application/json; charset=utf-8",
+            )
+            return
+
+        sent_body = False
+
+        async def replay_receive() -> dict[str, Any]:
+            nonlocal sent_body
+            if not sent_body:
+                sent_body = True
+                return {"type": "http.request", "body": full_body, "more_body": False}
+            return {"type": "http.disconnect"}
+
+        await self.app(scope, replay_receive, send)
 
     async def _call_with_body_limit(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         head_only = str(scope.get("method") or "").upper() == "HEAD"
@@ -12395,16 +12577,31 @@ class _LanReadOnlyGateMiddleware:
         path = str(scope.get("path") or "")
 
         # Constant-time secret verification for any /mcp or /mcp/... route (both loopback and tunnel)
+        mcp_role = ""
         if scope_type == "http" and self._mcp_path_bytes and (path == "/mcp" or path.startswith("/mcp/")):
-            if not self._matches_mcp_path(path):
+            mcp_role, rewrite_path = self._classify_mcp_auth(path, raw_headers)
+            if mcp_role == "unauthorized":
+                await _send_plain_response(
+                    send,
+                    401,
+                    b"401 Unauthorized: valid Bearer token required",
+                    extra_headers=[(b"www-authenticate", b'Bearer realm="mcp"')],
+                )
+                return
+            if mcp_role not in ("full", "readonly"):
                 status = 404 if (is_loopback and not has_proxy_hdr) else 403
                 msg = b"404 Not Found" if status == 404 else b"403 Forbidden: remote access is restricted"
                 await _send_plain_response(send, status, msg)
                 return
+            if rewrite_path:
+                scope = dict(scope, path=self.mcp_path, raw_path=self._mcp_path_bytes)
 
         if is_loopback and not has_proxy_hdr:
             if scope_type == "http":
-                await self._call_with_body_limit(scope, receive, send)
+                if mcp_role == "readonly":
+                    await self._call_readonly_mcp(scope, receive, send)
+                else:
+                    await self._call_with_body_limit(scope, receive, send)
             else:
                 await self.app(scope, receive, send)
             return
@@ -12412,9 +12609,12 @@ class _LanReadOnlyGateMiddleware:
             await send({"type": "websocket.close", "code": 4403})
             return
         method = str(scope.get("method") or "").upper()
-        # Cloudflare Tunnel (loopback + proxy headers) may also reach the exact secret MCP endpoint
-        if is_loopback and has_proxy_hdr and self._matches_mcp_path(path):
-            await self._call_with_body_limit(scope, receive, send)
+        # Cloudflare Tunnel (loopback + proxy headers) may also reach the authenticated MCP endpoint
+        if is_loopback and has_proxy_hdr and mcp_role in ("full", "readonly"):
+            if mcp_role == "readonly":
+                await self._call_readonly_mcp(scope, receive, send)
+            else:
+                await self._call_with_body_limit(scope, receive, send)
             return
         is_mobile_login = path.startswith("/m/") and len(path) > 3 and "/" not in path[3:]
         if method in ("GET", "HEAD") and (path in _LAN_ALLOWED_PATHS or is_mobile_login):
@@ -12526,7 +12726,15 @@ def main() -> None:
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
         host=args.host,
     )
-    gated_app = _LanReadOnlyGateMiddleware(starlette_app, mcp_path=mcp_path)
+    readonly_secret = os.environ.get("MCP_READONLY_SECRET", "").strip()
+    if readonly_secret:
+        print("[web-ai-local-mcp] Read-only MCP token enabled (Authorization: Bearer or /mcp/<readonly-token>)", flush=True)
+    gated_app = _LanReadOnlyGateMiddleware(
+        starlette_app,
+        mcp_path=mcp_path,
+        secret=secret,
+        readonly_secret=readonly_secret,
+    )
     uvicorn.run(
         gated_app,
         host=args.host,
