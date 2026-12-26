@@ -1573,6 +1573,7 @@
       await sleep(120);
     }
 
+    clearComposer(composer);
     return { ok: false, reason: 'send_button_missing' };
   }
 
@@ -2871,8 +2872,25 @@
     try {
       const workerCode = `setInterval(() => postMessage('tick'), ${CONFIG.pollIntervalMs});`;
       const blob = new Blob([workerCode], { type: 'application/javascript' });
-      const worker = new Worker(URL.createObjectURL(blob));
+      const blobUrl = URL.createObjectURL(blob);
+      let blobRevoked = false;
+      const revokeBlob = () => {
+        if (!blobRevoked) {
+          blobRevoked = true;
+          try { URL.revokeObjectURL(blobUrl); } catch (_) {}
+        }
+      };
+      let worker;
+      try {
+        worker = new Worker(blobUrl);
+      } catch (err) {
+        revokeBlob();
+        throw err;
+      }
+      setTimeout(revokeBlob, 5000);
+      worker.onerror = revokeBlob;
       worker.onmessage = () => {
+        revokeBlob();
         if (autoApproveEnabled) tryAutoApprovePermission();
         if (enabled && !isTriggering && !isAutoMentionSending) pollLoop();
       };

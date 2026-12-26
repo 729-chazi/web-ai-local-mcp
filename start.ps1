@@ -34,16 +34,20 @@ function Load-DotEnv([string]$EnvPath) {
 }
 
 function Test-LocalHealth([string]$Url) {
+    $resp = $null
     try {
         $req = [System.Net.HttpWebRequest]::Create($Url)
         $req.Proxy = $null
         $req.Timeout = 2000
         $resp = $req.GetResponse()
         $code = [int]$resp.StatusCode
-        $resp.Close()
         return ($code -eq 200)
     } catch {
         return $false
+    } finally {
+        if ($resp) {
+            try { $resp.Close() } catch {}
+        }
     }
 }
 
@@ -304,6 +308,7 @@ if (Test-LocalHealth "http://127.0.0.1:$Port/health") {
             try { $LockStream.Close() } catch {}
             $LockStream = $null
         }
+        try { Remove-Item -LiteralPath $LockFile -Force -ErrorAction SilentlyContinue } catch {}
         Read-Host "Press Enter to exit"
         exit 0
     }

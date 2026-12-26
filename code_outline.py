@@ -351,12 +351,15 @@ def extract_outline(path: Path, source: str, max_symbols: int = 120) -> tuple[st
     lang = detect_language(path)
     if not lang:
         return "", [], 0
-    if lang == "python":
-        symbols = _extract_python_outline(source)
-    elif lang == "markdown":
-        symbols = _extract_markdown_outline(source)
-    else:
-        symbols = _extract_brace_lang_outline(source, lang)
+    try:
+        if lang == "python":
+            symbols = _extract_python_outline(source)
+        elif lang == "markdown":
+            symbols = _extract_markdown_outline(source)
+        else:
+            symbols = _extract_brace_lang_outline(source, lang)
+    except (SyntaxError, ValueError, RecursionError):
+        symbols = []
 
     total = len(symbols)
     capped = max(1, min(max_symbols, 500))

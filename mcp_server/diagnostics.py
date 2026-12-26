@@ -219,8 +219,12 @@ class _SwiftLSPClient:
             raise EOFError("sourcekit-lsp stdout 不可用")
         fd = self.proc.stdout.fileno()
         deadline = time.monotonic() + max(0.0, float(remaining_s))
+        _MAX_LSP_HEADER_BYTES = 64 * 1024
+        _MAX_LSP_BODY_BYTES = 16 * 1024 * 1024
         while True:
             sep = self._buf.find(b"\r\n\r\n")
+            if sep == -1 and len(self._buf) > _MAX_LSP_HEADER_BYTES:
+                raise RuntimeError("LSP 响应头超过最大长度限制")
             if sep != -1:
                 header_text = bytes(self._buf[:sep]).decode("ascii", errors="replace")
                 content_len: int | None = None
@@ -230,7 +234,7 @@ class _SwiftLSPClient:
                             content_len = int(line.split(":", 1)[1].strip())
                         except ValueError:
                             content_len = None
-                if content_len is None or content_len <= 0:
+                if content_len is None or content_len <= 0 or content_len > _MAX_LSP_BODY_BYTES:
                     raise RuntimeError("LSP 响应头缺少合法 Content-Length")
                 total_len = sep + 4 + content_len
                 if len(self._buf) >= total_len:
@@ -240,6 +244,8 @@ class _SwiftLSPClient:
                     if isinstance(parsed, dict):
                         return parsed
                     raise RuntimeError("LSP 响应体非 JSON 对象")
+            if len(self._buf) > _MAX_LSP_BODY_BYTES + _MAX_LSP_HEADER_BYTES:
+                raise RuntimeError("LSP 响应缓冲超过最大限制")
             rem = deadline - time.monotonic()
             if rem <= 0:
                 return None

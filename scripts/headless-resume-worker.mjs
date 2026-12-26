@@ -577,8 +577,8 @@ async function extractGoogleCookiesFromProfile(accountId) {
     const target = await waitForTarget(freePort, 12000);
     const cdp = new CdpClient(target.webSocketDebuggerUrl);
     await cdp.connect();
-    await applyHumanUserAgent(cdp);
     try {
+      await applyHumanUserAgent(cdp);
       await cdp.send('Network.enable');
       await sleep(800);
       const { cookies } = await cdp.send('Network.getAllCookies');
@@ -732,8 +732,8 @@ async function injectCookiesIntoBrowser(port, accountId) {
   const target = await waitForTarget(port, 8000);
   const cdp = new CdpClient(target.webSocketDebuggerUrl);
   await cdp.connect();
-  await applyHumanUserAgent(cdp);
   try {
+    await applyHumanUserAgent(cdp);
     await cdp.send('Network.enable');
     await cdp.send('Network.clearBrowserCookies').catch(() => {});
     for (const c of cookies) {
@@ -4463,7 +4463,9 @@ async function runAiStudioWebInHeadless({
           const st = params.response?.status || 0;
           const url = String(params.response?.url || '');
           if (st >= 400 && !/\.(?:png|jpg|svg|woff2?|css)(?:\?|$)/i.test(url)) {
-            netFailures.push({ status: st, url: url.replace(/[?#].*$/, '').slice(0, 160), requestId: params.requestId });
+            if (netFailures.length < 200) {
+              netFailures.push({ status: st, url: url.replace(/[?#].*$/, '').slice(0, 160), requestId: params.requestId });
+            }
           }
         }
       });

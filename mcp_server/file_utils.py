@@ -36,6 +36,11 @@ def _atomic_write_text(target: Path, content: str, *, exclusive: bool = False) -
         fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(content)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
         return
     tmp_path = ""
     try:
@@ -48,6 +53,11 @@ def _atomic_write_text(target: Path, content: str, *, exclusive: bool = False) -
             delete=False,
         ) as tf:
             tf.write(content)
+            tf.flush()
+            try:
+                os.fsync(tf.fileno())
+            except OSError:
+                pass
             tmp_path = tf.name
         if target.exists() and sys.platform != "win32":
             try:

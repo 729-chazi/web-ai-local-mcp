@@ -338,10 +338,16 @@ def clear_session_handoff(project: str = "") -> str:
             store["latest_project"] = ""
             _write_handoff_store_unlocked(store)
             return f"已清空全部 {count} 条跨账号接力快照。"
-        if target in projects:
-            projects.pop(target, None)
-            if store.get("latest_project") == target:
+        matched_key = target if target in projects else ""
+        if not matched_key:
+            t_low = target.lower()
+            ci_matches = [k for k in projects if str(k).lower() == t_low]
+            if len(ci_matches) == 1:
+                matched_key = ci_matches[0]
+        if matched_key:
+            projects.pop(matched_key, None)
+            if store.get("latest_project") == matched_key:
                 store["latest_project"] = next(iter(projects.keys()), "")
             _write_handoff_store_unlocked(store)
-            return f"已清空项目 `{target}` 的接力快照。"
+            return f"已清空项目 `{matched_key}` 的接力快照。"
     return f"未找到项目 `{target}` 的接力快照，无需清理。"

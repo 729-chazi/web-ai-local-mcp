@@ -87,7 +87,7 @@ class SoftCooldownStore:
             except (TypeError, ValueError):
                 continue
             age = max(0.0, wall_now - last_at_epoch)
-            remaining_until = until_epoch - wall_now
+            remaining_until = min(until_epoch - wall_now, ttl_s)
             # Drop expired records on load
             if remaining_until <= 0.0 and age > ttl_s:
                 continue

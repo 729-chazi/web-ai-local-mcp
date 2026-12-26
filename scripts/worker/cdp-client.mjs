@@ -20,7 +20,13 @@ export class CdpClient {
   async connect(timeoutMs = 10000) {
     this.ws = new WebSocket(this.wsUrl);
     await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('CDP WebSocket 连接超时')), timeoutMs);
+      const timer = setTimeout(() => {
+        try {
+          if (this.ws) this.ws.close();
+        } catch {}
+        this.ws = null;
+        reject(new Error('CDP WebSocket 连接超时'));
+      }, timeoutMs);
       this.ws.addEventListener(
         'open',
         () => {
@@ -33,6 +39,10 @@ export class CdpClient {
         'error',
         (ev) => {
           clearTimeout(timer);
+          try {
+            if (this.ws) this.ws.close();
+          } catch {}
+          this.ws = null;
           reject(new Error(ev?.message || 'CDP WebSocket 错误'));
         },
         { once: true }
@@ -78,7 +88,13 @@ export class CdpClient {
         reject(new Error(`CDP 方法超时: ${method}`));
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }));
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err);
+      }
     });
   }
 

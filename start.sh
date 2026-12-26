@@ -115,7 +115,28 @@ acquire_launcher_lock() {
   elif is_active_launcher_pid "$lock_pid"; then
     if [ "$FORCE_RESTART" -eq 1 ]; then
       echo "ℹ️  检测到已有启动窗口 (PID ${lock_pid})，按 --force 模式正在优雅关闭旧实例..."
+      local old_cf_pid="" old_mcp_pid=""
+      if [ -f "$LOCK_DIR/cf.pid" ]; then
+        old_cf_pid="$(cat "$LOCK_DIR/cf.pid" 2>/dev/null || true)"
+      fi
+      if [ -f "$LOCK_DIR/mcp.pid" ]; then
+        old_mcp_pid="$(cat "$LOCK_DIR/mcp.pid" 2>/dev/null || true)"
+      fi
       kill_with_fallback "$lock_pid"
+      if [ -n "$old_cf_pid" ] && [ "$old_cf_pid" != "$$" ] && [[ "$old_cf_pid" =~ ^[0-9]+$ ]]; then
+        local cf_cmd=""
+        cf_cmd="$(ps -p "$old_cf_pid" -o command= 2>/dev/null || true)"
+        if echo "$cf_cmd" | grep -Eq '(cloudflared|tailscale)'; then
+          kill_with_fallback "$old_cf_pid"
+        fi
+      fi
+      if [ -n "$old_mcp_pid" ] && [ "$old_mcp_pid" != "$$" ] && [[ "$old_mcp_pid" =~ ^[0-9]+$ ]]; then
+        local mcp_cmd=""
+        mcp_cmd="$(ps -p "$old_mcp_pid" -o command= 2>/dev/null || true)"
+        if echo "$mcp_cmd" | grep -Fq "server.py"; then
+          kill_with_fallback "$old_mcp_pid"
+        fi
+      fi
       rm -rf "$LOCK_DIR" 2>/dev/null || true
     else
       echo "ℹ️  本地 MCP 服务已在另一个终端窗口中运行（启动进程 PID ${lock_pid}，端口 ${PORT}）。"
@@ -349,6 +370,9 @@ if [ "${MCP_ALLOW_GUI_SUDO:-0}" = "1" ] || [ "${MCP_ALLOW_GUI_SUDO:-0}" = "true"
 fi
 LOCAL_MCP_WORKSPACE="$WORKSPACE_DIR" "$PYTHON_BIN" "$SERVER_SCRIPT" --host "$BIND_HOST" --port "$PORT" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} > "$MCP_LOG" 2>&1 &
 MCP_PID=$!
+if [ "$OWNS_LOCK" -eq 1 ] && [ -d "$LOCK_DIR" ]; then
+  printf '%s\n' "$MCP_PID" > "$LOCK_DIR/mcp.pid" 2>/dev/null || true
+fi
 
 SERVER_READY=0
 for _ in $(seq 1 40); do
@@ -410,6 +434,9 @@ print(dns)
   : > "$TS_LOG"
   "$TAILSCALE_BIN" funnel --https=443 "http://127.0.0.1:$PORT" > "$TS_LOG" 2>&1 &
   CF_PID=$!
+  if [ "$OWNS_LOCK" -eq 1 ] && [ -d "$LOCK_DIR" ]; then
+    printf '%s\n' "$CF_PID" > "$LOCK_DIR/cf.pid" 2>/dev/null || true
+  fi
 
   for _ in $(seq 1 40); do
     if ! kill -0 "$CF_PID" 2>/dev/null; then
@@ -458,6 +485,9 @@ else
   no_proxy="127.0.0.1,localhost${no_proxy:+,$no_proxy}" \
   "$CLOUDFLARED_BIN" tunnel --no-autoupdate --protocol http2 --url "http://127.0.0.1:$PORT" > "$CF_LOG" 2>&1 &
   CF_PID=$!
+  if [ "$OWNS_LOCK" -eq 1 ] && [ -d "$LOCK_DIR" ]; then
+    printf '%s\n' "$CF_PID" > "$LOCK_DIR/cf.pid" 2>/dev/null || true
+  fi
 
   for _ in $(seq 1 60); do
     if ! kill -0 "$CF_PID" 2>/dev/null; then

@@ -4058,11 +4058,15 @@
       const next = window.prompt('给这个项目标签起个自定义名字（留空恢复默认项目名）：', currentCustom || '');
       if (next === null) return;
       try {
-        await fetch('/activity/rename', {
+        const res = await fetch('/activity/rename', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ session_id: sid, name: next })
         });
+        if (!res.ok) {
+          showToast('重命名失败，请稍后重试', 'err', 3000);
+          return;
+        }
         lastRenderSig = '';
         fetchEvents();
       } catch (e) {
@@ -4416,7 +4420,8 @@
       list.innerHTML = visibleEvents.map(ev => {
         const isOpen = expandedIds.has(ev.id);
         const hasDetail = Boolean(ev.detail && ev.detail.trim());
-        const sColor = escapeHtml(ev.session_color || '#5b46e8');
+        const rawColor = String(ev.session_color || '').trim();
+        const sColor = /^#[0-9a-fA-F]{3,8}$/.test(rawColor) ? rawColor : '#5b46e8';
         const sLabel = escapeHtml(ev.session_label || '其他操作');
         const cleanLabel = escapeHtml(stripEmoji(ev.label));
         const pollSuffix = ev._pollCount > 1 ? ` · 查询 ${ev._pollCount} 次` : '';
@@ -5009,7 +5014,12 @@
 
       if (url && svgMarkup) {
         const qrWrap = document.createElement('div');
-        qrWrap.innerHTML = svgMarkup;
+        const qrImg = document.createElement('img');
+        qrImg.alt = 'QR Code';
+        qrImg.width = 180;
+        qrImg.height = 180;
+        qrImg.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(String(svgMarkup));
+        qrWrap.appendChild(qrImg);
         box.appendChild(qrWrap);
         const urlEl = document.createElement('div');
         urlEl.className = 'mobile-qr-url';
@@ -5198,6 +5208,7 @@
         });
         const res = await fetch('/activity/events?' + qs.toString());
         if (mySeq !== reqSeq) return;
+        if (!res.ok) return;
         const data = await res.json();
         applyReadOnlyView(Boolean(data.read_only_view), data.access_mode);
         const sessions = data.sessions || [];
