@@ -3126,7 +3126,18 @@ def _active_delegate_account_counts_locked() -> dict[str, int]:
 
 from mcp_server.soft_cooldown import DEFAULT_SOFT_COOLDOWN_TTL_S as _SOFT_COOLDOWN_TTL_S, SoftCooldownStore
 
-_SOFT_COOLDOWN_STORE = SoftCooldownStore(default_ttl_s=_SOFT_COOLDOWN_TTL_S)
+_SOFT_COOLDOWN_STATE_PATH = (
+    None
+    if (
+        ("unittest" in sys.modules and _WATCHER_CONFIG_DIR == _DEFAULT_WATCHER_CONFIG_DIR)
+        or os.environ.get("MCP_SOFT_COOLDOWN_PERSIST", "").strip().lower() in ("0", "false", "no", "off")
+    )
+    else (_WATCHER_CONFIG_DIR / "soft_cooldown.json")
+)
+_SOFT_COOLDOWN_STORE = SoftCooldownStore(
+    default_ttl_s=_SOFT_COOLDOWN_TTL_S,
+    state_path=_SOFT_COOLDOWN_STATE_PATH,
+)
 _SOFT_COOLDOWN: dict[tuple[str, str], dict[str, float | int]] = _SOFT_COOLDOWN_STORE.entries
 
 

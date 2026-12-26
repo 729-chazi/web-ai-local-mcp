@@ -3233,29 +3233,41 @@ def _build_qualified_symbols(symbols: list[Any]) -> list[tuple[str, Any]]:
     return out
 
 
-def _resolve_symbol_range(target: Path, symbol: str) -> tuple[int | None, int | None, str]:
+def _resolve_symbol_range(
+    target: Path,
+    symbol: str,
+    *,
+    source: str | None = None,
+    strict: bool = False,
+) -> tuple[int | None, int | None, str]:
     """Resolve `symbol` inside `target` via code_outline.py -> (start_line, end_line, error_or_candidates)."""
     sym_query = str(symbol or "").strip()
     if not sym_query:
         return None, None, ""
-    if not target.exists():
-        return None, None, f"错误：文件不存在：{target}"
-    if not target.is_file():
-        return None, None, f"错误：路径不是文件：{target}"
-    if is_protected_secret_file(target):
-        return None, None, f"安全拦截：禁止直接读取隔离密钥文件：{target}"
+    if source is None:
+        if not target.exists():
+            return None, None, f"错误：文件不存在：{target}"
+        if not target.is_file():
+            return None, None, f"错误：路径不是文件：{target}"
+        if is_protected_secret_file(target):
+            return None, None, f"安全拦截：禁止直接读取隔离密钥文件：{target}"
     lang = detect_language(target)
     if not lang:
         return None, None, f"错误：暂不支持对 {target.suffix or target.name} 按 symbol 定位，请改用 start_line/end_line 或 search_files。"
     try:
-        st = target.stat()
-        if st.st_size > _MAX_OUTLINE_BYTES:
-            return None, None, f"错误：文件过大（{_human_size(st.st_size)}），超过 symbol 解析上限（{_human_size(_MAX_OUTLINE_BYTES)}），请改用 search_files 定位行号。"
-        raw_b = target.read_bytes()
-        if _is_binary_bytes(raw_b[:4096]):
-            return None, None, f"错误：检测到二进制文件，无法解析 symbol：{target}"
-        source = raw_b.decode("utf-8", errors="replace")
-        _, symbols, outline_truncated = extract_outline(target, source, max_symbols=500)
+        if source is None:
+            st = target.stat()
+            if st.st_size > _MAX_OUTLINE_BYTES:
+                return None, None, f"错误：文件过大（{_human_size(st.st_size)}），超过 symbol 解析上限（{_human_size(_MAX_OUTLINE_BYTES)}），请改用 search_files 定位行号。"
+            raw_b = target.read_bytes()
+            if _is_binary_bytes(raw_b[:4096]):
+                return None, None, f"错误：检测到二进制文件，无法解析 symbol：{target}"
+            source_text = raw_b.decode("utf-8", errors="replace")
+        else:
+            if len(source.encode("utf-8")) > _MAX_OUTLINE_BYTES:
+                return None, None, f"错误：文件过大，超过 symbol 解析上限（{_human_size(_MAX_OUTLINE_BYTES)}），请改用 start_line/end_line。"
+            source_text = source
+        _, symbols, outline_truncated = extract_outline(target, source_text, max_symbols=500)
     except Exception as exc:
         return None, None, f"错误：解析文件符号大纲失败：{exc}"
 
@@ -3268,12 +3280,13 @@ def _resolve_symbol_range(target: Path, symbol: str) -> tuple[int | None, int | 
     exact = [(qn, s) for qn, s in qpairs if qn == sym_query]
     if not exact:
         exact = [(qn, s) for qn, s in qpairs if s.name == sym_query]
-    if not exact:
-        exact = [(qn, s) for qn, s in qpairs if qn.lower() == q_lower]
-    if not exact:
-        exact = [(qn, s) for qn, s in qpairs if s.name.lower() == q_lower]
-    if not exact:
-        exact = [(qn, s) for qn, s in qpairs if q_lower in qn.lower()]
+    if not strict:
+        if not exact:
+            exact = [(qn, s) for qn, s in qpairs if qn.lower() == q_lower]
+        if not exact:
+            exact = [(qn, s) for qn, s in qpairs if s.name.lower() == q_lower]
+        if not exact:
+            exact = [(qn, s) for qn, s in qpairs if q_lower in qn.lower()]
 
     if len(exact) == 1:
         _, chosen = exact[0]
@@ -6780,6 +6793,7 @@ def _edit_file_sync(
     start_line: int | None = None,
     end_line: int | None = None,
     expected_sha256: str = "",
+    symbol: str = "",
 ) -> str:
     t0 = time.monotonic()
     target = _resolve_path(path)
@@ -6790,8 +6804,11 @@ def _edit_file_sync(
         return f"安全拦截：禁止修改系统目录：{target}"
     if is_protected_secret_file(target):
         return f"安全拦截：禁止修改隔离密钥文件：{target}"
-    if not old_text:
-        return "错误：old_text 不能为空。"
+    sym_clean = str(symbol or "").strip()
+    if sym_clean and (start_line is not None or end_line is not None):
+        return "错误：symbol 与 start_line/end_line 不能同时指定，请二选一。"
+    if not old_text and not sym_clean:
+        return "错误：old_text 不能为空（或指定 symbol 替换整个符号）。"
     exp_sha, sha_err = _normalize_expected_sha256(expected_sha256)
     if sha_err:
         return sha_err
@@ -6815,20 +6832,39 @@ def _edit_file_sync(
         except OSError as exc:
             return f"错误：读取文件失败 {target}：{exc}"
 
+        eff_start_line = start_line
+        eff_end_line = end_line
+        eff_old_text = old_text
+        if sym_clean:
+            s_lo, s_hi, sym_err = _resolve_symbol_range(target, sym_clean, source=original, strict=True)
+            if sym_err or s_lo is None or s_hi is None:
+                return sym_err or f"错误：无法解析符号 `{sym_clean}`。"
+            eff_start_line = s_lo
+            eff_end_line = s_hi
+            if not eff_old_text:
+                orig_lines = original.splitlines(keepends=True)
+                sym_slice = "".join(orig_lines[s_lo - 1 : s_hi])
+                if new_text and sym_slice.endswith("\r\n") and not new_text.endswith("\n"):
+                    eff_old_text = sym_slice[:-2]
+                elif new_text and sym_slice.endswith("\n") and not new_text.endswith("\n"):
+                    eff_old_text = sym_slice[:-1]
+                else:
+                    eff_old_text = sym_slice
+
         updated, replaced_count, edit_err = _apply_targeted_edit(
             original,
-            old_text,
+            eff_old_text,
             new_text,
             replace_all=replace_all,
             expected_replacements=expected_replacements,
-            start_line=start_line,
-            end_line=end_line,
+            start_line=eff_start_line,
+            end_line=eff_end_line,
             target_label=str(target),
         )
         if edit_err or updated is None:
             return edit_err
 
-        if has_new_redacted_placeholder(new_text, old_text) or has_new_redacted_placeholder(updated, original):
+        if has_new_redacted_placeholder(new_text, eff_old_text) or has_new_redacted_placeholder(updated, original):
             return REDACTED_WRITE_ERROR
 
         diff_lines = list(
@@ -6956,6 +6992,7 @@ async def edit_file(
     expected_replacements: int | None = None,
     start_line: int | None = None,
     end_line: int | None = None,
+    symbol: str = "",
     expected_sha256: str = "",
     edits: list[dict[str, Any]] | None = None,
     verify_command: str = "",
@@ -6963,9 +7000,9 @@ async def edit_file(
     rollback_on_verify_fail: bool = False,
     ctx: Context | None = None,
 ) -> str:
-    """Atomically edit 1 file or up to 16 places (`edits`), with optional `expected_sha256`, `verify_command`, and `rollback_on_verify_fail=True`.
-    - Single: `path`, `old_text`, `new_text` (+ optional `replace_all`, `expected_replacements`, `start_line`, `end_line`, `expected_sha256`).
-    - Batch (up to 16): `edits=[{path?, old_text, new_text, ...}]` (top-level `path` acts as default).
+    """Atomically edit 1 file or up to 16 places (`edits`), with optional `symbol`, `expected_sha256`, `verify_command`, and `rollback_on_verify_fail=True`.
+    - Single: `path`, `old_text`, `new_text` (+ optional `symbol` e.g. `Class.method` for scoped or whole-symbol edit, `replace_all`, `expected_replacements`, `start_line`, `end_line`, `expected_sha256`).
+    - Batch (up to 16): `edits=[{path?, symbol?, old_text?, new_text, ...}]` (top-level `path` acts as default).
     """
     sid, cname = _extract_session_info(ctx)
     has_edits = edits is not None
@@ -7006,14 +7043,17 @@ async def edit_file(
                 if isinstance(item, dict) and item.get("expected_sha256") in (None, ""):
                     item["expected_sha256"] = top_exp_sha_raw
     elif cmd_clean:
-        if not str(path or "").strip() or not old_text:
-            return "错误：使用 verify_command 时必须提供 `edits` 或单文件 `path` + `old_text`。" + _collect_bg_job_notifications(sid, include_heartbeat=False)
+        sym_clean = str(symbol or "").strip()
+        if not str(path or "").strip() or (not old_text and not sym_clean):
+            return "错误：使用 verify_command 时必须提供 `edits` 或单文件 `path` + `old_text`/`symbol`。" + _collect_bg_job_notifications(sid, include_heartbeat=False)
         single_item: dict[str, Any] = {
             "path": path,
             "old_text": old_text,
             "new_text": new_text,
             "replace_all": replace_all,
         }
+        if sym_clean:
+            single_item["symbol"] = sym_clean
         if expected_replacements is not None:
             single_item["expected_replacements"] = expected_replacements
         if start_line is not None:
@@ -7070,6 +7110,7 @@ async def edit_file(
         start_line,
         end_line,
         expected_sha256,
+        symbol,
     )
     if _is_tool_error_result(res):
         return res + _collect_bg_job_notifications(sid, include_heartbeat=False)
@@ -7093,17 +7134,18 @@ def _batch_edit_files_sync(
     if len(edits) > _MAX_BATCH_EDITS:
         return f"错误：单次 edit_file(edits=...) 最多支持 {_MAX_BATCH_EDITS} 条修改，当前传入 {len(edits)} 条。"
 
-    parsed: list[tuple[int, Path, Path, str, str, str, bool, int | None, int | None, int | None, str | None]] = []
+    parsed: list[tuple[int, Path, Path, str, str, str, bool, int | None, int | None, int | None, str | None, str]] = []
     for idx, item in enumerate(edits, start=1):
         if not isinstance(item, dict):
             return f"错误：第 {idx} 项不是对象。"
         raw_path = str(item.get("path") or "").strip()
         if not raw_path:
             return f"错误：第 {idx} 项缺少 path。"
-        old_text = item.get("old_text")
+        sym_clean = str(item.get("symbol") or "").strip()
+        old_text = item.get("old_text", "" if sym_clean else None)
         new_text = item.get("new_text")
-        if not isinstance(old_text, str) or not old_text:
-            return f"错误：第 {idx} 项（{raw_path}）的 old_text 必须是非空字符串。"
+        if not isinstance(old_text, str) or (not old_text and not sym_clean):
+            return f"错误：第 {idx} 项（{raw_path}）的 old_text 必须是非空字符串（或提供 symbol）。"
         if not isinstance(new_text, str):
             return f"错误：第 {idx} 项（{raw_path}）的 new_text 必须是字符串。"
         replace_all = bool(item.get("replace_all", False))
@@ -7117,6 +7159,8 @@ def _batch_edit_files_sync(
         e_line, err = _parse_optional_pos_int(item.get("end_line"), "end_line", item_prefix)
         if err:
             return err
+        if sym_clean and (s_line is not None or e_line is not None):
+            return f"错误：{item_prefix}symbol 与 start_line/end_line 不能同时指定。"
         if s_line is not None and e_line is not None and e_line < s_line:
             return f"错误：{item_prefix}end_line（{e_line}）不能小于 start_line（{s_line}）。"
         exp_sha, err = _normalize_expected_sha256(item.get("expected_sha256"), item_prefix)
@@ -7128,10 +7172,10 @@ def _batch_edit_files_sync(
         except OSError:
             resolved = target
         canon = os.path.normcase(str(resolved))
-        parsed.append((idx, target, resolved, canon, old_text, new_text, replace_all, exp_rep, s_line, e_line, exp_sha))
+        parsed.append((idx, target, resolved, canon, old_text, new_text, replace_all, exp_rep, s_line, e_line, exp_sha, sym_clean))
 
     unique_targets: dict[str, tuple[Path, Path]] = {}
-    for _idx, target, resolved, canon, _old, _new, _ra, _exp, _sl, _el, _sha in parsed:
+    for _idx, target, resolved, canon, _old, _new, _ra, _exp, _sl, _el, _sha, _sym in parsed:
         unique_targets.setdefault(canon, (target, resolved))
     sorted_keys = sorted(unique_targets.keys())
 
@@ -7142,7 +7186,7 @@ def _batch_edit_files_sync(
         return perm_err
 
     # Pre-lock security validation on both raw and resolved paths
-    for idx, target, resolved, _canon, _old, _new, _ra, _exp, _sl, _el, _sha in parsed:
+    for idx, target, resolved, _canon, _old, _new, _ra, _exp, _sl, _el, _sha, _sym in parsed:
         if is_protected_write_path(target) or is_protected_write_path(resolved):
             return f"安全拦截：第 {idx} 项禁止修改系统目录：{target}"
         if is_protected_secret_file(target) or is_protected_secret_file(resolved):
@@ -7194,34 +7238,57 @@ def _batch_edit_files_sync(
             cur_text_map[key] = decoded
 
         # CAS check under lock against original file bytes before applying any edit
-        for idx, target, _resolved, canon, _old, _new, _ra, _exp, _sl, _el, exp_sha in parsed:
+        for idx, target, _resolved, canon, _old, _new, _ra, _exp, _sl, _el, exp_sha, _sym in parsed:
             if exp_sha:
                 cas_err = _verify_expected_sha256(orig_bytes_map[canon], exp_sha, target, item_prefix=f"第 {idx} 项：")
                 if cas_err:
                     return f"{cas_err} 已取消整批修改（未写入任何文件）。"
 
-        for idx, target, _resolved, _canon, old_text, new_text, _ra, _exp, _sl, _el, _exp_sha in parsed:
-            if has_new_redacted_placeholder(new_text, old_text):
+        for idx, target, _resolved, _canon, old_text, new_text, _ra, _exp, _sl, _el, _exp_sha, _sym in parsed:
+            if old_text and has_new_redacted_placeholder(new_text, old_text):
                 return f"{REDACTED_WRITE_ERROR}（第 {idx} 项：{target}，已取消整批修改）"
 
         batch_errors: list[str] = []
         fail_count = 0
         skip_count = 0
         failed_canons: set[str] = set()
-        for idx, target, _resolved, canon, old_text, new_text, replace_all, exp_rep, s_line, e_line, _exp_sha in parsed:
+        for idx, target, _resolved, canon, old_text, new_text, replace_all, exp_rep, s_line, e_line, _exp_sha, sym_clean in parsed:
             if canon in failed_canons:
                 batch_errors.append(f"第 {idx} 项（{target}）：因同文件前序修改校验失败，已跳过后续匹配校验。")
                 skip_count += 1
                 continue
             buf = cur_text_map[canon]
+            eff_s_line = s_line
+            eff_e_line = e_line
+            eff_old = old_text
+            if sym_clean:
+                s_lo, s_hi, sym_err = _resolve_symbol_range(target, sym_clean, source=buf, strict=True)
+                if sym_err or s_lo is None or s_hi is None:
+                    batch_errors.append(f"第 {idx} 项（{target}）：{sym_err or f'无法解析符号 `{sym_clean}`。'}")
+                    failed_canons.add(canon)
+                    fail_count += 1
+                    continue
+                eff_s_line = s_lo
+                eff_e_line = s_hi
+                if not eff_old:
+                    buf_lines = buf.splitlines(keepends=True)
+                    sym_slice = "".join(buf_lines[s_lo - 1 : s_hi])
+                    if new_text and sym_slice.endswith("\r\n") and not new_text.endswith("\n"):
+                        eff_old = sym_slice[:-2]
+                    elif new_text and sym_slice.endswith("\n") and not new_text.endswith("\n"):
+                        eff_old = sym_slice[:-1]
+                    else:
+                        eff_old = sym_slice
+                    if has_new_redacted_placeholder(new_text, eff_old):
+                        return f"{REDACTED_WRITE_ERROR}（第 {idx} 项：{target}，已取消整批修改）"
             updated_buf, rep_cnt, edit_err = _apply_targeted_edit(
                 buf,
-                old_text,
+                eff_old,
                 new_text,
                 replace_all=replace_all,
                 expected_replacements=exp_rep,
-                start_line=s_line,
-                end_line=e_line,
+                start_line=eff_s_line,
+                end_line=eff_e_line,
                 target_label=str(target),
                 batch_prefix=f"第 {idx} 项",
             )
