@@ -18,6 +18,11 @@ import readline from 'node:readline';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { CdpClient } from './worker/cdp-client.mjs';
+import {
+  isAxStopVisible,
+  openModelPickerViaAxTree,
+  verifyModelPickerViaAxTree,
+} from './worker/axtree.mjs';
 
 const APP_MENTION_NAME = 'Web AI Local MCP';
 const RESUME_SUFFIX = '继续';
@@ -1085,7 +1090,39 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
     return { status: 'opened', label };
   })()`;
 
-  const openRes = await cdp.evalJs(checkAndOpenExpr).catch(() => ({ status: 'eval_error' }));
+  const matchesSingleHost = (txt, needle) => {
+    const clean = String(txt || '').replace(/\s+/g, ' ').trim();
+    const t = String(needle || '').replace(/\s+/g, ' ').trim();
+    if (!clean || !t) return false;
+    if (/^[a-z0-9._+-]+$/i.test(t)) {
+      const esc = t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp('(?:^|[^a-z0-9])' + esc + '(?:$|[^a-z0-9])', 'i').test(clean);
+    }
+    if (/^[\u4e00-\u9fff]+$/.test(t)) {
+      const esc = t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp('(?:^|[^a-z0-9\\u4e00-\\u9fff])' + esc + '(?:$|[^a-z0-9\\u4e00-\\u9fff])').test(clean);
+    }
+    return clean.toLowerCase().includes(t.toLowerCase());
+  };
+  const matchesPickerLabelHost = (txt) => {
+    if (!parsedTarget.thinkingLevel) return matchesSingleHost(txt, parsedTarget.full);
+    if (!matchesSingleHost(txt, parsedTarget.baseModel)) return false;
+    if (parsedTarget.thinkingLevel === '高' || parsedTarget.thinkingLevel === '中') {
+      return parsedTarget.levelAliases.some((al) => matchesSingleHost(txt, al));
+    }
+    return !['高', 'high', '中', 'medium'].some((al) => matchesSingleHost(txt, al));
+  };
+
+  let openRes = await cdp.evalJs(checkAndOpenExpr).catch(() => ({ status: 'eval_error' }));
+  if (!openRes || openRes.status === 'no_picker') {
+    const axOpen = await openModelPickerViaAxTree(cdp, {
+      targetBaseModel: parsedTarget.baseModel,
+      matchesLabelFn: matchesPickerLabelHost,
+    }).catch(() => null);
+    if (axOpen && axOpen.status && axOpen.status !== 'no_picker') {
+      openRes = axOpen;
+    }
+  }
   if (!openRes || openRes.status !== 'opened') {
     const st =
       openRes?.status === 'already_locked' && effectiveTarget !== target
@@ -1524,6 +1561,20 @@ async function ensureLockedModelInHeadless(cdp, lockModel = undefined) {
     })()`)
     .catch(() => ({ matched: false, label: '' }));
   if (!verifyRes || verifyRes.matched !== true) {
+    if (!verifyRes || !verifyRes.label) {
+      const axVerify = await verifyModelPickerViaAxTree(cdp, {
+        targetBaseModel: parsedTarget.baseModel,
+      }).catch(() => null);
+      if (axVerify && axVerify.label && matchesPickerLabelHost(axVerify.label)) {
+        await dismissMenu();
+        return {
+          ok: true,
+          status: effectiveTarget !== target ? 'task_mode_base_locked' : 'switched',
+          target: effectiveTarget,
+          via: 'axtree',
+        };
+      }
+    }
     await dismissMenu();
     return { ok: false, status: 'verify_failed', target: effectiveTarget, label: (verifyRes && verifyRes.label) || '' };
   }
@@ -2408,6 +2459,9 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
       const clearGeminiComposerDraft = async () => {
         const remaining = totalDeadline - Date.now() - 1500;
         if (remaining < 1000) return false;
+        if (await isAxStopVisible(cdp, Math.min(2500, remaining)).catch(() => false)) {
+          return false;
+        }
         const clearBudget = Math.min(4000, remaining);
         return cdp.evalJs(`(() => {
           if (!(${GEMINI_HOME_URL_RE.toString()}).test(location.href || '')) return false;
