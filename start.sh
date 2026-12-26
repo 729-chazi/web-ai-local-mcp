@@ -43,7 +43,12 @@ PYTHON_BIN="$SCRIPT_DIR/.venv/bin/python"
 SERVER_SCRIPT="$SCRIPT_DIR/server.py"
 MCP_LOG="$SCRIPT_DIR/mcp-server.log"
 CF_LOG="$SCRIPT_DIR/cloudflared.log"
+TS_LOG="$SCRIPT_DIR/tailscale-funnel.log"
 ACTIVITY_LOG="$SCRIPT_DIR/activity.log"
+TUNNEL_PROVIDER="$(printf '%s' "${MCP_TUNNEL_PROVIDER:-cloudflare}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+if [ -z "$TUNNEL_PROVIDER" ]; then
+  TUNNEL_PROVIDER="cloudflare"
+fi
 
 MCP_PID=""
 CF_PID=""
@@ -194,12 +199,21 @@ echo "   web-ai-local-mcp — 网页 AI 本地开发桥梁"
 echo "=================================================="
 echo ""
 
-# Validate PORT
+# Validate PORT & TUNNEL_PROVIDER
 if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
   echo "❌ 无效端口号：$PORT（请在 .env 中设置 1-65535 之间的整数）"
   pause_before_exit
   exit 1
 fi
+
+case "$TUNNEL_PROVIDER" in
+  cloudflare|tailscale) ;;
+  *)
+    echo "❌ 无效隧道类型：MCP_TUNNEL_PROVIDER=${TUNNEL_PROVIDER}（仅支持 cloudflare 或 tailscale）"
+    pause_before_exit
+    exit 1
+    ;;
+esac
 
 # 0. 单实例互斥锁（防止双击重复启动暗杀旧后端或留下僵尸隧道导致 502）
 acquire_launcher_lock
@@ -242,22 +256,42 @@ if [ ! -x "$PYTHON_BIN" ] || ! "$PYTHON_BIN" -c "import mcp" >/dev/null 2>&1; th
   }
 fi
 
-# 3. 检查 cloudflared
-CLOUDFLARED_BIN="$(command -v cloudflared || true)"
-if [ -z "$CLOUDFLARED_BIN" ]; then
-  for candidate in /opt/homebrew/bin/cloudflared /usr/local/bin/cloudflared; do
-    if [ -x "$candidate" ]; then
-      CLOUDFLARED_BIN="$candidate"
-      break
-    fi
-  done
-fi
+# 3. 检查隧道工具（cloudflared 或 tailscale）
+CLOUDFLARED_BIN=""
+TAILSCALE_BIN=""
+if [ "$TUNNEL_PROVIDER" = "tailscale" ]; then
+  TAILSCALE_BIN="$(command -v tailscale || true)"
+  if [ -z "$TAILSCALE_BIN" ]; then
+    for candidate in /Applications/Tailscale.app/Contents/MacOS/Tailscale /opt/homebrew/bin/tailscale /usr/local/bin/tailscale; do
+      if [ -x "$candidate" ]; then
+        TAILSCALE_BIN="$candidate"
+        break
+      fi
+    done
+  fi
+  if [ -z "$TAILSCALE_BIN" ]; then
+    echo "❌ 未找到 tailscale，请先安装 Tailscale（https://tailscale.com/download 或 brew install --cask tailscale）"
+    cleanup
+    pause_before_exit
+    exit 1
+  fi
+else
+  CLOUDFLARED_BIN="$(command -v cloudflared || true)"
+  if [ -z "$CLOUDFLARED_BIN" ]; then
+    for candidate in /opt/homebrew/bin/cloudflared /usr/local/bin/cloudflared; do
+      if [ -x "$candidate" ]; then
+        CLOUDFLARED_BIN="$candidate"
+        break
+      fi
+    done
+  fi
 
-if [ -z "$CLOUDFLARED_BIN" ]; then
-  echo "❌ 未找到 cloudflared，请先安装：brew install cloudflared"
-  cleanup
-  pause_before_exit
-  exit 1
+  if [ -z "$CLOUDFLARED_BIN" ]; then
+    echo "❌ 未找到 cloudflared，请先安装：brew install cloudflared"
+    cleanup
+    pause_before_exit
+    exit 1
+  fi
 fi
 
 # 4. 检查同端口是否已有本地 MCP 实例（默认拒绝重复启动，仅 --force 时替换）
@@ -337,32 +371,112 @@ if [ "$SERVER_READY" -ne 1 ]; then
 fi
 echo "✅ 本地 MCP 服务已就绪"
 
-# 7. 启动 Cloudflare 临时安全隧道（默认强制 HTTP/2 并豁免回环代理，避免 502/530）
-echo "🌐 正在连接 Cloudflare 临时安全隧道（HTTP/2 模式），请稍等几秒..."
-: > "$CF_LOG"
-NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,$NO_PROXY}" \
-no_proxy="127.0.0.1,localhost${no_proxy:+,$no_proxy}" \
-"$CLOUDFLARED_BIN" tunnel --no-autoupdate --protocol http2 --url "http://127.0.0.1:$PORT" > "$CF_LOG" 2>&1 &
-CF_PID=$!
-
+# 7. 启动公网安全隧道（默认 Cloudflare 临时隧道；设 MCP_TUNNEL_PROVIDER=tailscale 启用免费永久 *.ts.net 域名）
 TUNNEL_BASE=""
-for _ in $(seq 1 60); do
-  if ! kill -0 "$CF_PID" 2>/dev/null; then
-    break
-  fi
-  TUNNEL_BASE="$(grep -oE 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' "$CF_LOG" | head -n 1 || true)"
-  if [ -n "$TUNNEL_BASE" ]; then
-    break
-  fi
-  sleep 0.5
-done
+IS_PERMANENT_TUNNEL=0
 
-if [ -z "$TUNNEL_BASE" ]; then
-  echo "❌ 未能获取到 Cloudflare 隧道网址，请检查网络或代理后重试。日志如下："
-  tail -n 20 "$CF_LOG" 2>/dev/null || true
-  cleanup
-  pause_before_exit
-  exit 1
+if [ "$TUNNEL_PROVIDER" = "tailscale" ]; then
+  echo "🌐 正在连接 Tailscale Funnel（免费永久固定域名模式），请稍等几秒..."
+  TS_STATUS_JSON="$("$TAILSCALE_BIN" status --json 2>/dev/null || true)"
+  TS_RC=0
+  TS_INFO="$(printf '%s' "$TS_STATUS_JSON" | "$PYTHON_BIN" -c '
+import json, re, sys
+raw = sys.stdin.read().strip()
+if not raw:
+    sys.exit(2)
+try:
+    data = json.loads(raw)
+except Exception:
+    sys.exit(2)
+state = str(data.get("BackendState") or "")
+dns = str((data.get("Self") or {}).get("DNSName") or "").rstrip(".").lower()
+if state != "Running":
+    print("NOT_RUNNING:" + state)
+    sys.exit(3)
+if not re.fullmatch(r"[a-z0-9.-]+\.ts\.net", dns):
+    print("NO_DNS:" + dns)
+    sys.exit(4)
+print(dns)
+' 2>/dev/null)" || TS_RC=$?
+  TS_RC="${TS_RC:-0}"
+  if [ "$TS_RC" -ne 0 ] || [ -z "$TS_INFO" ]; then
+    echo "❌ Tailscale 未就绪（${TS_INFO:-无法读取 status --json}）。"
+    echo "   请先打开 Tailscale 并登录账号，并在管理后台开启 MagicDNS 与 HTTPS/Funnel 后重试。"
+    cleanup
+    pause_before_exit
+    exit 1
+  fi
+
+  : > "$TS_LOG"
+  "$TAILSCALE_BIN" funnel --https=443 "http://127.0.0.1:$PORT" > "$TS_LOG" 2>&1 &
+  CF_PID=$!
+
+  for _ in $(seq 1 40); do
+    if ! kill -0 "$CF_PID" 2>/dev/null; then
+      break
+    fi
+    if grep -Fq "Available on the internet" "$TS_LOG" 2>/dev/null; then
+      TUNNEL_BASE="https://${TS_INFO}"
+      IS_PERMANENT_TUNNEL=1
+      break
+    fi
+    if "$TAILSCALE_BIN" funnel status --json 2>/dev/null | "$PYTHON_BIN" -c '
+import json, sys
+dns, port = sys.argv[1], sys.argv[2]
+try:
+    data = json.loads(sys.stdin.read() or "{}")
+except Exception:
+    sys.exit(1)
+host_key = f"{dns}:443"
+allow = (data.get("AllowFunnel") or {}).get(host_key) is True
+handlers = ((data.get("Web") or {}).get(host_key) or {}).get("Handlers") or {}
+expected = f"http://127.0.0.1:{port}"
+matched = any(
+    isinstance(h, dict) and str(h.get("Proxy") or "").rstrip("/") == expected
+    for h in handlers.values()
+)
+sys.exit(0 if (allow and matched) else 1)
+' "$TS_INFO" "$PORT" 2>/dev/null; then
+      TUNNEL_BASE="https://${TS_INFO}"
+      IS_PERMANENT_TUNNEL=1
+      break
+    fi
+    sleep 0.5
+  done
+
+  if [ -z "$TUNNEL_BASE" ]; then
+    echo "❌ 未能启动 Tailscale Funnel（若首次使用，请按下方日志中的授权链接开启 Funnel 后重试）："
+    tail -n 25 "$TS_LOG" 2>/dev/null || true
+    cleanup
+    pause_before_exit
+    exit 1
+  fi
+else
+  echo "🌐 正在连接 Cloudflare 临时安全隧道（HTTP/2 模式），请稍等几秒..."
+  : > "$CF_LOG"
+  NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,$NO_PROXY}" \
+  no_proxy="127.0.0.1,localhost${no_proxy:+,$no_proxy}" \
+  "$CLOUDFLARED_BIN" tunnel --no-autoupdate --protocol http2 --url "http://127.0.0.1:$PORT" > "$CF_LOG" 2>&1 &
+  CF_PID=$!
+
+  for _ in $(seq 1 60); do
+    if ! kill -0 "$CF_PID" 2>/dev/null; then
+      break
+    fi
+    TUNNEL_BASE="$(grep -oE 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' "$CF_LOG" | head -n 1 || true)"
+    if [ -n "$TUNNEL_BASE" ]; then
+      break
+    fi
+    sleep 0.5
+  done
+
+  if [ -z "$TUNNEL_BASE" ]; then
+    echo "❌ 未能获取到 Cloudflare 隧道网址，请检查网络或代理后重试。日志如下："
+    tail -n 20 "$CF_LOG" 2>/dev/null || true
+    cleanup
+    pause_before_exit
+    exit 1
+  fi
 fi
 
 FULL_MCP_URL="${TUNNEL_BASE}/mcp/${SECRET}"
@@ -370,19 +484,35 @@ printf '%s' "$FULL_MCP_URL" | pbcopy 2>/dev/null || true
 
 echo ""
 echo "======================================================================"
-echo "🎉 连接已成功启动！请把下面这整行网址粘贴到网页 AI 的自定义 MCP："
+if [ "$IS_PERMANENT_TUNNEL" -eq 1 ]; then
+  echo "🎉 Tailscale Funnel 永久固定域名已启动！请把下面这整行网址粘贴到网页 AI 的自定义 MCP："
+else
+  echo "🎉 连接已成功启动！请把下面这整行网址粘贴到网页 AI 的自定义 MCP："
+fi
 echo ""
 echo "  $FULL_MCP_URL"
 echo ""
-echo "📋 （macOS 已自动复制到剪贴板，建议等待 5～10 秒 DNS 生效后再粘贴连接）"
+if [ "$IS_PERMANENT_TUNNEL" -eq 1 ]; then
+  echo "📋 （macOS 已自动复制到剪贴板，后续重启无需再修改网页 AI 里的 MCP 网址）"
+else
+  echo "📋 （macOS 已自动复制到剪贴板，建议等待 5～10 秒 DNS 生效后再粘贴连接）"
+fi
 echo ""
 echo "👀 本机实时改动监控页（仅限本机浏览器打开，支持按项目筛选与红绿 Diff）："
 echo "  http://127.0.0.1:${PORT}/activity"
 echo ""
 echo "💡 提示："
-echo "  1. Gemini 网页版不支持直接修改已有 MCP 网址，重开隧道后需先删除旧连接再重新添加。"
+if [ "$IS_PERMANENT_TUNNEL" -eq 1 ]; then
+  echo "  1. 当前为 Tailscale Funnel 免费永久地址，以后重新启动无需在 Gemini 网页版删旧重加。"
+else
+  echo "  1. Gemini 网页版不支持直接修改已有 MCP 网址，重开隧道后需先删除旧连接再重新添加（或在 .env 设 MCP_TUNNEL_PROVIDER=tailscale 启用免费永久域名）。"
+fi
 echo "  2. 连上后建议将关联应用权限设为「始终允许」，避免每次操作反复弹窗。"
-echo "  3. 用完按 Control + C 或直接关闭此窗口即可安全断开。"
+if [ "$IS_PERMANENT_TUNNEL" -eq 1 ]; then
+  echo "  3. 用完按 Control + C 或直接关闭此窗口即可安全断开（前台隧道会自动关闭；如强杀终端后需手动确认关闭，可运行 tailscale funnel --https=443 off）。"
+else
+  echo "  3. 用完按 Control + C 或直接关闭此窗口即可安全断开（前台隧道会自动关闭，不长期暴露公网）。"
+fi
 echo "======================================================================"
 echo ""
 case "$(printf '%s' "${MCP_TERMINAL_LOG_ALL:-1}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" in
@@ -409,7 +539,11 @@ while true; do
   fi
   if ! kill -0 "$CF_PID" 2>/dev/null; then
     echo ""
-    echo "⚠️  Cloudflare 隧道已退出。"
+    if [ "$TUNNEL_PROVIDER" = "tailscale" ]; then
+      echo "⚠️  Tailscale Funnel 隧道已退出。"
+    else
+      echo "⚠️  Cloudflare 隧道已退出。"
+    fi
     break
   fi
   sleep 2

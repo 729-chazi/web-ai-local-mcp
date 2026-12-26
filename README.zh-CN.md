@@ -11,7 +11,7 @@
 
 不想自己手动敲命令？直接复制下面对应的一段提示词，发给你本地的 **Antigravity、Claude Code、Codex 或 Cursor**：
 
-### 方案 A — 全新安装配置（v2.8.4）
+### 方案 A — 全新安装配置（v2.9.0）
 
 ```text
 请帮我在 Mac 上安装并配置开源项目 https://github.com/729-chazi/web-ai-local-mcp，让我可以通过网页版 AI（如 Gemini 网页版 Custom MCP）读写本地项目文件：
@@ -28,9 +28,9 @@
 ### 方案 B — 老用户一键升级并配齐多账号无头续接
 
 ```text
-请帮我把本地已安装的 web-ai-local-mcp 升级到最新 v2.8.4 并配好新功能：
+请帮我把本地已安装的 web-ai-local-mcp 升级到最新 v2.9.0 并配好新功能：
 1. 拉取最新 main 分支（或同步运行目录），核对 Python 依赖，确认当前没有运行中的委派请求、后台任务和文件写入后安全重启服务。
-2. 校验 http://127.0.0.1:8765/activity 已显示 v2.8.4，且 http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js 返回 v1.7.16。
+2. 校验 http://127.0.0.1:8765/activity 已显示 v2.9.0，且 http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js 返回 v1.7.16。
 3. 用大白话一步步指导我完成：
    - 在我用来开 Gemini 的每一个 Chrome 独立个人资料窗口里，分别打开 http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js 更新油猴脚本到 v1.7.16（支持多账号按邮箱自动路由 + 自动点击 MCP 权限确认弹窗）；
    - 在 /activity 设置面板逐个选择账号点「登录账号」，登完对应 Google 账号后在 macOS 上按 Cmd+Q 彻底退出专用登录窗口；
@@ -54,7 +54,7 @@
   - **动手前**：先读后改门禁（未读已有文件禁止直接修改）、单文件小改快车道（≤15 行零摩擦）、非平凡改动自动双检 + 免费 AI Studio 高思考红队质询（无硬伤自动解锁 `EXECUTE`，仅硬伤或超文件阈值暂停交用户拍板，超时/配额耗尽平滑降级）；
   - **干活中**：落盘前毫秒级语法硬校验（`.py` / `.json` / `.js` / `.mjs` + 可选 `MCP_AUTO_VERIFY_CMD`，错即拒写不损坏原文件）、同源调用雷达（有本地 `.codegraph` 索引时优先查图谱调用点，无索引或超时平滑回退 `git grep`，最多 5 条跨文件调用点 + `.web-ai-memory` 踩坑匹配）、防死磕自动退回 `PLAN` 态；
   - **收尾时**：按动作即时注入规则提醒、防遗忘极短状态心跳条、`git commit` 硬卡口（要求单测通过且完成独立审查，保留审计应急放行口）。所有开关均可在 `.env` 按需调整或一键降级为 `warn` / `off`。
-- **零域名一键启动（强制 HTTP/2）**：内置 `cloudflared` 临时加密隧道（默认强制 `--protocol http2`，避免代理环境下 QUIC 断流导致 `530` 报错），10 秒生成带 32 位随机密钥的 `https://...trycloudflare.com/mcp/<密钥>`，用完关窗即断。
+- **零域名一键启动（Cloudflare HTTP/2 或 Tailscale Funnel 免费永久域名）**：默认内置 `cloudflared` 临时加密隧道（强制 `--protocol http2`，免注册账号、避免代理环境下 QUIC 断流导致 `530`），10 秒生成带 32 位随机密钥的 `https://...trycloudflare.com/mcp/<密钥>`；如果你想**免买域名也能拥有永久固定地址**，只需在 `.env` 设置 `MCP_TUNNEL_PROVIDER=tailscale`，即可通过前台 `tailscale funnel` 使用免费固定的 `https://<机器名>.<tailnet>.ts.net/mcp/<密钥>`。两种模式均为用完关窗即断。
 - **跨盘与外接硬盘友好**：支持将默认工作区指向外接 SSD（如 `/Volumes/MySSD/Projects`），启动前自动检测外接硬盘是否挂载，同时支持跨盘读取 `~/Library/Developer/Xcode/` 等系统开发日志。
 - **异步命令执行 & 后台长任务管理**：
   - `run_command` 基于 `asyncio.create_subprocess_exec` 异步运行（支持 `commands` 并行命令池、`background=True` 后台长任务与 `interactive=True` 交互式 stdin），单个窗口跑命令不会阻塞其他会话读写文件；
@@ -88,10 +88,11 @@
 ### 1. 环境准备
 
 - Python 3.10+
-- [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)（Homebrew 安装）：
+- [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)（默认免注册临时隧道，Homebrew 安装）：
   ```bash
   brew install cloudflared
   ```
+- *（可选）* [Tailscale](https://tailscale.com/download) — 若希望**不买域名也能获得免费永久固定地址**（`https://<机器名>.<tailnet>.ts.net`），避免每次重启都在 Gemini 网页版删旧重加，安装并登录 Tailscale、在管理后台开启一次 MagicDNS 与 HTTPS/Funnel 后，在 `.env` 中设置 `MCP_TUNNEL_PROVIDER=tailscale` 即可（该模式下无需安装 `cloudflared`）。
 
 ### 2. 克隆与配置
 
@@ -156,9 +157,10 @@ chmod +x start.sh
 
 ### 1. 重启终端换了新临时网址后，怎么在 Gemini 网页版更新？
 **Gemini 网页版的自定义关联应用目前不支持直接修改已有连接的 URL。**
-每次关闭终端窗口并重新启动后，Cloudflare 临时隧道都会分配一个新的 `trycloudflare.com` 网址，此时必须：
+使用默认的 Cloudflare 临时隧道时，每次关闭终端窗口并重新启动都会分配一个新的 `trycloudflare.com` 网址，此时必须：
 1. 在 Gemini 网页版的「关联应用」中**先删除旧的自定义连接**；
 2. 再点击右上角 **`+ Custom`**，重新粘贴新网址并把权限设为 **「始终允许」**。
+> **免重复粘贴小技巧**：若不想买域名又不想每次重启换网址，可在 `.env` 中设置 `MCP_TUNNEL_PROVIDER=tailscale` 启用 **Tailscale Funnel 免费永久 `*.ts.net` 域名**（前台运行，关闭终端窗口同样会自动断开公网入口）。
 
 ### 2. 添加网址时提示「无法访问 MCP 服务器。请检查网址」怎么办？
 - 先等 **5～10 秒**再点一次“下一步”（临时域名刚创建时 DNS 解析可能略有延迟）；
@@ -174,7 +176,7 @@ chmod +x start.sh
 - **恢复方式**：只需在对话框发送任意一条普通消息（如「继续」），宿主就会立刻重新同步自定义 MCP 连接器，无需每次手动 `@` 连接器名称。
 - **最佳实践**：遇到超长历史会话时，建议直接新开一个干净的对话窗口，配合 `project_memory` 或 `handoff` 衔接项目上下文，即可保持全程不断连。
 
-## 暴露的 MCP 工具一览（v2.8.4 — 默认 20 个 / 可选 25 个）
+## 暴露的 MCP 工具一览（v2.9.0 — 默认 20 个 / 可选 25 个）
 
 | 工具名 | 权限 | 用途 |
 | :--- | :---: | :--- |

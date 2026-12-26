@@ -67,6 +67,14 @@ if ($Port -notmatch '^\d+$' -or [int]$Port -lt 1 -or [int]$Port -gt 65535) {
     exit 1
 }
 
+$TunnelProvider = if ($env:MCP_TUNNEL_PROVIDER) { $env:MCP_TUNNEL_PROVIDER.Trim().ToLowerInvariant() } else { "cloudflare" }
+if (-not $TunnelProvider) { $TunnelProvider = "cloudflare" }
+if ($TunnelProvider -notin @("cloudflare", "tailscale")) {
+    Write-Host "[ERROR] Invalid MCP_TUNNEL_PROVIDER: '$TunnelProvider' (expected 'cloudflare' or 'tailscale')" -ForegroundColor Red
+    Read-Host "Press Enter to exit"
+    exit 1
+}
+
 $Workspace = if ($env:LOCAL_MCP_WORKSPACE) { $env:LOCAL_MCP_WORKSPACE } elseif ($env:GEMINI_MCP_WORKSPACE) { $env:GEMINI_MCP_WORKSPACE } else { $ScriptDir }
 $env:LOCAL_MCP_WORKSPACE = $Workspace
 $env:NO_PROXY = if ($env:NO_PROXY) { "127.0.0.1,localhost,$($env:NO_PROXY)" } else { "127.0.0.1,localhost" }
@@ -137,12 +145,30 @@ if (-not $hasMcp) {
     }
 }
 
-# 2. Check cloudflared
-$CloudflaredCmd = Get-Command "cloudflared" -ErrorAction SilentlyContinue
-if (-not $CloudflaredCmd) {
-    Write-Host "[ERROR] cloudflared not found. Install via: winget install Cloudflare.cloudflared" -ForegroundColor Red
-    Read-Host "Press Enter to exit"
-    exit 1
+# 2. Check tunnel CLI (cloudflared or tailscale)
+$CloudflaredCmd = $null
+$TailscaleExe = $null
+if ($TunnelProvider -eq "tailscale") {
+    $tsCmd = Get-Command "tailscale" -ErrorAction SilentlyContinue
+    if ($tsCmd) {
+        $TailscaleExe = $tsCmd.Source
+    } elseif ($env:ProgramFiles -and (Test-Path -LiteralPath "$env:ProgramFiles\Tailscale\tailscale.exe" -PathType Leaf)) {
+        $TailscaleExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+    } elseif ($env:ProgramW6432 -and (Test-Path -LiteralPath "$env:ProgramW6432\Tailscale\tailscale.exe" -PathType Leaf)) {
+        $TailscaleExe = "$env:ProgramW6432\Tailscale\tailscale.exe"
+    }
+    if (-not $TailscaleExe) {
+        Write-Host "[ERROR] tailscale not found. Install from https://tailscale.com/download or: winget install Tailscale.Tailscale" -ForegroundColor Red
+        Read-Host "Press Enter to exit"
+        exit 1
+    }
+} else {
+    $CloudflaredCmd = Get-Command "cloudflared" -ErrorAction SilentlyContinue
+    if (-not $CloudflaredCmd) {
+        Write-Host "[ERROR] cloudflared not found. Install via: winget install Cloudflare.cloudflared" -ForegroundColor Red
+        Read-Host "Press Enter to exit"
+        exit 1
+    }
 }
 
 # 3. Get or create 32-char secret
@@ -157,6 +183,8 @@ $McpLog = Join-Path $ScriptDir "mcp-server.log"
 $McpErrLog = Join-Path $ScriptDir "mcp-server.err.log"
 $CfLog = Join-Path $ScriptDir "cloudflared.log"
 $CfErrLog = Join-Path $ScriptDir "cloudflared.err.log"
+$TsLog = Join-Path $ScriptDir "tailscale-funnel.log"
+$TsErrLog = Join-Path $ScriptDir "tailscale-funnel.err.log"
 $ActivityLog = Join-Path $ScriptDir "activity.log"
 
 $ForceRestart = $Force.IsPresent -or ($env:MCP_FORCE_RESTART -and $env:MCP_FORCE_RESTART.Trim().ToLowerInvariant() -in @("1", "true", "yes", "on"))
@@ -313,42 +341,132 @@ try {
     }
     Write-Host "[OK] Local MCP server is ready." -ForegroundColor Green
 
-    Write-Host "[INFO] Starting Cloudflare HTTP/2 Quick Tunnel..." -ForegroundColor Yellow
-    if (Test-Path $CfLog) { Remove-Item $CfLog -Force -ErrorAction SilentlyContinue }
-    if (Test-Path $CfErrLog) { Remove-Item $CfErrLog -Force -ErrorAction SilentlyContinue }
-
-    $CfArgs = "tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:$Port"
-    $CfProc = Start-Process -FilePath $CloudflaredCmd.Source `
-        -ArgumentList $CfArgs `
-        -RedirectStandardOutput $CfLog `
-        -RedirectStandardError $CfErrLog `
-        -NoNewWindow -PassThru
-
     $TunnelBase = ""
-    for ($i = 0; $i -lt 50; $i++) {
-        if ($CfProc.HasExited) { break }
-        foreach ($lf in @($CfErrLog, $CfLog)) {
-            if (Test-Path $lf) {
-                $content = Get-Content -LiteralPath $lf -Raw -ErrorAction SilentlyContinue
-                if ($content -match 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com') {
-                    $TunnelBase = $Matches[0]
-                    break
+    $IsPermanentTunnel = $false
+
+    if ($TunnelProvider -eq "tailscale") {
+        Write-Host "[INFO] Starting Tailscale Funnel (free permanent *.ts.net URL)..." -ForegroundColor Yellow
+        $tsDns = ""
+        try {
+            $tsJson = (& $TailscaleExe status --json 2>$null | Out-String)
+            $tsData = $tsJson | ConvertFrom-Json
+            if ($tsData.BackendState -ne "Running") {
+                throw "Tailscale BackendState is '$($tsData.BackendState)' (expected Running)"
+            }
+            $candDns = ([string]$tsData.Self.DNSName).TrimEnd('.').ToLowerInvariant()
+            if ($candDns -notmatch '^[a-z0-9.-]+\.ts\.net$') {
+                throw "Tailscale MagicDNS name unavailable ('$candDns')"
+            }
+            $tsDns = $candDns
+        } catch {
+            if ($McpProc -and -not $McpProc.HasExited) { Stop-ProcessTree $McpProc.Id }
+            $McpProc = $null
+            Write-Host "[ERROR] Tailscale is not ready: $($_.Exception.Message)" -ForegroundColor Red
+            Write-Host "        Sign in to Tailscale and enable MagicDNS & HTTPS/Funnel in your Tailscale admin console." -ForegroundColor Yellow
+            Read-Host "Press Enter to exit"
+            exit 1
+        }
+
+        if (Test-Path $TsLog) { Remove-Item $TsLog -Force -ErrorAction SilentlyContinue }
+        if (Test-Path $TsErrLog) { Remove-Item $TsErrLog -Force -ErrorAction SilentlyContinue }
+
+        $TsArgs = "funnel --https=443 http://127.0.0.1:$Port"
+        $CfProc = Start-Process -FilePath $TailscaleExe `
+            -ArgumentList $TsArgs `
+            -RedirectStandardOutput $TsLog `
+            -RedirectStandardError $TsErrLog `
+            -NoNewWindow -PassThru
+
+        for ($i = 0; $i -lt 40; $i++) {
+            if ($CfProc.HasExited) { break }
+            foreach ($lf in @($TsLog, $TsErrLog)) {
+                if (Test-Path -LiteralPath $lf) {
+                    $content = Get-Content -LiteralPath $lf -Raw -ErrorAction SilentlyContinue
+                    if ($content -and $content.Contains("Available on the internet")) {
+                        $TunnelBase = "https://$tsDns"
+                        $IsPermanentTunnel = $true
+                        break
+                    }
                 }
             }
+            if (-not $TunnelBase) {
+                try {
+                    $stJson = (& $TailscaleExe funnel status --json 2>$null | Out-String)
+                    if ($stJson) {
+                        $stData = $stJson | ConvertFrom-Json
+                        $hostKey = "${tsDns}:443"
+                        $allowFunnel = $stData.AllowFunnel.$hostKey -eq $true
+                        $handlers = $stData.Web.$hostKey.Handlers
+                        $expectedProxy = "http://127.0.0.1:$Port"
+                        $matchedProxy = $false
+                        if ($handlers) {
+                            foreach ($prop in $handlers.PSObject.Properties) {
+                                $proxyVal = ([string]$prop.Value.Proxy).TrimEnd('/')
+                                if ($proxyVal -eq $expectedProxy) {
+                                    $matchedProxy = $true
+                                    break
+                                }
+                            }
+                        }
+                        if ($allowFunnel -and $matchedProxy) {
+                            $TunnelBase = "https://$tsDns"
+                            $IsPermanentTunnel = $true
+                        }
+                    }
+                } catch {}
+            }
+            if ($TunnelBase) { break }
+            Start-Sleep -Milliseconds 500
         }
-        if ($TunnelBase) { break }
-        Start-Sleep -Milliseconds 500
-    }
 
-    if (-not $TunnelBase) {
-        if ($CfProc -and -not $CfProc.HasExited) { Stop-ProcessTree $CfProc.Id }
-        if ($McpProc -and -not $McpProc.HasExited) { Stop-ProcessTree $McpProc.Id }
-        $CfProc = $null
-        $McpProc = $null
-        Write-Host "[ERROR] Could not obtain Cloudflare tunnel URL. Check network/proxy." -ForegroundColor Red
-        if (Test-Path $CfErrLog) { Get-Content $CfErrLog -Tail 20 }
-        Read-Host "Press Enter to exit"
-        exit 1
+        if (-not $TunnelBase) {
+            if ($CfProc -and -not $CfProc.HasExited) { Stop-ProcessTree $CfProc.Id }
+            if ($McpProc -and -not $McpProc.HasExited) { Stop-ProcessTree $McpProc.Id }
+            $CfProc = $null
+            $McpProc = $null
+            Write-Host "[ERROR] Could not start Tailscale Funnel. Check logs below (if first time, open the Funnel enable link shown):" -ForegroundColor Red
+            if (Test-Path $TsErrLog) { Get-Content $TsErrLog -Tail 20 }
+            if (Test-Path $TsLog) { Get-Content $TsLog -Tail 20 }
+            Read-Host "Press Enter to exit"
+            exit 1
+        }
+    } else {
+        Write-Host "[INFO] Starting Cloudflare HTTP/2 Quick Tunnel..." -ForegroundColor Yellow
+        if (Test-Path $CfLog) { Remove-Item $CfLog -Force -ErrorAction SilentlyContinue }
+        if (Test-Path $CfErrLog) { Remove-Item $CfErrLog -Force -ErrorAction SilentlyContinue }
+
+        $CfArgs = "tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:$Port"
+        $CfProc = Start-Process -FilePath $CloudflaredCmd.Source `
+            -ArgumentList $CfArgs `
+            -RedirectStandardOutput $CfLog `
+            -RedirectStandardError $CfErrLog `
+            -NoNewWindow -PassThru
+
+        for ($i = 0; $i -lt 50; $i++) {
+            if ($CfProc.HasExited) { break }
+            foreach ($lf in @($CfErrLog, $CfLog)) {
+                if (Test-Path $lf) {
+                    $content = Get-Content -LiteralPath $lf -Raw -ErrorAction SilentlyContinue
+                    if ($content -match 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com') {
+                        $TunnelBase = $Matches[0]
+                        break
+                    }
+                }
+            }
+            if ($TunnelBase) { break }
+            Start-Sleep -Milliseconds 500
+        }
+
+        if (-not $TunnelBase) {
+            if ($CfProc -and -not $CfProc.HasExited) { Stop-ProcessTree $CfProc.Id }
+            if ($McpProc -and -not $McpProc.HasExited) { Stop-ProcessTree $McpProc.Id }
+            $CfProc = $null
+            $McpProc = $null
+            Write-Host "[ERROR] Could not obtain Cloudflare tunnel URL. Check network/proxy." -ForegroundColor Red
+            if (Test-Path $CfErrLog) { Get-Content $CfErrLog -Tail 20 }
+            Read-Host "Press Enter to exit"
+            exit 1
+        }
     }
 
     $FullUrl = "$TunnelBase/mcp/$Secret"
@@ -356,14 +474,26 @@ try {
 
     Write-Host ""
     Write-Host "======================================================================" -ForegroundColor Green
-    Write-Host "  Connected! Paste this URL into your Web AI Custom MCP settings:" -ForegroundColor Green
+    if ($IsPermanentTunnel) {
+        Write-Host "  Tailscale Funnel permanent URL is live! Paste into Web AI Custom MCP:" -ForegroundColor Green
+    } else {
+        Write-Host "  Connected! Paste this URL into your Web AI Custom MCP settings:" -ForegroundColor Green
+    }
     Write-Host "  $FullUrl" -ForegroundColor White
-    Write-Host "  (Copied to clipboard automatically)" -ForegroundColor Gray
+    if ($IsPermanentTunnel) {
+        Write-Host "  (Copied to clipboard; permanent *.ts.net URL stays fixed across restarts)" -ForegroundColor Gray
+    } else {
+        Write-Host "  (Copied to clipboard automatically)" -ForegroundColor Gray
+    }
     Write-Host ""
     Write-Host "  Localhost Live Diff Monitor (127.0.0.1 only):" -ForegroundColor Cyan
     Write-Host "  http://127.0.0.1:$Port/activity" -ForegroundColor White
     Write-Host ""
-    Write-Host "  Keep this window open while using Web AI. Press Ctrl+C or close to disconnect." -ForegroundColor Yellow
+    if ($IsPermanentTunnel) {
+        Write-Host "  Keep this window open while using Web AI. Press Ctrl+C to disconnect (if force-closed, run 'tailscale funnel --https=443 off')." -ForegroundColor Yellow
+    } else {
+        Write-Host "  Keep this window open while using Web AI. Press Ctrl+C or close to disconnect." -ForegroundColor Yellow
+    }
     Write-Host "======================================================================" -ForegroundColor Green
     Write-Host ""
 

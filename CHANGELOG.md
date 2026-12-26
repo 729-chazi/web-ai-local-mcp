@@ -2,9 +2,10 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
-## [Unreleased]
+## [v2.9.0] - 2026-12-26
 
 ### Added
+- **Optional Tailscale Funnel free permanent domain mode (`start.sh`, `start.ps1`, `activity_monitor.py`, `.env.example`, `README.md`, `README.zh-CN.md`, `tests/test_v2_2_5_reliability.py`).** Set `MCP_TUNNEL_PROVIDER=tailscale` in `.env` to expose the local MCP server via foreground `tailscale funnel --https=443 http://127.0.0.1:<port>` on a free permanent `https://<machine>.<tailnet>.ts.net/mcp/<secret>` URL without buying a domain or re-adding Custom MCP entries on restart (keeping `cloudflare` Quick Tunnel as default and preserving immediate teardown when the terminal window closes). Hardened `activity_monitor.is_local_only_request` with explicit `Tailscale-User-*` forbidden headers alongside `Host` and `X-Forwarded-*` checks.
 - **Minimal-privilege local runtime sync endpoint (`POST /activity/sync-runtime`, `mcp_server/runtime_sync.py`, `server.py`, `.env.example`, `tests/test_runtime_sync.py`).** Opt-in via `LOCAL_MCP_SYNC_SOURCE_DIR` (disabled when unset) and restricted to same-origin `127.0.0.1` admin POSTs; syncs only hardcoded allowlisted runtime code/static files (structurally excluding `.env`, `.mcp_secret`, `AGENTS.md`, and launcher scripts), rejects symlinks and path traversal, runs Python/Node syntax preflight before atomic `os.replace`, refuses writes while jobs or delegate I/O are active, and optionally triggers an in-place tunnel-preserving hot restart (`restart: true`).
 
 ### Fixed

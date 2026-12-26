@@ -1801,11 +1801,14 @@ def is_local_only_request(
     require_same_origin_post: bool = False,
     require_same_origin_get: bool = False,
 ) -> bool:
-    """Strictly allow only direct localhost requests; block proxy/Cloudflare and DNS rebinding."""
+    """Strictly allow only direct localhost requests; block proxy/Cloudflare/Tailscale and DNS rebinding."""
     forbidden_headers = (
         "cf-connecting-ip",
         "cf-ray",
         "cf-visitor",
+        "tailscale-user-login",
+        "tailscale-user-name",
+        "tailscale-user-profile-pic",
         "x-forwarded-for",
         "x-forwarded-host",
         "x-forwarded-proto",

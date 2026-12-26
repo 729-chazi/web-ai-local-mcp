@@ -359,7 +359,23 @@ class TestLauncherSingleInstance(unittest.TestCase):
             )
             try:
                 (lock_dir / "pid").write_text(f"{holder.pid}\n", encoding="utf-8")
+                # macOS sandbox-exec blocks setuid /bin/ps; provide a deterministic ps shim
+                # returning the holder command line when inspecting holder.pid.
+                fake_bin = tmp_dir / "bin"
+                fake_bin.mkdir()
+                fake_ps = fake_bin / "ps"
+                fake_ps.write_text(
+                    "#!/bin/bash\n"
+                    f'if [ "$1" = "-p" ] && [ "$2" = "{holder.pid}" ]; then\n'
+                    '  echo "/bin/bash start.sh"\n'
+                    "  exit 0\n"
+                    "fi\n"
+                    'exec /bin/ps "$@" 2>/dev/null || exit 1\n',
+                    encoding="utf-8",
+                )
+                fake_ps.chmod(0o755)
                 env = os.environ.copy()
+                env["PATH"] = f"{fake_bin}:{env.get('PATH', '/usr/bin:/bin')}"
                 env["MCP_NO_PAUSE"] = "1"
                 env["MCP_PORT"] = "18765"
                 env["LOCAL_MCP_WORKSPACE"] = str(tmp_dir)
@@ -371,7 +387,7 @@ class TestLauncherSingleInstance(unittest.TestCase):
                     text=True,
                     timeout=10,
                 )
-                self.assertEqual(dup.returncode, 0, msg=dup.stderr)
+                self.assertEqual(dup.returncode, 0, msg=f"stdout={dup.stdout}\nstderr={dup.stderr}")
                 self.assertIn("已取消重复启动", dup.stdout)
                 self.assertIsNone(holder.poll(), "duplicate launch must not kill active launcher")
                 self.assertEqual((lock_dir / "pid").read_text(encoding="utf-8").strip(), str(holder.pid))
@@ -443,6 +459,246 @@ class TestLauncherSingleInstance(unittest.TestCase):
         self.assertGreater(tunnel_fail_idx, 0)
         self.assertGreater(stop_idx, tunnel_fail_idx)
         self.assertGreater(read_idx, stop_idx)
+
+    def test_start_sh_rejects_invalid_tunnel_provider(self):
+        start_sh_src = REPO_ROOT / "start.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            script_copy = tmp_dir / "start.sh"
+            shutil.copy2(start_sh_src, script_copy)
+            env = os.environ.copy()
+            env["MCP_NO_PAUSE"] = "1"
+            env["MCP_PORT"] = "18765"
+            env["MCP_TUNNEL_PROVIDER"] = "bogus"
+            env["LOCAL_MCP_WORKSPACE"] = str(tmp_dir)
+            res = subprocess.run(
+                ["bash", str(script_copy)],
+                cwd=str(tmp_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("无效隧道类型", res.stdout)
+
+    def test_start_sh_tailscale_funnel_mode_end_to_end(self):
+        import sys
+        import time
+
+        start_sh_src = REPO_ROOT / "start.sh"
+        port = 18769
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            script_copy = tmp_dir / "start.sh"
+            shutil.copy2(start_sh_src, script_copy)
+
+            # Minimal fake .venv/bin/python delegating to real Python, plus socket-free fake server.py
+            venv_bin = tmp_dir / ".venv" / "bin"
+            venv_bin.mkdir(parents=True)
+            fake_py = venv_bin / "python"
+            fake_py.write_text(
+                f"#!/bin/bash\n"
+                f'if [ "$1" = "-c" ] && [ "$2" = "import mcp" ]; then exit 0; fi\n'
+                f'exec "{sys.executable}" "$@"\n',
+                encoding="utf-8",
+            )
+            fake_py.chmod(0o755)
+
+            fake_server = tmp_dir / "server.py"
+            fake_server.write_text(
+                "import signal, sys, time\n"
+                "if '--print-secret' in sys.argv:\n"
+                "    print('a' * 32)\n"
+                "    sys.exit(0)\n"
+                "signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))\n"
+                "while True:\n"
+                "    time.sleep(0.2)\n",
+                encoding="utf-8",
+            )
+
+            # Fake tailscale + curl + lsof in isolated bin dir (no cloudflared or sockets required)
+            fake_bin = tmp_dir / "bin"
+            fake_bin.mkdir()
+            funnel_args_file = tmp_dir / "funnel_args.txt"
+            fake_curl = fake_bin / "curl"
+            fake_curl.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+            fake_curl.chmod(0o755)
+            fake_lsof = fake_bin / "lsof"
+            fake_lsof.write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
+            fake_lsof.chmod(0o755)
+            fake_ts = fake_bin / "tailscale"
+            fake_ts.write_text(
+                "#!/bin/bash\n"
+                'if [ "$1" = "status" ] && [ "$2" = "--json" ]; then\n'
+                '  echo \'{"BackendState":"Running","Self":{"DNSName":"dev-box.tail9999.ts.net."}}\'\n'
+                "  exit 0\n"
+                "fi\n"
+                'if [ "$1" = "funnel" ] && [ "$2" = "status" ] && [ "$3" = "--json" ]; then\n'
+                f'  echo \'{{"AllowFunnel":{{"dev-box.tail9999.ts.net:443":true}},"Web":{{"dev-box.tail9999.ts.net:443":{{"Handlers":{{"/":{{"Proxy":"http://127.0.0.1:{port}"}}}}}}}}}}\'\n'
+                "  exit 0\n"
+                "fi\n"
+                'if [ "$1" = "funnel" ]; then\n'
+                f'  printf "%s\\n" "$*" > "{funnel_args_file}"\n'
+                '  echo "Available on the internet: https://dev-box.tail9999.ts.net"\n'
+                "  trap 'exit 0' TERM INT\n"
+                "  while true; do sleep 0.2; done\n"
+                "fi\n"
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            fake_ts.chmod(0o755)
+
+            env = os.environ.copy()
+            env["PATH"] = f"{fake_bin}:/usr/bin:/bin:/usr/sbin:/sbin"
+            env["MCP_NO_PAUSE"] = "1"
+            env["MCP_PORT"] = str(port)
+            env["LOCAL_MCP_HOST"] = "127.0.0.1"
+            env["MCP_TUNNEL_PROVIDER"] = "tailscale"
+            env["LOCAL_MCP_WORKSPACE"] = str(tmp_dir)
+
+            out_log = tmp_dir / "launcher_out.txt"
+            with open(out_log, "w", encoding="utf-8") as fh:
+                proc = subprocess.Popen(
+                    ["bash", str(script_copy)],
+                    cwd=str(tmp_dir),
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=fh,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            try:
+                expected_url = f"https://dev-box.tail9999.ts.net/mcp/{'a' * 32}"
+                deadline = time.time() + 12.0
+                out_text = ""
+                while time.time() < deadline:
+                    out_text = out_log.read_text(encoding="utf-8")
+                    if expected_url in out_text:
+                        break
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(0.2)
+                self.assertIn(expected_url, out_text, msg=f"launcher output:\n{out_text}")
+                self.assertTrue(funnel_args_file.exists())
+                self.assertIn(f"funnel --https=443 http://127.0.0.1:{port}", funnel_args_file.read_text(encoding="utf-8"))
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=8)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        proc.wait(timeout=5)
+            self.assertFalse((tmp_dir / ".start.lock.d").exists(), "lock dir should be released on SIGTERM")
+
+    def test_start_sh_tailscale_does_not_false_positive_on_error_url(self):
+        import sys
+
+        start_sh_src = REPO_ROOT / "start.sh"
+        port = 18770
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            script_copy = tmp_dir / "start.sh"
+            shutil.copy2(start_sh_src, script_copy)
+
+            venv_bin = tmp_dir / ".venv" / "bin"
+            venv_bin.mkdir(parents=True)
+            fake_py = venv_bin / "python"
+            fake_py.write_text(
+                f"#!/bin/bash\n"
+                f'if [ "$1" = "-c" ] && [ "$2" = "import mcp" ]; then exit 0; fi\n'
+                f'exec "{sys.executable}" "$@"\n',
+                encoding="utf-8",
+            )
+            fake_py.chmod(0o755)
+
+            fake_server = tmp_dir / "server.py"
+            fake_server.write_text(
+                "import signal, sys, time\n"
+                "if '--print-secret' in sys.argv:\n"
+                "    print('b' * 32)\n"
+                "    sys.exit(0)\n"
+                "signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))\n"
+                "while True:\n"
+                "    time.sleep(0.2)\n",
+                encoding="utf-8",
+            )
+
+            fake_bin = tmp_dir / "bin"
+            fake_bin.mkdir()
+            for name, body in (
+                ("curl", "#!/bin/bash\nexit 0\n"),
+                ("lsof", "#!/bin/bash\nexit 1\n"),
+                (
+                    "tailscale",
+                    "#!/bin/bash\n"
+                    'if [ "$1" = "status" ] && [ "$2" = "--json" ]; then\n'
+                    '  echo \'{"BackendState":"Running","Self":{"DNSName":"dev-box.tail9999.ts.net."}}\'\n'
+                    "  exit 0\n"
+                    "fi\n"
+                    'if [ "$1" = "funnel" ] && [ "$2" = "status" ]; then\n'
+                    # Tailnet-only Serve (AllowFunnel false) + port prefix 187700 must NOT match 18770
+                    '  echo \'{"AllowFunnel":{"dev-box.tail9999.ts.net:443":false},"Web":{"dev-box.tail9999.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:187700"}}}}}\'\n'
+                    "  exit 0\n"
+                    "fi\n"
+                    'if [ "$1" = "funnel" ]; then\n'
+                    '  echo "Funnel is not enabled for https://dev-box.tail9999.ts.net — enable at https://login.tailscale.com/f/funnel"\n'
+                    "  exit 1\n"
+                    "fi\n"
+                    "exit 1\n",
+                ),
+            ):
+                p = fake_bin / name
+                p.write_text(body, encoding="utf-8")
+                p.chmod(0o755)
+
+            env = os.environ.copy()
+            env["PATH"] = f"{fake_bin}:/usr/bin:/bin:/usr/sbin:/sbin"
+            env["MCP_NO_PAUSE"] = "1"
+            env["MCP_PORT"] = str(port)
+            env["LOCAL_MCP_HOST"] = "127.0.0.1"
+            env["MCP_TUNNEL_PROVIDER"] = "tailscale"
+            env["LOCAL_MCP_WORKSPACE"] = str(tmp_dir)
+
+            res = subprocess.run(
+                ["bash", str(script_copy)],
+                cwd=str(tmp_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res.returncode, 1, msg=res.stdout)
+            self.assertIn("未能启动 Tailscale Funnel", res.stdout)
+            self.assertIn("https://login.tailscale.com/f/funnel", res.stdout)
+            self.assertFalse((tmp_dir / ".start.lock.d").exists())
+
+    def test_start_ps1_tailscale_funnel_support(self):
+        src = (REPO_ROOT / "start.ps1").read_text(encoding="utf-8")
+        self.assertIn("MCP_TUNNEL_PROVIDER", src)
+        self.assertIn("tailscale", src)
+        self.assertIn("funnel --https=443 http://127.0.0.1:$Port", src)
+        self.assertIn("status --json", src)
+        self.assertIn("funnel status --json", src)
+        self.assertIn("AllowFunnel", src)
+        self.assertIn("ProgramW6432", src)
+        self.assertIn(r"^[a-z0-9.-]+\.ts\.net$", src)
+
+    def test_activity_local_only_blocks_tailscale_funnel_and_serve_headers(self):
+        from types import SimpleNamespace
+        import activity_monitor
+
+        def _req(headers, client_host="127.0.0.1"):
+            lower = {k.lower(): v for k, v in headers.items()}
+            return SimpleNamespace(headers=lower, client=SimpleNamespace(host=client_host), method="GET")
+
+        self.assertTrue(activity_monitor.is_local_only_request(_req({"Host": "127.0.0.1:8765"})))
+        self.assertFalse(activity_monitor.is_local_only_request(_req({"Host": "dev-box.tail9999.ts.net"})))
+        self.assertFalse(activity_monitor.is_local_only_request(_req({"Host": "127.0.0.1:8765", "X-Forwarded-For": "203.0.113.5"})))
+        self.assertFalse(activity_monitor.is_local_only_request(_req({"Host": "127.0.0.1:8765", "Tailscale-User-Login": "user@example.com"})))
 
 
 if __name__ == "__main__":

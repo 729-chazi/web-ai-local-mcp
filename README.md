@@ -11,7 +11,7 @@ A lightweight, **zero-domain, zero-OAuth, on-demand** **Streamable HTTP MCP brid
 
 Don't want to configure anything manually? Copy and paste one of the prompts below into **Antigravity, Claude Code, Codex, or Cursor**:
 
-### Option A — Fresh Install (v2.8.4)
+### Option A — Fresh Install (v2.9.0)
 
 ```text
 Please install and set up https://github.com/729-chazi/web-ai-local-mcp on my Mac so I can connect Web AI (such as Gemini Web Custom MCP) to my local projects:
@@ -28,9 +28,9 @@ Please install and set up https://github.com/729-chazi/web-ai-local-mcp on my Ma
 ### Option B — Upgrade Existing Setup & Enable Multi-Account Headless Auto-Resume
 
 ```text
-Please upgrade my local web-ai-local-mcp installation to the latest v2.8.4 release and help me enable the new features:
+Please upgrade my local web-ai-local-mcp installation to the latest v2.9.0 release and help me enable the new features:
 1. Pull the latest main branch (or sync my runtime directory), verify Python dependencies, and restart the local server cleanly once no delegated AI requests, background jobs, or writes are running.
-2. Confirm http://127.0.0.1:8765/activity shows v2.8.4 and http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js serves v1.7.16.
+2. Confirm http://127.0.0.1:8765/activity shows v2.9.0 and http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js serves v1.7.16.
 3. Walk me step-by-step through:
    - opening http://127.0.0.1:8765/scripts/gemini-mcp-auto-resume.user.js in EACH Chrome profile window I use for Gemini Web to update Tampermonkey to v1.7.16 (auto-routes by Google email + auto-approves MCP tool permission prompts);
    - logging into each headless watcher account one by one in /activity Settings and pressing Cmd+Q to fully quit each dedicated login Chrome window on macOS;
@@ -54,7 +54,7 @@ Built on standard **MCP Streamable HTTP** (with a 32-character random path secre
   - **Pre-Action**: Read-before-edit enforcement, zero-friction fast track for small single-file edits (<= 15 lines), automatic mechanical checks + free high-thinking AI Studio Web red-team plan challenge (auto-unlocks `EXECUTE` when clean; pauses only on blockers or oversized scope, degrading gracefully on timeout/quota);
   - **In-Flight**: Pre-write hard syntax checks (`.py` / `.json` / `.js` / `.mjs` + optional `MCP_AUTO_VERIFY_CMD`), cross-file sibling radar (prefers local `.codegraph` callers when indexed and smoothly falls back to `git grep`) + `.web-ai-memory` pitfall hints, and anti-thrash auto-revert to `PLAN` on repeated rework or consecutive test failures;
   - **Closing**: Action-scoped one-shot rule reminders, compact uncommitted-code heartbeat status bar, and hard `git commit` gate requiring passing tests and independent review (with audited emergency bypass). All gates are configurable via `.env` (`MCP_ORCHESTRATOR_MODE=auto|warn|off`).
-- **Zero-Domain 10-Second Launch (Forced HTTP/2)**: Uses `cloudflared` Quick Tunnel with `--protocol http2` by default (preventing QUIC/UDP `530` drops behind proxies/VPNs), generating a temporary `https://...trycloudflare.com/mcp/<32-char-secret>` URL. Close the terminal window to disconnect immediately.
+- **Zero-Domain 10-Second Launch (Cloudflare HTTP/2 or Free Permanent Tailscale Funnel)**: Defaults to `cloudflared` Quick Tunnel (`--protocol http2`, preventing QUIC/UDP `530` drops behind proxies/VPNs) with zero account signup, generating a temporary `https://...trycloudflare.com/mcp/<32-char-secret>` URL. Want a **free permanent URL without buying a domain**? Set `MCP_TUNNEL_PROVIDER=tailscale` in `.env` to use foreground `tailscale funnel` (`https://<machine>.<tailnet>.ts.net/mcp/<32-char-secret>`). In both modes, closing the terminal window disconnects immediately.
 - **Cross-Drive & External SSD Friendly**: Set `LOCAL_MCP_WORKSPACE` to an external volume (e.g. `/Volumes/MySSD/Projects`) with automatic mount checks on startup, while still allowing cross-drive reads (such as `~/Library/Developer/Xcode/`).
 - **Async Commands & Long-Running Background Jobs**:
   - `run_command` executes asynchronously via `asyncio.create_subprocess_exec` (supporting parallel `commands` pools, `background=True` for long builds, and `interactive=True` for stdin jobs) with timeout process-group cleanup so one busy chat never blocks another;
@@ -88,10 +88,11 @@ Built on standard **MCP Streamable HTTP** (with a 32-character random path secre
 ### 1. Prerequisites
 
 - Python 3.10+
-- [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/):
+- [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) (default zero-signup temporary tunnel):
   ```bash
   brew install cloudflared
   ```
+- *(Optional)* [Tailscale](https://tailscale.com/download) — if you prefer a **free permanent `https://<machine>.<tailnet>.ts.net` URL** so you never need to re-paste the URL in Gemini Web after restarts, install Tailscale, sign in, enable MagicDNS & HTTPS/Funnel once in your Tailscale admin console, and set `MCP_TUNNEL_PROVIDER=tailscale` in `.env` (`cloudflared` is not required in Tailscale mode).
 
 ### 2. Clone & Configure
 
@@ -154,7 +155,7 @@ Open `http://127.0.0.1:8765/activity` → **Settings** → **Mobile Read-Only Li
 ## ⚠️ Important Tips & FAQ
 
 1. **Updating the URL after restarting the terminal (Gemini Web)**
-   Gemini Web currently **does not allow editing the URL** of an existing Custom MCP connection. Whenever you restart `start.sh` and get a new `trycloudflare.com` URL, **delete the old Custom MCP entry first**, then click **`+ Custom`** to add the new URL (and re-set permissions to **Always allow**).
+   Gemini Web currently **does not allow editing the URL** of an existing Custom MCP connection. With the default Cloudflare Quick Tunnel, restarting `start.sh` generates a new `trycloudflare.com` URL — **delete the old Custom MCP entry first**, then click **`+ Custom`** to add the new URL (and re-set permissions to **Always allow**). To avoid re-adding on every restart without buying a domain, set `MCP_TUNNEL_PROVIDER=tailscale` in `.env` for a free permanent `*.ts.net` URL (foreground `tailscale funnel` still shuts down immediately when you close the terminal).
 2. **"Unable to reach MCP server" right after launch**
    Wait 5–10 seconds and retry. You can also test `https://<your-tunnel>.trycloudflare.com/health` in a browser — if it returns `{"status":"ok",...}`, the tunnel is healthy.
 3. **Running multiple chats or multiple Google accounts simultaneously**
@@ -162,7 +163,7 @@ Open `http://127.0.0.1:8765/activity` → **Settings** → **Mobile Read-Only Li
 4. **MCP tools temporarily missing in automated wakeup turns after context compaction (Gemini Web)**
    In very long Gemini Web sessions that trigger automatic context compaction, internal automated wakeup turns (such as after a background subagent completes) may temporarily lose custom MCP tool declarations and fail with tool-not-found errors. Sending any regular user message immediately re-syncs the MCP connector (no need to manually `@` mention it). For smooth multi-step autonomous runs, open a fresh chat once a session gets very long and use `project_memory` or `handoff` to carry context over cleanly.
 
-## Exposed MCP Tools (v2.8.4 — 20 Default / 25 Opt-In)
+## Exposed MCP Tools (v2.9.0 — 20 Default / 25 Opt-In)
 
 | Tool | Mode | Description |
 | :--- | :---: | :--- |
