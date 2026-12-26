@@ -3126,16 +3126,54 @@ function inspectGeminiSidebarStateInPage(doc, win, clickIfCollapsed = false, for
     if (el.getBoundingClientRect().left < 360) convCount++;
   }
 
-  const toggleBtn = queryAllDeep(
-    doc,
-    'button[data-test-id="side-nav-sparkle-button"], button[data-test-id="side-nav-menu-button"], button[aria-label*="主菜单"], button[aria-label*="主選單"], button[aria-label*="边栏"], button[aria-label*="侧边"], button[aria-label*="Main menu" i]'
-  ).find((b) => isVis(b)) || null;
+  const toggleSelectors = [
+    'button[data-test-id="side-nav-menu-button"]',
+    'button[aria-label*="主菜单"], button[aria-label*="主選單"], button[aria-label*="Main menu" i]',
+    'button[aria-label*="边栏"], button[aria-label*="侧边"], button[aria-label*="sidebar" i], button[aria-label*="navigation" i]',
+    'button[data-test-id="side-nav-sparkle-button"]',
+  ];
+  let toggleBtn = null;
+  for (const sel of toggleSelectors) {
+    const found = queryAllDeep(doc, sel).find((b) => isVis(b));
+    if (found) {
+      toggleBtn = found;
+      break;
+    }
+  }
+  let toggleRect = null;
+  if (toggleBtn && typeof toggleBtn.getBoundingClientRect === 'function') {
+    const tr = toggleBtn.getBoundingClientRect();
+    if (
+      tr &&
+      Number.isFinite(tr.left) &&
+      Number.isFinite(tr.top) &&
+      Number.isFinite(tr.width) &&
+      Number.isFinite(tr.height) &&
+      tr.width > 0 &&
+      tr.height > 0
+    ) {
+      toggleRect = { x: Math.round(tr.left + tr.width / 2), y: Math.round(tr.top + tr.height / 2) };
+    }
+  }
 
   const navBox = queryAllDeep(
     doc,
     'bard-sidenav, side-navigation-v2, mat-sidenav, [data-test-id="overflow-container"], nav[aria-label]'
   ).find((el) => isVis(el) && el.getBoundingClientRect().left < 40) || null;
   const navWidth = navBox ? Math.round(navBox.getBoundingClientRect().width) : 0;
+  const navTag = navBox ? String(navBox.tagName || '').toLowerCase() : '';
+  const sampleTestIds = [];
+  const seenTestIds = new Set();
+  for (const el of queryAllDeep(navBox || doc, '[data-test-id]')) {
+    if (sampleTestIds.length >= 8) break;
+    if (!isVis(el) || isInMain(el)) continue;
+    if (el.getBoundingClientRect().left >= 360) continue;
+    const tid = String(el.getAttribute?.('data-test-id') || '').trim();
+    if (tid && /^[A-Za-z0-9_-]{1,48}$/.test(tid) && !seenTestIds.has(tid)) {
+      seenTestIds.add(tid);
+      sampleTestIds.push(tid);
+    }
+  }
   const toggleAriaExpanded = toggleBtn ? String(toggleBtn.getAttribute('aria-expanded') || '').toLowerCase() : '';
   const toggleAriaLabel = toggleBtn ? String(toggleBtn.getAttribute('aria-label') || '') : '';
   const labelSaysCollapse = /收起|折叠|关闭|Collapse|Close|Hide/i.test(toggleAriaLabel);
@@ -3152,7 +3190,35 @@ function inspectGeminiSidebarStateInPage(doc, win, clickIfCollapsed = false, for
     toggleBtn.click();
     clicked = true;
   }
-  return { linkCount, convCount, expanded, navWidth, clicked, hasToggle: !!toggleBtn, toggleAria: toggleAriaLabel.slice(0, 40) };
+  return {
+    linkCount,
+    convCount,
+    expanded,
+    navWidth,
+    navTag,
+    clicked,
+    hasToggle: !!toggleBtn,
+    toggleRect,
+    toggleAria: toggleAriaLabel.slice(0, 40),
+    sampleTestIds,
+  };
+}
+
+async function cdpClickPoint(cdp, rect, timeoutMs = 4000) {
+  if (!rect || !Number.isFinite(rect.x) || !Number.isFinite(rect.y) || rect.x < 0 || rect.y < 0) {
+    return false;
+  }
+  const perStep = Math.max(400, Math.floor(timeoutMs / 3));
+  const x = Math.round(rect.x);
+  const y = Math.round(rect.y);
+  try {
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', clickCount: 0 }, perStep);
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 }, perStep);
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 }, perStep);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function runDeleteGeminiChatInPage(doc, win, targetId, budgetMs = 12000, stepMs = 250) {
@@ -3498,8 +3564,25 @@ async function deleteGeminiChatInHeadless({ url, accountId }) {
         if (st && (st.linkCount > 0 || !st.expanded)) break;
       }
       // Fallback: if expanded stayed true with 0 links (e.g. collapsed wrapper > 120px misread as expanded
-      // or lazy history didn't trigger), force-click the sidebar toggle once; if that actually collapsed
-      // a genuinely open sidebar, click once more to re-open and trigger lazy history hydration.
+      // or lazy history didn't trigger), nudge-scroll the sidebar container once, then force-click the
+      // sidebar toggle (with CDP mouse click fallback); if that collapsed a genuinely open sidebar,
+      // click once more to re-open and trigger lazy history hydration.
+      if (sideState && sideState.expanded && sideState.linkCount === 0) {
+        const nudgeBudget = remainingEvalMs(3000);
+        if (nudgeBudget >= 1000) {
+          await cdp.evalJs(`(() => {
+            const sc = document.querySelector('bard-sidenav infinite-scroller, bard-sidenav .overflow-container, side-navigation-v2 infinite-scroller, side-navigation-v2 .overflow-container, [data-test-id="overflow-container"]');
+            if (sc) { sc.scrollTop = 120; sc.dispatchEvent(new Event('scroll', { bubbles: true })); }
+            return !!sc;
+          })()`, nudgeBudget).catch(() => null);
+          await sleep(400);
+          const recheckBudget = remainingEvalMs(3000);
+          if (recheckBudget >= 1000) {
+            const st = await cdp.evalJs(inspectSidebarExpr(false, false), recheckBudget).catch(() => null);
+            if (st) sideState = st;
+          }
+        }
+      }
       if (sideState && sideState.expanded && sideState.linkCount === 0 && sideState.hasToggle) {
         const prevNavWidth = Number(sideState.navWidth || 0);
         const forceBudget = remainingEvalMs(5000);
@@ -3509,10 +3592,31 @@ async function deleteGeminiChatInHeadless({ url, accountId }) {
         }
         await sleep(750);
         const midBudget = remainingEvalMs(4000);
-        const afterFirstToggle = midBudget >= 1000
+        let afterFirstToggle = midBudget >= 1000
           ? await cdp.evalJs(inspectSidebarExpr(false, false), midBudget).catch(() => null)
           : null;
         if (afterFirstToggle) sideState = afterFirstToggle;
+        if (
+          afterFirstToggle &&
+          afterFirstToggle.linkCount === 0 &&
+          afterFirstToggle.expanded &&
+          Math.abs(Number(afterFirstToggle.navWidth || 0) - prevNavWidth) <= 20 &&
+          afterFirstToggle.toggleRect
+        ) {
+          const cdpBudget = remainingEvalMs(4000);
+          if (cdpBudget >= 1200) {
+            await cdpClickPoint(cdp, afterFirstToggle.toggleRect, cdpBudget);
+            await sleep(750);
+            const postCdpBudget = remainingEvalMs(4000);
+            if (postCdpBudget >= 1000) {
+              const st = await cdp.evalJs(inspectSidebarExpr(false, false), postCdpBudget).catch(() => null);
+              if (st) {
+                afterFirstToggle = st;
+                sideState = st;
+              }
+            }
+          }
+        }
         if (
           afterFirstToggle &&
           afterFirstToggle.linkCount === 0 &&
@@ -3522,6 +3626,18 @@ async function deleteGeminiChatInHeadless({ url, accountId }) {
           const reopenBudget = remainingEvalMs(5000);
           if (reopenBudget >= 1000) {
             await cdp.evalJs(inspectSidebarExpr(false, true), reopenBudget).catch(() => null);
+          }
+          await sleep(650);
+          const verifyOpenBudget = remainingEvalMs(3500);
+          const afterReopen = verifyOpenBudget >= 1000
+            ? await cdp.evalJs(inspectSidebarExpr(false, false), verifyOpenBudget).catch(() => null)
+            : null;
+          if (afterReopen) sideState = afterReopen;
+          if (afterReopen && afterReopen.linkCount === 0 && !afterReopen.expanded && afterReopen.toggleRect) {
+            const cdpReopenBudget = remainingEvalMs(4000);
+            if (cdpReopenBudget >= 1200) {
+              await cdpClickPoint(cdp, afterReopen.toggleRect, cdpReopenBudget);
+            }
           }
         }
         const forceDeadline = Math.min(totalDeadline - 8500, Date.now() + 8000);
@@ -3543,6 +3659,9 @@ async function deleteGeminiChatInHeadless({ url, accountId }) {
         await cdp.evalJs(inspectSidebarExpr(true, false), clickBudget).catch(() => null);
       }
       const listDeadline = Math.min(totalDeadline - 8500, Date.now() + 10000);
+      let cdpRetryAttempted = false;
+      let jsRetryAttempted = false;
+      const collapsedStartedAt = Date.now();
       while (Date.now() < listDeadline) {
         await sleep(400);
         const b = remainingEvalMs(4000);
@@ -3550,10 +3669,36 @@ async function deleteGeminiChatInHeadless({ url, accountId }) {
         const st = await cdp.evalJs(inspectSidebarExpr(false, false), b).catch(() => null);
         if (st) sideState = st;
         if (st && st.linkCount > 0) break;
+        // If sidebar stayed collapsed after the initial JS click (e.g. Angular hadn't hydrated
+        // the sidenav listener yet or synthetic .click() was ignored), retry with a real CDP
+        // mouse click once, then one final JS click fallback.
+        const elapsed = Date.now() - collapsedStartedAt;
+        if (st && !st.expanded && st.hasToggle) {
+          if (!cdpRetryAttempted && elapsed >= 1200 && st.toggleRect) {
+            cdpRetryAttempted = true;
+            const cdpBudget = remainingEvalMs(4000);
+            if (cdpBudget >= 1200) {
+              await cdpClickPoint(cdp, st.toggleRect, cdpBudget);
+            }
+          } else if (!jsRetryAttempted && elapsed >= 3000) {
+            jsRetryAttempted = true;
+            const retryBudget = remainingEvalMs(4000);
+            if (retryBudget >= 1000) {
+              await cdp.evalJs(inspectSidebarExpr(true, false), retryBudget).catch(() => null);
+            }
+          }
+        }
       }
     }
 
     if (!sideState || sideState.linkCount === 0) {
+      let screenshotName = '';
+      const shotBudget = remainingEvalMs(5000);
+      if (shotBudget >= 3000) {
+        const shotNote = await captureGeminiDebugScreenshot(cdp, 'gemini-sidebar-not-loaded-', accountId, shotBudget);
+        const m = shotNote ? /([^\s/\\]+\.png)\s*$/.exec(shotNote) : null;
+        if (m) screenshotName = m[1];
+      }
       return {
         ok: false,
         deleted: false,
@@ -3564,11 +3709,14 @@ async function deleteGeminiChatInHeadless({ url, accountId }) {
           ? {
               expanded: sideState.expanded,
               navWidth: sideState.navWidth,
+              navTag: sideState.navTag || '',
               hasToggle: sideState.hasToggle,
               convCount: sideState.convCount || 0,
               toggleAria: sideState.toggleAria || '',
+              sampleTestIds: Array.isArray(sideState.sampleTestIds) ? sideState.sampleTestIds.slice(0, 8) : [],
+              screenshot: screenshotName,
             }
-          : null,
+          : (screenshotName ? { screenshot: screenshotName } : null),
       };
     }
 
@@ -5333,12 +5481,13 @@ async function waitForGeminiSettled(cdp, navStartedAt, deadline) {
   return false;
 }
 
-async function captureGeminiDebugScreenshot(cdp, prefix, accountId) {
+async function captureGeminiDebugScreenshot(cdp, prefix, accountId, timeoutMs = 8000) {
   try {
     const dir = path.join(os.homedir(), '.gemini-local-mcp', 'debug');
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     try { fs.chmodSync(dir, 0o700); } catch {}
-    const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }, 8000);
+    const capMs = Math.max(1500, Math.min(8000, Number(timeoutMs) || 8000));
+    const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }, capMs);
     const file = path.join(dir, `${prefix}${accountId}-${Date.now()}.png`);
     fs.writeFileSync(file, Buffer.from(shot.data, 'base64'), { mode: 0o600 });
     const re = new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}.*\\.png$`);

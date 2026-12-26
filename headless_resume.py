@@ -3528,12 +3528,32 @@ def schedule_delegate_chat_cleanup(
                 diag_note = ""
                 diag = res.get("sidebarDiag")
                 if reason == "sidebar_not_loaded" and isinstance(diag, dict):
-                    diag_note = (
-                        f"，diag=exp:{int(bool(diag.get('expanded')))}/"
-                        f"w:{int(diag.get('navWidth') or 0)}/"
-                        f"tog:{int(bool(diag.get('hasToggle')))}/"
-                        f"conv:{int(diag.get('convCount') or 0)}"
-                    )
+                    parts = [
+                        f"exp:{int(bool(diag.get('expanded')))}",
+                        f"w:{int(diag.get('navWidth') or 0)}",
+                        f"tog:{int(bool(diag.get('hasToggle')))}",
+                        f"conv:{int(diag.get('convCount') or 0)}",
+                    ]
+                    nav_tag = re.sub(r"[^a-z0-9_-]", "", str(diag.get("navTag") or "").lower())[:24]
+                    if nav_tag:
+                        parts.append(f"tag:{nav_tag}")
+                    toggle_aria = redact_secrets(str(diag.get("toggleAria") or "")).replace("/", " ").strip()[:24]
+                    if toggle_aria:
+                        parts.append(f"aria:{toggle_aria}")
+                    raw_tids = diag.get("sampleTestIds")
+                    if isinstance(raw_tids, list):
+                        clean_tids = [
+                            re.sub(r"[^A-Za-z0-9_-]", "", str(x))[:32]
+                            for x in raw_tids[:4]
+                            if isinstance(x, str) and x.strip()
+                        ]
+                        clean_tids = [x for x in clean_tids if x]
+                        if clean_tids:
+                            parts.append(f"tids:{','.join(clean_tids)}")
+                    shot = os.path.basename(str(diag.get("screenshot") or "").strip())
+                    if shot and re.fullmatch(r"[A-Za-z0-9_.-]+\.png", shot):
+                        parts.append(f"shot:{shot}")
+                    diag_note = "，diag=" + "/".join(parts)
                 msg = f"{mode_tag}自动删除委派会话已跳过（账号 {acct}，原因={reason}{diag_note}）"
             with _LOCK:
                 _record_event("delegate_chat_cleanup", info["url"], msg, acct)

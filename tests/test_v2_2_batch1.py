@@ -960,6 +960,31 @@ const makeWin = () => ({
     assert.equal(st.expanded, false);
     assert.equal(st.clicked, true);
     assert.equal(toggle.clicked, 1);
+    assert.ok(st.toggleRect && Number.isFinite(st.toggleRect.x) && Number.isFinite(st.toggleRect.y));
+    assert.equal(st.navTag, 'bard-sidenav');
+  }
+
+  // Case 2b: side-nav-menu-button MUST take priority over earlier side-nav-sparkle-button in DOM order
+  {
+    const doc = new El('DOCUMENT');
+    const sparkle = new El('BUTTON', {
+      attrs: { 'data-test-id': 'side-nav-sparkle-button', 'aria-label': 'Gemini' },
+      rect: { left: 8, top: 8, width: 32, height: 32 },
+    });
+    const menu = new El('BUTTON', {
+      attrs: { 'data-test-id': 'side-nav-menu-button', 'aria-label': 'Main menu' },
+      rect: { left: 8, top: 56, width: 32, height: 32 },
+    });
+    const nav = new El('SIDE-NAVIGATION-V2', { rect: { left: 0, top: 0, width: 52, height: 900 }, children: [sparkle, menu] });
+    doc.append(nav);
+    const st = inspectGeminiSidebarStateInPage(doc, makeWin(), true);
+    assert.equal(st.expanded, false);
+    assert.equal(st.clicked, true);
+    assert.equal(menu.clicked, 1, 'must click side-nav-menu-button first');
+    assert.equal(sparkle.clicked, 0, 'must not click side-nav-sparkle-button when menu button exists');
+    assert.deepEqual(st.toggleRect, { x: 24, y: 72 });
+    assert.equal(st.navTag, 'side-navigation-v2');
+    assert.ok(Array.isArray(st.sampleTestIds) && st.sampleTestIds.includes('side-nav-menu-button'));
   }
 
   // Case 3: Pinned chat with Angular Material <mat-icon>keep_off</mat-icon><span>取消固定</span> and NO unpin-button test-id
@@ -1269,6 +1294,8 @@ const makeWin = () => ({
             self.assertIn("await cdp.send('Page.bringToFront').catch(() => {});", worker_src)
             self.assertIn("side-navigation-v2 infinite-scroller", worker_src)
             self.assertIn("bard-sidenav, side-navigation-v2", worker_src)
+            self.assertIn("async function cdpClickPoint(", worker_src)
+            self.assertIn("'gemini-sidebar-not-loaded-'", worker_src)
             self.assertIn("...(MAX_OLD_SPACE_MB > 0 ? [`--js-flags=--max-old-space-size=${MAX_OLD_SPACE_MB}`] : [])", worker_src)
             self.assertNotIn("? Math.max(256, _parsedMaxOldSpace) : 384", worker_src)
 
