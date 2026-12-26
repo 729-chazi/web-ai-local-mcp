@@ -44,7 +44,8 @@ jobs:
               py_compile.compile(str(p), doraise=True)
           print("Python py_compile: OK")
           PY
-          for f in scripts/*.mjs scripts/*.js; do
+          for f in scripts/*.mjs scripts/*.js scripts/worker/*.mjs; do
+            [ -f "$f" ] || continue
             node --check "$f"
           done
           echo "Node syntax check: OK"

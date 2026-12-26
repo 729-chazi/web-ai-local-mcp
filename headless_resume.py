@@ -3124,35 +3124,22 @@ def _active_delegate_account_counts_locked() -> dict[str, int]:
     return counts
 
 
-_SOFT_COOLDOWN: dict[tuple[str, str], dict[str, float | int]] = {}
-_SOFT_COOLDOWN_TTL_S = 600.0
+from mcp_server.soft_cooldown import DEFAULT_SOFT_COOLDOWN_TTL_S as _SOFT_COOLDOWN_TTL_S, SoftCooldownStore
+
+_SOFT_COOLDOWN_STORE = SoftCooldownStore(default_ttl_s=_SOFT_COOLDOWN_TTL_S)
+_SOFT_COOLDOWN: dict[tuple[str, str], dict[str, float | int]] = _SOFT_COOLDOWN_STORE.entries
 
 
 def _record_soft_failure_locked(backend: str, acct: str, *, threshold: int = 2, ttl_s: float = _SOFT_COOLDOWN_TTL_S) -> None:
-    if not backend or not acct:
-        return
-    key = (backend, acct)
-    now = time.monotonic()
-    rec = _SOFT_COOLDOWN.get(key)
-    count = (int(rec["count"]) + 1) if (rec and now - float(rec.get("last_at", 0.0)) <= ttl_s) else 1
-    until = (now + ttl_s) if count >= threshold else float(rec.get("until", 0.0) if rec else 0.0)
-    _SOFT_COOLDOWN[key] = {"count": count, "last_at": now, "until": until}
+    _SOFT_COOLDOWN_STORE.record_failure(backend, acct, threshold=threshold, ttl_s=ttl_s)
 
 
 def _clear_soft_cooldown_locked(backend: str, acct: str) -> None:
-    _SOFT_COOLDOWN.pop((backend, acct), None)
+    _SOFT_COOLDOWN_STORE.clear(backend, acct)
 
 
 def _is_soft_cooled_down_locked(backend: str, acct: str) -> bool:
-    rec = _SOFT_COOLDOWN.get((backend, acct))
-    if not rec:
-        return False
-    now = time.monotonic()
-    if float(rec.get("until", 0.0)) > now:
-        return True
-    if now - float(rec.get("last_at", 0.0)) > _SOFT_COOLDOWN_TTL_S:
-        _SOFT_COOLDOWN.pop((backend, acct), None)
-    return False
+    return _SOFT_COOLDOWN_STORE.is_cooled_down(backend, acct)
 
 
 def _order_gemini_web_candidates_locked(candidates: list[str]) -> list[str]:
