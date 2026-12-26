@@ -3087,6 +3087,16 @@ function inspectGeminiSidebarStateInPage(doc, win, clickIfCollapsed = false, for
     while (cur) {
       const tag = String(cur.tagName || '').toUpperCase();
       const role = typeof cur.getAttribute === 'function' ? String(cur.getAttribute('role') || '').toLowerCase() : '';
+      if (
+        tag === 'BARD-SIDENAV' ||
+        tag === 'SIDE-NAVIGATION-V2' ||
+        tag === 'SIDE-NAVIGATION-CONTENT' ||
+        tag === 'MAT-SIDENAV' ||
+        tag === 'NAV' ||
+        role === 'navigation'
+      ) {
+        return false;
+      }
       if (tag === 'MAIN' || role === 'main') return true;
       if (cur.parentElement) cur = cur.parentElement;
       else {
@@ -3139,6 +3149,16 @@ function inspectGeminiSidebarStateInPage(doc, win, clickIfCollapsed = false, for
       toggleBtn = found;
       break;
     }
+  }
+  if (!toggleBtn) {
+    toggleBtn = queryAllDeep(doc, 'button').find((b) => {
+      if (!isVis(b)) return false;
+      const r = b.getBoundingClientRect();
+      if (r.left >= 340 || r.top >= 120) return false;
+      const icon = b.querySelector?.('mat-icon, [fonticon]');
+      const fi = String(icon?.getAttribute?.('fonticon') || icon?.textContent || '').trim().toLowerCase();
+      return fi === 'side_nav' || fi === 'menu' || fi === 'dock_to_right' || fi === 'left_panel_open';
+    }) || null;
   }
   let toggleRect = null;
   if (toggleBtn && typeof toggleBtn.getBoundingClientRect === 'function') {
@@ -3293,6 +3313,16 @@ async function runDeleteGeminiChatInPage(doc, win, targetId, budgetMs = 12000, s
     while (cur) {
       const tag = String(cur.tagName || '').toUpperCase();
       const role = typeof cur.getAttribute === 'function' ? String(cur.getAttribute('role') || '').toLowerCase() : '';
+      if (
+        tag === 'BARD-SIDENAV' ||
+        tag === 'SIDE-NAVIGATION-V2' ||
+        tag === 'SIDE-NAVIGATION-CONTENT' ||
+        tag === 'MAT-SIDENAV' ||
+        tag === 'NAV' ||
+        role === 'navigation'
+      ) {
+        return false;
+      }
       if (tag === 'MAIN' || role === 'main') return true;
       if (cur.parentElement) cur = cur.parentElement;
       else {

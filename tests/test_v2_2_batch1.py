@@ -1887,6 +1887,60 @@ const makeWin = () => ({
             self.assertEqual(parsed_zh["convCount"], 1)
             self.assertEqual(parsed_zh["toggleAria"], "主菜单")
 
+            # 7b. Regression: Gemini lr26/ia-redesign nests <bard-sidenav> inside <main class="chat-app">;
+            #     sidebar links/conversations inside <bard-sidenav> must NOT be excluded by isInMain/isInMainContent,
+            #     while chat-body links directly inside <main> (outside sidenav) must still be excluded.
+            lr26_script = (
+                "const fs = require('fs');\n"
+                f"const src = fs.readFileSync({str(worker_path)!r}, 'utf8');\n"
+                "function extractFn(sig) {\n"
+                "  const start = src.indexOf(sig);\n"
+                "  let depth = 0, end = -1, inBody = false;\n"
+                "  for (let i = start; i < src.length; i++) {\n"
+                "    if (src[i] === '{') { depth++; inBody = true; }\n"
+                "    else if (src[i] === '}') { depth--; if (inBody && depth === 0) { end = i + 1; break; } }\n"
+                "  }\n"
+                "  return src.slice(start, end);\n"
+                "}\n"
+                "const { inspectGeminiSidebarStateInPage, runDeleteGeminiChatInPage } = new Function(\n"
+                "  extractFn('function inspectGeminiSidebarStateInPage(') + '\\n' +\n"
+                "  extractFn('async function runDeleteGeminiChatInPage(') +\n"
+                "  '\\nreturn { inspectGeminiSidebarStateInPage, runDeleteGeminiChatInPage };'\n"
+                ")();\n"
+                "const mainEl = { tagName: 'MAIN', getAttribute: () => '', parentElement: null };\n"
+                "const sidenavEl = { tagName: 'BARD-SIDENAV', getAttribute: () => '侧边导航栏', parentElement: mainEl, getBoundingClientRect: () => ({ left: 0, top: 0, width: 288, height: 900 }), querySelectorAll: () => [] };\n"
+                "const navContentEl = { tagName: 'SIDE-NAVIGATION-CONTENT', getAttribute: () => '', parentElement: sidenavEl };\n"
+                "const sideLink = { tagName: 'A', parentElement: navContentEl, getAttribute: (k) => k === 'href' ? '/app/lr26chat1234' : '', getBoundingClientRect: () => ({ left: 16, top: 140, width: 240, height: 32 }) };\n"
+                "const bodyLink = { tagName: 'A', parentElement: mainEl, getAttribute: (k) => k === 'href' ? '/app/bodylink1234' : '', getBoundingClientRect: () => ({ left: 120, top: 240, width: 200, height: 24 }) };\n"
+                "const convItem = { tagName: 'GEM-NAV-LIST-ITEM', parentElement: navContentEl, getAttribute: () => '', getBoundingClientRect: () => ({ left: 12, top: 140, width: 260, height: 36 }) };\n"
+                "const iconOnlyBtn = { tagName: 'BUTTON', parentElement: navContentEl, getAttribute: () => '', getBoundingClientRect: () => ({ left: 244, top: 8, width: 36, height: 36 }), querySelector: () => ({ getAttribute: (k) => k === 'fonticon' ? 'side_nav' : '' }), click: () => {} };\n"
+                "const doc = {\n"
+                "  querySelectorAll: (sel) => {\n"
+                "    if (sel.includes('a[href*=\"/app/\"]')) return [sideLink, bodyLink];\n"
+                "    if (sel.includes('gem-nav-list-item')) return [convItem];\n"
+                "    if (sel.includes('bard-sidenav')) return [sidenavEl];\n"
+                "    if (sel === 'button') return [iconOnlyBtn];\n"
+                "    return [];\n"
+                "  },\n"
+                "  querySelector: () => null,\n"
+                "};\n"
+                "const win = { location: { origin: 'https://gemini.google.com' }, getComputedStyle: () => ({ display: 'block', visibility: 'visible' }) };\n"
+                "const st = inspectGeminiSidebarStateInPage(doc, win, true, false);\n"
+                "(async () => {\n"
+                "  const bodyRes = await runDeleteGeminiChatInPage(doc, win, 'bodylink1234', 600, 1);\n"
+                "  console.log(JSON.stringify({ st, bodyRes }));\n"
+                "})();\n"
+            )
+            proc_lr26 = subprocess.run(["node", "-e", lr26_script], capture_output=True, text=True, timeout=10)
+            self.assertEqual(proc_lr26.returncode, 0, proc_lr26.stderr)
+            parsed_lr26 = _json.loads(proc_lr26.stdout.strip())
+            self.assertEqual(parsed_lr26["st"]["linkCount"], 1)
+            self.assertEqual(parsed_lr26["st"]["convCount"], 1)
+            self.assertTrue(parsed_lr26["st"]["expanded"])
+            self.assertTrue(parsed_lr26["st"]["hasToggle"])
+            self.assertFalse(parsed_lr26["st"]["clicked"])
+            self.assertEqual(parsed_lr26["bodyRes"]["reason"], "not_found")
+
             # 8. Cross-dispatch stale composer draft hygiene: clearGeminiComposerDraft enforces totalDeadline,
             #    in-page /app + non-generating guards, and clears leftover drafts pre-lock and on bounce-back.
             worker_src = worker_path.read_text(encoding="utf-8")
