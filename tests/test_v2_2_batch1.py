@@ -1738,6 +1738,127 @@ const makeWin = () => ({
             self.assertFalse(parsed["r1"]["clicked"])
             self.assertTrue(parsed["r2"]["clicked"])
             self.assertEqual(parsed["clicks"], 1)
+
+            # 6. no_concrete_chat_url rotation (not_sent rotates, ambiguous does not) + liveDelegateTab without URL logs ok
+            self.assertIn("extendedUrlWait", worker_src)
+            self.assertIn("stillGeneratingNoUrl", worker_src)
+            self.assertIn("reason: 'no_concrete_chat_url'", worker_src)
+            self.assertIn("afterFirstToggle", worker_src)
+            self.assertIn('button[aria-label*="主菜单"]', worker_src)
+
+            rot_calls = []
+
+            def fake_no_url_not_sent(payload, timeout_s, proc=None, guard_account=""):
+                rot_calls.append(payload["account_id"])
+                if len(rot_calls) == 1:
+                    return {
+                        "ok": False,
+                        "reason": "no_concrete_chat_url",
+                        "submission_state": "not_sent",
+                        "chatUrl": f"{gem_base}/app",
+                        "error": "bounce",
+                    }
+                return {"ok": True, "reason": "dispatched", "chatUrl": f"{gem_base}/app/recovered123"}
+
+            with mock.patch.dict(
+                os.environ,
+                {"MCP_GEMINI_WEB_ACCOUNTS": "acct-2,acct-3", "MCP_GEMINI_WEB_EXCLUDE_ACCOUNTS": "acct-1"},
+                clear=False,
+            ), mock.patch.object(headless_resume, "_resolve_aistudio_account_order", return_value=["acct-2", "acct-3"]), \
+                 mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=object()), \
+                 mock.patch.object(headless_resume, "_worker_rpc", side_effect=fake_no_url_not_sent), \
+                 mock.patch.object(headless_resume, "_register_delegate_watch"), \
+                 mock.patch.object(headless_resume, "_record_event"), \
+                 mock.patch.object(headless_resume, "_emit_activity"):
+                res_rot = headless_resume.dispatch_delegate_task(task_id="dt-nourl-rot", prompt_text="p")
+            self.assertTrue(res_rot["ok"])
+            self.assertEqual(len(rot_calls), 2)
+
+            ambig_calls = []
+
+            def fake_no_url_ambig(payload, timeout_s, proc=None, guard_account=""):
+                ambig_calls.append(payload["account_id"])
+                return {
+                    "ok": False,
+                    "reason": "no_concrete_chat_url",
+                    "submission_state": "ambiguous",
+                    "chatUrl": f"{gem_base}/app",
+                    "error": "stopped without url",
+                }
+
+            with mock.patch.dict(
+                os.environ,
+                {"MCP_GEMINI_WEB_ACCOUNTS": "acct-2,acct-3", "MCP_GEMINI_WEB_EXCLUDE_ACCOUNTS": "acct-1"},
+                clear=False,
+            ), mock.patch.object(headless_resume, "_resolve_aistudio_account_order", return_value=["acct-2", "acct-3"]), \
+                 mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=object()), \
+                 mock.patch.object(headless_resume, "_worker_rpc", side_effect=fake_no_url_ambig), \
+                 mock.patch.object(headless_resume, "_register_delegate_watch"), \
+                 mock.patch.object(headless_resume, "_record_event"), \
+                 mock.patch.object(headless_resume, "_emit_activity"):
+                res_ambig = headless_resume.dispatch_delegate_task(task_id="dt-nourl-amb", prompt_text="p")
+            self.assertFalse(res_ambig["ok"])
+            self.assertEqual(len(ambig_calls), 1)
+
+            live_emitted = []
+            with mock.patch.dict(
+                os.environ,
+                {"MCP_GEMINI_WEB_ACCOUNTS": "acct-2", "MCP_GEMINI_WEB_EXCLUDE_ACCOUNTS": "acct-1,acct-3"},
+                clear=False,
+            ), mock.patch.object(headless_resume, "_resolve_aistudio_account_order", return_value=["acct-2"]), \
+                 mock.patch.object(headless_resume, "_ensure_worker_locked", return_value=object()), \
+                 mock.patch.object(
+                     headless_resume,
+                     "_worker_rpc",
+                     return_value={"ok": True, "reason": "dispatched", "chatUrl": f"{gem_base}/app", "liveDelegateTab": True},
+                 ), \
+                 mock.patch.object(headless_resume, "_register_delegate_watch"), \
+                 mock.patch.object(headless_resume, "_record_event"), \
+                 mock.patch.object(
+                     headless_resume,
+                     "_emit_activity",
+                     side_effect=lambda *a, **kw: live_emitted.append((a[2], kw.get("status"))),
+                 ):
+                res_live = headless_resume.dispatch_delegate_task(task_id="dt-nourl-live", prompt_text="p")
+            self.assertTrue(res_live["ok"])
+            self.assertTrue(any("已保留常驻标签页继续执行" in m and st == "ok" for m, st in live_emitted), live_emitted)
+            closed_live = []
+            with mock.patch.object(
+                headless_resume,
+                "_schedule_close_delegate_tab_async",
+                side_effect=lambda **kw: closed_live.append(kw),
+            ):
+                self.assertTrue(headless_resume.retire_delegate_task("dt-nourl-live"))
+            self.assertEqual(len(closed_live), 1)
+            self.assertEqual(closed_live[0]["task_id"], "dt-nourl-live")
+            self.assertEqual(closed_live[0]["url"], "")
+            headless_resume._DELEGATE_CHAT_BY_TASK.pop("dt-nourl-live", None)
+
+            # 7. Node test for zh-CN 主菜单 toggleBtn + convCount/toggleAria diag
+            zh_script = (
+                "const fs = require('fs');\n"
+                f"const src = fs.readFileSync({str(worker_path)!r}, 'utf8');\n"
+                "const start = src.indexOf('function inspectGeminiSidebarStateInPage(');\n"
+                "let depth = 0, end = -1, inBody = false;\n"
+                "for (let i = start; i < src.length; i++) {\n"
+                "  if (src[i] === '{') { depth++; inBody = true; }\n"
+                "  else if (src[i] === '}') { depth--; if (inBody && depth === 0) { end = i + 1; break; } }\n"
+                "}\n"
+                "const fn = new Function(src.slice(start, end) + '; return inspectGeminiSidebarStateInPage;')();\n"
+                "let clicks = 0;\n"
+                "const zhBtn = { tagName: 'BUTTON', getAttribute: (k) => k === 'aria-label' ? '主菜单' : '', getBoundingClientRect: () => ({ left: 10, width: 32, height: 32 }), click: () => { clicks++; } };\n"
+                "const convItem = { tagName: 'DIV', getAttribute: (k) => k === 'data-test-id' ? 'conversation' : '', getBoundingClientRect: () => ({ left: 20, width: 200, height: 36 }) };\n"
+                "const doc = { querySelectorAll: (sel) => sel.includes('主菜单') ? [zhBtn] : sel.includes('data-test-id=\"conversation\"') ? [convItem] : [] };\n"
+                "const win = { getComputedStyle: () => ({ display: 'block', visibility: 'visible' }) };\n"
+                "console.log(JSON.stringify(fn(doc, win, true, false)));\n"
+            )
+            proc_zh = subprocess.run(["node", "-e", zh_script], capture_output=True, text=True, timeout=10)
+            self.assertEqual(proc_zh.returncode, 0, proc_zh.stderr)
+            parsed_zh = _json.loads(proc_zh.stdout.strip())
+            self.assertTrue(parsed_zh["hasToggle"])
+            self.assertTrue(parsed_zh["clicked"])
+            self.assertEqual(parsed_zh["convCount"], 1)
+            self.assertEqual(parsed_zh["toggleAria"], "主菜单")
         finally:
             headless_resume._WATCHED_SESSIONS.clear()
             headless_resume._WATCHED_SESSIONS.update(orig_sessions)

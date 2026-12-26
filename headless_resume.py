@@ -3205,7 +3205,7 @@ def dispatch_delegate_task(
         if reason in ("account_busy", "auth_required", "login_in_progress", "no_composer"):
             return True
         if (
-            reason in ("navigate_timeout", "dispatch_timeout")
+            reason in ("navigate_timeout", "dispatch_timeout", "no_concrete_chat_url")
             and str(result.get("submission_state") or "") == "not_sent"
         ):
             return True
@@ -3303,15 +3303,20 @@ def dispatch_delegate_task(
                     acct,
                 )
             model_desc = f"，锁定 {effective_lock_model}" if effective_lock_model and effective_lock_model != "off" else ""
+            live_without_url = bool(not concrete and res.get("liveDelegateTab"))
             _emit_activity(
                 "delegate_task",
                 tid_clean,
                 (
                     f"{mode_tag}CDP 已投递到 {acct}{model_desc}（会话={chat_url}，已挂接轮询）"
                     if concrete
-                    else f"{mode_tag}CDP 投递完成但未取得具体会话链接（url={chat_url}，账号={acct}）"
+                    else (
+                        f"{mode_tag}CDP 已投递到 {acct}{model_desc}，页面仍在生成但尚未分配具体会话链接（已保留常驻标签页继续执行，url={chat_url}）"
+                        if live_without_url
+                        else f"{mode_tag}CDP 投递完成但未取得具体会话链接（url={chat_url}，账号={acct}）"
+                    )
                 ),
-                status="ok" if concrete else "error",
+                status="ok" if (concrete or live_without_url) else "error",
                 category="mutation",
                 project_hint=project_hint,
                 group_key=group_key or "未归属 · 网页委派",
@@ -3326,9 +3331,22 @@ def dispatch_delegate_task(
                 project_hint=project_hint,
                 group_key=group_key or "未归属 · 网页委派",
             )
+            if live_without_url and tid_clean:
+                with _LOCK:
+                    _DELEGATE_CHAT_BY_TASK[tid_clean] = {
+                        "url": "",
+                        "account_id": acct,
+                        "mode": str(mode or "").strip(),
+                        "run_id": str(run_id or tid_clean[-4:]).strip(),
+                        "project_hint": str(project_hint or "").strip(),
+                        "group_key": group_key or "未归属 · 网页委派",
+                        "cleanup_scheduled": True,
+                    }
+                    while len(_DELEGATE_CHAT_BY_TASK) > 128:
+                        _DELEGATE_CHAT_BY_TASK.pop(next(iter(_DELEGATE_CHAT_BY_TASK)))
             # If the delegated task already finished & reported while dispatch was still settling,
             # schedule optional chat cleanup now (idempotent via cleanup_scheduled).
-            if concrete and tid_clean:
+            if (concrete or live_without_url) and tid_clean:
                 try:
                     import task_bus
 
@@ -3336,7 +3354,7 @@ def dispatch_delegate_task(
                     done_state = str(done_rec.get("state") or "") if isinstance(done_rec, dict) else ""
                     if done_state in _DELEGATE_TERMINAL_STATES:
                         retire_delegate_task(tid_clean)
-                    if done_state in {"passed", "failed"}:
+                    if concrete and done_state in {"passed", "failed"}:
                         schedule_delegate_chat_cleanup(task_id=tid_clean, task_state=done_state)
                 except Exception:
                     pass
@@ -3507,7 +3525,16 @@ def schedule_delegate_chat_cleanup(
             elif reason == "not_found":
                 msg = f"{mode_tag}委派会话已不在侧边栏，无需删除（账号 {acct}）"
             else:
-                msg = f"{mode_tag}自动删除委派会话已跳过（账号 {acct}，原因={reason}）"
+                diag_note = ""
+                diag = res.get("sidebarDiag")
+                if reason == "sidebar_not_loaded" and isinstance(diag, dict):
+                    diag_note = (
+                        f"，diag=exp:{int(bool(diag.get('expanded')))}/"
+                        f"w:{int(diag.get('navWidth') or 0)}/"
+                        f"tog:{int(bool(diag.get('hasToggle')))}/"
+                        f"conv:{int(diag.get('convCount') or 0)}"
+                    )
+                msg = f"{mode_tag}自动删除委派会话已跳过（账号 {acct}，原因={reason}{diag_note}）"
             with _LOCK:
                 _record_event("delegate_chat_cleanup", info["url"], msg, acct)
             _emit_activity(

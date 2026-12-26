@@ -2806,11 +2806,15 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
       const confirmDeadline = Math.min(totalDeadline - 2000, Date.now() + 10000);
       let submitted = false;
       let chatUrl = '';
+      let lastPost = null;
+      let lastHref = '';
       while (Date.now() < confirmDeadline) {
         await sleep(400);
         try {
           const post = await cdp.evalJs(inspectHomeExpr);
           if (post) {
+            lastPost = post;
+            if (post.href) lastHref = post.href;
             if (isConcreteChatUrl(post.href)) chatUrl = post.href;
             if (post.generating || (chatUrl && post.composerFound && !post.composerText)) {
               submitted = true;
@@ -2827,11 +2831,14 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
         };
       }
 
-      // Wait up to 25s for Gemini Web to assign a concrete /app/<chat_id> URL (uploads + initial turn take >2.5s),
-      // auto-approving any immediate MCP permission dialog while settling so the turn is never aborted prematurely.
-      const urlDeadline = Math.min(totalDeadline - 2000, Date.now() + 25000);
+      // Wait up to 25s (and extend once up to +30s while still generating) for Gemini Web to assign a concrete
+      // /app/<chat_id> URL, auto-approving any immediate MCP permission dialog while settling.
+      let urlDeadline = Math.min(totalDeadline - 4000, Date.now() + 25000);
+      let extendedUrlWait = false;
       let concreteAt = chatUrl ? Date.now() : 0;
       let approvedDuringDispatch = 0;
+      let bounceStreak = 0;
+      let evalFailStreak = 0;
       while (Date.now() < urlDeadline) {
         await sleep(450);
         try {
@@ -2840,21 +2847,76 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
         } catch {}
         try {
           const post = await cdp.evalJs(inspectHomeExpr);
-          if (post && isConcreteChatUrl(post.href)) {
-            chatUrl = post.href;
-            if (!concreteAt) concreteAt = Date.now();
+          if (post) {
+            evalFailStreak = 0;
+            lastPost = post;
+            if (post.href) lastHref = post.href;
+            if (isConcreteChatUrl(post.href)) {
+              chatUrl = post.href;
+              bounceStreak = 0;
+              if (!concreteAt) concreteAt = Date.now();
+            } else if (
+              !chatUrl &&
+              !post.generating &&
+              cleanTaskId &&
+              post.composerFound &&
+              post.composerText &&
+              post.composerText.includes(cleanTaskId)
+            ) {
+              bounceStreak += 1;
+              if (bounceStreak >= 2) break;
+            } else {
+              bounceStreak = 0;
+            }
           }
-        } catch {}
+        } catch {
+          evalFailStreak += 1;
+          if (evalFailStreak >= 3) lastPost = null;
+        }
         if (concreteAt && Date.now() - concreteAt >= 2500) break;
+        if (
+          Date.now() >= urlDeadline &&
+          !chatUrl &&
+          !extendedUrlWait &&
+          lastPost?.generating &&
+          totalDeadline - 4000 > Date.now() + 2000
+        ) {
+          urlDeadline = Math.min(totalDeadline - 4000, Date.now() + 30000);
+          extendedUrlWait = true;
+        }
       }
 
-      if (isIsolatedTab && cleanTaskId && isConcreteChatUrl(chatUrl) && cdp.ws && cdp.ws.readyState === WebSocket.OPEN) {
-        const convId = (chatUrl.match(/\/app\/([A-Za-z0-9_-]+)/) || [])[1] || '';
+      const hasConcreteUrl = isConcreteChatUrl(chatUrl);
+      const stillGeneratingNoUrl = !hasConcreteUrl && Boolean(lastPost?.generating);
+      if (!hasConcreteUrl && !stillGeneratingNoUrl) {
+        const diagShot = totalDeadline - Date.now() >= 4500
+          ? await captureGeminiDebugScreenshot(cdp, 'gemini-no-chat-url-', accountId)
+          : '';
+        const promptStillInComposer = Boolean(
+          cleanTaskId &&
+          bounceStreak >= 2 &&
+          lastPost?.composerFound &&
+          lastPost?.composerText &&
+          lastPost.composerText.includes(cleanTaskId)
+        );
+        const reportedUrl = lastHref || 'https://gemini.google.com/app';
+        return {
+          ok: false,
+          reason: 'no_concrete_chat_url',
+          failure_stage: 'submission',
+          submission_state: promptStillInComposer ? 'not_sent' : 'ambiguous',
+          chatUrl: reportedUrl,
+          error: `CDP 投递后未取得具体会话链接且页面已停止生成（url=${reportedUrl}）${diagShot}`,
+        };
+      }
+
+      if (isIsolatedTab && cleanTaskId && (hasConcreteUrl || stillGeneratingNoUrl) && cdp.ws && cdp.ws.readyState === WebSocket.OPEN) {
+        const convId = hasConcreteUrl ? ((chatUrl.match(/\/app\/([A-Za-z0-9_-]+)/) || [])[1] || '') : '';
         const liveEntry = {
           cdp,
           targetId: target.id,
           accountId,
-          chatUrl,
+          chatUrl: hasConcreteUrl ? chatUrl : '',
           convId,
           port: entry.port,
           createdAt: Date.now(),
@@ -2870,6 +2932,10 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
         }, { once: true });
       }
 
+      const noUrlDiagShot = (stillGeneratingNoUrl && totalDeadline - Date.now() >= 4500)
+        ? await captureGeminiDebugScreenshot(cdp, 'gemini-no-chat-url-', accountId)
+        : '';
+
       return {
         ok: true,
         reason: 'dispatched',
@@ -2878,7 +2944,8 @@ async function dispatchDelegateTaskInHeadless({ taskId, promptText, mention, att
         ...(picked ? {} : { mentionAsText: true, mentionMenuSeen: lastSeen, mentionShot }),
         attachedCount,
         approvedDuringDispatch,
-        chatUrl,
+        chatUrl: hasConcreteUrl ? chatUrl : (lastHref || ''),
+        ...(stillGeneratingNoUrl ? { stillGeneratingWithoutUrl: true, diagShot: noUrlDiagShot } : {}),
         modelLock,
         liveDelegateTab: keepLiveDelegateTab,
       };
@@ -2971,10 +3038,15 @@ function inspectGeminiSidebarStateInPage(doc, win, clickIfCollapsed = false, for
     if (!isVis(a) || isInMain(a)) continue;
     if (a.getBoundingClientRect().left < 360) linkCount++;
   }
+  let convCount = 0;
+  for (const el of queryAllDeep(doc, '[data-test-id="conversation"], gem-nav-list-item, conversations-list a')) {
+    if (!isVis(el) || isInMain(el)) continue;
+    if (el.getBoundingClientRect().left < 360) convCount++;
+  }
 
   const toggleBtn = queryAllDeep(
     doc,
-    'button[data-test-id="side-nav-sparkle-button"], button[data-test-id="side-nav-menu-button"], button[aria-label*="边栏"], button[aria-label*="侧边"], button[aria-label*="Main menu" i]'
+    'button[data-test-id="side-nav-sparkle-button"], button[data-test-id="side-nav-menu-button"], button[aria-label*="主菜单"], button[aria-label*="主選單"], button[aria-label*="边栏"], button[aria-label*="侧边"], button[aria-label*="Main menu" i]'
   ).find((b) => isVis(b)) || null;
 
   const navBox = queryAllDeep(
@@ -2998,7 +3070,7 @@ function inspectGeminiSidebarStateInPage(doc, win, clickIfCollapsed = false, for
     toggleBtn.click();
     clicked = true;
   }
-  return { linkCount, expanded, navWidth, clicked, hasToggle: !!toggleBtn };
+  return { linkCount, convCount, expanded, navWidth, clicked, hasToggle: !!toggleBtn, toggleAria: toggleAriaLabel.slice(0, 40) };
 }
 
 async function runDeleteGeminiChatInPage(doc, win, targetId, budgetMs = 12000, stepMs = 250) {
@@ -3301,7 +3373,7 @@ async function deleteGeminiChatInHeadless({ url, accountId }) {
         const href = location.href || '';
         const isLogin = /accounts\\.google\\.com/i.test(href)
           || !!document.querySelector('input[type="password"], a[href*="accounts.google.com/ServiceLogin"]');
-        const hasUi = !!document.querySelector('rich-textarea div.ql-editor[contenteditable="true"], button[data-test-id="side-nav-sparkle-button"], button[data-test-id="side-nav-menu-button"]');
+        const hasUi = !!document.querySelector('rich-textarea div.ql-editor[contenteditable="true"], button[data-test-id="side-nav-sparkle-button"], button[data-test-id="side-nav-menu-button"], button[aria-label*="主菜单"], button[aria-label*="主選單"], button[aria-label*="边栏"], button[aria-label*="侧边"], button[aria-label*="Main menu" i]');
         return { isLogin, hasUi };
       })()`, stepBudget).catch(() => null);
       if (!st) continue;
@@ -3344,15 +3416,35 @@ async function deleteGeminiChatInHeadless({ url, accountId }) {
         if (st && (st.linkCount > 0 || !st.expanded)) break;
       }
       // Fallback: if expanded stayed true with 0 links (e.g. collapsed wrapper > 120px misread as expanded
-      // or lazy history didn't trigger), force-click the sidebar toggle once and poll for history links.
+      // or lazy history didn't trigger), force-click the sidebar toggle once; if that actually collapsed
+      // a genuinely open sidebar, click once more to re-open and trigger lazy history hydration.
       if (sideState && sideState.expanded && sideState.linkCount === 0 && sideState.hasToggle) {
+        const prevNavWidth = Number(sideState.navWidth || 0);
         const forceBudget = remainingEvalMs(5000);
         if (forceBudget >= 1000) {
           forcedToggle = true;
           await cdp.evalJs(inspectSidebarExpr(false, true), forceBudget).catch(() => null);
         }
+        await sleep(750);
+        const midBudget = remainingEvalMs(4000);
+        const afterFirstToggle = midBudget >= 1000
+          ? await cdp.evalJs(inspectSidebarExpr(false, false), midBudget).catch(() => null)
+          : null;
+        if (afterFirstToggle) sideState = afterFirstToggle;
+        if (
+          afterFirstToggle &&
+          afterFirstToggle.linkCount === 0 &&
+          afterFirstToggle.hasToggle &&
+          (!afterFirstToggle.expanded || (prevNavWidth > 120 && afterFirstToggle.navWidth < prevNavWidth - 40))
+        ) {
+          const reopenBudget = remainingEvalMs(5000);
+          if (reopenBudget >= 1000) {
+            await cdp.evalJs(inspectSidebarExpr(false, true), reopenBudget).catch(() => null);
+          }
+        }
         const forceDeadline = Math.min(totalDeadline - 8500, Date.now() + 8000);
         while (Date.now() < forceDeadline) {
+          if (sideState && sideState.linkCount > 0) break;
           await sleep(400);
           const b = remainingEvalMs(4000);
           if (b < 1000) break;
@@ -3386,7 +3478,15 @@ async function deleteGeminiChatInHeadless({ url, accountId }) {
         reason: 'sidebar_not_loaded',
         error: 'Gemini 侧边栏历史列表尚未加载完成，暂不判定为不存在',
         chatId,
-        sidebarDiag: sideState ? { expanded: sideState.expanded, navWidth: sideState.navWidth, hasToggle: sideState.hasToggle } : null,
+        sidebarDiag: sideState
+          ? {
+              expanded: sideState.expanded,
+              navWidth: sideState.navWidth,
+              hasToggle: sideState.hasToggle,
+              convCount: sideState.convCount || 0,
+              toggleAria: sideState.toggleAria || '',
+            }
+          : null,
       };
     }
 
