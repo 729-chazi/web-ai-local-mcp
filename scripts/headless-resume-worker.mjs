@@ -246,6 +246,9 @@ function buildHeadlessLaunchArgs({ binaryPath, port, userDataDir, windowSize = '
     '--no-default-browser-check',
     '--disable-default-apps',
     '--disable-background-networking',
+    '--disable-background-timer-throttling',
+    '--disable-renderer-backgrounding',
+    '--disable-backgrounding-occluded-windows',
     '--disable-sync',
     '--disable-gpu',
     '--disable-extensions',
@@ -1611,7 +1614,14 @@ async function tryAutoApproveInHeadless(cdp) {
       const isVis = (el) => {
         if (!el || el.nodeType !== 1 || !el.isConnected) return false;
         const st = getComputedStyle(el);
-        if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0) return false;
+        if (st.display === 'none' || st.visibility === 'hidden') return false;
+        if (parseFloat(st.opacity || '1') <= 0) {
+          const inDialog = Boolean(
+            el.closest && el.closest('mat-dialog-container, dialog, [role="dialog"], [role="alertdialog"], .cdk-overlay-pane')
+          );
+          if (!document.hidden && !inDialog) return false;
+        }
+        if (document.hidden) return true;
         const r = el.getBoundingClientRect();
         return r.width > 0 && r.height > 0;
       };
@@ -1954,6 +1964,19 @@ async function performResumeInHeadless({
             reason: 'wrong_account_or_missing',
             error: `账号 ${accountId} 等待后仍未进入目标会话（可能暂未加载或会话不可访问），未发送续接消息`,
           };
+        }
+        if (!observePending && state && !state.isLogin) {
+          const approvedBeforeReady = await tryAutoApproveInHeadless(guarded(cdp));
+          if (approvedBeforeReady && approvedBeforeReady.clicked) {
+            await sleep(900);
+            return {
+              ok: true,
+              reason: 'approved_permission',
+              label: String(approvedBeforeReady.label || ''),
+              fingerprint: String(state.fingerprint || ''),
+              ...(useLiveTab ? { live_tab: true } : {}),
+            };
+          }
         }
         return { ok: false, reason: state && !state.composerFound ? 'no_composer' : 'load_timeout',
           error: '目标会话尚未加载完成，未发送续接消息' };

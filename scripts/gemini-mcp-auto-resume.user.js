@@ -1933,6 +1933,30 @@
     );
   }
 
+  function isPermissionButtonVisible(el) {
+    if (typeof getComputedStyle !== 'function') return isVisible(el);
+    if (!el || el.nodeType !== 1 || !el.isConnected) return false;
+    const style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') return false;
+    const opacity = parseFloat(style.opacity || '1');
+    if (opacity <= 0) {
+      const bgOrUnfocused = Boolean(
+        document.hidden || (typeof document.hasFocus === 'function' && !document.hasFocus())
+      );
+      const inDialog = Boolean(
+        el.closest &&
+          el.closest('mat-dialog-container, dialog, [role="dialog"], [role="alertdialog"], .cdk-overlay-pane')
+      );
+      if (!bgOrUnfocused && !inDialog) return false;
+    }
+    if (document.hidden) return true;
+    if (typeof el.getBoundingClientRect === 'function') {
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    }
+    return true;
+  }
+
   function collectVisibleButtons(root, out, controlBar, seen = new Set()) {
     if (!root || seen.has(root)) return;
     seen.add(root);
@@ -1942,7 +1966,7 @@
       const role = root.getAttribute ? root.getAttribute('role') : null;
       if (
         (tag === 'BUTTON' || role === 'button') &&
-        isVisible(root) &&
+        isPermissionButtonVisible(root) &&
         !root.disabled &&
         root.getAttribute('aria-disabled') !== 'true'
       ) {
@@ -2894,8 +2918,11 @@
         if (autoApproveEnabled) tryAutoApprovePermission();
         if (enabled && !isTriggering && !isAutoMentionSending) pollLoop();
       };
-    } catch (_) {
+    } catch (err) {
       // 若页面 CSP 禁止 Blob Worker，则自动退回主线程 setInterval + MutationObserver
+      try {
+        console.warn('[web-ai-local-mcp] Background Blob Worker unavailable, using main-thread timer:', err?.message || err);
+      } catch (_) {}
     }
   }
 
@@ -2933,6 +2960,12 @@
       }
       if (autoApproveEnabled) scheduleApproveCheck();
       if (enabled && !isTriggering && !isAutoMentionSending) scheduleMutationCheck();
+    });
+    window.addEventListener('blur', () => {
+      if (autoApproveEnabled) scheduleApproveCheck();
+    });
+    window.addEventListener('focus', () => {
+      if (autoApproveEnabled) scheduleApproveCheck();
     });
     window.addEventListener('storage', (ev) => {
       if (ev.key === CONFIG.autoApproveStorageKey) {
