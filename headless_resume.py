@@ -1319,6 +1319,13 @@ _WATCHER_CONFIG_FILE = _WATCHER_CONFIG_DIR / "headless_watcher_config.json"
 _POLL_INTERVAL_SECONDS = 12.0
 _POLL_SESSION_MAX_AGE_SECONDS = 12 * 3600
 _DELEGATE_WATCH_MAX_AGE_SECONDS = 45 * 60
+try:
+    _DELEGATE_SCHEDULE_TO_START_SECONDS = max(
+        60.0,
+        min(1800.0, float(os.environ.get("MCP_DELEGATE_SCHEDULE_TO_START_S", "240") or "240")),
+    )
+except ValueError:
+    _DELEGATE_SCHEDULE_TO_START_SECONDS = 240.0
 _POLL_MAX_SESSIONS_PER_TICK = 3
 _POLL_DRAFT_BACKOFF_SECONDS = 120.0
 _POLL_ERROR_BACKOFF_SECONDS = 180.0
@@ -1610,6 +1617,8 @@ def _register_delegate_watch(
             "delegate_max_nudges": 6,
             "delegate_last_nudge_at": 0.0,
             "delegate_dispatched_at": now,
+            "delegate_dispatched_at_orig": now,
+            "delegate_dispatched_mono": time.monotonic(),
             "delegate_transient_error_streak": 0,
             "next_poll_at": now + _DELEGATE_INITIAL_POLL_DELAY_SECONDS,
         }
@@ -1632,11 +1641,21 @@ def _register_delegate_watch(
 def _next_watcher_candidate_locked(now: float, visited: set[str], slots_left: int,
                                    ordinary_serviced: bool) -> tuple[str, bool, tuple[dict[str,Any],str,str,str]] | None:
     """Choose due work, preserving a slot for ordinary observations if both classes are busy."""
+    now_mono = time.monotonic()
+
+    def _delegate_age_exceeded(sess: dict[str, Any]) -> bool:
+        d_mono = float(sess.get("delegate_dispatched_mono") or 0.0)
+        d_at = float(sess.get("delegate_dispatched_at") or sess.get("last_seen") or 0.0)
+        d_orig = float(sess.get("delegate_dispatched_at_orig") or 0.0)
+        if d_mono > 0.0 and (d_orig <= 0.0 or abs(d_at - d_orig) < 1.0):
+            return (now_mono - d_mono) > _DELEGATE_WATCH_MAX_AGE_SECONDS
+        return (now - d_at) > _DELEGATE_WATCH_MAX_AGE_SECONDS
+
     stale_delegates = [
         u for u, s in _WATCHED_SESSIONS.items()
         if s.get("delegate_task_id") and (
             not _is_delegate_task_active(str(s.get("delegate_task_id") or ""))
-            or (now - float(s.get("delegate_dispatched_at") or s.get("last_seen") or 0.0)) > _DELEGATE_WATCH_MAX_AGE_SECONDS
+            or _delegate_age_exceeded(s)
         )
     ]
     for u in stale_delegates:
@@ -1680,9 +1699,64 @@ def _next_watcher_candidate_locked(now: float, visited: set[str], slots_left: in
     return chosen[2],chosen[3],binding
 
 
+def _sweep_delegate_bus_timeouts() -> None:
+    """Run layered Schedule-To-Start / Start-To-Close sweep on task_bus and emit activity events."""
+    try:
+        from task_bus import sweep_timed_out_tasks
+        events = sweep_timed_out_tasks(
+            schedule_to_start_s=_DELEGATE_SCHEDULE_TO_START_SECONDS,
+            start_to_close_s=float(_DELEGATE_WATCH_MAX_AGE_SECONDS),
+        )
+    except Exception:
+        return
+    for ev in events:
+        task = ev.get("task") or {}
+        tid = str(task.get("task_id") or "").strip()
+        if not tid:
+            continue
+        rid = str(task.get("run_id") or "").strip() or tid[-4:]
+        mode = str(task.get("mode") or "").strip()
+        mode_tag = format_delegate_mode_tag(mode, rid)
+        cwd = str(task.get("cwd") or "")
+        gkey = str(ev.get("activity_group_key") or "未归属 · 网页委派")
+        elapsed = int(float(ev.get("elapsed_sec") or 0.0))
+        kind = str(ev.get("kind") or "")
+        if kind == "schedule_to_start_stalled":
+            _emit_activity(
+                "delegate_task",
+                tid,
+                f"{mode_tag}派发后超过 {elapsed}s 仍未被网页端领取（Schedule-To-Start 告警）",
+                status="error",
+                category="mutation",
+                project_hint=cwd,
+                group_key=gkey,
+                activity_phase="stalled",
+                task_id=tid,
+                run_id=rid,
+            )
+        elif kind == "start_to_close_timeout":
+            try:
+                retire_delegate_task(tid)
+            except Exception:
+                pass
+            _emit_activity(
+                "delegate_task",
+                tid,
+                f"{mode_tag}执行超时已自动回收（Start-To-Close={elapsed}s）",
+                status="error",
+                category="mutation",
+                project_hint=cwd,
+                group_key=gkey,
+                activity_phase="failed",
+                task_id=tid,
+                run_id=rid,
+            )
+
+
 def _watcher_poll_loop() -> None:
     """Poll active Gemini URLs fairly, without preempting an in-flight observation."""
     while not _POLLER_STOP.wait(_POLL_INTERVAL_SECONDS):
+        _sweep_delegate_bus_timeouts()
         visited: set[str] = set()
         ordinary_serviced = False
         # Re-evaluate between the existing bounded serial calls. A new formal

@@ -159,6 +159,7 @@ class _TaskRecord:
     claimed_mono: float = 0.0
     last_poll_mono: float = 0.0
     active_waiters: int = 0
+    schedule_timeout_warned: bool = False
     run_id: str = ""
     claimed_at: str = ""
     finished_at: str = ""
@@ -798,6 +799,72 @@ def summarize_tasks(stale_after_sec: float = 1800.0) -> dict[str, int]:
                 if (now - rec.created_ts) >= threshold:
                     counts["stale_active"] += 1
     return counts
+
+
+def sweep_timed_out_tasks(
+    *,
+    schedule_to_start_s: float = 240.0,
+    start_to_close_s: float = 2700.0,
+) -> list[dict[str, Any]]:
+    """Layered Temporal-style timeout sweep using monotonic clocks.
+
+    - Never touches 'dispatching' (bounded by CDP dispatch RPC timeout) or terminal tasks.
+    - Schedule-To-Start ('pending' unclaimed >= schedule_to_start_s): emits a one-shot
+      'schedule_to_start_stalled' alert without clobbering an active waiter.
+    - Start-To-Close ('pending'/'running' elapsed >= start_to_close_s): transitions
+      to 'cancelled' (cancel_reason='start_to_close_timeout') and wakes waiters.
+    """
+    now_mono = time.monotonic()
+    s2s = max(10.0, float(schedule_to_start_s))
+    s2c = max(60.0, float(start_to_close_s))
+    events: list[dict[str, Any]] = []
+    with _LOCK:
+        for rec in _TASKS.values():
+            if rec.state in TERMINAL_TASK_STATES or rec.state == "dispatching":
+                continue
+            if rec.state == "pending":
+                base_mono = rec.dispatched_mono if rec.dispatched_mono > 0.0 else rec.created_mono
+                elapsed = max(0.0, now_mono - base_mono)
+                if elapsed >= s2c:
+                    rec.state = "cancelled"
+                    rec.cancel_reason = "start_to_close_timeout"
+                    rec.finished_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    rec.done_event.set()
+                    events.append(
+                        {
+                            "kind": "start_to_close_timeout",
+                            "elapsed_sec": round(elapsed, 1),
+                            "task": rec.to_public_dict(),
+                            "activity_group_key": rec.activity_group_key,
+                        }
+                    )
+                elif elapsed >= s2s and not rec.schedule_timeout_warned:
+                    rec.schedule_timeout_warned = True
+                    events.append(
+                        {
+                            "kind": "schedule_to_start_stalled",
+                            "elapsed_sec": round(elapsed, 1),
+                            "task": rec.to_public_dict(),
+                            "activity_group_key": rec.activity_group_key,
+                        }
+                    )
+            elif rec.state == "running":
+                base_mono = rec.claimed_mono if rec.claimed_mono > 0.0 else rec.created_mono
+                elapsed = max(0.0, now_mono - base_mono)
+                if elapsed >= s2c:
+                    rec.state = "cancelled"
+                    rec.cancel_reason = "start_to_close_timeout"
+                    rec.finished_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    rec.done_event.set()
+                    events.append(
+                        {
+                            "kind": "start_to_close_timeout",
+                            "elapsed_sec": round(elapsed, 1),
+                            "task": rec.to_public_dict(),
+                            "activity_group_key": rec.activity_group_key,
+                        }
+                    )
+    return events
 
 
 def clear_all_tasks_for_testing() -> None:
