@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "web-ai-local-mcp"
-version = "2.9.0"
+version = "2.10.0"
 description = "Local MCP bridge connecting Web AI assistants (Gemini, Claude, ChatGPT, AI Studio) to your local codebase, terminal, diagnostics, and multi-account automation."
 readme = "README.md"
 license = { file = "LICENSE" }

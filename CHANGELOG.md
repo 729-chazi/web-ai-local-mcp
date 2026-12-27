@@ -2,6 +2,20 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v2.10.0] - 2026-12-27
+
+### Added
+- **Composable toolsets & fail-closed read-only mode (`mcp_server/toolsets.py`, `server.py`, `.env.example`, `tests/test_v2_9_toolsets.py`).** Set `MCP_TOOLSETS` (e.g. `core,code,exec`) or `MCP_READONLY=1` to physically exclude mutating/exec tools from the MCP server schema before exposure, failing closed on unknown or typoed toolset names.
+- **Bearer / read-only MCP auth & macOS Seatbelt workspace sandbox (`server.py`, `sandbox_mac.py`, `.env.example`, `tests/test_v2_9_auth_and_sandbox.py`).** Added optional `MCP_READONLY_SECRET` read-only Bearer/path authentication and workspace-scoped Seatbelt sandbox enforcement for local command execution.
+- **Strict symbol-scoped `edit_file` & TTL persistent soft cooldown (`server.py`, `mcp_server/soft_cooldown.py`, `tests/test_v2_9_symbol_edit_and_cooldown.py`).** `edit_file` supports strict `symbol` scoping (or whole-symbol replacement when `old_text` is empty), and transient account rate-limits persist across restarts with bounded TTL.
+- **Delegate observability, layered timeouts & caller lease orphan reconciliation (`activity_monitor.py`, `task_bus.py`, `server.py`, `headless_resume.py`, `scripts/delegate-to-gemini.py`, `tests/test_v2_9_delegate_wait_ended.py`, `tests/test_v2_9_observability_batch1.py`, `tests/test_v2_9_observability_batch2.py`, `tests/test_v2_9_observability_batch3.py`).** Added token-bound `POST /activity/delegate/tasks/{task_id}/wait-ended`, zero-PII `/health` `delegate` aggregate summary, top-level `task_id`/`run_id` correlation IDs in `activity.jsonl` (`0o600` append), monotonic bus timing with `active_waiters` refcounting, Temporal-style `Schedule-To-Start` stalled alerts (`MCP_DELEGATE_SCHEDULE_TO_START_S`) + 45m `Start-To-Close` retirement, and Kubernetes-style caller lease orphan reconciliation (`MCP_DELEGATE_LEASE_GRACE_S`) that frees `MAX_TASKS = 50` slots without killing active waiters or legacy tasks.
+- **CDP AXTree semantic locator fallback & modular worker helpers (`scripts/worker/axtree.mjs`, `scripts/worker/cdp-client.mjs`, `scripts/headless-resume-worker.mjs`).** Extracted `CdpClient` and `SoftCooldownStore` into dedicated modules and added AXTree semantic fallback for Gemini Web model picker and stop button detection.
+- **Controlled subdirectory runtime sync & GitHub Actions CI (`mcp_server/runtime_sync.py`, `pyproject.toml`, `.github/workflows/ci.yml`, `tests/test_v2_9_dom_replay.py`).** Added `RUNTIME_SYNC_DIR_RULES` for `mcp_server/*.py`, `orchestrator/*.py`, and `scripts/worker/*.mjs`, dynamic pre-restart `py_compile` checks, `pyproject.toml` packaging, DOM replay fixtures, and GitHub Actions CI.
+
+### Fixed
+- **Background/occluded Chrome MCP permission dialog auto-click (`scripts/gemini-mcp-auto-resume.user.js` v1.7.17, `scripts/headless-resume-worker.mjs`, `tests/test_v2_9_permission_background.py`).** Enabled anti-throttling Chrome flags and dialog-scoped visibility checks for background tabs while rejecting ancestor `display: none` / `hidden` / `aria-hidden` containers, expanding non-MCP browser permission blocks (`notifications`, `bluetooth`, `usb`, `midi`, `pop-ups`, `local network`, `screen share`), and adding a per-button 3s cooldown in the headless worker.
+- **Multi-round security & reliability hardening (`server.py`, `task_bus.py`, `activity_monitor.py`, `headless_resume.py`, `start.sh`, `start.ps1`).** Hardened SSRF/DNS checks, proxy headers, command guards, session scoping, dashboard XSS/fetch guards, LSP bounds, constant-time `hmac.compare_digest` on delegate control tokens, CRLF log-injection sanitization, `0o600` log creation mode, and Gemini lr26 nested sidebar cleanup.
+
 ## [v2.9.0] - 2026-12-26
 
 ### Added

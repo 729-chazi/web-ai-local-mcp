@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Web MCP 自动续接 (Web AI Local MCP Auto-Resume)
 // @namespace    https://github.com/729-chazi/web-ai-local-mcp
-// @version      1.7.16
+// @version      1.7.17
 // @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号自动续接，支持普通对话前台短租约直发、前台有草稿时暂停续接防偷发、后台自动移交本机无头 Chrome 守护、无头处理中胶囊持久锁定防撞车、完成后一键刷新查看、长对话防压缩提醒与一键换新窗接力，以及自动附带 @Web AI Local MCP 蓝标、模型锁定（自动继承本机默认配置、对话模式严格锁思考档位、任务模式自动降级锁基础模型防误拦）与 MCP 权限弹窗自动确认。
 // @author       web-ai-local-mcp
 // @match        https://gemini.google.com/*

@@ -158,7 +158,7 @@ class TestSessionBudgetAndHandoffBridge(unittest.TestCase):
 
     def test_userscript_contains_one_click_handoff_button_and_prefill(self):
         src = (REPO_ROOT / "scripts" / "gemini-mcp-auto-resume.user.js").read_text(encoding="utf-8")
-        self.assertIn("// @version      1.7.16", src)
+        self.assertIn("// @version      1.7.17", src)
         self.assertIn("/activity/watcher/handoff_prepare", src)
         self.assertIn("web-ai-local-mcp-handoff-btn", src)
         self.assertIn("tryConsumePendingHandoffPrefill", src)
