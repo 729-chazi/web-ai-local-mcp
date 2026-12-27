@@ -3016,7 +3016,7 @@ async def activity_delegate_wait_ended(request: Request) -> JSONResponse:
         payload = await request.json()
         if isinstance(payload, dict):
             if payload.get("reason"):
-                reason = str(payload["reason"]).strip()[:120] or "timeout"
+                reason = re.sub(r"[\r\n]+", " ", str(payload["reason"])).strip()[:120] or "timeout"
             raw_elapsed = payload.get("elapsed_sec")
             if isinstance(raw_elapsed, (int, float)) and not isinstance(raw_elapsed, bool) and raw_elapsed >= 0:
                 elapsed_sec = round(float(raw_elapsed), 1)
@@ -3034,7 +3034,7 @@ async def activity_delegate_wait_ended(request: Request) -> JSONResponse:
 
     if newly_recorded:
         meta = _DELEGATE_TASK_META.get(task["task_id"]) or {}
-        run_id = req_run_id or task.get("run_id") or meta.get("run_id") or task["task_id"][-4:]
+        run_id = task.get("run_id") or meta.get("run_id") or req_run_id or task["task_id"][-4:]
         mode = meta.get("mode") or task.get("mode") or "review"
         mode_tag = format_delegate_mode_tag(mode, run_id)
         detail_parts = [

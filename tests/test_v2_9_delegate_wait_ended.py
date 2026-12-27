@@ -166,6 +166,37 @@ class DelegateWaitEndedTests(unittest.TestCase):
             self.assertNotIn("secret prompt text", health_resp.body.decode("utf-8"))
             self.assertNotIn(tid, health_resp.body.decode("utf-8"))
 
+    def test_wait_ended_sanitizes_newlines_and_preserves_canonical_run_id(self) -> None:
+        token = "b" * 32
+        task = task_bus.create_task(
+            mode="review",
+            prompt="audit test",
+            cwd=self.tmpdir.name,
+            control_request_token=token,
+            run_id="canon-99",
+        )
+        tid = task["task_id"]
+        req = _FakeRequest(
+            path_params={"task_id": tid},
+            headers={
+                "content-type": "application/json",
+                "x-delegate-control-request": token,
+            },
+            body={"reason": "timeout\r\nFAKE_LOG_LINE=injected", "run_id": "spoofed-1"},
+        )
+        with (
+            mock.patch.object(server, "ENABLE_DELEGATE", True),
+            mock.patch.object(server, "_is_delegate_authorized", return_value=True),
+            mock.patch.object(server, "record_activity") as mock_record,
+        ):
+            resp = asyncio.run(server.activity_delegate_wait_ended(req))
+            self.assertEqual(resp.status_code, 200)
+            _, kwargs = mock_record.call_args
+            self.assertEqual(kwargs["run_id"], "canon-99")
+            self.assertNotIn("\n", kwargs["detail"])
+            self.assertNotIn("\r", kwargs["detail"])
+            self.assertIn("reason=timeout FAKE_LOG_LINE=injected", kwargs["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

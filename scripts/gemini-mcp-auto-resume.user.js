@@ -1845,7 +1845,7 @@
   const APPROVE_HARD_FORBIDDEN_RE =
     /(?:删除对话|删除此对话|delete\s+chat|断开连接|移除连接|disconnect|remove\s+app|退出登录|sign\s+out)/i;
   const APPROVE_BROWSER_PERM_RE =
-    /(?:cookie|通知权限|桌面通知|browser\s+notifications?|剪贴板|clipboard|摄像头|camera|麦克风|microphone|位置信息|获取位置|geolocation)/i;
+    /(?:cookie|通知权限|桌面通知|(?:browser\s+)?notifications?|剪贴板|clipboard|摄像头|camera|麦克风|microphone|位置信息|获取位置|geolocation|蓝牙|bluetooth|\busb\b|\bmidi\b|弹窗|pop-?ups?|本地网络|local\s+network|屏幕共享|screen\s+(?:share|capture|recording))/i;
   const APPROVE_STRONG_MCP_RE =
     /(?:web\s*ai\s*local\s*mcp|web-ai-local-mcp|local\s*mcp|\bmcp\b|工具调用|调用工具|扩展程序|关联应用|connected\s+app|search_files|list_files|batch_read|get_pending_task|report_task_done|work_gate|background_job|project_memory|handoff|check_diagnostics|build_context_pack|run_readonly_script|codegraph_explore|save_project_memory|run_command|edit_file|write_file|read_file|tool\s+call)/i;
   const APPROVE_POSITIVE_CONTEXT_RE =
@@ -1936,20 +1936,21 @@
   function isPermissionButtonVisible(el) {
     if (typeof getComputedStyle !== 'function') return isVisible(el);
     if (!el || el.nodeType !== 1 || !el.isConnected) return false;
-    const style = getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden') return false;
-    const opacity = parseFloat(style.opacity || '1');
-    if (opacity <= 0) {
-      const bgOrUnfocused = Boolean(
-        document.hidden || (typeof document.hasFocus === 'function' && !document.hasFocus())
-      );
-      const inDialog = Boolean(
-        el.closest &&
-          el.closest('mat-dialog-container, dialog, [role="dialog"], [role="alertdialog"], .cdk-overlay-pane')
-      );
-      if (!bgOrUnfocused && !inDialog) return false;
+    for (let cur = el, depth = 0; cur && cur.nodeType === 1 && depth < 24; cur = cur.parentElement, depth++) {
+      if (cur.hasAttribute && (cur.hasAttribute('hidden') || cur.getAttribute('aria-hidden') === 'true')) {
+        return false;
+      }
+      const cst = getComputedStyle(cur);
+      if (cst.display === 'none' || cst.visibility === 'hidden') return false;
     }
-    if (document.hidden) return true;
+    const style = getComputedStyle(el);
+    const inDialog = Boolean(
+      el.closest &&
+        el.closest('mat-dialog-container, dialog, [role="dialog"], [role="alertdialog"], .cdk-overlay-pane')
+    );
+    const opacity = parseFloat(style.opacity || '1');
+    if (opacity <= 0 && !document.hidden && !inDialog) return false;
+    if (document.hidden && inDialog) return true;
     if (typeof el.getBoundingClientRect === 'function') {
       const rect = el.getBoundingClientRect();
       return rect.width > 0 && rect.height > 0;

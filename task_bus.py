@@ -11,6 +11,7 @@ Clean-room implementation for `web-ai-local-mcp` v2.2.0:
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import re
@@ -720,7 +721,7 @@ def get_control_task(task_id: str, timeout: float = 0.0, *, expected_token: str)
     wait_sec = max(0.0, min(float(timeout), 60.0))
     with _LOCK:
         rec = _TASKS.get(tid)
-        if rec is None or rec.control_request_token != expected_token:
+        if rec is None or not hmac.compare_digest(rec.control_request_token or "", expected_token):
             return None
         rec.last_poll_mono = time.monotonic()
         if rec.state in TERMINAL_TASK_STATES or wait_sec == 0.0:
@@ -732,12 +733,12 @@ def get_control_task(task_id: str, timeout: float = 0.0, *, expected_token: str)
     finally:
         with _LOCK:
             rec = _TASKS.get(tid)
-            if rec is not None and rec.control_request_token == expected_token:
+            if rec is not None and hmac.compare_digest(rec.control_request_token or "", expected_token):
                 rec.active_waiters = max(0, rec.active_waiters - 1)
                 rec.last_poll_mono = time.monotonic()
     with _LOCK:
         rec = _TASKS.get(tid)
-        if rec is None or rec.control_request_token != expected_token:
+        if rec is None or not hmac.compare_digest(rec.control_request_token or "", expected_token):
             return None
         return {"task": rec.to_public_dict(), "control_request_token": rec.control_request_token}
 
@@ -758,10 +759,10 @@ def record_wait_ended(
     if not isinstance(expected_token, str) or not re.fullmatch(r"[0-9a-f]{32}", expected_token):
         return None, False
     tid = str(task_id or "").strip()
-    clean_reason = redact_secrets(str(reason or "timeout").strip())[:120] or "timeout"
+    clean_reason = re.sub(r"[\r\n]+", " ", redact_secrets(str(reason or "timeout"))).strip()[:120] or "timeout"
     with _LOCK:
         rec = _TASKS.get(tid)
-        if rec is None or rec.control_request_token != expected_token:
+        if rec is None or not hmac.compare_digest(rec.control_request_token or "", expected_token):
             return None, False
         if rec.state in TERMINAL_TASK_STATES:
             return rec.to_public_dict(), False

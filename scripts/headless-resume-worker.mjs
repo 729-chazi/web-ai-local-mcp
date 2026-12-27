@@ -1606,22 +1606,26 @@ async function tryAutoApproveInHeadless(cdp) {
       const REJECT_ZH_RE = /^(?:拒绝|拒絕|不允许|不允許|暂不允许|暫不允許|取消|跳过|跳過)/;
       const REJECT_EN_RE = /^(?:cancel|deny|decline|reject|don'?t\\s+allow|do\\s+not\\s+allow|skip|dismiss|not\\s+now)\\b/i;
       const HARD_FORBIDDEN_RE = /(?:删除对话|删除此对话|delete\\s+chat|断开连接|移除连接|disconnect|remove\\s+app|退出登录|sign\\s+out)/i;
-      const BROWSER_PERM_RE = /(?:cookie|通知权限|桌面通知|browser\\s+notifications?|剪贴板|clipboard|摄像头|camera|麦克风|microphone|位置信息|获取位置|geolocation)/i;
+      const BROWSER_PERM_RE = /(?:cookie|通知权限|桌面通知|(?:browser\\s+)?notifications?|剪贴板|clipboard|摄像头|camera|麦克风|microphone|位置信息|获取位置|geolocation|蓝牙|bluetooth|\\busb\\b|\\bmidi\\b|弹窗|pop-?ups?|本地网络|local\\s+network|屏幕共享|screen\\s+(?:share|capture|recording))/i;
       const STRONG_MCP_RE = /(?:web\\s*ai\\s*local\\s*mcp|web-ai-local-mcp|local\\s*mcp|\\bmcp\\b|工具调用|调用工具|扩展程序|关联应用|connected\\s+app|search_files|list_files|batch_read|get_pending_task|report_task_done|work_gate|background_job|project_memory|handoff|check_diagnostics|build_context_pack|run_readonly_script|codegraph_explore|save_project_memory|run_command|edit_file|write_file|read_file|tool\\s+call)/i;
       const POSITIVE_RE = /(?:web\\s*ai\\s*local\\s*mcp|web-ai-local-mcp|local\\s*mcp|\\bmcp\\b|工具|tool|扩展|extension|关联应用|connected\\s+app|是否允许|请求使用|请求权限|需要您的许可|需要许可|想要使用|运行|执行|调用|访问|wants?\\s+to\\s+(?:use|run|call|access)|allow\\s+.+\\s+to|confirm\\s+action|permission)/i;
       const ICON_RE = /(?:^|\\s)(?:mat-icon|material-icons|material-symbols|google-symbols|google-material-icons)/;
 
       const isVis = (el) => {
         if (!el || el.nodeType !== 1 || !el.isConnected) return false;
-        const st = getComputedStyle(el);
-        if (st.display === 'none' || st.visibility === 'hidden') return false;
-        if (parseFloat(st.opacity || '1') <= 0) {
-          const inDialog = Boolean(
-            el.closest && el.closest('mat-dialog-container, dialog, [role="dialog"], [role="alertdialog"], .cdk-overlay-pane')
-          );
-          if (!document.hidden && !inDialog) return false;
+        for (let cur = el, depth = 0; cur && cur.nodeType === 1 && depth < 24; cur = cur.parentElement, depth++) {
+          if (cur.hasAttribute && (cur.hasAttribute('hidden') || cur.getAttribute('aria-hidden') === 'true')) {
+            return false;
+          }
+          const cst = getComputedStyle(cur);
+          if (cst.display === 'none' || cst.visibility === 'hidden') return false;
         }
-        if (document.hidden) return true;
+        const st = getComputedStyle(el);
+        const inDialog = Boolean(
+          el.closest && el.closest('mat-dialog-container, dialog, [role="dialog"], [role="alertdialog"], .cdk-overlay-pane')
+        );
+        if (parseFloat(st.opacity || '1') <= 0 && !document.hidden && !inDialog) return false;
+        if (document.hidden && inDialog) return true;
         const r = el.getBoundingClientRect();
         return r.width > 0 && r.height > 0;
       };
@@ -1726,6 +1730,10 @@ async function tryAutoApproveInHeadless(cdp) {
         const best = items[0];
         const ok = best.pri === 1 ? (hasStrong || (hasPos && hasReject)) : (hasPos && hasReject);
         if (!ok) continue;
+        const clickedMap = (window.__mcpHeadlessApprovedAt ||= new WeakMap());
+        const prevClickAt = clickedMap.get(best.btn) || 0;
+        if (Date.now() - prevClickAt < 3000) continue;
+        clickedMap.set(best.btn, Date.now());
         try { if (typeof best.btn.focus === 'function') best.btn.focus({ preventScroll: true }); } catch {}
         if (typeof PointerEvent === 'function') {
           for (const t of ['pointerdown', 'pointerup']) {

@@ -705,7 +705,8 @@ def record_activity(
             if safe_summary:
                 log_line += f"（{safe_summary}）"
             try:
-                with ACTIVITY_LOG_FILE.open("a", encoding="utf-8") as lf:
+                lfd = os.open(str(ACTIVITY_LOG_FILE), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                with os.fdopen(lfd, "a", encoding="utf-8") as lf:
                     lf.write(log_line + "\n")
             except OSError:
                 pass
