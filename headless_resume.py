@@ -2220,6 +2220,7 @@ def register_watched_session(
                         and cur_status in ("watching", "already_resumed", "generating", "still_generating", "resumed")
                     ):
                         existing["next_poll_at"] = 0.0
+                        existing["idle_streak"] = 0
             rpc_in_flight = _is_resume_rpc_in_flight_locked(existing, now)
             cur_pending = _safe_resume_pending(existing.get("resume_pending"))
             if cur_pending:

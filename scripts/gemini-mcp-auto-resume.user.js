@@ -96,6 +96,7 @@
     );
   }
   let mutationTimer = null;
+  let blurHandoffTimer = null;
   let approveMutationTimer = null;
   let approveCooldownTimer = null;
   let autoApproveFeedbackTimer = null;
@@ -397,14 +398,32 @@
       sent: Boolean(sent),
     }, 3000);
   }
+  function isPageForegroundActive() {
+    if (typeof document === 'undefined') return true;
+    if (document.hidden) return false;
+    if (typeof document.hasFocus === 'function') {
+      return document.hasFocus();
+    }
+    return true;
+  }
+  function hasOrdinaryComposerDraft(route = currentResumeRoute()) {
+    if (!route) return false;
+    if (typeof isDelegateOwnedRoute === 'function' && isDelegateOwnedRoute(route)) return false;
+    if (typeof findComposer !== 'function' || typeof getComposerText !== 'function') return false;
+    const composer = findComposer();
+    return Boolean(composer && getComposerText(composer).length > 0);
+  }
   async function reportCurrentSession(opts = {}) {
     const route = currentResumeRoute();
     if (!route) {
       await fetchBridgeDefaults(opts);
       return 'unknown';
     }
-    const isVisiblePage = typeof document !== 'undefined' ? !document.hidden : true;
-    const fgVisible = typeof opts.foregroundVisible === 'boolean' ? opts.foregroundVisible : isVisiblePage;
+    const hasDraftHold = !(opts && opts.forceRelease) && hasOrdinaryComposerDraft(route);
+    const isVisiblePage = isPageForegroundActive() || hasDraftHold;
+    const fgVisible = hasDraftHold
+      ? true
+      : (typeof opts.foregroundVisible === 'boolean' ? opts.foregroundVisible : isVisiblePage);
     const registerPayload = {
       url: location.href,
       title: (typeof document !== 'undefined' && document.title) || '',
@@ -2628,7 +2647,7 @@
     if (
       canManualPageAutomation() &&
       modelLockEnabled &&
-      !document.hidden &&
+      isPageForegroundActive() &&
       !isMentionMenuOpen() &&
       !inFlightModelLockPromise &&
       isPageReadyForAutoResume().ok
@@ -2687,8 +2706,8 @@
     pendingStableTicks += 1;
     if (pendingStableTicks < 2) return;
 
-    // 已知非委派普通对话在前台有草稿时直接暂停，避免每次冷却到期先闪「正在续接...」并冗余请求桥接
-    if (!document.hidden && bridgeOwnership.route === curRoute && !bridgeOwnership.delegateKnown) {
+    // 已知非委派普通对话在输入框有草稿时直接暂停，避免每次冷却到期先闪「正在续接...」并冗余请求桥接
+    if (bridgeOwnership.route === curRoute && !bridgeOwnership.delegateKnown) {
       const preComposer = findComposer();
       if (preComposer && getComposerText(preComposer).length > 0) {
         updatePill('输入中已暂停续接');
@@ -2699,7 +2718,8 @@
     isTriggering = true;
     pendingStableFingerprint = '';
     pendingStableTicks = 0;
-    updatePill(document.hidden ? '后台移交无头续接...' : '正在续接...');
+    const inBackground = !isPageForegroundActive();
+    updatePill(inBackground ? '后台移交无头续接...' : '正在续接...');
     let acquiredLeaseId = '';
     let localResumeSent = false;
     const activeRoute = currentResumeRoute();
@@ -2725,48 +2745,46 @@
         return;
       }
 
-      // 普通对话在前台可见且输入框无草稿时，优先申请本机短租约在本页直发；用户正在输入框打字时暂停自动续接，绝不悄悄转交无头后台代发。
-      let useHeadless = ownership === 'managed' && (bridgeOwnership.delegateKnown || document.hidden);
+      // 普通对话在前台活跃且输入框无草稿时，优先申请本机短租约在本页直发；输入框有草稿时暂停自动续接，绝不悄悄转交无头后台代发；窗口隐藏或失焦/被遮挡时直接移交无头守护。
+      const bgNow = !isPageForegroundActive();
+      if (hasOrdinaryComposerDraft(route)) {
+        lastTriggerAt = Date.now();
+        updatePill('输入中已暂停续接');
+        return;
+      }
+      let useHeadless = ownership === 'managed' && (bridgeOwnership.delegateKnown || bgNow);
       if (ownership === 'managed' && !useHeadless) {
-        const curComposer = findComposer();
-        const hasDraft = Boolean(curComposer && getComposerText(curComposer).length > 0);
-        if (hasDraft) {
+        const leaseRes = await acquireForegroundLease(route);
+        if (leaseRes.ok) {
+          acquiredLeaseId = leaseRes.leaseId;
+        } else if (leaseRes.reason === 'headless_in_progress' || leaseRes.reason === 'headless_cooldown') {
+          lastHandledFingerprint = fingerprint;
           lastTriggerAt = Date.now();
-          updatePill('输入中已暂停续接');
-          return;
-        } else {
-          const leaseRes = await acquireForegroundLease(route);
-          if (leaseRes.ok) {
-            acquiredLeaseId = leaseRes.leaseId;
-          } else if (leaseRes.reason === 'headless_in_progress' || leaseRes.reason === 'headless_cooldown') {
-            lastHandledFingerprint = fingerprint;
-            lastTriggerAt = Date.now();
-            if (headlessSync.route === route && headlessSync.phase === 'ready_refresh') {
-              headlessSync.lockedFingerprint = fingerprint;
-              headlessSync.lockedTurnCount = current.count;
-              updatePill();
-            } else {
-              markHeadlessRunning(route, fingerprint, current.count);
-            }
-            return;
-          } else if (leaseRes.reason === 'foreground_leased' || leaseRes.reason === 'cooldown') {
-            lastTriggerAt = Date.now();
-            updatePill('同会话其他窗口续接中...');
-            return;
-          } else if (leaseRes.reason === 'delegate_retired') {
-            bridgeOwnership = { ...bridgeOwnership, route, mode: 'retired', delegateKnown: true };
-            lastHandledFingerprint = fingerprint;
-            lastTriggerAt = Date.now();
-            updatePill('委派已结束');
-            return;
-          } else if (leaseRes.reason === 'delegate_managed') {
-            bridgeOwnership = { ...bridgeOwnership, route, mode: 'managed', delegateKnown: true };
-            useHeadless = true;
+          if (headlessSync.route === route && headlessSync.phase === 'ready_refresh') {
+            headlessSync.lockedFingerprint = fingerprint;
+            headlessSync.lockedTurnCount = current.count;
+            updatePill();
           } else {
-            lastTriggerAt = Date.now();
-            updatePill('守护待确认，未重复发送');
-            return;
+            markHeadlessRunning(route, fingerprint, current.count);
           }
+          return;
+        } else if (leaseRes.reason === 'foreground_leased' || leaseRes.reason === 'cooldown') {
+          lastTriggerAt = Date.now();
+          updatePill('同会话其他窗口续接中...');
+          return;
+        } else if (leaseRes.reason === 'delegate_retired') {
+          bridgeOwnership = { ...bridgeOwnership, route, mode: 'retired', delegateKnown: true };
+          lastHandledFingerprint = fingerprint;
+          lastTriggerAt = Date.now();
+          updatePill('委派已结束');
+          return;
+        } else if (leaseRes.reason === 'delegate_managed') {
+          bridgeOwnership = { ...bridgeOwnership, route, mode: 'managed', delegateKnown: true };
+          useHeadless = true;
+        } else {
+          lastTriggerAt = Date.now();
+          updatePill('守护待确认，未重复发送');
+          return;
         }
       }
 
@@ -2869,7 +2887,7 @@
         await releaseForegroundLease(activeRoute, acquiredLeaseId, localResumeSent);
       }
       isTriggering = false;
-      if (document.hidden) {
+      if (!isPageForegroundActive()) {
         reportCurrentSession({ foregroundVisible: false });
       }
       setTimeout(() => updatePill(), 2500);
@@ -2947,26 +2965,55 @@
       observer.observe(document.body, { childList: true, subtree: true, characterData: true });
     }
     window.addEventListener('pagehide', () => {
-      reportCurrentSession({ foregroundVisible: false });
+      if (blurHandoffTimer !== null) {
+        clearTimeout(blurHandoffTimer);
+        blurHandoffTimer = null;
+      }
+      reportCurrentSession({ foregroundVisible: false, forceRelease: true });
     });
     document.addEventListener('visibilitychange', () => {
+      if (blurHandoffTimer !== null) {
+        clearTimeout(blurHandoffTimer);
+        blurHandoffTimer = null;
+      }
       const route = currentResumeRoute();
       if (document.hidden) {
-        if (!isTriggering && hasActiveForegroundLease(route)) {
+        if (!hasOrdinaryComposerDraft(route) && !isTriggering && hasActiveForegroundLease(route)) {
           releaseForegroundLease(route, foregroundLease.id, false);
         }
         reportCurrentSession({ foregroundVisible: false });
       } else {
-        reportCurrentSession({ foregroundVisible: true });
+        reportCurrentSession({ foregroundVisible: isPageForegroundActive() });
       }
       if (autoApproveEnabled) scheduleApproveCheck();
       if (enabled && !isTriggering && !isAutoMentionSending) scheduleMutationCheck();
     });
     window.addEventListener('blur', () => {
       if (autoApproveEnabled) scheduleApproveCheck();
+      if (blurHandoffTimer !== null) clearTimeout(blurHandoffTimer);
+      blurHandoffTimer = setTimeout(() => {
+        blurHandoffTimer = null;
+        const route = currentResumeRoute();
+        if (!isPageForegroundActive() && !hasOrdinaryComposerDraft(route)) {
+          if (!isTriggering && hasActiveForegroundLease(route)) {
+            releaseForegroundLease(route, foregroundLease.id, false);
+          }
+          reportCurrentSession({ foregroundVisible: false });
+        }
+      }, 2500);
     });
     window.addEventListener('focus', () => {
+      if (blurHandoffTimer !== null) {
+        clearTimeout(blurHandoffTimer);
+        blurHandoffTimer = null;
+      }
+      const reportPromise = isPageForegroundActive()
+        ? reportCurrentSession({ foregroundVisible: true })
+        : Promise.resolve();
       if (autoApproveEnabled) scheduleApproveCheck();
+      reportPromise.finally(() => {
+        if (enabled && !isTriggering && !isAutoMentionSending) scheduleMutationCheck();
+      });
     });
     window.addEventListener('storage', (ev) => {
       if (ev.key === CONFIG.autoApproveStorageKey) {
