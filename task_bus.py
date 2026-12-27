@@ -11,7 +11,6 @@ Clean-room implementation for `web-ai-local-mcp` v2.2.0:
 
 from __future__ import annotations
 
-import hmac
 import json
 import os
 import re
@@ -31,6 +30,7 @@ from secrets_guard import is_protected_secret_file, redact_secrets
 
 from delegate_records import MAX_REPORT_BYTES, bound_report, persist_report
 from activity_scope import registered_delegate_group
+from mcp_server.auth_utils import constant_time_equal, sanitize_log_line
 MAX_PROMPT_BYTES = 32 * 1024
 MAX_TASKS = 50
 MAX_ATTACHMENTS = 6
@@ -175,6 +175,7 @@ class _TaskRecord:
     gate_context: TaskGateContext | None = field(default=None, repr=False)
     activity_group_key: str = field(default="未归属 · 网页委派", repr=False)
     control_request_token: str = field(default="", repr=False)
+    finalizing: bool = field(default=False, repr=False)
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
@@ -307,7 +308,7 @@ def _prune_terminal_locked() -> bool:
         evict_idx = -1
         for i, tid in enumerate(_TASK_ORDER):
             rec = _TASKS.get(tid)
-            if rec is None or rec.state in TERMINAL_TASK_STATES:
+            if rec is None or (rec.state in TERMINAL_TASK_STATES and not rec.finalizing):
                 evict_idx = i
                 break
         if evict_idx < 0:
@@ -590,16 +591,38 @@ def report_task_done(
             raise KeyError(f"未找到任务：{tid}")
         if rec.state in TERMINAL_TASK_STATES:
             raise ValueError(f"任务 {tid} 已处于终态（{rec.state}），不可重复回传或覆写报告。")
+        if rec.finalizing:
+            raise ValueError(f"任务 {tid} 正在落盘终态报告，不可重复回传。")
         if rec.test_cmd and tests_passed is not True:
             report_obj["review_complete"] = False
             if report_obj["status"] == "passed":
                 report_obj["status"] = "failed"
             report_obj.setdefault("unchecked", []).append("Requested test outcome was not verified as passed.")
             report_obj = bound_report(report_obj)
-        report_obj = persist_report(report_obj)
-        rec.state = report_obj["status"]
-        rec.report = report_obj
-        rec.report_bytes = len(json.dumps(report_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        rec.finalizing = True
+        orig_rec = rec
+
+    try:
+        persisted_obj = persist_report(report_obj)
+    except Exception:
+        with _LOCK:
+            rec = _TASKS.get(tid)
+            if rec is orig_rec:
+                rec.finalizing = False
+        raise
+
+    report_bytes = len(json.dumps(persisted_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    with _LOCK:
+        rec = _TASKS.get(tid)
+        if rec is not orig_rec:
+            orig_rec.finalizing = False
+            return orig_rec.to_public_dict()
+        rec.finalizing = False
+        if rec.state in TERMINAL_TASK_STATES:
+            return rec.to_public_dict()
+        rec.state = persisted_obj["status"]
+        rec.report = persisted_obj
+        rec.report_bytes = report_bytes
         rec.finished_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         rec.done_event.set()
         return rec.to_public_dict()
@@ -721,7 +744,7 @@ def get_control_task(task_id: str, timeout: float = 0.0, *, expected_token: str)
     wait_sec = max(0.0, min(float(timeout), 60.0))
     with _LOCK:
         rec = _TASKS.get(tid)
-        if rec is None or not hmac.compare_digest(rec.control_request_token or "", expected_token):
+        if rec is None or not constant_time_equal(rec.control_request_token, expected_token):
             return None
         rec.last_poll_mono = time.monotonic()
         if rec.state in TERMINAL_TASK_STATES or wait_sec == 0.0:
@@ -733,12 +756,12 @@ def get_control_task(task_id: str, timeout: float = 0.0, *, expected_token: str)
     finally:
         with _LOCK:
             rec = _TASKS.get(tid)
-            if rec is not None and hmac.compare_digest(rec.control_request_token or "", expected_token):
+            if rec is not None and constant_time_equal(rec.control_request_token, expected_token):
                 rec.active_waiters = max(0, rec.active_waiters - 1)
                 rec.last_poll_mono = time.monotonic()
     with _LOCK:
         rec = _TASKS.get(tid)
-        if rec is None or not hmac.compare_digest(rec.control_request_token or "", expected_token):
+        if rec is None or not constant_time_equal(rec.control_request_token, expected_token):
             return None
         return {"task": rec.to_public_dict(), "control_request_token": rec.control_request_token}
 
@@ -759,10 +782,10 @@ def record_wait_ended(
     if not isinstance(expected_token, str) or not re.fullmatch(r"[0-9a-f]{32}", expected_token):
         return None, False
     tid = str(task_id or "").strip()
-    clean_reason = re.sub(r"[\r\n]+", " ", redact_secrets(str(reason or "timeout"))).strip()[:120] or "timeout"
+    clean_reason = sanitize_log_line(reason, max_len=120, default="timeout")
     with _LOCK:
         rec = _TASKS.get(tid)
-        if rec is None or not hmac.compare_digest(rec.control_request_token or "", expected_token):
+        if rec is None or not constant_time_equal(rec.control_request_token, expected_token):
             return None, False
         if rec.state in TERMINAL_TASK_STATES:
             return rec.to_public_dict(), False
@@ -823,7 +846,7 @@ def sweep_timed_out_tasks(
     events: list[dict[str, Any]] = []
     with _LOCK:
         for rec in _TASKS.values():
-            if rec.state in TERMINAL_TASK_STATES or rec.state == "dispatching":
+            if rec.state in TERMINAL_TASK_STATES or rec.state == "dispatching" or rec.finalizing:
                 continue
             if rec.state == "pending":
                 base_mono = rec.dispatched_mono if rec.dispatched_mono > 0.0 else rec.created_mono
@@ -884,7 +907,7 @@ def reconcile_orphaned_tasks(*, lease_grace_s: float = 240.0) -> list[dict[str, 
     reconciled: list[dict[str, Any]] = []
     with _LOCK:
         for rec in _TASKS.values():
-            if rec.state in TERMINAL_TASK_STATES or rec.state == "dispatching":
+            if rec.state in TERMINAL_TASK_STATES or rec.state == "dispatching" or rec.finalizing:
                 continue
             if not rec.lease_enabled or rec.active_waiters > 0:
                 continue

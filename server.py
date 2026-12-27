@@ -915,6 +915,13 @@ _START_CWD = os.getcwd()
 _START_SCRIPT = str(Path(sys.argv[0]).resolve()) if sys.argv and sys.argv[0] else str(Path(__file__).resolve())
 
 
+from mcp_server.auth_utils import sanitize_log_line
+from mcp_server.tool_metrics import (
+    get_detailed_metrics as get_tool_metrics_detailed,
+    get_health_summary as get_tool_metrics_health_summary,
+)
+
+
 @mcp.custom_route("/health", methods=["GET"])
 async def health_check(_request: Request) -> JSONResponse:
     return JSONResponse(
@@ -927,6 +934,25 @@ async def health_check(_request: Request) -> JSONResponse:
                 "enabled": ENABLE_DELEGATE,
                 **bus_summarize_tasks(),
             },
+            "tools": get_tool_metrics_health_summary(),
+        }
+    )
+
+
+@mcp.custom_route("/activity/metrics", methods=["GET"])
+async def activity_metrics(request: Request) -> JSONResponse:
+    if not _is_activity_admin_request(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    return JSONResponse(
+        {
+            "ok": True,
+            "version": SERVER_VERSION,
+            "boot_id": _SERVER_BOOT_ID,
+            "delegate": {
+                "enabled": ENABLE_DELEGATE,
+                **bus_summarize_tasks(),
+            },
+            "tools": get_tool_metrics_detailed(),
         }
     )
 
@@ -3016,7 +3042,7 @@ async def activity_delegate_wait_ended(request: Request) -> JSONResponse:
         payload = await request.json()
         if isinstance(payload, dict):
             if payload.get("reason"):
-                reason = re.sub(r"[\r\n]+", " ", str(payload["reason"])).strip()[:120] or "timeout"
+                reason = sanitize_log_line(payload["reason"], max_len=120, default="timeout")
             raw_elapsed = payload.get("elapsed_sec")
             if isinstance(raw_elapsed, (int, float)) and not isinstance(raw_elapsed, bool) and raw_elapsed >= 0:
                 elapsed_sec = round(float(raw_elapsed), 1)

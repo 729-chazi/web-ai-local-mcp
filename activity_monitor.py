@@ -711,6 +711,13 @@ def record_activity(
             except OSError:
                 pass
 
+    try:
+        from mcp_server.tool_metrics import record_tool_call
+
+        record_tool_call(action, duration_ms=clean_duration, is_error=(status != "ok"))
+    except Exception:
+        pass
+
     return event
 
 
