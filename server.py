@@ -266,7 +266,9 @@ from task_bus import (
     list_tasks as bus_list_tasks,
     mark_task_dispatched as bus_mark_task_dispatched,
     mark_task_needs_human as bus_mark_task_needs_human,
+    record_wait_ended as bus_record_wait_ended,
     report_task_done as bus_report_task_done,
+    summarize_tasks as bus_summarize_tasks,
     wait_for_task as bus_wait_for_task,
 )
 
@@ -921,6 +923,10 @@ async def health_check(_request: Request) -> JSONResponse:
             "version": SERVER_VERSION,
             "workspace_exists": get_default_workspace().is_dir(),
             "boot_id": _SERVER_BOOT_ID,
+            "delegate": {
+                "enabled": ENABLE_DELEGATE,
+                **bus_summarize_tasks(),
+            },
         }
     )
 
@@ -2968,6 +2974,84 @@ async def activity_delegate_aistudio_close(request: Request) -> JSONResponse:
     assert payload is not None
     res = await asyncio.to_thread(_tracked_delegate_io, aistudio_close_session, session_id=str(payload.get("session_id") or ""))
     return JSONResponse(res, status_code=200, headers={"Cache-Control": "no-store"})
+
+
+@mcp.custom_route("/activity/delegate/tasks/{task_id}/wait-ended", methods=["POST"])
+async def activity_delegate_wait_ended(request: Request) -> JSONResponse:
+    if not _is_delegate_authorized(request, require_same_origin_post=True):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    if ctype != "application/json":
+        return JSONResponse(
+            {"ok": False, "error": "unsupported_media_type", "message": "Content-Type 必须为 application/json。"},
+            status_code=415,
+        )
+    if not ENABLE_DELEGATE:
+        return JSONResponse(
+            {"ok": False, "error": "delegate_disabled", "message": "委派模式未开启。"},
+            status_code=503,
+        )
+    control_token = (request.headers.get("x-delegate-control-request") or "").strip()
+    if not re.fullmatch(r"[0-9a-f]{32}", control_token):
+        return JSONResponse(
+            {"ok": False, "error": "invalid_control_request_token", "message": "缺少合法控制令牌。"},
+            status_code=400,
+        )
+    task_id = str(request.path_params.get("task_id") or "").strip()
+    reason = "timeout"
+    elapsed_sec: float | None = None
+    followups: int | None = None
+    req_run_id = ""
+    try:
+        payload = await request.json()
+        if isinstance(payload, dict):
+            if payload.get("reason"):
+                reason = str(payload["reason"]).strip()[:120] or "timeout"
+            raw_elapsed = payload.get("elapsed_sec")
+            if isinstance(raw_elapsed, (int, float)) and not isinstance(raw_elapsed, bool) and raw_elapsed >= 0:
+                elapsed_sec = round(float(raw_elapsed), 1)
+            raw_fu = payload.get("delegate_followups")
+            if isinstance(raw_fu, int) and not isinstance(raw_fu, bool) and raw_fu >= 0:
+                followups = raw_fu
+            if payload.get("run_id"):
+                req_run_id = _sanitize_delegate_run_id(payload.get("run_id"))
+    except Exception:
+        pass
+
+    task, newly_recorded = bus_record_wait_ended(task_id, expected_token=control_token, reason=reason)
+    if task is None:
+        return JSONResponse({"ok": False, "error": "not_found", "message": f"未找到匹配任务：{task_id}"}, status_code=404)
+
+    if newly_recorded:
+        meta = _DELEGATE_TASK_META.get(task["task_id"]) or {}
+        run_id = req_run_id or meta.get("run_id") or task["task_id"][-4:]
+        mode = meta.get("mode") or task.get("mode") or "review"
+        mode_tag = format_delegate_mode_tag(mode, run_id)
+        detail_parts = [
+            f"reason={task.get('wait_ended_reason') or reason}",
+            f"bus_state={task.get('state') or 'unknown'}",
+            f"claimed={'yes' if task.get('claimed_at') else 'no'}",
+            "cancel_attempted=false",
+        ]
+        if elapsed_sec is not None:
+            detail_parts.append(f"elapsed_sec={elapsed_sec}")
+        if followups is not None:
+            detail_parts.append(f"followups={followups}")
+        record_activity(
+            "delegate_task",
+            task["task_id"],
+            f"{mode_tag}本地等待结束（原因={task.get('wait_ended_reason') or reason}，总线状态={task['state']}，未自动取消网页会话）",
+            category="mutation",
+            status="error",
+            detail=" | ".join(detail_parts),
+            project_hint=task["cwd"],
+            group_key=bus_get_task_activity_group(task["task_id"]),
+            activity_phase="terminal",
+        )
+    return JSONResponse(
+        {"ok": True, "recorded": newly_recorded, "task": task},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @mcp.custom_route("/activity/delegate/tasks/{task_id}/cancel", methods=["POST"])

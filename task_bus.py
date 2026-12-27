@@ -156,6 +156,8 @@ class _TaskRecord:
     created_ts: float = field(default_factory=time.time)
     claimed_at: str = ""
     finished_at: str = ""
+    wait_ended_at: str = ""
+    wait_ended_reason: str = ""
     report: dict[str, Any] | None = None
     report_bytes: int = 0
     delegate_followups: int | None = None
@@ -180,6 +182,8 @@ class _TaskRecord:
             "created_at": self.created_at,
             "claimed_at": self.claimed_at,
             "finished_at": self.finished_at,
+            "wait_ended_at": self.wait_ended_at,
+            "wait_ended_reason": self.wait_ended_reason,
             "report": self.report,
             "report_bytes": self.report_bytes,
             "delegate_followups": self.delegate_followups,
@@ -697,6 +701,67 @@ def get_control_task(task_id: str, timeout: float = 0.0, *, expected_token: str)
         if rec is None or rec.control_request_token != expected_token:
             return None
         return {"task": rec.to_public_dict(), "control_request_token": rec.control_request_token}
+
+
+def record_wait_ended(
+    task_id: str,
+    *,
+    expected_token: str,
+    reason: str = "timeout",
+) -> tuple[dict[str, Any] | None, bool]:
+    """Record that the originating caller stopped waiting (e.g. timeout/interrupted).
+
+    Requires the exact 32-hex control_request_token so a caller can never annotate
+    a reused short ID or restarted bus. Non-destructive: keeps rec.state intact so
+    a late report_task_done from the browser can still land cleanly.
+    Returns (public_task_dict | None, newly_recorded).
+    """
+    if not isinstance(expected_token, str) or not re.fullmatch(r"[0-9a-f]{32}", expected_token):
+        return None, False
+    tid = str(task_id or "").strip()
+    clean_reason = redact_secrets(str(reason or "timeout").strip())[:120] or "timeout"
+    with _LOCK:
+        rec = _TASKS.get(tid)
+        if rec is None or rec.control_request_token != expected_token:
+            return None, False
+        if rec.state in TERMINAL_TASK_STATES:
+            return rec.to_public_dict(), False
+        if rec.wait_ended_at:
+            return rec.to_public_dict(), False
+        rec.wait_ended_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        rec.wait_ended_reason = clean_reason
+        return rec.to_public_dict(), True
+
+
+def summarize_tasks(stale_after_sec: float = 1800.0) -> dict[str, int]:
+    """Return zero-PII aggregate task counts for health checks and patrol monitors."""
+    now = time.time()
+    threshold = max(60.0, float(stale_after_sec))
+    counts = {
+        "total": 0,
+        "active": 0,
+        "unclaimed_active": 0,
+        "running_active": 0,
+        "wait_ended": 0,
+        "stale_active": 0,
+        "terminal": 0,
+    }
+    with _LOCK:
+        counts["total"] = len(_TASKS)
+        for rec in _TASKS.values():
+            if rec.state in TERMINAL_TASK_STATES:
+                counts["terminal"] += 1
+            elif rec.wait_ended_at:
+                counts["wait_ended"] += 1
+            else:
+                counts["active"] += 1
+                if rec.state == "running":
+                    counts["running_active"] += 1
+                else:
+                    counts["unclaimed_active"] += 1
+                if (now - rec.created_ts) >= threshold:
+                    counts["stale_active"] += 1
+    return counts
 
 
 def clear_all_tasks_for_testing() -> None:

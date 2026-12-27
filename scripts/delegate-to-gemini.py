@@ -4347,11 +4347,37 @@ def _run_gemini_web(
         nonlocal interrupted
         interrupted = True
 
+    wait_started_mono = time.monotonic()
+
+    def _notify_wait_ended(reason: str) -> None:
+        if not task_id or not control_token:
+            return
+        try:
+            _deadline_http_json(
+                http_opener,
+                "POST",
+                f"{base_url}/activity/delegate/tasks/{urllib.parse.quote(task_id, safe='')}/wait-ended",
+                origin,
+                payload={
+                    "reason": reason,
+                    "elapsed_sec": round(max(0.0, time.monotonic() - wait_started_mono), 1),
+                    "delegate_followups": observed_followups,
+                    "run_id": str(getattr(args, "_delegate_run_id", "") or ""),
+                },
+                timeout=3.0,
+                secret=secret,
+                extra_headers={"X-Delegate-Control-Request": control_token},
+            )
+        except Exception:
+            pass
+
     def _stop(reason: str) -> tuple[int, dict[str, Any]]:
         # The legacy cancel route checks a short ID only, not the immutable
         # accepted task identity in the same mutation. Do not race a restarted
-        # bus or a reused ID. Local waiting ends; only a verified observation
-        # of the original task's cancelled state can confirm cancellation.
+        # bus or a reused ID. Record a token-bound, non-destructive wait-ended
+        # event for activity logs/patrols; only a verified observation of the
+        # original task's cancelled state can confirm cancellation.
+        _notify_wait_ended(reason)
         return _incomplete(reason, "Local waiting ended. Automatic cancellation was not requested because the local bus cannot atomically match the original task identity; the original task may still be running. Inspect it before re-dispatching.",
             cancel_attempted=False, cancel_confirmed=False, browser_stopped_confirmed=False)
 
@@ -4365,7 +4391,7 @@ def _run_gemini_web(
         prev_sigterm = None
 
     # Same original post-acceptance budget for all observations and retries.
-    deadline = time.monotonic() + timeout_sec
+    deadline = wait_started_mono + timeout_sec
     poll_url_base = f"{base_url}/activity/delegate/tasks/{urllib.parse.quote(task_id, safe='')}"
 
     try:
