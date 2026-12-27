@@ -159,6 +159,7 @@ class _TaskRecord:
     claimed_mono: float = 0.0
     last_poll_mono: float = 0.0
     active_waiters: int = 0
+    lease_enabled: bool = False
     schedule_timeout_warned: bool = False
     run_id: str = ""
     claimed_at: str = ""
@@ -407,6 +408,7 @@ def create_task(
         run_id=clean_run_id,
         gate_context=gate_context,
         control_request_token=control_request_token,
+        lease_enabled=bool(control_request_token),
         activity_group_key=registered_delegate_group(get_default_workspace(), cwd_resolved, "未归属 · 网页委派"),
     )
     with _LOCK:
@@ -865,6 +867,45 @@ def sweep_timed_out_tasks(
                         }
                     )
     return events
+
+
+def reconcile_orphaned_tasks(*, lease_grace_s: float = 240.0) -> list[dict[str, Any]]:
+    """Reconcile token-bound tasks whose caller stopped polling (e.g. kill -9 or post-wait-ended).
+
+    Guardrails:
+    - active_waiters > 0 is an absolute veto (caller is live inside wait_for_task/get_control_task).
+    - Legacy callers without control_request_token (lease_enabled=False) are never touched.
+    - 'dispatching' and terminal states are never touched.
+    - Uses monotonic time so macOS sleep jumps never cause false lease expiry.
+    """
+    now_mono = time.monotonic()
+    grace = max(30.0, float(lease_grace_s))
+    reconciled: list[dict[str, Any]] = []
+    with _LOCK:
+        for rec in _TASKS.values():
+            if rec.state in TERMINAL_TASK_STATES or rec.state == "dispatching":
+                continue
+            if not rec.lease_enabled or rec.active_waiters > 0:
+                continue
+            base_mono = rec.last_poll_mono if rec.last_poll_mono > 0.0 else rec.created_mono
+            idle_s = max(0.0, now_mono - base_mono)
+            if idle_s < grace:
+                continue
+            already_wait_ended = bool(rec.wait_ended_at)
+            rec.state = "cancelled"
+            rec.cancel_reason = "wait_ended_reconciled" if already_wait_ended else "caller_lease_expired"
+            rec.finished_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            rec.done_event.set()
+            reconciled.append(
+                {
+                    "kind": "caller_lease_expired",
+                    "idle_sec": round(idle_s, 1),
+                    "already_reported_wait_ended": already_wait_ended,
+                    "task": rec.to_public_dict(),
+                    "activity_group_key": rec.activity_group_key,
+                }
+            )
+    return reconciled
 
 
 def clear_all_tasks_for_testing() -> None:

@@ -1326,6 +1326,13 @@ try:
     )
 except ValueError:
     _DELEGATE_SCHEDULE_TO_START_SECONDS = 240.0
+try:
+    _DELEGATE_LEASE_GRACE_SECONDS = max(
+        90.0,
+        min(1800.0, float(os.environ.get("MCP_DELEGATE_LEASE_GRACE_S", "240") or "240")),
+    )
+except ValueError:
+    _DELEGATE_LEASE_GRACE_SECONDS = 240.0
 _POLL_MAX_SESSIONS_PER_TICK = 3
 _POLL_DRAFT_BACKOFF_SECONDS = 120.0
 _POLL_ERROR_BACKOFF_SECONDS = 180.0
@@ -1751,6 +1758,41 @@ def _sweep_delegate_bus_timeouts() -> None:
                 task_id=tid,
                 run_id=rid,
             )
+
+    try:
+        from task_bus import reconcile_orphaned_tasks
+        orphans = reconcile_orphaned_tasks(lease_grace_s=_DELEGATE_LEASE_GRACE_SECONDS)
+    except Exception:
+        orphans = []
+    for ev in orphans:
+        task = ev.get("task") or {}
+        tid = str(task.get("task_id") or "").strip()
+        if not tid:
+            continue
+        try:
+            retire_delegate_task(tid)
+        except Exception:
+            pass
+        if ev.get("already_reported_wait_ended"):
+            continue
+        rid = str(task.get("run_id") or "").strip() or tid[-4:]
+        mode = str(task.get("mode") or "").strip()
+        mode_tag = format_delegate_mode_tag(mode, rid)
+        cwd = str(task.get("cwd") or "")
+        gkey = str(ev.get("activity_group_key") or "未归属 · 网页委派")
+        idle_sec = int(float(ev.get("idle_sec") or 0.0))
+        _emit_activity(
+            "delegate_task",
+            tid,
+            f"{mode_tag}调用方失联超过 {idle_sec}s（Lease 租约过期），已自动对账回收",
+            status="error",
+            category="mutation",
+            project_hint=cwd,
+            group_key=gkey,
+            activity_phase="failed",
+            task_id=tid,
+            run_id=rid,
+        )
 
 
 def _watcher_poll_loop() -> None:
