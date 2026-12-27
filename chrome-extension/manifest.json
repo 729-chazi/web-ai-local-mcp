@@ -1,0 +1,34 @@
+{
+  "manifest_version": 3,
+  "name": "Web AI Local MCP — Gemini Helper",
+  "version": "3.0.0",
+  "description": "Lightweight MV3 helper for auto-approving MCP tool prompts and auto-resuming [NEED_MCP_RESUME] turns inside your real Chrome Gemini tabs (even when backgrounded).",
+  "permissions": [
+    "alarms",
+    "scripting",
+    "storage",
+    "tabs"
+  ],
+  "host_permissions": [
+    "https://gemini.google.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://gemini.google.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Web AI Local MCP — Gemini Helper"
+  }
+}
