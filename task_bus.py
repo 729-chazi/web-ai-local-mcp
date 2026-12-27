@@ -154,6 +154,12 @@ class _TaskRecord:
     state: str = "pending"  # dispatching | pending | running | passed | failed | needs_human | cancelled
     created_at: str = field(default_factory=lambda: datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     created_ts: float = field(default_factory=time.time)
+    created_mono: float = field(default_factory=time.monotonic)
+    dispatched_mono: float = 0.0
+    claimed_mono: float = 0.0
+    last_poll_mono: float = 0.0
+    active_waiters: int = 0
+    run_id: str = ""
     claimed_at: str = ""
     finished_at: str = ""
     wait_ended_at: str = ""
@@ -170,6 +176,7 @@ class _TaskRecord:
     def to_public_dict(self) -> dict[str, Any]:
         return {
             "task_id": self.task_id,
+            "run_id": self.run_id,
             "mode": self.mode,
             "cwd": self.cwd,
             "prompt": self.prompt,
@@ -321,6 +328,7 @@ def create_task(
     initial_state: str = "pending",
     gate_context_factory: Callable[[Path], TaskGateContext | None] | None = None,
     control_request_token: str = "",
+    run_id: str = "",
 ) -> dict[str, Any]:
     """Create and enqueue a new delegated task on the local task bus."""
     norm_mode = str(mode or "verify-and-review").strip().lower()
@@ -380,6 +388,8 @@ def create_task(
             pass
 
     task_id = f"dt-{uuid.uuid4().hex[:8]}"
+    clean_run_id = re.sub(r"[^A-Za-z0-9_-]", "", str(run_id or "").strip())[:32]
+    now_mono = time.monotonic()
     rec = _TaskRecord(
         task_id=task_id,
         mode=norm_mode,
@@ -390,6 +400,10 @@ def create_task(
         account_id=clean_account,
         mention=clean_mention,
         state=norm_initial,
+        created_mono=now_mono,
+        dispatched_mono=now_mono if norm_initial == "pending" else 0.0,
+        last_poll_mono=now_mono,
+        run_id=clean_run_id,
         gate_context=gate_context,
         control_request_token=control_request_token,
         activity_group_key=registered_delegate_group(get_default_workspace(), cwd_resolved, "未归属 · 网页委派"),
@@ -413,6 +427,8 @@ def mark_task_dispatched(task_id: str) -> dict[str, Any] | None:
             return None
         if rec.state == "dispatching":
             rec.state = "pending"
+            if rec.dispatched_mono <= 0.0:
+                rec.dispatched_mono = time.monotonic()
         return rec.to_public_dict()
 
 
@@ -477,6 +493,8 @@ def claim_pending_task(task_id: str = "") -> dict[str, Any] | None:
 
         rec.state = "running"
         rec.claimed_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        if rec.claimed_mono <= 0.0:
+            rec.claimed_mono = time.monotonic()
         return rec.to_public_dict()
 
 
@@ -667,11 +685,20 @@ def wait_for_task(task_id: str, timeout: float = 25.0) -> dict[str, Any] | None:
         rec = _TASKS.get(tid)
         if rec is None:
             return None
+        rec.last_poll_mono = time.monotonic()
         if rec.state in TERMINAL_TASK_STATES or wait_sec == 0.0:
             return rec.to_public_dict()
+        rec.active_waiters += 1
         ev = rec.done_event
 
-    ev.wait(timeout=wait_sec)
+    try:
+        ev.wait(timeout=wait_sec)
+    finally:
+        with _LOCK:
+            rec = _TASKS.get(tid)
+            if rec is not None:
+                rec.active_waiters = max(0, rec.active_waiters - 1)
+                rec.last_poll_mono = time.monotonic()
     with _LOCK:
         rec = _TASKS.get(tid)
         return rec.to_public_dict() if rec is not None else None
@@ -692,10 +719,19 @@ def get_control_task(task_id: str, timeout: float = 0.0, *, expected_token: str)
         rec = _TASKS.get(tid)
         if rec is None or rec.control_request_token != expected_token:
             return None
+        rec.last_poll_mono = time.monotonic()
         if rec.state in TERMINAL_TASK_STATES or wait_sec == 0.0:
             return {"task": rec.to_public_dict(), "control_request_token": rec.control_request_token}
+        rec.active_waiters += 1
         ev = rec.done_event
-    ev.wait(timeout=wait_sec)
+    try:
+        ev.wait(timeout=wait_sec)
+    finally:
+        with _LOCK:
+            rec = _TASKS.get(tid)
+            if rec is not None and rec.control_request_token == expected_token:
+                rec.active_waiters = max(0, rec.active_waiters - 1)
+                rec.last_poll_mono = time.monotonic()
     with _LOCK:
         rec = _TASKS.get(tid)
         if rec is None or rec.control_request_token != expected_token:

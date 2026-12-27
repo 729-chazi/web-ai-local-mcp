@@ -142,7 +142,9 @@ class DelegateWaitEndedTests(unittest.TestCase):
             self.assertEqual(mock_record.call_count, 1)
             _, kwargs = mock_record.call_args
             self.assertEqual(kwargs["status"], "error")
-            self.assertEqual(kwargs["activity_phase"], "terminal")
+            self.assertEqual(kwargs["activity_phase"], "failed")
+            self.assertEqual(kwargs["task_id"], tid)
+            self.assertEqual(kwargs["run_id"], "run-123")
             self.assertIn("reason=timeout", kwargs["detail"])
             self.assertIn("elapsed_sec=1560.4", kwargs["detail"])
             self.assertIn("followups=2", kwargs["detail"])

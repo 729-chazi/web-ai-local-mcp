@@ -185,11 +185,23 @@ def _emit_activity(
     project_hint: str = "",
     group_key: str = "",
     duration_ms: int | None = None,
+    activity_phase: str = "",
+    task_id: str = "",
+    run_id: str = "",
 ) -> None:
     hook = _ACTIVITY_HOOK
     if hook is None:
         return
     try:
+        extra: dict[str, Any] = {}
+        if group_key:
+            extra["group_key"] = group_key
+        if activity_phase:
+            extra["activity_phase"] = activity_phase
+        if task_id:
+            extra["task_id"] = task_id
+        if run_id:
+            extra["run_id"] = run_id
         hook(
             action,
             target,
@@ -198,7 +210,7 @@ def _emit_activity(
             category=category,
             project_hint=project_hint,
             duration_ms=duration_ms,
-            **({"group_key": group_key} if group_key else {}),
+            **extra,
         )
     except Exception:
         pass

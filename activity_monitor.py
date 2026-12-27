@@ -168,7 +168,14 @@ def archive_old_logs_locked(today: date | None = None) -> int:
                             ev_id = obj.get("id")
                             iso_t = obj.get("iso_time")
                             if isinstance(ev_id, (str, int)) and not isinstance(ev_id, bool) and iso_t:
-                                return ("ev", str(ev_id), str(iso_t), str(obj.get("action") or ""))
+                                return (
+                                    "ev",
+                                    str(ev_id),
+                                    str(iso_t),
+                                    str(obj.get("action") or ""),
+                                    str(obj.get("task_id") or ""),
+                                    str(obj.get("run_id") or ""),
+                                )
                     except Exception:
                         pass
                     return ("raw", raw_ln.rstrip("\r\n"))
@@ -534,6 +541,8 @@ def record_activity(
     activity_phase: str = "",
     duration_ms: int | None = None,
     rollback_snapshot: dict[str, Any] | None = None,
+    task_id: str = "",
+    run_id: str = "",
 ) -> dict[str, Any]:
     """Record a tool event grouped cleanly by project/repo."""
     global _EVENT_SEQ
@@ -644,9 +653,16 @@ def record_activity(
             event["duration_ms"] = clean_duration
         if activity_phase in {"running", "stalled", "finished", "partial", "failed"}:
             event["activity_phase"] = activity_phase
+        clean_tid = str(task_id or "").strip()
+        if clean_tid and re.fullmatch(r"[A-Za-z0-9_-]{1,32}", clean_tid):
+            event["task_id"] = clean_tid
+        clean_rid = str(run_id or "").strip()
+        if clean_rid and re.fullmatch(r"[A-Za-z0-9_-]{1,32}", clean_rid):
+            event["run_id"] = clean_rid
 
         try:
-            with ACTIVITY_JSONL_FILE.open("a", encoding="utf-8") as jf:
+            fd = os.open(ACTIVITY_JSONL_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as jf:
                 jf.write(json.dumps(event, ensure_ascii=False) + "\n")
         except OSError:
             pass

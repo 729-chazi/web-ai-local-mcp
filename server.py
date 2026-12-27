@@ -1282,7 +1282,13 @@ async def activity_events(request: Request) -> JSONResponse:
                 by_group[g["session_id"]] = g
         sessions = list(by_group.values())
     if not can_edit:
-        events = [dict(ev, can_rollback=False) for ev in events]
+        redacted_events = []
+        for ev in events:
+            item = dict(ev, can_rollback=False)
+            if isinstance(item.get("run_id"), str) and len(item["run_id"]) > 12:
+                item["run_id"] = item["run_id"][:12]
+            redacted_events.append(item)
+        events = redacted_events
     running_jobs = _get_running_bg_jobs_summary() if can_edit else []
     pending_approvals = _get_pending_approvals_summary() if can_edit else []
     swarm_snap = get_swarm_snapshot()
@@ -2582,6 +2588,7 @@ async def activity_delegate_create_task(request: Request) -> JSONResponse:
             initial_state="dispatching" if do_dispatch else "pending",
             gate_context_factory=_capture_delegate_task_gate,
             control_request_token=control_token,
+            run_id=_sanitize_delegate_run_id(payload.get("run_id")),
         )
 
     try:
@@ -2604,6 +2611,9 @@ async def activity_delegate_create_task(request: Request) -> JSONResponse:
         category="mutation",
         project_hint=task["cwd"],
         group_key=activity_group,
+        activity_phase="running",
+        task_id=task["task_id"],
+        run_id=run_id,
     )
 
     def _control_envelope(current: dict[str, Any], *, group: bool = False) -> dict[str, Any]:
@@ -3024,7 +3034,7 @@ async def activity_delegate_wait_ended(request: Request) -> JSONResponse:
 
     if newly_recorded:
         meta = _DELEGATE_TASK_META.get(task["task_id"]) or {}
-        run_id = req_run_id or meta.get("run_id") or task["task_id"][-4:]
+        run_id = req_run_id or task.get("run_id") or meta.get("run_id") or task["task_id"][-4:]
         mode = meta.get("mode") or task.get("mode") or "review"
         mode_tag = format_delegate_mode_tag(mode, run_id)
         detail_parts = [
@@ -3046,7 +3056,9 @@ async def activity_delegate_wait_ended(request: Request) -> JSONResponse:
             detail=" | ".join(detail_parts),
             project_hint=task["cwd"],
             group_key=bus_get_task_activity_group(task["task_id"]),
-            activity_phase="terminal",
+            activity_phase="failed",
+            task_id=task["task_id"],
+            run_id=run_id,
         )
     return JSONResponse(
         {"ok": True, "recorded": newly_recorded, "task": task},
@@ -3084,6 +3096,8 @@ async def activity_delegate_cancel_task(request: Request) -> JSONResponse:
         retire_delegate_task(task["task_id"])
     except Exception:
         pass
+    cancel_meta = _DELEGATE_TASK_META.get(task["task_id"]) or {}
+    cancel_run_id = task.get("run_id") or cancel_meta.get("run_id") or task["task_id"][-4:]
     record_activity(
         "delegate_task",
         task["task_id"],
@@ -3091,6 +3105,9 @@ async def activity_delegate_cancel_task(request: Request) -> JSONResponse:
         category="mutation",
         project_hint=task["cwd"],
         group_key=bus_get_task_activity_group(task["task_id"]),
+        activity_phase="failed",
+        task_id=task["task_id"],
+        run_id=cancel_run_id,
     )
     return JSONResponse({"ok": True, "task": task}, headers={"Cache-Control": "no-store"})
 
@@ -10846,9 +10863,10 @@ def _get_pending_task_impl(task_id: str = "", ctx: Context | None = None) -> str
             return f"未找到委派任务 `{task_id.strip()}`。" + _collect_bg_job_notifications(sid)
         return "当前没有待领取的委派任务。" + _collect_bg_job_notifications(sid)
     meta = _DELEGATE_TASK_META.get(task["task_id"]) or {}
+    claim_run_id = task.get("run_id") or meta.get("run_id", "") or task["task_id"][-4:]
     mode_tag = format_delegate_mode_tag(
         task.get("mode") or meta.get("mode", ""),
-        meta.get("run_id", "") or task["task_id"][-4:],
+        claim_run_id,
     )
     record_activity(
         "get_pending_task",
@@ -10859,6 +10877,9 @@ def _get_pending_task_impl(task_id: str = "", ctx: Context | None = None) -> str
         client_name=cname,
         project_hint=task["cwd"],
         group_key=bus_get_task_activity_group(task["task_id"]),
+        activity_phase="running",
+        task_id=task["task_id"],
+        run_id=claim_run_id,
     )
     return bus_format_task_for_agent(task) + _delegate_task_notifications(sid, task)
 
@@ -10895,9 +10916,10 @@ def _report_task_done_impl(
     except (KeyError, ValueError) as exc:
         return f"回传委派报告失败：{exc}" + _collect_bg_job_notifications(sid, include_heartbeat=False)
     meta = _DELEGATE_TASK_META.get(task["task_id"]) or {}
+    report_run_id = task.get("run_id") or meta.get("run_id", "") or task["task_id"][-4:]
     mode_tag = format_delegate_mode_tag(
         task.get("mode") or meta.get("mode", ""),
-        meta.get("run_id", "") or task["task_id"][-4:],
+        report_run_id,
     )
     report = task.get("report") or {}
     result_status = "error" if task["state"] != "passed" else "ok"
@@ -10910,6 +10932,9 @@ def _report_task_done_impl(
         client_name=cname,
         project_hint=task["cwd"],
         group_key=bus_get_task_activity_group(task["task_id"]),
+        activity_phase="finished" if task["state"] == "passed" else "failed",
+        task_id=task["task_id"],
+        run_id=report_run_id,
     )
     try:
         retire_delegate_task(task["task_id"])
