@@ -291,7 +291,7 @@ class TestV28EfficiencyAndSlimming(unittest.TestCase):
         self.assertEqual(def_data.get("default_lock_model"), "CustomModel 高")
 
         js_src = (REPO_ROOT / "scripts" / "gemini-mcp-auto-resume.user.js").read_text(encoding="utf-8")
-        self.assertIn("// @version      1.7.17", js_src)
+        self.assertIn("// @version      1.7.18", js_src)
         self.assertIn("/activity/watcher/defaults", js_src)
         self.assertIn("getBridgeReportedLockModel(true)", js_src)
         self.assertIn("getBridgeReportedLockModel(false)", js_src)

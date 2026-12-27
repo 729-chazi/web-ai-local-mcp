@@ -2,6 +2,17 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v2.11.0] - 2026-12-27
+
+### Added
+- **Zero-PII tool latency/error metrics & shared auth helpers (`mcp_server/tool_metrics.py`, `mcp_server/auth_utils.py`, `server.py`, `task_bus.py`).** Exposed bounded per-tool call/error/p95 latency counters on `/health` (`tools`), consolidated constant-time secret comparison in `auth_utils.py`, and made `task_bus` report persistence lock-free outside `_LOCK`.
+- **Enhanced runtime & tunnel diagnostics (`mcp_server/doctor.py`, `server.py`, `tests/test_v2_10_batch2_doctor.py`).** Added `tunnel_config`, `runtime_sync`, and loopback-only `chrome_cdp` checks to `doctor` so misconfigured tunnels, stale runtime mirrors, or local CDP issues surface immediately.
+- **Lock-free zero-PII task-bus snapshots (`delegate_records.py`, `task_bus.py`, `tests/test_v2_10_batch3_task_bus_snapshot.py`).** Added public `write_json_record` / `read_json_record` helpers and atomic zero-PII `task_bus` snapshot persistence with read-only `load_persisted_task_snapshots()`.
+- **Modular MCP authentication package (`mcp_server/auth.py`, `server.py`).** Extracted Bearer/read-only path authentication middleware and helpers out of `server.py` into `mcp_server/auth.py` with full backward-compatible re-exports.
+
+### Fixed
+- **Ordinary Gemini chat headless resume handoff when Chrome is hidden, occluded, or unfocused (`scripts/gemini-mcp-auto-resume.user.js` v1.7.18, `headless_resume.py`, `tests/test_v2_10_headless_hidden_handoff.py`).** Replaced `!document.hidden`-only foreground detection with `isPageForegroundActive()` (`!document.hidden && document.hasFocus()`), added debounced `window.blur` (`2500ms`) / `focus` foreground ownership handoff so macOS occluded/unfocused Chrome tabs no longer renew `foreground_visible_until` indefinitely, preserved composer draft protection via `hasOrdinaryComposerDraft()` (preventing headless from sending over unsent local drafts), and reset `idle_streak = 0` alongside `next_poll_at = 0.0` on foreground-to-background transition so freshly hidden chats enter warm polling instead of 240s long backoff.
+
 ## [v2.10.0] - 2026-12-27
 
 ### Added
