@@ -9,7 +9,6 @@ tool call.
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import subprocess
@@ -27,36 +26,74 @@ from secrets_guard import is_protected_secret_file, redact_secrets
 STATE_DIR = Path.home() / ".gemini-local-mcp"
 HANDOFF_FILE = STATE_DIR / "session_handoff.json"
 HANDOFF_LOCK_FILE = STATE_DIR / ".session_handoff.lock"
+_HANDOFF_NAMESPACE = "session_handoff"
+_HANDOFF_STORE_KEY = "store"
 
 _HANDOFF_LOCK = threading.Lock()
+_HANDOFF_DB_CACHE_LOCK = threading.Lock()
+_HANDOFF_DB_CACHE: tuple[Path, Any] | None = None
+_HANDOFF_MIGRATED_SOURCES: set[tuple[Path, tuple[int, int] | None, Path]] = set()
+
+
+def _read_json_nofollow(path: Path) -> Any:
+    if os.name == "posix":
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(path), flags)
+        try:
+            with os.fdopen(fd, "r", encoding="utf-8") as f:
+                fd = -1
+                return json.load(f)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _get_handoff_db():
+    global _HANDOFF_DB_CACHE
+    from mcp_server.state_db import StateDB
+
+    if STATE_DIR.is_symlink() or HANDOFF_FILE.is_symlink():
+        raise RuntimeError("安全拦截：交接状态目录或文件不能为符号链接。")
+    db_path = STATE_DIR / "state.db"
+    with _HANDOFF_DB_CACHE_LOCK:
+        if _HANDOFF_DB_CACHE is not None and _HANDOFF_DB_CACHE[0] == db_path:
+            db = _HANDOFF_DB_CACHE[1]
+        else:
+            db = StateDB(db_path)
+            _HANDOFF_DB_CACHE = (db_path, db)
+        cur_ino = db.current_inode()
+        mig_key = (db_path, cur_ino, HANDOFF_FILE)
+        should_check_mig = (cur_ino is None) or (mig_key not in _HANDOFF_MIGRATED_SOURCES)
+    if should_check_mig and HANDOFF_FILE.is_file() and not HANDOFF_FILE.is_symlink():
+        def _loader(p: Path) -> dict[str, tuple[Any, float | None]]:
+            raw = _read_json_nofollow(p)
+            if isinstance(raw, dict) and isinstance(raw.get("projects"), dict):
+                return {_HANDOFF_STORE_KEY: (raw, None)}
+            return {}
+        migrated = db.migrate_json_once(_HANDOFF_NAMESPACE, HANDOFF_FILE, _loader)
+        if migrated or db.get("_meta", f"migrated:{_HANDOFF_NAMESPACE}") is not None:
+            new_ino = db.current_inode()
+            if new_ino is not None:
+                with _HANDOFF_DB_CACHE_LOCK:
+                    _HANDOFF_MIGRATED_SOURCES.add((db_path, new_ino, HANDOFF_FILE))
+    return db
 
 
 @contextmanager
 def _handoff_file_lock() -> Iterator[None]:
-    """Thread + cross-process flock guard for session_handoff.json."""
+    """Thread lock around SQLite WAL handoff transactions (multi-process safety handled by SQLite WAL)."""
     with _HANDOFF_LOCK:
-        if STATE_DIR.is_symlink():
-            raise RuntimeError("安全拦截：状态目录不能为符号链接。")
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        os.chmod(STATE_DIR, 0o700)
-        if HANDOFF_LOCK_FILE.is_symlink():
-            raise RuntimeError("安全拦截：锁文件不能为符号链接。")
-        fd = os.open(HANDOFF_LOCK_FILE, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            yield
-        finally:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                os.close(fd)
+        if STATE_DIR.is_symlink() or HANDOFF_LOCK_FILE.is_symlink():
+            raise RuntimeError("安全拦截：状态目录或锁文件不能为符号链接。")
+        yield
 
 
 def _read_handoff_store_unlocked() -> dict[str, Any]:
-    if HANDOFF_FILE.is_symlink() or not HANDOFF_FILE.is_file():
+    if STATE_DIR.is_symlink() or HANDOFF_FILE.is_symlink():
         return {"projects": {}, "latest_project": ""}
     try:
-        data = json.loads(HANDOFF_FILE.read_text(encoding="utf-8"))
+        data = _get_handoff_db().get(_HANDOFF_NAMESPACE, _HANDOFF_STORE_KEY)
         if isinstance(data, dict) and isinstance(data.get("projects"), dict):
             return data
     except Exception:
@@ -65,25 +102,7 @@ def _read_handoff_store_unlocked() -> dict[str, Any]:
 
 
 def _write_handoff_store_unlocked(data: dict[str, Any]) -> None:
-    if STATE_DIR.is_symlink() or HANDOFF_FILE.is_symlink():
-        raise RuntimeError("安全拦截：交接状态目录或文件不能为符号链接。")
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    os.chmod(STATE_DIR, 0o700)
-    tmp_path = HANDOFF_FILE.with_name(
-        f".session_handoff.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
-    )
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp_path, HANDOFF_FILE)
-        os.chmod(HANDOFF_FILE, 0o600)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except Exception:
-            pass
-        raise
+    _get_handoff_db().set(_HANDOFF_NAMESPACE, _HANDOFF_STORE_KEY, data)
 
 
 def _detect_git_state(project_path: str) -> dict[str, str]:
@@ -242,11 +261,19 @@ def save_session_handoff(
         "updated_at_iso": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
 
-    with _handoff_file_lock():
-        store = _read_handoff_store_unlocked()
+    def _apply_save(cur: Any) -> dict[str, Any]:
+        store = cur if isinstance(cur, dict) and isinstance(cur.get("projects"), dict) else {"projects": {}, "latest_project": ""}
         store["projects"][proj_key] = entry
         store["latest_project"] = proj_key
-        _write_handoff_store_unlocked(store)
+        return store
+
+    with _handoff_file_lock():
+        _get_handoff_db().update(
+            _HANDOFF_NAMESPACE,
+            _HANDOFF_STORE_KEY,
+            _apply_save,
+            default={"projects": {}, "latest_project": ""},
+        )
 
     md_path_str = ""
     if write_markdown and project_path:
@@ -329,15 +356,18 @@ def list_session_handoffs() -> list[dict[str, Any]]:
 
 def clear_session_handoff(project: str = "") -> str:
     target = str(project or "").strip()
-    with _handoff_file_lock():
-        store = _read_handoff_store_unlocked()
+    result_msg = f"未找到项目 `{target}` 的接力快照，无需清理。"
+
+    def _apply_clear(cur: Any) -> dict[str, Any]:
+        nonlocal result_msg
+        store = cur if isinstance(cur, dict) and isinstance(cur.get("projects"), dict) else {"projects": {}, "latest_project": ""}
         projects = store.get("projects") or {}
         if not target or target.lower() == "all":
             count = len(projects)
             store["projects"] = {}
             store["latest_project"] = ""
-            _write_handoff_store_unlocked(store)
-            return f"已清空全部 {count} 条跨账号接力快照。"
+            result_msg = f"已清空全部 {count} 条跨账号接力快照。"
+            return store
         matched_key = target if target in projects else ""
         if not matched_key:
             t_low = target.lower()
@@ -348,6 +378,14 @@ def clear_session_handoff(project: str = "") -> str:
             projects.pop(matched_key, None)
             if store.get("latest_project") == matched_key:
                 store["latest_project"] = next(iter(projects.keys()), "")
-            _write_handoff_store_unlocked(store)
-            return f"已清空项目 `{matched_key}` 的接力快照。"
-    return f"未找到项目 `{target}` 的接力快照，无需清理。"
+            result_msg = f"已清空项目 `{matched_key}` 的接力快照。"
+        return store
+
+    with _handoff_file_lock():
+        _get_handoff_db().update(
+            _HANDOFF_NAMESPACE,
+            _HANDOFF_STORE_KEY,
+            _apply_clear,
+            default={"projects": {}, "latest_project": ""},
+        )
+    return result_msg
