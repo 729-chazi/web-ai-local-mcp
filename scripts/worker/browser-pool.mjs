@@ -1,0 +1,324 @@
+#!/usr/bin/env node
+/**
+ * Playwright-core persistent browser pool for web-ai-local-mcp v3.0.
+ *
+ * Replaces ~650 lines of raw CDP port-picking, WebSocket framing, Target.createTarget,
+ * and orphan Chrome process-group management with Playwright's native
+ * `chromium.launchPersistentContext()` + per-account serial task queues.
+ */
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { chromium } from 'playwright-core';
+
+export const ACCOUNT_ID_RE = /^[A-Za-z0-9_-]{1,32}$/;
+export const STATE_ROOT = path.join(os.homedir(), '.gemini-local-mcp');
+export const PROFILES_ROOT = path.join(STATE_ROOT, 'watcher-profiles');
+
+const IDLE_TTL_MS = Math.max(
+  60_000,
+  Number.parseInt(process.env.MCP_WATCHER_IDLE_TTL_MS || String(15 * 60_000), 10) || 15 * 60_000
+);
+
+const CHROME_CANDIDATES = [
+  process.env.MCP_HEADLESS_CHROME_BIN || '',
+  process.env.MCP_CHROME_PATH || '',
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary',
+  '/Applications/Chromium.app/Contents/MacOS/Chromium',
+  '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+  '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+  '/usr/bin/google-chrome',
+  '/usr/bin/google-chrome-stable',
+  '/usr/bin/chromium',
+  '/usr/bin/chromium-browser',
+].filter(Boolean);
+
+export function isExecutableFile(filePath) {
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile()) return false;
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function findChromeBinary() {
+  for (const candidate of CHROME_CANDIDATES) {
+    if (isExecutableFile(candidate)) return candidate;
+  }
+  return '';
+}
+
+export function sanitizeAccountId(accountId) {
+  const clean = String(accountId || 'acct-1').trim();
+  if (!ACCOUNT_ID_RE.test(clean)) {
+    throw new Error(`Invalid account_id: ${clean}`);
+  }
+  return clean;
+}
+
+export async function enableFocusEmulation(page) {
+  try {
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true });
+    page.once('close', () => {
+      cdp.detach().catch(() => {});
+    });
+  } catch {
+    // Non-fatal: Chromium headless still works without explicit focus emulation
+  }
+}
+
+export class BrowserPool {
+  constructor({
+    executablePath = '',
+    profileRoot = PROFILES_ROOT,
+    headless = true,
+    isAccountPinned = () => false,
+  } = {}) {
+    this._executablePath = executablePath;
+    this._profileRoot = profileRoot;
+    this._headless = headless;
+    this._isAccountPinned = isAccountPinned;
+    /** @type {Map<string, { context: import('playwright-core').BrowserContext, lastUsedAt: number, activeWork: number }>} */
+    this._pool = new Map();
+    /** @type {Map<string, Promise<{ context: import('playwright-core').BrowserContext, lastUsedAt: number, activeWork: number }>>} */
+    this._launching = new Map();
+    /** @type {Map<string, Promise<any>>} */
+    this._queues = new Map();
+    /** @type {Map<string, { page: import('playwright-core').Page, accountId: string, url: string }>} */
+    this.delegateTabs = new Map();
+    /** @type {Map<string, string>} */
+    this._taskAccounts = new Map();
+    this._closing = false;
+
+    this._sweeper = setInterval(() => {
+      this._evictIdle().catch(() => {});
+    }, 60_000);
+    if (typeof this._sweeper.unref === 'function') this._sweeper.unref();
+  }
+
+  _resolveExecutable() {
+    const bin = this._executablePath || findChromeBinary();
+    if (!bin) {
+      throw new Error('No Chrome/Chromium executable found (set MCP_HEADLESS_CHROME_BIN)');
+    }
+    return bin;
+  }
+
+  _profileDirFor(accountId) {
+    const clean = sanitizeAccountId(accountId);
+    const dir = path.join(this._profileRoot, clean);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    try {
+      fs.chmodSync(dir, 0o700);
+    } catch {
+      // Best-effort tighten permissions on existing directory
+    }
+    return dir;
+  }
+
+  enqueue(accountId, task) {
+    const key = sanitizeAccountId(accountId);
+    const prev = this._queues.get(key) || Promise.resolve();
+    const next = prev.catch(() => {}).then(task);
+    // Attach .catch(() => {}) on the internal queue tail so rejected tasks never emit UnhandledPromiseRejection
+    const tracked = next
+      .catch(() => {})
+      .finally(() => {
+        if (this._queues.get(key) === tracked) {
+          this._queues.delete(key);
+        }
+      });
+    this._queues.set(key, tracked);
+    return next;
+  }
+
+  async waitAllQueues(timeoutMs = 6000) {
+    const all = Promise.allSettled(Array.from(this._queues.values()));
+    await Promise.race([
+      all,
+      new Promise((resolve) => setTimeout(resolve, timeoutMs)),
+    ]);
+  }
+
+  async getContext(accountId) {
+    if (this._closing) throw new Error('BrowserPool is shutting down');
+    const key = sanitizeAccountId(accountId);
+    const existing = this._pool.get(key);
+    if (existing) {
+      try {
+        existing.context.pages();
+        existing.lastUsedAt = Date.now();
+        return existing;
+      } catch {
+        this._pool.delete(key);
+      }
+    }
+
+    const inflight = this._launching.get(key);
+    if (inflight) {
+      return await inflight;
+    }
+
+    const launchPromise = (async () => {
+      const executablePath = this._resolveExecutable();
+      const userDataDir = this._profileDirFor(key);
+      const context = await chromium.launchPersistentContext(userDataDir, {
+        executablePath,
+        headless: this._headless,
+        viewport: { width: 1366, height: 900 },
+        args: [
+          '--disable-blink-features=AutomationControlled',
+          '--no-first-run',
+          '--no-default-browser-check',
+          '--disable-background-timer-throttling',
+          '--disable-backgrounding-occluded-windows',
+          '--disable-renderer-backgrounding',
+        ],
+      });
+      if (this._closing) {
+        await context.close().catch(() => {});
+        throw new Error('BrowserPool is shutting down');
+      }
+      const entry = { context, lastUsedAt: Date.now(), activeWork: 0 };
+      context.on('close', () => {
+        if (this._pool.get(key) === entry) {
+          this._pool.delete(key);
+        }
+      });
+      this._pool.set(key, entry);
+      return entry;
+    })();
+
+    this._launching.set(key, launchPromise);
+    try {
+      return await launchPromise;
+    } finally {
+      if (this._launching.get(key) === launchPromise) {
+        this._launching.delete(key);
+      }
+    }
+  }
+
+  async openIsolatedPage(accountId) {
+    const entry = await this.getContext(accountId);
+    entry.activeWork += 1;
+    entry.lastUsedAt = Date.now();
+    try {
+      const page = await entry.context.newPage();
+      await enableFocusEmulation(page);
+      return { page, entry };
+    } catch (err) {
+      entry.activeWork = Math.max(0, entry.activeWork - 1);
+      throw err;
+    }
+  }
+
+  releaseWork(entry) {
+    if (!entry) return;
+    entry.activeWork = Math.max(0, entry.activeWork - 1);
+    entry.lastUsedAt = Date.now();
+  }
+
+  registerTaskAccount(taskId, accountId) {
+    const cleanTask = String(taskId || '').trim();
+    if (!cleanTask) return;
+    this._taskAccounts.set(cleanTask, sanitizeAccountId(accountId));
+  }
+
+  async setDelegateTab(taskId, info) {
+    const cleanTask = String(taskId || '').trim();
+    if (!cleanTask || !info || !info.page) return;
+    const prev = this.delegateTabs.get(cleanTask);
+    if (prev && prev.page !== info.page && !prev.page.isClosed()) {
+      await prev.page.close().catch(() => {});
+    }
+    this.delegateTabs.set(cleanTask, info);
+    this._taskAccounts.set(cleanTask, info.accountId);
+  }
+
+  resolveDelegateTabAccount(taskId = '', url = '', fallback = 'acct-1') {
+    const cleanTask = String(taskId || '').trim();
+    const cleanUrl = String(url || '').trim();
+    if (cleanTask && this.delegateTabs.has(cleanTask)) {
+      return this.delegateTabs.get(cleanTask).accountId;
+    }
+    if (cleanTask && this._taskAccounts.has(cleanTask)) {
+      return this._taskAccounts.get(cleanTask);
+    }
+    if (cleanUrl) {
+      for (const info of this.delegateTabs.values()) {
+        if (info.url === cleanUrl) return info.accountId;
+      }
+    }
+    return sanitizeAccountId(fallback || 'acct-1');
+  }
+
+  async closeAccount(accountId) {
+    const key = sanitizeAccountId(accountId);
+    for (const [tabKey, info] of this.delegateTabs.entries()) {
+      if (info.accountId === key) {
+        this.delegateTabs.delete(tabKey);
+        this._taskAccounts.delete(tabKey);
+        await info.page.close().catch(() => {});
+      }
+    }
+    for (const [taskKey, acct] of this._taskAccounts.entries()) {
+      if (acct === key) this._taskAccounts.delete(taskKey);
+    }
+    const entry = this._pool.get(key);
+    this._pool.delete(key);
+    if (!entry) return { ok: true, closed: false, accountId: key };
+    await entry.context.close().catch(() => {});
+    return { ok: true, closed: true, accountId: key };
+  }
+
+  async closeDelegateTab(taskId = '', url = '') {
+    const cleanTask = String(taskId || '').trim();
+    const cleanUrl = String(url || '').trim();
+    let closed = false;
+    for (const [tabKey, info] of this.delegateTabs.entries()) {
+      if ((cleanTask && tabKey === cleanTask) || (cleanUrl && info.url === cleanUrl)) {
+        this.delegateTabs.delete(tabKey);
+        this._taskAccounts.delete(tabKey);
+        await info.page.close().catch(() => {});
+        closed = true;
+      }
+    }
+    if (cleanTask) this._taskAccounts.delete(cleanTask);
+    return { ok: true, closed };
+  }
+
+  async _evictIdle() {
+    const now = Date.now();
+    for (const [key, entry] of this._pool.entries()) {
+      if (entry.activeWork > 0) continue;
+      if (this._isAccountPinned(key)) continue;
+      const hasLiveDelegate = Array.from(this.delegateTabs.values()).some((t) => t.accountId === key);
+      if (hasLiveDelegate) continue;
+      if (now - entry.lastUsedAt >= IDLE_TTL_MS) {
+        this._pool.delete(key);
+        await entry.context.close().catch(() => {});
+      }
+    }
+  }
+
+  async closeAll() {
+    this._closing = true;
+    clearInterval(this._sweeper);
+    await Promise.allSettled(Array.from(this._launching.values()));
+    for (const info of this.delegateTabs.values()) {
+      await info.page.close().catch(() => {});
+    }
+    this.delegateTabs.clear();
+    this._taskAccounts.clear();
+    const entries = Array.from(this._pool.values());
+    this._pool.clear();
+    await Promise.allSettled(entries.map((e) => e.context.close().catch(() => {})));
+  }
+}

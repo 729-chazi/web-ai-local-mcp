@@ -1,0 +1,255 @@
+"""Real end-to-end Playwright worker tests for v3.0 M2 (`scripts/worker/playwright-worker.mjs`).
+
+Launches the actual NDJSON worker subprocess + real headless Chrome against an
+ephemeral localhost mock HTTP server serving Gemini & AI Studio UI pages.
+"""
+
+from __future__ import annotations
+
+import http.server
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+import headless_resume
+
+WORKER_SCRIPT = REPO_ROOT / "scripts" / "worker" / "playwright-worker.mjs"
+
+_GEMINI_APPROVE_HTML = """<!doctype html><html><body>
+  <main>
+    <div id="status">waiting</div>
+    <button type="button" onclick="document.getElementById('status').textContent='approved'">Allow</button>
+    <div role="textbox" contenteditable="true" id="composer"></div>
+  </main>
+</body></html>"""
+
+_GEMINI_RESUME_HTML = """<!doctype html><html><body>
+  <main>
+    <div id="submitted"></div>
+    <div role="textbox" contenteditable="true" id="composer"></div>
+    <button type="button" aria-label="Send" onclick="document.getElementById('submitted').textContent=document.getElementById('composer').textContent">Send</button>
+  </main>
+</body></html>"""
+
+_GEMINI_DISPATCH_HTML = """<!doctype html><html><body>
+  <main>
+    <input type="file" id="att" multiple />
+    <div role="textbox" contenteditable="true" id="composer"></div>
+    <button type="button" aria-label="Send" onclick="history.pushState({}, '', '/app/conv_pw_123')">Send</button>
+  </main>
+</body></html>"""
+
+_AISTUDIO_HTML = """<!doctype html><html><body>
+  <main>
+    <div id="turns"></div>
+    <textarea aria-label="Prompt" id="prompt"></textarea>
+    <button type="button" onclick="
+      const t = document.createElement('div');
+      t.setAttribute('data-turn-role', 'Model');
+      const v = document.getElementById('prompt').value;
+      t.textContent = 'ECHO:' + v;
+      document.getElementById('turns').appendChild(t);
+    ">Run</button>
+  </main>
+</body></html>"""
+
+
+class _MockHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format, *args):  # noqa: A002
+        return
+
+    def do_GET(self):
+        routes = {
+            "/app/approve_case": _GEMINI_APPROVE_HTML,
+            "/app/resume_case": _GEMINI_RESUME_HTML,
+            "/app": _GEMINI_DISPATCH_HTML,
+            "/prompts/new_chat": _AISTUDIO_HTML,
+        }
+        body = routes.get(self.path, _GEMINI_RESUME_HTML).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class TestV3PlaywrightWorker(unittest.TestCase):
+    def test_resolve_worker_script_selects_playwright_by_default(self) -> None:
+        old = os.environ.get("MCP_WORKER_ENGINE")
+        try:
+            os.environ.pop("MCP_WORKER_ENGINE", None)
+            self.assertEqual(headless_resume._resolve_worker_script(), WORKER_SCRIPT)
+            os.environ["MCP_WORKER_ENGINE"] = "legacy"
+            self.assertEqual(headless_resume._resolve_worker_script(), headless_resume._WORKER_SCRIPT)
+            os.environ["MCP_WORKER_ENGINE"] = "playwright"
+            self.assertEqual(headless_resume._resolve_worker_script(), WORKER_SCRIPT)
+        finally:
+            if old is None:
+                os.environ.pop("MCP_WORKER_ENGINE", None)
+            else:
+                os.environ["MCP_WORKER_ENGINE"] = old
+
+    def test_real_playwright_worker_rpc_end_to_end(self) -> None:
+        if not (REPO_ROOT / "node_modules" / "playwright-core").is_dir():
+            self.skipTest("playwright-core not installed")
+
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockHandler)
+        port = httpd.server_address[1]
+        srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        srv_thread.start()
+
+        with tempfile.TemporaryDirectory() as td:
+            att_file = Path(td) / "note.txt"
+            att_file.write_text("hello attachment", encoding="utf-8")
+
+            env = os.environ.copy()
+            env["MCP_WATCHER_PROFILES_DIR"] = str(Path(td) / "profiles")
+            env["MCP_ALLOW_LOCAL_TEST_URLS"] = "1"
+            proc = subprocess.Popen(
+                ["node", str(WORKER_SCRIPT)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+                env=env,
+            )
+
+            def rpc(payload: dict) -> dict:
+                assert proc.stdin is not None and proc.stdout is not None
+                proc.stdin.write(json.dumps(payload) + "\n")
+                proc.stdin.flush()
+                line = proc.stdout.readline()
+                if not line:
+                    err = proc.stderr.read() if proc.stderr else ""
+                    self.fail(f"worker exited unexpectedly: {err}")
+                return json.loads(line)
+
+            try:
+                # 1. Auto-approve button click
+                r1 = rpc({
+                    "id": "r1",
+                    "cmd": "resume",
+                    "account_id": "test-acct",
+                    "url": f"http://127.0.0.1:{port}/app/approve_case",
+                })
+                self.assertTrue(r1.get("ok"), r1)
+                self.assertEqual(r1.get("action"), "approved")
+
+                # 2. Resume composer submission
+                r2 = rpc({
+                    "id": "r2",
+                    "cmd": "resume",
+                    "account_id": "test-acct",
+                    "url": f"http://127.0.0.1:{port}/app/resume_case",
+                    "delegate_prompt": "@Web AI Local MCP 继续",
+                })
+                self.assertTrue(r2.get("ok"), r2)
+                self.assertEqual(r2.get("action"), "resumed")
+
+                # 3. Dispatch with real attachment + URL transition + close_delegate_tab
+                r3 = rpc({
+                    "id": "r3",
+                    "cmd": "dispatch",
+                    "task_id": "task-pw-1",
+                    "account_id": "test-acct",
+                    "prompt_text": "run audit",
+                    "attachments": [str(att_file)],
+                    "base_url": f"http://127.0.0.1:{port}/app",
+                })
+                self.assertTrue(r3.get("ok"), r3)
+                self.assertEqual(r3.get("convId"), "conv_pw_123")
+                self.assertEqual(r3.get("attachmentsCount"), 1)
+
+                r3_close = rpc({"id": "r3c", "cmd": "close_delegate_tab", "task_id": "task-pw-1"})
+                self.assertTrue(r3_close.get("ok"))
+                self.assertTrue(r3_close.get("closed"))
+
+                # 4. AI Studio web + kept session followup + close
+                r4 = rpc({
+                    "id": "r4",
+                    "cmd": "aistudio_web",
+                    "account_id": "test-acct",
+                    "prompt_text": "turn-1",
+                    "keep_session": True,
+                    "timeout_ms": 15000,
+                    "base_url": f"http://127.0.0.1:{port}/prompts/new_chat",
+                })
+                self.assertTrue(r4.get("ok"), r4)
+                self.assertEqual(r4.get("reply"), "ECHO:turn-1")
+                sid = r4.get("session_id")
+                self.assertTrue(sid)
+
+                r5 = rpc({
+                    "id": "r5",
+                    "cmd": "aistudio_followup",
+                    "session_id": sid,
+                    "prompt_text": "turn-2",
+                    "timeout_ms": 15000,
+                })
+                self.assertTrue(r5.get("ok"), r5)
+                self.assertEqual(r5.get("reply"), "ECHO:turn-2")
+
+                r5_close = rpc({"id": "r5c", "cmd": "aistudio_close", "session_id": sid})
+                self.assertTrue(r5_close.get("ok"))
+                self.assertTrue(r5_close.get("closed"))
+
+                # 5. Security: disallowed external/file URLs and sensitive/symlink attachments are blocked
+                r_ssrf = rpc({
+                    "id": "r_ssrf",
+                    "cmd": "resume",
+                    "account_id": "test-acct",
+                    "url": "file:///etc/passwd",
+                })
+                self.assertFalse(r_ssrf.get("ok"))
+                self.assertEqual(r_ssrf.get("reason"), "disallowed_url")
+
+                secret_env = Path(td) / ".env"
+                secret_env.write_text("SECRET=123", encoding="utf-8")
+                sym_dir = Path(td) / "symdir"
+                real_dir = Path(td) / "realdir"
+                real_dir.mkdir()
+                (real_dir / "ok.txt").write_text("ok", encoding="utf-8")
+                sym_dir.symlink_to(real_dir)
+                r_sec = rpc({
+                    "id": "r_sec",
+                    "cmd": "dispatch",
+                    "task_id": "",
+                    "account_id": "test-acct",
+                    "prompt_text": "sec test",
+                    "attachments": [str(secret_env), str(sym_dir / "ok.txt")],
+                    "base_url": f"http://127.0.0.1:{port}/app",
+                })
+                self.assertTrue(r_sec.get("ok"), r_sec)
+                self.assertEqual(r_sec.get("attachmentsCount"), 0)
+
+                # 6. Clean shutdown
+                r6 = rpc({"id": "r6", "cmd": "shutdown"})
+                self.assertTrue(r6.get("ok"))
+                self.assertEqual(r6.get("engine"), "playwright")
+                proc.wait(timeout=10)
+            finally:
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    try:
+                        if stream:
+                            stream.close()
+                    except Exception:
+                        pass
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+                httpd.shutdown()
+                httpd.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

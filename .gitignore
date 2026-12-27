@@ -24,3 +24,6 @@ group_names.json
 # macOS junk
 .DS_Store
 ._*
+
+# Node dependencies (Playwright core)
+node_modules/

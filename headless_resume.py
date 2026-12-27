@@ -45,6 +45,25 @@ _CHROME_CANDIDATES = (
     "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
 )
 _WORKER_SCRIPT = Path(__file__).resolve().parent / "scripts" / "headless-resume-worker.mjs"
+_PLAYWRIGHT_WORKER_SCRIPT = Path(__file__).resolve().parent / "scripts" / "worker" / "playwright-worker.mjs"
+
+
+def _resolve_worker_script() -> Path:
+    """Resolve active headless worker engine (`MCP_WORKER_ENGINE=playwright|legacy|auto`)."""
+    engine = str(os.environ.get("MCP_WORKER_ENGINE", "auto") or "auto").strip().lower()
+    if engine == "legacy":
+        return _WORKER_SCRIPT
+    pw_ready = (
+        _PLAYWRIGHT_WORKER_SCRIPT.is_file()
+        and (Path(__file__).resolve().parent / "node_modules" / "playwright-core").is_dir()
+    )
+    if engine == "playwright":
+        if not pw_ready:
+            raise RuntimeError(
+                "MCP_WORKER_ENGINE=playwright 已指定，但缺少 scripts/worker/playwright-worker.mjs 或 node_modules/playwright-core"
+            )
+        return _PLAYWRIGHT_WORKER_SCRIPT
+    return _PLAYWRIGHT_WORKER_SCRIPT if pw_ready else _WORKER_SCRIPT
 _MAX_WATCHED_SESSIONS = 20
 _MAX_RECENT_EVENTS = 30
 _COOLDOWN_SECONDS = 15.0
@@ -965,10 +984,11 @@ def _ensure_worker_locked() -> subprocess.Popen[str]:
     global _WORKER_PROC
     if _WORKER_PROC is not None and _WORKER_PROC.poll() is None:
         return _WORKER_PROC
-    if not _WORKER_SCRIPT.is_file():
-        raise RuntimeError(f"未找到无头续接工作脚本：{_WORKER_SCRIPT}")
+    script = _resolve_worker_script()
+    if not script.is_file():
+        raise RuntimeError(f"未找到无头续接工作脚本：{script}")
     _WORKER_PROC = subprocess.Popen(
-        ["node", str(_WORKER_SCRIPT)],
+        ["node", str(script)],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
