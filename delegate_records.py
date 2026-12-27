@@ -162,6 +162,16 @@ def _read_record(directory: str, name: str, limit: int) -> dict[str, Any]:
     return parsed
 
 
+def write_json_record(directory: str, name: str, data: dict[str, Any], limit: int) -> None:
+    """Public contract for atomic 0o700/0o600 JSON record writes with fsync + os.replace."""
+    _write_record(directory, name, data, limit)
+
+
+def read_json_record(directory: str, name: str, limit: int) -> dict[str, Any]:
+    """Public contract for O_NOFOLLOW + owner/mode-checked JSON dict record reads."""
+    return _read_record(directory, name, limit)
+
+
 def persist_format_evidence(text: str) -> dict[str, Any]:
     """Retain a redacted original response locally, not in the activity feed.
 

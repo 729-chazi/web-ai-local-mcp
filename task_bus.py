@@ -28,13 +28,17 @@ from typing import Any, Callable
 from safety import HOME_DIR, get_default_workspace
 from secrets_guard import is_protected_secret_file, redact_secrets
 
-from delegate_records import MAX_REPORT_BYTES, bound_report, persist_report
+from delegate_records import MAX_REPORT_BYTES, bound_report, persist_report, read_json_record, write_json_record
 from activity_scope import registered_delegate_group
 from mcp_server.auth_utils import constant_time_equal, sanitize_log_line
 MAX_PROMPT_BYTES = 32 * 1024
 MAX_TASKS = 50
 MAX_ATTACHMENTS = 6
 MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+MAX_SNAPSHOT_BYTES = 256 * 1024
+_SNAPSHOT_DIR_NAME = "task-bus-snapshot"
+_SNAPSHOT_FILE_NAME = "snapshot.json"
+_SNAPSHOT_SCHEMA_VERSION = 1
 
 _ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
@@ -48,6 +52,7 @@ VALID_MODES = (
 VALID_REPORT_STATUSES = ("passed", "failed", "needs_human")
 TERMINAL_TASK_STATES = frozenset({"passed", "failed", "needs_human", "cancelled"})
 CLAIMABLE_TASK_STATES = frozenset({"pending", "dispatching"})
+_VALID_SNAPSHOT_STATES = TERMINAL_TASK_STATES | CLAIMABLE_TASK_STATES | frozenset({"running"})
 
 ALLOWED_ATTACHMENT_EXTS = frozenset(
     {
@@ -98,6 +103,9 @@ _SENSITIVE_EXTS = frozenset({".pem", ".key", ".p12", ".pfx"})
 _LOCK = threading.Lock()
 _TASKS: dict[str, _TaskRecord] = {}
 _TASK_ORDER: list[str] = []
+_SNAPSHOT_LOCK = threading.Lock()
+_SNAPSHOT_GEN = 0
+_LAST_WRITTEN_SNAPSHOT_GEN = 0
 
 
 def _norm_path_str(p: Path) -> str:
@@ -200,6 +208,137 @@ class _TaskRecord:
             "delegate_followups": self.delegate_followups,
             "cancel_reason": self.cancel_reason,
         }
+
+    def to_snapshot_dict(self) -> dict[str, Any]:
+        """Zero-PII metadata snapshot only; excludes prompt, cwd, test_cmd, attachments, report, and tokens."""
+        return {
+            "task_id": self.task_id,
+            "run_id": self.run_id,
+            "mode": self.mode,
+            "state": self.state,
+            "is_terminal": self.state in TERMINAL_TASK_STATES,
+            "created_at": self.created_at,
+            "claimed_at": self.claimed_at,
+            "finished_at": self.finished_at,
+            "wait_ended_at": self.wait_ended_at,
+            "wait_ended_reason": sanitize_log_line(redact_secrets(self.wait_ended_reason), max_len=120, default="")
+            if self.wait_ended_reason
+            else "",
+            "cancel_reason": sanitize_log_line(redact_secrets(self.cancel_reason), max_len=200, default="")
+            if self.cancel_reason
+            else "",
+            "report_bytes": max(0, int(self.report_bytes or 0)),
+            "read_only_snapshot": True,
+        }
+
+
+def _prepare_snapshot_locked() -> tuple[int, dict[str, Any]]:
+    """Capture a zero-PII snapshot payload and monotonic generation under _LOCK (zero disk I/O)."""
+    global _SNAPSHOT_GEN
+    _SNAPSHOT_GEN += 1
+    gen = _SNAPSHOT_GEN
+    tasks_payload = [
+        _TASKS[tid].to_snapshot_dict()
+        for tid in _TASK_ORDER
+        if tid in _TASKS
+    ]
+    return gen, {
+        "schema_version": _SNAPSHOT_SCHEMA_VERSION,
+        "generation": gen,
+        "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "tasks": tasks_payload,
+    }
+
+
+def _write_snapshot_best_effort(snap: tuple[int, dict[str, Any]] | None) -> bool:
+    """Atomically write the latest task-bus snapshot outside _LOCK using a monotonic generation guard."""
+    global _LAST_WRITTEN_SNAPSHOT_GEN
+    if snap is None:
+        return False
+    if os.environ.get("MCP_TASK_BUS_SNAPSHOT", "1").strip().lower() in ("0", "false", "off", "no"):
+        return False
+    gen, payload = snap
+    with _SNAPSHOT_LOCK:
+        if gen <= _LAST_WRITTEN_SNAPSHOT_GEN:
+            return False
+        try:
+            write_json_record(_SNAPSHOT_DIR_NAME, _SNAPSHOT_FILE_NAME, payload, MAX_SNAPSHOT_BYTES)
+            _LAST_WRITTEN_SNAPSHOT_GEN = gen
+            return True
+        except (OSError, ValueError, RuntimeError):
+            return False
+
+
+def _opt_str(entry: dict[str, Any], key: str, max_len: int) -> str:
+    val = entry.get(key)
+    if not isinstance(val, str):
+        return ""
+    return val.strip()[:max_len]
+
+
+def load_persisted_task_snapshots(limit: int = MAX_TASKS) -> list[dict[str, Any]]:
+    """Load historical zero-PII task metadata snapshots strictly read-only.
+
+    Never re-enqueues tasks into `_TASKS` or `_TASK_ORDER`, never makes them claimable,
+    and never restores prompts, reports, cwds, attachments, or control tokens.
+    """
+    try:
+        raw_lim = MAX_TASKS if isinstance(limit, bool) or limit is None else int(limit)
+    except (ValueError, TypeError):
+        raw_lim = MAX_TASKS
+    cap = max(1, min(raw_lim if raw_lim > 0 else MAX_TASKS, MAX_TASKS))
+    try:
+        data = read_json_record(_SNAPSHOT_DIR_NAME, _SNAPSHOT_FILE_NAME, MAX_SNAPSHOT_BYTES)
+    except (OSError, ValueError, RuntimeError, json.JSONDecodeError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    schema_version = data.get("schema_version")
+    if type(schema_version) is not int or schema_version != _SNAPSHOT_SCHEMA_VERSION:
+        return []
+    raw_tasks = data.get("tasks")
+    if not isinstance(raw_tasks, list):
+        return []
+    sanitized: list[dict[str, Any]] = []
+    for entry in reversed(raw_tasks):
+        if not isinstance(entry, dict):
+            continue
+        tid = _opt_str(entry, "task_id", 64)
+        state = _opt_str(entry, "state", 32)
+        mode = _opt_str(entry, "mode", 32)
+        if not tid or state not in _VALID_SNAPSHOT_STATES or mode not in VALID_MODES:
+            continue
+        raw_rb = entry.get("report_bytes", 0)
+        if not isinstance(raw_rb, bool) and isinstance(raw_rb, int):
+            report_bytes = max(0, raw_rb)
+        else:
+            report_bytes = 0
+        raw_wait_reason = _opt_str(entry, "wait_ended_reason", 120)
+        raw_cancel_reason = _opt_str(entry, "cancel_reason", 200)
+        sanitized.append(
+            {
+                "task_id": tid,
+                "run_id": _opt_str(entry, "run_id", 32),
+                "mode": mode,
+                "state": state,
+                "is_terminal": state in TERMINAL_TASK_STATES,
+                "created_at": _opt_str(entry, "created_at", 32),
+                "claimed_at": _opt_str(entry, "claimed_at", 32),
+                "finished_at": _opt_str(entry, "finished_at", 32),
+                "wait_ended_at": _opt_str(entry, "wait_ended_at", 32),
+                "wait_ended_reason": sanitize_log_line(redact_secrets(raw_wait_reason), max_len=120, default="")
+                if raw_wait_reason
+                else "",
+                "cancel_reason": sanitize_log_line(redact_secrets(raw_cancel_reason), max_len=200, default="")
+                if raw_cancel_reason
+                else "",
+                "report_bytes": report_bytes,
+                "read_only_snapshot": True,
+            }
+        )
+        if len(sanitized) >= cap:
+            break
+    return sanitized
 
 
 _DESIGN_TOKEN_PARENTS = frozenset({"designsystem", "design", "theme", "themes", "style", "styles"})
@@ -420,12 +559,16 @@ def create_task(
             )
         _TASKS[task_id] = rec
         _TASK_ORDER.append(task_id)
-        return rec.to_public_dict()
+        out = rec.to_public_dict()
+        snap = _prepare_snapshot_locked()
+    _write_snapshot_best_effort(snap)
+    return out
 
 
 def mark_task_dispatched(task_id: str) -> dict[str, Any] | None:
     """Transition a 'dispatching' task to 'pending' once CDP dispatch completes (no-op if already claimed/terminal)."""
     tid = str(task_id or "").strip()
+    snap: tuple[int, dict[str, Any]] | None = None
     with _LOCK:
         rec = _TASKS.get(tid)
         if rec is None:
@@ -434,7 +577,10 @@ def mark_task_dispatched(task_id: str) -> dict[str, Any] | None:
             rec.state = "pending"
             if rec.dispatched_mono <= 0.0:
                 rec.dispatched_mono = time.monotonic()
-        return rec.to_public_dict()
+            snap = _prepare_snapshot_locked()
+        out = rec.to_public_dict()
+    _write_snapshot_best_effort(snap)
+    return out
 
 
 def abort_undispatched_task(task_id: str, *, state: str, reason: str) -> dict[str, Any] | None:
@@ -473,7 +619,10 @@ def abort_undispatched_task(task_id: str, *, state: str, reason: str) -> dict[st
             rec.cancel_reason = clean_reason[:200]
         rec.finished_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         rec.done_event.set()
-        return rec.to_public_dict()
+        out = rec.to_public_dict()
+        snap = _prepare_snapshot_locked()
+    _write_snapshot_best_effort(snap)
+    return out
 
 
 def claim_pending_task(task_id: str = "") -> dict[str, Any] | None:
@@ -500,7 +649,10 @@ def claim_pending_task(task_id: str = "") -> dict[str, Any] | None:
         rec.claimed_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         if rec.claimed_mono <= 0.0:
             rec.claimed_mono = time.monotonic()
-        return rec.to_public_dict()
+        out = rec.to_public_dict()
+        snap = _prepare_snapshot_locked()
+    _write_snapshot_best_effort(snap)
+    return out
 
 
 def _normalize_string_list(items: Any, *, field_name: str) -> list[str]:
@@ -612,6 +764,7 @@ def report_task_done(
         raise
 
     report_bytes = len(json.dumps(persisted_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    snap: tuple[int, dict[str, Any]] | None = None
     with _LOCK:
         rec = _TASKS.get(tid)
         if rec is not orig_rec:
@@ -625,13 +778,17 @@ def report_task_done(
         rec.report_bytes = report_bytes
         rec.finished_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         rec.done_event.set()
-        return rec.to_public_dict()
+        out = rec.to_public_dict()
+        snap = _prepare_snapshot_locked()
+    _write_snapshot_best_effort(snap)
+    return out
 
 
 def cancel_task(task_id: str, reason: str = "cancelled by caller") -> dict[str, Any] | None:
     """Cancel a pending/dispatching/running task and wake up waiters."""
     tid = str(task_id or "").strip()
     clean_reason = redact_secrets(str(reason or "cancelled by caller").strip())[:200]
+    snap: tuple[int, dict[str, Any]] | None = None
     with _LOCK:
         rec = _TASKS.get(tid)
         if rec is None:
@@ -641,7 +798,10 @@ def cancel_task(task_id: str, reason: str = "cancelled by caller") -> dict[str, 
             rec.cancel_reason = clean_reason
             rec.finished_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             rec.done_event.set()
-        return rec.to_public_dict()
+            snap = _prepare_snapshot_locked()
+        out = rec.to_public_dict()
+    _write_snapshot_best_effort(snap)
+    return out
 
 
 def mark_task_needs_human(task_id: str, reason: str) -> dict[str, Any] | None:
@@ -671,7 +831,12 @@ def mark_task_needs_human(task_id: str, reason: str) -> dict[str, Any] | None:
             rec.report_bytes = len(encoded)
             rec.finished_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             rec.done_event.set()
-        return rec.to_public_dict()
+            snap = _prepare_snapshot_locked()
+        else:
+            snap = None
+        out = rec.to_public_dict()
+    _write_snapshot_best_effort(snap)
+    return out
 
 
 def get_task_activity_group(task_id: str) -> str:
@@ -793,7 +958,10 @@ def record_wait_ended(
             return rec.to_public_dict(), False
         rec.wait_ended_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         rec.wait_ended_reason = clean_reason
-        return rec.to_public_dict(), True
+        out = rec.to_public_dict()
+        snap = _prepare_snapshot_locked()
+    _write_snapshot_best_effort(snap)
+    return out, True
 
 
 def summarize_tasks(stale_after_sec: float = 1800.0) -> dict[str, int]:
@@ -890,6 +1058,8 @@ def sweep_timed_out_tasks(
                             "activity_group_key": rec.activity_group_key,
                         }
                     )
+        snap = _prepare_snapshot_locked() if any(e["kind"] == "start_to_close_timeout" for e in events) else None
+    _write_snapshot_best_effort(snap)
     return events
 
 
@@ -929,11 +1099,13 @@ def reconcile_orphaned_tasks(*, lease_grace_s: float = 240.0) -> list[dict[str, 
                     "activity_group_key": rec.activity_group_key,
                 }
             )
+        snap = _prepare_snapshot_locked() if reconciled else None
+    _write_snapshot_best_effort(snap)
     return reconciled
 
 
 def clear_all_tasks_for_testing() -> None:
-    """Reset in-memory task bus state (for unit tests only)."""
+    """Reset in-memory task bus state (for unit tests only); snapshot generation remains monotonic."""
     with _LOCK:
         for rec in _TASKS.values():
             rec.done_event.set()
