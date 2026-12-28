@@ -105,7 +105,11 @@ class TestV3PlaywrightWorker(unittest.TestCase):
             os.environ["MCP_WORKER_ENGINE"] = "legacy"
             self.assertEqual(headless_resume._resolve_worker_script(), headless_resume._WORKER_SCRIPT)
             os.environ["MCP_WORKER_ENGINE"] = "playwright"
-            self.assertEqual(headless_resume._resolve_worker_script(), expected_default)
+            if has_pw:
+                self.assertEqual(headless_resume._resolve_worker_script(), WORKER_SCRIPT)
+            else:
+                with self.assertRaises(RuntimeError):
+                    headless_resume._resolve_worker_script()
         finally:
             if old is None:
                 os.environ.pop("MCP_WORKER_ENGINE", None)
