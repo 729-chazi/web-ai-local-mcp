@@ -340,17 +340,103 @@
     return { full, baseModel: m[1].trim(), thinkingLevel: lvl, levelAliases: map[lvl] || [lvl] };
   }
 
-  function isTaskModeActive() {
-    const taskRe = /^(任务|task|tasks)$/i;
-    for (const el of document.querySelectorAll('button.gem-segmented-button-action, button[aria-pressed], button[aria-selected], [role="tab"], [role="radio"]')) {
-      const active = el.getAttribute('aria-pressed') === 'true'
-        || el.getAttribute('aria-selected') === 'true'
-        || el.getAttribute('aria-checked') === 'true';
-      if (!active) continue;
-      const txt = getCleanButtonText(el);
-      if (taskRe.test(txt)) return true;
+  const TASK_MODE_LABEL_RE = /^(?:任务|任務|tasks?|task\s*mode|任务模式|任務模式)$/i;
+  const CHAT_MODE_LABEL_RE = /^(?:对话|對話|聊天|chat|chat\s*mode|对话模式|對話模式)$/i;
+  let inferredTaskModeRoute = '';
+  let lastObservedPageMode = '';
+
+  function isModeButtonSelected(btn) {
+    if (!btn) return false;
+    return (
+      btn.getAttribute('aria-pressed') === 'true'
+      || btn.getAttribute('aria-selected') === 'true'
+      || btn.getAttribute('aria-checked') === 'true'
+    );
+  }
+
+  function detectGeminiPageMode() {
+    const scopeRoots = Array.from(
+      document.querySelectorAll('input-area-v2, input-container, chat-window, main')
+    );
+    const roots = scopeRoots.length > 0 ? scopeRoots : [document.body || document.documentElement];
+    const selector = 'button.gem-segmented-button-action, button[aria-pressed], button[aria-selected], [role="tab"], [role="radio"]';
+    const seen = new Set();
+    let foundChatSelected = false;
+    let foundTaskSelected = false;
+    let foundPairedChat = false;
+    let foundPairedTask = false;
+
+    for (const root of roots) {
+      if (!root) continue;
+      for (const el of root.querySelectorAll(selector)) {
+        if (!el || seen.has(el)) continue;
+        seen.add(el);
+        if (floatingBarHost && floatingBarHost.contains(el)) continue;
+        if (!isVisible(el)) continue;
+        if (
+          el.closest
+          && el.closest('conversations-list, mat-sidenav, nav, aside, model-response, user-query, mat-dialog-container, [role="dialog"]')
+        ) {
+          continue;
+        }
+        const txt = getCleanButtonText(el);
+        const aria = String(el.getAttribute('aria-label') || '').trim();
+        const isTaskBtn = TASK_MODE_LABEL_RE.test(txt) || TASK_MODE_LABEL_RE.test(aria);
+        const isChatBtn = CHAT_MODE_LABEL_RE.test(txt) || CHAT_MODE_LABEL_RE.test(aria);
+        if (!isTaskBtn && !isChatBtn) continue;
+
+        const parent = el.parentElement;
+        const group = (
+          parent
+          && parent.closest
+          && parent.closest('chat-spark-toggle, gem-segmented-button-row, [role="group"], [role="tablist"], [role="radiogroup"], fieldset, input-area-v2, input-container')
+        ) || parent;
+        const siblings = group ? Array.from(group.querySelectorAll(selector)) : [];
+        const hasCounterpart = siblings.some((sib) => {
+          if (!sib || sib === el || !isVisible(sib)) return false;
+          const st = getCleanButtonText(sib);
+          const sa = String(sib.getAttribute('aria-label') || '').trim();
+          return isTaskBtn
+            ? (CHAT_MODE_LABEL_RE.test(st) || CHAT_MODE_LABEL_RE.test(sa))
+            : (TASK_MODE_LABEL_RE.test(st) || TASK_MODE_LABEL_RE.test(sa));
+        });
+        if (!hasCounterpart) continue;
+
+        const selected = isModeButtonSelected(el);
+        if (isTaskBtn) {
+          foundPairedTask = true;
+          if (selected) foundTaskSelected = true;
+        } else if (isChatBtn) {
+          foundPairedChat = true;
+          if (selected) foundChatSelected = true;
+        }
+      }
     }
-    return false;
+
+    if (foundPairedTask || foundPairedChat) {
+      if (foundTaskSelected && !foundChatSelected) return 'task';
+      if (foundChatSelected && !foundTaskSelected) return 'chat';
+    }
+    return 'unknown';
+  }
+
+  function isTaskModeActive() {
+    const mode = detectGeminiPageMode();
+    if (mode === 'task') return true;
+    if (mode === 'chat') {
+      if (inferredTaskModeRoute === window.location.pathname) inferredTaskModeRoute = '';
+      return false;
+    }
+    return Boolean(inferredTaskModeRoute && inferredTaskModeRoute === window.location.pathname);
+  }
+
+  function getEffectiveModelLockTarget(rawTarget = cachedSettings.modelLockTarget) {
+    const parsed = parseModelTarget(rawTarget);
+    if (!parsed.full) return '';
+    if (parsed.thinkingLevel && isTaskModeActive()) {
+      return parsed.baseModel;
+    }
+    return parsed.full;
   }
 
   function findModelPickerButton() {
@@ -430,7 +516,13 @@
       if (!trigger) {
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
         const after = getCleanButtonText(picker);
-        if (baseRe.test(after)) return { ok: true, status: 'base_fallback', label: after };
+        if (baseRe.test(after)) {
+          if (detectGeminiPageMode() !== 'chat') {
+            inferredTaskModeRoute = window.location.pathname;
+            updateFloatingBarUI();
+          }
+          return { ok: true, status: 'base_fallback', label: after };
+        }
         return { ok: false, status: 'thinking_submenu_not_found', target: effectiveFull };
       }
 
@@ -763,11 +855,17 @@
       ? `当前会话约 ${bridgeState.handoffSessionKb} KB（点击新开窗口，Shift+点击当前页切换）`
       : '一键换新窗并预填接力提示（Shift+点击当前页切换）';
 
+    const rawLockTarget = cachedSettings.modelLockTarget || 'Pro 高';
+    const effectiveLockTarget = getEffectiveModelLockTarget(rawLockTarget) || rawLockTarget;
+    const inTaskMode = isTaskModeActive();
+    const taskModeTag = inTaskMode && effectiveLockTarget !== rawLockTarget ? '·任务' : '';
     btnLock.textContent = cachedSettings.modelLockEnabled
-      ? `锁:${cachedSettings.modelLockTarget}`
+      ? `锁:${effectiveLockTarget}${taskModeTag}`
       : '锁模型:关';
     btnLock.className = cachedSettings.modelLockEnabled ? 'on' : '';
-    btnLock.title = '点击开关模型锁定，Shift+点击自定义目标模型';
+    btnLock.title = inTaskMode
+      ? `任务模式自动降级为 ${effectiveLockTarget}（对话模式将锁 ${rawLockTarget}）；点击开关，Shift+点击自定义`
+      : '点击开关模型锁定，Shift+点击自定义目标模型';
 
     btnApprove.textContent = flashNote
       ? flashNote
@@ -821,8 +919,12 @@
     autoAttachMentionAndSend,
     hasMentionChip,
     hasStandaloneSentinel,
+    detectGeminiPageMode,
+    isTaskModeActive,
+    getEffectiveModelLockTarget,
     ensureLockedModel,
     renderFloatingBar,
+    updateFloatingBarUI,
   };
 
   // Auto-attach @Web AI Local MCP + Model Lock on manual Enter or Send button click
@@ -889,13 +991,18 @@
       observer.disconnect();
       return;
     }
-    if (!settingsLoaded || !cachedSettings.enabled || !cachedSettings.autoApprove) return;
+    if (!settingsLoaded || !cachedSettings.enabled) return;
     if (observerTimer) return;
     observerTimer = setTimeout(() => {
       observerTimer = null;
       if (!isExtensionAlive()) {
         observer.disconnect();
         return;
+      }
+      const observedMode = `${detectGeminiPageMode()}:${window.location.pathname}`;
+      if (observedMode !== lastObservedPageMode) {
+        lastObservedPageMode = observedMode;
+        updateFloatingBarUI();
       }
       if (cachedSettings.enabled && cachedSettings.autoApprove) {
         tryClickApproveButton(cachedSettings.mentionName);
@@ -942,7 +1049,12 @@
   }
 
   if (document.body) {
-    observer.observe(document.body, { childList: true, subtree: true });
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['aria-pressed', 'aria-selected', 'aria-checked'],
+    });
   }
 
   if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {

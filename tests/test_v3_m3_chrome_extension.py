@@ -212,6 +212,10 @@ try {{
       <div data-testid="model-response" id="resp">
         <p>Discussing <code>[NEED_MCP_RESUME]</code> in docs.</p>
       </div>
+      <div role="tablist" id="mode-switch">
+        <button id="mode-chat" role="tab" aria-selected="true" type="button">对话</button>
+        <button id="mode-task" role="tab" aria-selected="false" type="button">任务</button>
+      </div>
       <div contenteditable="true" role="textbox" id="composer" style="width:300px;height:40px;border:1px solid #ccc;"></div>
       <button id="send-btn" type="button">Send</button>
       <script>
@@ -274,13 +278,42 @@ try {{
   events = await page.evaluate(() => window.__events);
   assert.equal(events[events.length - 1], 'sent:hello world @Web AI Local MCP');
 
-  // 7. Shadow DOM floating bar renders cleanly without raw HTML injection
-  const barRendered = await page.evaluate(() => {{
+  // 7. Shadow DOM floating bar renders cleanly & distinguishes Chat mode vs Task mode
+  const modeResult = await page.evaluate(() => {{
     window.__MCP_MV3_DOM__.renderFloatingBar();
     const host = document.getElementById('web-ai-local-mcp-floating-host');
-    return Boolean(host && host.shadowRoot && host.shadowRoot.querySelector('.bar'));
+    const getLockText = () => host?.shadowRoot?.querySelectorAll('.bar button')?.[1]?.textContent || '';
+
+    const chatMode = window.__MCP_MV3_DOM__.detectGeminiPageMode();
+    const chatTarget = window.__MCP_MV3_DOM__.getEffectiveModelLockTarget('Neon 高');
+    const chatBtn = getLockText();
+
+    // Switch to Task mode
+    document.getElementById('mode-chat').setAttribute('aria-selected', 'false');
+    document.getElementById('mode-task').setAttribute('aria-selected', 'true');
+    window.__MCP_MV3_DOM__.updateFloatingBarUI();
+
+    const taskMode = window.__MCP_MV3_DOM__.detectGeminiPageMode();
+    const taskTarget = window.__MCP_MV3_DOM__.getEffectiveModelLockTarget('Neon 高');
+    const taskBtn = getLockText();
+
+    return {{
+      rendered: Boolean(host && host.shadowRoot && host.shadowRoot.querySelector('.bar')),
+      chatMode,
+      chatTarget,
+      chatBtn,
+      taskMode,
+      taskTarget,
+      taskBtn,
+    }};
   }});
-  assert.equal(barRendered, true);
+  assert.equal(modeResult.rendered, true);
+  assert.equal(modeResult.chatMode, 'chat');
+  assert.equal(modeResult.chatTarget, 'Neon 高');
+  assert.equal(modeResult.taskMode, 'task');
+  assert.equal(modeResult.taskTarget, 'Neon');
+  assert.ok(modeResult.taskBtn.includes('·任务'), `Expected task indicator, got: ${{modeResult.taskBtn}}`);
+  assert.ok(!modeResult.chatBtn.includes('·任务'), `Unexpected task indicator in chat mode: ${{modeResult.chatBtn}}`);
   console.log('E2E_OK');
 }} finally {{
   await browser.close();
