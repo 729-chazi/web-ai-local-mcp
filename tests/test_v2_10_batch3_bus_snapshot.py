@@ -171,6 +171,8 @@ class TestTaskBusBatch3Snapshot(unittest.TestCase):
         self.assertEqual(created["state"], "pending")
 
         # Corrupted JSON returns []
+        self.record_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(self.record_home, 0o700)
         snap_dir = self.record_home / "task-bus-snapshot"
         snap_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         snap_file = snap_dir / "snapshot.json"

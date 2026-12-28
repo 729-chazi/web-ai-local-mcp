@@ -15,9 +15,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 class TestAiStudioMultiAccountRotation(unittest.TestCase):
     def setUp(self):
         headless_resume.reset_aistudio_quota_state()
+        headless_resume._SOFT_COOLDOWN.clear()
 
     def tearDown(self):
         headless_resume.reset_aistudio_quota_state()
+        headless_resume._SOFT_COOLDOWN.clear()
 
     def test_resolve_order_from_external_accounts_json(self):
         with tempfile.TemporaryDirectory() as td:
@@ -186,6 +188,7 @@ class TestAiStudioMultiAccountRotation(unittest.TestCase):
         self.assertLessEqual(seen[0][1], 90.5)
 
         # Mid-rotation budget_exhausted skips remaining accounts
+        headless_resume._SOFT_COOLDOWN.clear()
         t_values = iter([1000.0, 1000.0, 1050.0])
         with mock.patch.dict(os.environ, {"MCP_AISTUDIO_ACCOUNTS": "acct-3,acct-1"}, clear=False), mock.patch.object(
             headless_resume.time, "monotonic", side_effect=lambda: next(t_values, 1050.0)
