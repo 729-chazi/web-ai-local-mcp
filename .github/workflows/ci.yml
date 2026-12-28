@@ -2,7 +2,11 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+      - "refactor/**"
+      - "feat/**"
+      - "fix/**"
   pull_request:
     branches: [main]
 
@@ -44,7 +48,7 @@ jobs:
               py_compile.compile(str(p), doraise=True)
           print("Python py_compile: OK")
           PY
-          for f in scripts/*.mjs scripts/*.js scripts/worker/*.mjs; do
+          for f in scripts/*.mjs scripts/*.js scripts/worker/*.mjs chrome-extension/*.js; do
             [ -f "$f" ] || continue
             node --check "$f"
           done

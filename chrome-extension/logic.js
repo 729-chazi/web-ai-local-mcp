@@ -70,7 +70,7 @@ export function normalizeSettings(raw = {}) {
 }
 
 /**
- * Parse a model lock target such as `"Neon 高"`, `"Pro 高"`, `"Pro"`, or `"Auto"`.
+ * Parse a model lock target such as `"Pro 高"`, `"Flash"`, `"Pro"`, or `"Auto"`.
  */
 export function parseModelTarget(raw) {
   const full = String(raw || '').trim();

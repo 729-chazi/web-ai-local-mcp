@@ -149,7 +149,7 @@ assert.equal(decideTabResume({{ ...baseState, delegateManaged: true }}, {{}}, DE
 assert.equal(decideTabResume({{ ...baseState, headlessPhase: 'running' }}, {{}}, DEFAULT_SETTINGS, now).reason, 'headless_running');
 
 // 5. Model target parsing, tiered approval classification, sentinel & URL helpers
-assert.deepEqual(parseModelTarget('Neon 高'), {{ full: 'Neon 高', baseModel: 'Neon', thinkingLevel: '高', levelAliases: ['高', 'high'] }});
+assert.deepEqual(parseModelTarget('Pro 高'), {{ full: 'Pro 高', baseModel: 'Pro', thinkingLevel: '高', levelAliases: ['高', 'high'] }});
 assert.deepEqual(parseModelTarget('Pro'), {{ full: 'Pro', baseModel: 'Pro', thinkingLevel: '', levelAliases: [] }});
 assert.equal(classifyApproveLabel('始终允许'), 1);
 assert.equal(classifyApproveLabel('Allow always'), 1);
@@ -285,7 +285,7 @@ try {{
     const getLockText = () => host?.shadowRoot?.querySelectorAll('.bar button')?.[1]?.textContent || '';
 
     const chatMode = window.__MCP_MV3_DOM__.detectGeminiPageMode();
-    const chatTarget = window.__MCP_MV3_DOM__.getEffectiveModelLockTarget('Neon 高');
+    const chatTarget = window.__MCP_MV3_DOM__.getEffectiveModelLockTarget('Pro 高');
     const chatBtn = getLockText();
 
     // Switch to Task mode
@@ -294,7 +294,7 @@ try {{
     window.__MCP_MV3_DOM__.updateFloatingBarUI();
 
     const taskMode = window.__MCP_MV3_DOM__.detectGeminiPageMode();
-    const taskTarget = window.__MCP_MV3_DOM__.getEffectiveModelLockTarget('Neon 高');
+    const taskTarget = window.__MCP_MV3_DOM__.getEffectiveModelLockTarget('Pro 高');
     const taskBtn = getLockText();
 
     return {{
@@ -309,9 +309,9 @@ try {{
   }});
   assert.equal(modeResult.rendered, true);
   assert.equal(modeResult.chatMode, 'chat');
-  assert.equal(modeResult.chatTarget, 'Neon 高');
+  assert.equal(modeResult.chatTarget, 'Pro 高');
   assert.equal(modeResult.taskMode, 'task');
-  assert.equal(modeResult.taskTarget, 'Neon');
+  assert.equal(modeResult.taskTarget, 'Pro');
   assert.ok(modeResult.taskBtn.includes('·任务'), `Expected task indicator, got: ${{modeResult.taskBtn}}`);
   assert.ok(!modeResult.chatBtn.includes('·任务'), `Unexpected task indicator in chat mode: ${{modeResult.chatBtn}}`);
   console.log('E2E_OK');

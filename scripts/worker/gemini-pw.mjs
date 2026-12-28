@@ -4,7 +4,7 @@
  * Full parity with legacy CDP worker:
  * - Tiered permission auto-approval (APPROVE_ALWAYS > APPROVE_ONCE > APPROVE_PLAIN)
  *   with Shadow DOM traversal and negative/browser-permission safety guards.
- * - 2-level model + thinking picker (`Neon 高` / `Pro 高`) + Task-mode fallback.
+ * - 2-level model + thinking picker (`Pro 高` / `Flash`) + Task-mode fallback.
  * - Sidebar-based `delete_chat` with pinned-row guard and exact `/app/<id>` matching.
  * - Fast large-prompt injection (>4KB) for `contenteditable` composers.
  * - Complete RPC contract alignment (`chatUrl`, `attachedCount`, `reason`, `resume_attempt`, `chatId`).
@@ -27,7 +27,7 @@ const MODEL_PICKER_SEL = [
   '[data-test-id*="mode-switcher" i] button',
   'button.input-area-switch',
 ].join(', ');
-const MODEL_PICKER_RE = /(gemini|pro|flash|neon|thinking|model|模型|思考|快速)/i;
+const MODEL_PICKER_RE = /(gemini|pro|flash|thinking|model|模型|思考|快速)/i;
 const LOGIN_HOST_RE = /accounts\.google\.com/i;
 
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
@@ -332,7 +332,7 @@ async function _isTaskMode(page) {
 }
 
 /**
- * Select a locked Gemini model (including 2-level thinking submenu like `Neon 高` / `Pro 高`).
+ * Select a locked Gemini model (including 2-level thinking submenu like `Pro 高`).
  */
 export async function ensureLockedModel(page, lockModel) {
   const parsed = parseModelTarget(lockModel);

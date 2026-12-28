@@ -6,7 +6,7 @@
  *    traversal, icon-stripped text extraction, reject-sibling guard, browser
  *    permission blocklist, pointer-event click synthesis, and per-button cooldown.
  * 2. Model lock (`ensureLockedModel`) supporting 2-level thinking submenu
- *    (`Neon 高` / `Pro 高`), Task-mode detection, and pre-send enforcement.
+ *    (`Pro 高` / `Flash`), Task-mode detection, and pre-send enforcement.
  * 3. Auto-attach `@Web AI Local MCP` on manual Enter / Send click.
  * 4. Sentinel detection with Markdown decorator stripping + natural-language
  *    fallback + blocker guard.
@@ -447,7 +447,7 @@
       if (isDisabled(btn)) continue;
       const lbl = getCleanButtonText(btn);
       if (!lbl || lbl.length > 40 || MODEL_PICKER_FORBIDDEN_RE.test(lbl)) continue;
-      if (/(gemini|pro|flash|neon|thinking|思考|模型)/i.test(lbl)) return btn;
+      if (/(gemini|pro|flash|thinking|思考|模型)/i.test(lbl)) return btn;
     }
     return null;
   }
@@ -815,7 +815,7 @@
     });
     const btnLock = mkBtn('锁模型', (e) => {
       if (e.shiftKey) {
-        const val = window.prompt('输入要锁定的模型（例如 Neon 高 / Pro 高 / Auto）：', cachedSettings.modelLockTarget || 'Pro 高');
+        const val = window.prompt('输入要锁定的模型（例如 Pro 高 / Flash / Auto）：', cachedSettings.modelLockTarget || 'Pro 高');
         if (val !== null && val.trim()) {
           saveSettingPatch({ modelLockEnabled: true, modelLockTarget: val.trim(), modelLockUserCustomized: true });
         }
