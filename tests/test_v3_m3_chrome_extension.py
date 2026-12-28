@@ -216,6 +216,7 @@ try {{
         <button id="mode-chat" role="tab" aria-selected="true" type="button">对话</button>
         <button id="mode-task" role="tab" aria-selected="false" type="button">任务</button>
       </div>
+      <button data-test-id="bard-mode-menu-button" type="button">Pro 高</button>
       <div contenteditable="true" role="textbox" id="composer" style="width:300px;height:40px;border:1px solid #ccc;"></div>
       <button id="send-btn" type="button">Send</button>
       <script>
@@ -404,6 +405,45 @@ try {{
   await new Promise((r) => setTimeout(r, 1050));
   const s2 = await page.evaluate(() => window.__MCP_MV3_DOM__.inspectPage());
   assert.equal(s2.sentinelStable, true);
+
+  // 9. Regression: detached-clone spacing + unwrapPickerButton + aria-haspopup fallback + strict fail-closed send
+  const lockRegression = await page.evaluate(async () => {{
+    const host = document.createElement('input-area-v2');
+    const wrap = document.createElement('div');
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.setAttribute('aria-haspopup', 'menu');
+    btn.style.cssText = 'width:120px;height:32px;';
+    const sA = document.createElement('span');
+    sA.textContent = 'CustomModel';
+    const sB = document.createElement('span');
+    sB.textContent = '低';
+    btn.appendChild(sA);
+    btn.appendChild(sB);
+    wrap.appendChild(btn);
+    host.appendChild(wrap);
+    document.body.appendChild(host);
+    // Temporarily hide explicit picker to test aria-haspopup fallback
+    const origPicker = document.querySelector('[data-test-id="bard-mode-menu-button"]');
+    if (origPicker) origPicker.style.display = 'none';
+    const lockedWrong = window.__MCP_MV3_DOM__.isCurrentModelLocked('Pro 高');
+    // Fail-closed: sending on wrong model with no switchable menu option MUST block even during hydrating grace
+    const eventsBefore = window.__events.length;
+    const comp = document.getElementById('composer');
+    comp.textContent = 'should be blocked';
+    const blockedSend = await window.__MCP_MV3_DOM__.autoAttachMentionAndSend(comp, 'Web AI Local MCP');
+    const eventsAfter = window.__events.length;
+    sA.textContent = 'Pro';
+    sB.textContent = '高';
+    const lockedRight = window.__MCP_MV3_DOM__.isCurrentModelLocked('Pro 高');
+    if (origPicker) origPicker.style.display = '';
+    host.remove();
+    return {{ lockedWrong, blockedSend, sentCountDelta: eventsAfter - eventsBefore, lockedRight }};
+  }});
+  assert.equal(lockRegression.lockedWrong, false);
+  assert.equal(lockRegression.blockedSend, false);
+  assert.equal(lockRegression.sentCountDelta, 0);
+  assert.equal(lockRegression.lockedRight, true);
 
   console.log('E2E_OK');
 }} finally {{

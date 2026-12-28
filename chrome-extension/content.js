@@ -280,8 +280,14 @@
       for (const n of clone.querySelectorAll('mat-icon, svg, [aria-hidden="true"], .material-icons, .material-symbols-outlined, .material-symbols-rounded, .google-symbols')) {
         n.remove();
       }
+      for (const br of clone.querySelectorAll('br')) {
+        br.replaceWith(' ');
+      }
+      for (const b of clone.querySelectorAll('div, p, span, li, section, header')) {
+        b.append(' ');
+      }
     }
-    const txt = (clone.innerText || clone.textContent || '').replace(/\s+/g, ' ').trim();
+    const txt = (clone.textContent || '').replace(/\s+/g, ' ').trim();
     return txt || (el.getAttribute('aria-label') || '').trim();
   }
 
@@ -939,11 +945,62 @@
     }
   }
 
+  function unwrapPickerButton(el) {
+    if (!el) return null;
+    if ((el.tagName || '').toUpperCase() === 'BUTTON') return el;
+    const inner = el.querySelector && el.querySelector('button');
+    if (inner) {
+      if (isVisible(inner) && !isDisabled(inner)) return inner;
+      return null;
+    }
+    return el;
+  }
+
   function findModelPickerButton() {
     for (const el of document.querySelectorAll(MODEL_PICKER_SEL)) {
       if (floatingBarHost && floatingBarHost.contains(el)) continue;
       if (el.closest && el.closest('model-response, user-query, nav, aside, mat-dialog-container, [role="dialog"]')) continue;
-      if (isVisible(el) && !isDisabled(el)) return el;
+      if (!isVisible(el) || isDisabled(el)) continue;
+      const resolved = unwrapPickerButton(el);
+      if (resolved) return resolved;
+    }
+    const baseTarget = parseModelTarget(cachedSettings.modelLockTarget).baseModel;
+    const fallbackSelectors = [
+      'input-container button',
+      'input-area-v2 button',
+      'header button',
+      'top-bar-actions button',
+      'main button[aria-haspopup]',
+      'main button[aria-expanded]',
+    ];
+    for (const sel of fallbackSelectors) {
+      for (const btn of document.querySelectorAll(sel)) {
+        if (!btn || (floatingBarHost && floatingBarHost.contains(btn))) continue;
+        if (!isVisible(btn) || isDisabled(btn)) continue;
+        if (
+          btn.closest
+          && btn.closest(
+            'model-response, user-query, nav, aside, mat-dialog-container, [role="dialog"], '
+            + '[data-test-id*="conversation" i], [data-test-id*="chat-title" i], [data-test-id*="account" i]'
+          )
+        ) {
+          continue;
+        }
+        const hasPopup = btn.hasAttribute('aria-haspopup') || btn.hasAttribute('aria-expanded');
+        if (!hasPopup) continue;
+        const txt = getCleanButtonText(btn);
+        const aria = String(btn.getAttribute('aria-label') || '').trim();
+        const combined = `${txt} ${aria}`.trim();
+        if (!combined || combined.length > 64) continue;
+        if (MODEL_PICKER_FORBIDDEN_RE.test(combined)) continue;
+        if (
+          /(gemini|pro|flash|thinking|思考|模型|mode)/i.test(combined)
+          || (baseTarget && matchesModelName(combined, baseTarget))
+          || Boolean(btn.closest && btn.closest('input-area-v2, input-container, bard-mode-switcher'))
+        ) {
+          return btn;
+        }
+      }
     }
     for (const btn of collectVisibleButtons(document)) {
       if (isDisabled(btn)) continue;
@@ -1258,7 +1315,7 @@
     try {
       if (cachedSettings.modelLockEnabled && cachedSettings.modelLockTarget) {
         const ml = await ensureLockedModel(cachedSettings.modelLockTarget);
-        if (!ml.ok && !isModelHydratingGrace(ml.status)) {
+        if (!ml.ok) {
           flashLockButton(`锁模型失败(${ml.status})`);
           return false;
         }
@@ -1275,7 +1332,7 @@
 
       if (cachedSettings.modelLockEnabled && cachedSettings.modelLockTarget && !isCurrentModelLocked(cachedSettings.modelLockTarget)) {
         const recheck = await ensureLockedModel(cachedSettings.modelLockTarget);
-        if (!recheck.ok && !isModelHydratingGrace(recheck.status)) {
+        if (!recheck.ok) {
           flashLockButton('锁模型漂移已拦截');
           return false;
         }
@@ -1301,7 +1358,7 @@
 
     if (lockModel) {
       const ml = await ensureLockedModel(lockModel);
-      if (!ml.ok && !isModelHydratingGrace(ml.status)) {
+      if (!ml.ok) {
         flashLockButton(`续接锁模型失败(${ml.status})`);
         return false;
       }
@@ -1343,7 +1400,7 @@
 
     if (lockModel && !isCurrentModelLocked(lockModel)) {
       const recheck = await ensureLockedModel(lockModel);
-      if (!recheck.ok && !isModelHydratingGrace(recheck.status)) {
+      if (!recheck.ok) {
         flashLockButton('续接前模型漂移已拦截');
         return false;
       }
@@ -1596,7 +1653,8 @@
       if (ev.key !== 'Enter' || ev.shiftKey || ev.ctrlKey || ev.metaKey || ev.altKey) return;
       if (ev.isComposing || ev.keyCode === 229) return;
       const composer = findVisibleComposer();
-      if (!composer || !composer.contains(ev.target)) return;
+      const path = typeof ev.composedPath === 'function' ? ev.composedPath() : [];
+      if (!composer || (!composer.contains(ev.target) && !path.includes(composer))) return;
       if (isAutoMentionSending) {
         ev.preventDefault();
         ev.stopImmediatePropagation();
@@ -1624,7 +1682,11 @@
     'click',
     (ev) => {
       if (!ev.isTrusted || !settingsLoaded || !cachedSettings.enabled) return;
-      const btn = ev.target && ev.target.closest ? ev.target.closest('button, [role="button"]') : null;
+      const path = typeof ev.composedPath === 'function' ? ev.composedPath() : [];
+      let btn = path.find((n) => n && n.nodeType === 1 && n.matches && n.matches('button, [role="button"]')) || null;
+      if (!btn && ev.target && ev.target.closest) {
+        btn = ev.target.closest('button, [role="button"]');
+      }
       if (!btn || !isVisible(btn) || isDisabled(btn)) return;
       if (!SEND_BTN_RE.test(getAccessibleLabel(btn))) return;
       const composer = findVisibleComposer();
