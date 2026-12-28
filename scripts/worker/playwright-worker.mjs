@@ -147,6 +147,11 @@ async function handleRequest(req) {
         delegateTaskId: taskKey,
         delegatePrompt: req.delegate_prompt ? String(req.delegate_prompt) : '',
         resumeAttemptId: String(req.resume_attempt_id || ''),
+        observePending: (req.observe_pending && typeof req.observe_pending === 'object' && !Array.isArray(req.observe_pending))
+          ? req.observe_pending
+          : Boolean(req.observe_pending),
+        lastFingerprint: String(req.last_fingerprint || ''),
+        lastFingerprintHash: String(req.last_fingerprint_hash || ''),
       });
       respond({ id, ...res });
       return;
@@ -168,7 +173,8 @@ async function handleRequest(req) {
 
     respond({ id, ok: false, reason: `unknown_cmd:${cmd}` });
   } catch (err) {
-    respond({ id, ok: false, reason: 'error', error: String(err?.message || err) });
+    const reason = (err?.code === 'login_in_progress' || err?.code === 'profile_locked') ? err.code : 'error';
+    respond({ id, ok: false, reason, error: String(err?.message || err) });
   }
 }
 

@@ -20,6 +20,25 @@ export const SENTINEL = '[NEED_MCP_RESUME]';
 
 const STOP_BUTTON_RE = /(stop|cancel|停止|中止)/i;
 const SEND_BUTTON_RE = /(send|submit|发送|提交)/i;
+const BLOCKER_PROMPT_RE = /(请先确认|需要你(?:亲自|手动)|人工介入|需要人工|请手动登录|验证码|captcha|2fa|two-factor|please confirm before|need your confirmation|cannot proceed without your)/i;
+const EXPLICIT_RESUME_PROMPT_RE = /(请回复[「"'“]?继续[」"'”]?|回复[「"'“]?继续[」"'”]?以继续|reply\s+["']?continue["']?\s+to\s+resume|please\s+send\s+["']?continue["']?)/i;
+const UNMOUNTED_MCP_RE = /(未挂载|没有挂载|无法调用|需要重新挂载|自动唤醒回合).{0,24}(本地工具|本地\s*mcp|web\s*ai\s*local\s*mcp)|(本地工具|本地\s*mcp|web\s*ai\s*local\s*mcp).{0,24}(未挂载|没有挂载|未连接|无法调用)/i;
+const MODEL_TURN_SEL = 'model-response, [data-turn-role="model"], [data-testid="model-response"], .model-response-text';
+const USER_TURN_SEL = 'user-query, [data-turn-role="user"], [data-testid="user-query"], .user-query-text';
+
+export function hasStandaloneSentinel(nonCodeText) {
+  const text = String(nonCodeText || '').trim();
+  if (!text) return false;
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.replace(/^[>*_~`•\-\s]+|[>*_~`•\-\s]+$/g, '').trim())
+    .filter(Boolean);
+  const tail = lines.slice(-5);
+  if (tail.some((l) => l === SENTINEL)) return true;
+  const joined = tail.join('\n');
+  if (BLOCKER_PROMPT_RE.test(joined)) return false;
+  return EXPLICIT_RESUME_PROMPT_RE.test(joined) || UNMOUNTED_MCP_RE.test(joined);
+}
 const MODEL_PICKER_SEL = [
   '[data-test-id="bard-mode-menu-button"]',
   'bard-mode-switcher button',
@@ -273,6 +292,18 @@ export async function inspectGeminiPage(page) {
       composerFound: false,
       composerText: '',
       convId: extractGeminiConvId(url),
+      modelTurnCount: 0,
+      userTurnCount: 0,
+      lastTurnText: '',
+      hasSentinel: false,
+      fingerprint: '',
+      fingerprintHash: '',
+      progressMeter: {
+        user_turns: 0,
+        model_turns: 0,
+        visible_chars: 0,
+        fingerprint_hash: '',
+      },
     };
   }
 
@@ -291,6 +322,46 @@ export async function inspectGeminiPage(page) {
     .first();
   const needsLogin = await signInControl.isVisible().catch(() => false);
 
+  const turnInfo = await page.evaluate(({ mSel, uSel }) => {
+    const modelNodes = Array.from(document.querySelectorAll(mSel));
+    const userNodes = Array.from(document.querySelectorAll(uSel));
+    const last = modelNodes.length > 0 ? modelNodes[modelNodes.length - 1] : null;
+    const rawText = last ? (last.textContent || '').trim() : '';
+    let nonCode = '';
+    if (last) {
+      const clone = last.cloneNode(true);
+      if (clone instanceof Element) {
+        clone.querySelectorAll('pre, code').forEach((n) => n.remove());
+      }
+      nonCode = (clone.textContent || '').trim();
+    }
+    return {
+      modelTurnCount: modelNodes.length,
+      userTurnCount: userNodes.length,
+      rawText,
+      nonCode,
+    };
+  }, { mSel: MODEL_TURN_SEL, uSel: USER_TURN_SEL }).catch(() => ({
+    modelTurnCount: 0,
+    userTurnCount: 0,
+    rawText: '',
+    nonCode: '',
+  }));
+
+  const hasSentinel = hasStandaloneSentinel(turnInfo.nonCode);
+  const fingerprint = turnInfo.rawText
+    ? `${turnInfo.modelTurnCount}:${turnInfo.rawText.slice(-300)}`
+    : '';
+  const fingerprintHash = fingerprint
+    ? crypto.createHash('sha256').update(fingerprint).digest('hex')
+    : '';
+  const progressMeter = {
+    user_turns: turnInfo.userTurnCount,
+    model_turns: turnInfo.modelTurnCount,
+    visible_chars: turnInfo.rawText.length,
+    fingerprint_hash: fingerprintHash,
+  };
+
   return {
     url,
     needsLogin,
@@ -298,6 +369,13 @@ export async function inspectGeminiPage(page) {
     composerFound: Boolean(composer),
     composerText,
     convId: extractGeminiConvId(url),
+    modelTurnCount: turnInfo.modelTurnCount,
+    userTurnCount: turnInfo.userTurnCount,
+    lastTurnText: turnInfo.rawText,
+    hasSentinel,
+    fingerprint,
+    fingerprintHash,
+    progressMeter,
   };
 }
 
@@ -496,10 +574,14 @@ export async function performResume(pool, {
   delegateTaskId = '',
   delegatePrompt = '',
   resumeAttemptId = '',
+  observePending = false,
+  lastFingerprint = '',
+  lastFingerprintHash = '',
 } = {}) {
   const checked = validateTargetUrl(url, ['gemini.google.com']);
   if (!checked.ok) return { ok: false, reason: checked.reason, url: checked.url, accountId };
   const cleanUrl = checked.url;
+  const expectedConvId = extractGeminiConvId(cleanUrl);
 
   const tabKey = String(delegateTaskId || '').trim();
   const existingTab = tabKey ? pool.delegateTabs.get(tabKey) : null;
@@ -526,8 +608,38 @@ export async function performResume(pool, {
         ownedPage = false;
       }
     };
+    const isLiveTab = () => Boolean(tabKey && pool.delegateTabs.has(tabKey));
 
     await page.waitForSelector('[role="textbox"], textarea, button', { timeout: 10_000 }).catch(() => {});
+
+    // Guard against bare /app redirect (wrong account or deleted conversation)
+    if (expectedConvId && !LOGIN_HOST_RE.test(page.url()) && !extractGeminiConvId(page.url())) {
+      await page.goto(cleanUrl, { waitUntil: 'domcontentloaded', timeout: 20_000 }).catch(() => {});
+      await page.waitForSelector('[role="textbox"], textarea, button', { timeout: 6000 }).catch(() => {});
+      if (!LOGIN_HOST_RE.test(page.url()) && !extractGeminiConvId(page.url())) {
+        return {
+          ok: false,
+          reason: 'wrong_account_or_missing',
+          url: page.url(),
+          accountId,
+          live_tab: isLiveTab(),
+        };
+      }
+    }
+
+    // Guard against unexpected conversation switch
+    const curConvId = extractGeminiConvId(page.url());
+    if (expectedConvId && curConvId && curConvId !== expectedConvId) {
+      return {
+        ok: false,
+        reason: 'conversation_changed',
+        url: page.url(),
+        convId: curConvId,
+        expectedConvId,
+        accountId,
+        live_tab: isLiveTab(),
+      };
+    }
 
     const approved = await tryAutoApprove(page);
     if (approved) {
@@ -539,20 +651,123 @@ export async function performResume(pool, {
         url: page.url(),
         accountId,
         resumeAttemptId,
+        live_tab: isLiveTab(),
       };
     }
 
     const snap = await inspectGeminiPage(page);
     if (snap.needsLogin) {
-      return { ok: false, reason: 'auth_required', needs_human: true, url: snap.url, accountId };
+      return { ok: false, reason: 'auth_required', needs_human: true, url: snap.url, accountId, live_tab: isLiveTab() };
     }
+
+    // Pending-submit observation mode: confirm whether a prior ambiguous submit actually started
+    if (observePending) {
+      const pendingObj = (observePending && typeof observePending === 'object' && !Array.isArray(observePending))
+        ? observePending
+        : null;
+      const pendingUserTurns = pendingObj && Number.isFinite(Number(pendingObj.user_turns))
+        ? Number(pendingObj.user_turns)
+        : 0;
+      const pendingFpHash = pendingObj && typeof pendingObj.fingerprint_hash === 'string'
+        ? pendingObj.fingerprint_hash
+        : '';
+      const observed = Boolean(
+        snap.generating
+        || (pendingUserTurns > 0 && snap.userTurnCount > pendingUserTurns)
+        || (pendingFpHash && snap.fingerprintHash && snap.fingerprintHash !== pendingFpHash)
+        || (lastFingerprint && snap.fingerprint && snap.fingerprint !== lastFingerprint)
+        || (lastFingerprintHash && snap.fingerprintHash && snap.fingerprintHash !== lastFingerprintHash)
+      );
+      if (observed) {
+        await pinIfDelegate();
+        return {
+          ok: true,
+          reason: 'resume_observed',
+          action: 'resume_observed',
+          url: snap.url,
+          convId: snap.convId,
+          accountId,
+          live_tab: isLiveTab(),
+          progress_meter: snap.progressMeter,
+          ...(pendingObj ? { resume_attempt: pendingObj } : {}),
+        };
+      }
+      return {
+        ok: false,
+        reason: 'submit_observation_pending',
+        url: snap.url,
+        convId: snap.convId,
+        accountId,
+        live_tab: isLiveTab(),
+        progress_meter: snap.progressMeter,
+      };
+    }
+
     if (snap.generating) {
       await pinIfDelegate();
-      return { ok: true, reason: 'still_generating', action: 'still_generating', url: snap.url, accountId };
+      return {
+        ok: true,
+        reason: 'still_generating',
+        action: 'still_generating',
+        url: snap.url,
+        accountId,
+        live_tab: isLiveTab(),
+        progress_meter: snap.progressMeter,
+      };
     }
     if (pollMode) {
       if (snap.composerFound) await pinIfDelegate();
-      return { ok: true, reason: 'idle', action: 'poll_idle', url: snap.url, accountId, composerFound: snap.composerFound };
+      return {
+        ok: true,
+        reason: 'idle',
+        action: 'poll_idle',
+        url: snap.url,
+        accountId,
+        composerFound: snap.composerFound,
+        live_tab: isLiveTab(),
+        progress_meter: snap.progressMeter,
+      };
+    }
+
+    const isDelegateNudge = Boolean(delegatePrompt);
+    if (!isDelegateNudge) {
+      if (
+        (lastFingerprint && snap.fingerprint && snap.fingerprint === lastFingerprint)
+        || (lastFingerprintHash && snap.fingerprintHash && snap.fingerprintHash === lastFingerprintHash)
+      ) {
+        return {
+          ok: true,
+          reason: 'already_resumed',
+          action: 'already_resumed',
+          url: snap.url,
+          convId: snap.convId,
+          accountId,
+          live_tab: isLiveTab(),
+          progress_meter: snap.progressMeter,
+        };
+      }
+      if (snap.composerText.length > 0) {
+        return {
+          ok: false,
+          reason: 'draft_present',
+          url: snap.url,
+          convId: snap.convId,
+          accountId,
+          live_tab: isLiveTab(),
+          progress_meter: snap.progressMeter,
+        };
+      }
+      if (!snap.hasSentinel) {
+        return {
+          ok: false,
+          reason: 'no_sentinel',
+          url: snap.url,
+          convId: snap.convId,
+          accountId,
+          live_tab: isLiveTab(),
+          progress_meter: snap.progressMeter,
+        };
+      }
     }
 
     if (lockModel) {
@@ -566,16 +781,18 @@ export async function performResume(pool, {
           modelLock: ml,
           url: snap.url,
           accountId,
+          live_tab: isLiveTab(),
+          progress_meter: snap.progressMeter,
         };
       }
     }
 
     const composer = await findVisibleComposer(page);
     if (!composer) {
-      return { ok: false, reason: 'no_composer', url: snap.url, accountId };
+      return { ok: false, reason: 'no_composer', url: snap.url, accountId, live_tab: isLiveTab() };
     }
 
-    const isDelegateNudge = Boolean(delegatePrompt);
+    const preUserTurns = snap.userTurnCount;
     const promptToSend = String(delegatePrompt || `@${APP_MENTION_NAME} 继续`).trim();
     const mentionPrefix = `@${APP_MENTION_NAME}`;
     if (promptToSend.toLowerCase().startsWith(mentionPrefix.toLowerCase())) {
@@ -584,16 +801,50 @@ export async function performResume(pool, {
     } else {
       await submitComposerText(page, composer, promptToSend);
     }
-    await pinIfDelegate();
+
+    // Confirm post-send submission (composer cleared OR generating started OR user turns increased)
+    let confirmed = false;
+    const confirmDeadline = Date.now() + 2500;
+    while (Date.now() < confirmDeadline) {
+      const post = await inspectGeminiPage(page);
+      if (post.generating || post.userTurnCount > preUserTurns || post.composerText.length === 0) {
+        confirmed = true;
+        break;
+      }
+      await page.waitForTimeout(200);
+    }
     const attemptKind = isDelegateNudge ? 'nudge' : 'sentinel';
-    const userTurnCount = await page.evaluate(() => {
-      const nodes = document.querySelectorAll('user-query, [data-turn-role="user"], [data-testid="user-query"], .user-query-text');
-      return nodes.length;
-    }).catch(() => 0);
-    const fingerprintHash = crypto
+    const fingerprintHash = snap.fingerprintHash || crypto
       .createHash('sha256')
       .update(`${attemptKind}:${promptToSend.replace(/\s+/g, ' ').trim()}`)
       .digest('hex');
+    if (!confirmed) {
+      return {
+        ok: false,
+        reason: 'submit_unconfirmed',
+        submission_state: 'ambiguous',
+        url: page.url(),
+        convId: extractGeminiConvId(page.url()),
+        accountId,
+        resumeAttemptId,
+        live_tab: isLiveTab(),
+        progress_meter: snap.progressMeter,
+        ...(resumeAttemptId
+          ? {
+            resume_attempt: {
+              id: resumeAttemptId,
+              kind: attemptKind,
+              user_turns: Math.max(1, Number(preUserTurns) || 1),
+              fingerprint_hash: fingerprintHash,
+              created_at: Math.floor(Date.now() / 1000),
+            },
+          }
+          : {}),
+      };
+    }
+
+    await pinIfDelegate();
+    const userTurnCount = await page.evaluate((uSel) => document.querySelectorAll(uSel).length, USER_TURN_SEL).catch(() => 0);
     return {
       ok: true,
       reason: isDelegateNudge ? 'delegate_nudged' : 'resumed',
@@ -602,6 +853,9 @@ export async function performResume(pool, {
       convId: extractGeminiConvId(page.url()),
       accountId,
       resumeAttemptId,
+      live_tab: isLiveTab(),
+      progress_meter: snap.progressMeter,
+      ...(snap.fingerprint ? { fingerprint: snap.fingerprint, fingerprint_hash: snap.fingerprintHash } : {}),
       ...(resumeAttemptId
         ? {
           resume_attempt: {
@@ -716,11 +970,65 @@ export async function dispatchDelegateTask(pool, {
       }
     }
 
-    const safeFiles = validateSafeAttachments(attachments);
+    // Fail closed if any requested attachment inside allowed roots does not exist on disk
+    const rawAttachments = Array.isArray(attachments) ? attachments.filter((a) => String(a || '').trim()) : [];
+    const allowedRoots = resolveAllowedAttachmentRoots();
+    for (const rawAtt of rawAttachments) {
+      const p = path.resolve(String(rawAtt).trim());
+      const normP = p.replace(/^\/(tmp|var)\//, '/private/$1/');
+      const inAllowedRoot = allowedRoots.some((root) => (
+        p === root || p.startsWith(root + path.sep) || normP === root || normP.startsWith(root + path.sep)
+      ));
+      if (inAllowedRoot && !fs.existsSync(p)) {
+        return {
+          ok: false,
+          reason: 'attachment_missing',
+          submission_state: 'not_sent',
+          missingAttachment: String(rawAtt),
+          url: page.url(),
+          chatUrl: page.url(),
+          accountId,
+        };
+      }
+    }
+
+    const safeFiles = validateSafeAttachments(rawAttachments);
     if (safeFiles.length > 0) {
-      const fileInput = page.locator('input[type="file"]').first();
-      if ((await fileInput.count().catch(() => 0)) > 0) {
-        await fileInput.setInputFiles(safeFiles);
+      let fileInput = page.locator('input[type="file"]').first();
+      if ((await fileInput.count().catch(() => 0)) === 0) {
+        const uploadTrigger = page.locator(
+          'button[aria-label*="upload" i], button[aria-label*="attach" i], button[aria-label*="add file" i], button[aria-label*="添加"], button[aria-label*="上传"]'
+        ).first();
+        if (await uploadTrigger.isVisible().catch(() => false)) {
+          await uploadTrigger.click({ timeout: 2500 }).catch(() => {});
+          await page.waitForTimeout(350);
+          fileInput = page.locator('input[type="file"]').first();
+        }
+      }
+      if ((await fileInput.count().catch(() => 0)) === 0) {
+        return {
+          ok: false,
+          reason: 'attach_input_not_found',
+          submission_state: 'not_sent',
+          url: page.url(),
+          chatUrl: page.url(),
+          accountId,
+        };
+      }
+      await fileInput.setInputFiles(safeFiles);
+      // Wait up to 15s for upload progress spinners inside input area to clear
+      const uploadDeadline = Date.now() + 15_000;
+      while (Date.now() < uploadDeadline) {
+        const uploading = await page.evaluate(() => {
+          const sels = 'input-area-v2 mat-progress-spinner, input-area-v2 [role="progressbar"], input-container mat-progress-spinner, input-container [role="progressbar"]';
+          return Array.from(document.querySelectorAll(sels)).some((el) => {
+            const st = window.getComputedStyle(el);
+            const r = el.getBoundingClientRect();
+            return st && st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+          });
+        }).catch(() => false);
+        if (!uploading) break;
+        await page.waitForTimeout(250);
       }
     }
 
@@ -729,12 +1037,80 @@ export async function dispatchDelegateTask(pool, {
       return { ok: false, reason: 'no_composer', submission_state: 'not_sent', url: page.url(), chatUrl: page.url(), accountId };
     }
 
-    await insertMentionAndPrompt(page, composer, mention, promptText);
+    // Insert mention + prompt, verify taskId is present when expected before clicking Send
+    const cleanMention = String(mention || '').trim();
+    const cleanPrompt = String(promptText || '').trim();
+    await composer.click({ timeout: 4000 });
+    const tagName = await composer.evaluate((el) => el.tagName.toLowerCase()).catch(() => 'div');
+    if (!cleanMention || tagName === 'textarea' || tagName === 'input') {
+      const fullText = cleanMention ? `@${cleanMention} ${cleanPrompt}`.trim() : cleanPrompt;
+      await _fastInsertText(page, composer, fullText, { replace: true });
+    } else {
+      const selectAllKey = process.platform === 'darwin' ? 'Meta+A' : 'Control+A';
+      await page.keyboard.press(selectAllKey).catch(() => {});
+      await page.keyboard.press('Backspace').catch(() => {});
+      const words = cleanMention.split(/\s+/).filter(Boolean);
+      const firstWord = words[0] || cleanMention;
+      await page.keyboard.type(`@${firstWord}`, { delay: 25 });
+      const targetRe = new RegExp(cleanMention.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      const mentionOption = page
+        .locator('[role="listbox"] [role="option"], .mat-mdc-option, .cdk-overlay-container [role="option"]')
+        .filter({ hasText: targetRe })
+        .first();
+      try {
+        await mentionOption.waitFor({ state: 'visible', timeout: 2500 });
+        await mentionOption.click({ timeout: 2500 });
+      } catch {
+        const rest = words.slice(1).join(' ');
+        if (rest) await page.keyboard.insertText(` ${rest}`);
+      }
+      if (cleanPrompt) {
+        await _fastInsertText(page, composer, ` ${cleanPrompt}`, { replace: false });
+      }
+    }
 
-    await page.waitForURL(/\/app\/[A-Za-z0-9_-]+/, { timeout: 15_000 }).catch(() => {});
+    if (taskId && cleanPrompt.includes(String(taskId))) {
+      const insertedText = (await composer.innerText().catch(() => '')) || (await composer.inputValue().catch(() => ''));
+      if (!insertedText.includes(String(taskId))) {
+        return {
+          ok: false,
+          reason: 'prompt_not_inserted',
+          submission_state: 'not_sent',
+          url: page.url(),
+          chatUrl: page.url(),
+          accountId,
+        };
+      }
+    }
+
+    const sendBtn = page.getByRole('button', { name: SEND_BUTTON_RE }).first();
+    if (await sendBtn.isVisible().catch(() => false) && !(await sendBtn.isDisabled().catch(() => true))) {
+      await sendBtn.click({ timeout: 4000 });
+    } else {
+      await composer.press('Enter');
+    }
+
+    // Extended wait (up to 20s) for concrete /app/<id> URL
+    await page.waitForURL(/\/app\/[A-Za-z0-9_-]+/, { timeout: 20_000 }).catch(() => {});
     const finalUrl = page.url();
     const convId = extractGeminiConvId(finalUrl);
     if (!convId) {
+      const postSnap = await inspectGeminiPage(page);
+      if (!postSnap.generating && postSnap.composerText.length > 0) {
+        // Bounce-back draft still in composer without generating -> clear draft and classify as not_sent
+        await _fastInsertText(page, composer, '', { replace: true }).catch(() => {});
+        return {
+          ok: false,
+          reason: 'not_sent',
+          submission_state: 'not_sent',
+          url: finalUrl,
+          chatUrl: finalUrl,
+          accountId,
+          attachedCount: safeFiles.length,
+          attachmentsCount: safeFiles.length,
+          modelLock,
+        };
+      }
       return {
         ok: false,
         reason: 'no_concrete_chat_url',
@@ -794,38 +1170,61 @@ export async function deleteGeminiChat(pool, { url = '', accountId = 'acct-1' } 
       const sideToggle = page.locator(
         'button[data-test-id="side-nav-sparkle-button"], button[data-test-id="side-nav-menu-button"], button[aria-label*="主菜单"], button[aria-label*="主選單"], button[aria-label*="Main menu" i]'
       ).first();
-      const hasLinks = await page.locator('a[href*="/app/"]').count().catch(() => 0);
-      if (hasLinks === 0 && (await sideToggle.isVisible().catch(() => false))) {
+      const hasLinksNow = await page.locator('a[href*="/app/"]').count().catch(() => 0);
+      if (hasLinksNow === 0 && (await sideToggle.isVisible().catch(() => false))) {
         await sideToggle.click({ timeout: 2500 }).catch(() => {});
-        await page.waitForTimeout(600);
+      }
+
+      // Wait up to 12s for sidebar links to hydrate (avoid false not_found on slow loads)
+      let sidebarHydrated = false;
+      const hydrateDeadline = Date.now() + 12_000;
+      while (Date.now() < hydrateDeadline) {
+        const count = await page.evaluate(() => {
+          return Array.from(document.querySelectorAll('a[href*="/app/"]')).filter((a) => {
+            if (a.closest('main')) return false;
+            const r = a.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 && r.left < 360;
+          }).length;
+        }).catch(() => 0);
+        if (count > 0) {
+          sidebarHydrated = true;
+          break;
+        }
+        await page.waitForTimeout(300);
+      }
+      if (!sidebarHydrated) {
+        return { ok: false, deleted: false, reason: 'sidebar_not_loaded', chatId: targetId, convId: targetId, accountId };
       }
 
       // Locate exact target conversation in sidebar (<360px, outside main) with up to 3 scroll steps
       const found = await page.evaluate(async (tid) => {
         const pathRe = new RegExp(`^(?:/u/\\d+)?/app/${tid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`);
-        const findLink = () => {
+        const findMatchingLinks = () => {
+          const hits = [];
           for (const a of document.querySelectorAll('a[href*="/app/"]')) {
             if (a.closest('main')) continue;
             const r = a.getBoundingClientRect();
             if (r.width <= 0 || r.height <= 0 || r.left >= 360) continue;
             try {
               const p = new URL(a.href, location.origin).pathname;
-              if (pathRe.test(p)) return a;
+              if (pathRe.test(p)) hits.push(a);
             } catch {}
           }
-          return null;
+          return hits;
         };
         const scroller = document.querySelector(
           'bard-sidenav infinite-scroller, bard-sidenav .overflow-container, side-navigation-v2 infinite-scroller, side-navigation-v2 .overflow-container, [data-test-id="overflow-container"]'
         );
-        let link = findLink();
-        for (let step = 0; !link && scroller && step < 3; step += 1) {
+        let links = findMatchingLinks();
+        for (let step = 0; links.length === 0 && scroller && step < 3; step += 1) {
           scroller.scrollTop += 600;
           await new Promise((r) => setTimeout(r, 350));
-          link = findLink();
+          links = findMatchingLinks();
         }
-        if (!link) return { found: false };
-        const row = link.closest('[data-test-id="conversation"], gem-nav-list-item, li, div') || link.parentElement;
+        if (links.length === 0) return { found: false };
+        const rows = Array.from(new Set(links.map((l) => l.closest('[data-test-id="conversation"], gem-nav-list-item, li, div') || l.parentElement)));
+        if (rows.length > 1) return { found: true, ambiguous: true };
+        const row = rows[0];
         const rowText = (row?.innerText || '') + ' ' + (row?.getAttribute('aria-label') || '');
         const pinned = Boolean(
           row?.querySelector('[data-test-id*="pin"], [aria-label*="Pinned" i], [aria-label*="已固定"], [aria-label*="已置顶"]')
@@ -845,11 +1244,24 @@ export async function deleteGeminiChat(pool, { url = '', accountId = 'acct-1' } 
       if (!found.found) {
         return { ok: false, deleted: false, reason: 'not_found', chatId: targetId, convId: targetId, accountId };
       }
+      if (found.ambiguous) {
+        return { ok: false, deleted: false, reason: 'ambiguous_row', chatId: targetId, convId: targetId, accountId };
+      }
       if (found.pinned) {
-        return { ok: false, deleted: false, reason: 'pinned_protected', chatId: targetId, convId: targetId, accountId };
+        return { ok: false, deleted: false, reason: 'chat_pinned', chatId: targetId, convId: targetId, accountId };
       }
       if (!found.clickedMenu) {
         return { ok: false, deleted: false, reason: 'menu_not_found', chatId: targetId, convId: targetId, accountId };
+      }
+
+      // Menu-level Unpin / 取消置顶 guard
+      await page.waitForTimeout(200);
+      const unpinItem = page.getByRole('menuitem', { name: /(unpin|取消置顶|取消固定)/i })
+        .or(page.getByRole('button', { name: /(unpin|取消置顶|取消固定)/i }))
+        .first();
+      if (await unpinItem.isVisible().catch(() => false)) {
+        await page.keyboard.press('Escape').catch(() => {});
+        return { ok: false, deleted: false, reason: 'chat_pinned', chatId: targetId, convId: targetId, accountId };
       }
     } else {
       const moreBtn = page.getByRole('button', { name: /(more|options|更多|选项)/i }).first();
@@ -863,9 +1275,43 @@ export async function deleteGeminiChat(pool, { url = '', accountId = 'acct-1' } 
     await deleteItem.waitFor({ state: 'visible', timeout: 5000 });
     await deleteItem.click({ timeout: 3000 });
 
-    const confirmBtn = page.getByRole('button', { name: /(delete|confirm|删除|确认)/i }).last();
-    await confirmBtn.waitFor({ state: 'visible', timeout: 5000 });
-    await confirmBtn.click({ timeout: 3000 });
+    // Scope confirmation click strictly to Delete chat / 删除对话 dialog when real Gemini
+    if (isRealGemini) {
+      const deleteDialog = page.locator('mat-dialog-container, [role="dialog"], [role="alertdialog"]')
+        .filter({ hasText: /(delete chat|delete conversation|删除对话|删除会话)/i })
+        .first();
+      await deleteDialog.waitFor({ state: 'visible', timeout: 5000 });
+      const confirmBtn = deleteDialog.getByRole('button', { name: /(delete|confirm|删除|确认)/i }).last();
+      await confirmBtn.waitFor({ state: 'visible', timeout: 5000 });
+      await confirmBtn.click({ timeout: 3000 });
+
+      // Verify target conversation link disappears from sidebar (matching discovery visibility/sidebar filter)
+      let disappeared = false;
+      const verifyDeadline = Date.now() + 5000;
+      while (Date.now() < verifyDeadline) {
+        const stillPresent = await page.evaluate((tid) => {
+          const pathRe = new RegExp(`^(?:/u/\\d+)?/app/${tid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`);
+          return Array.from(document.querySelectorAll('a[href*="/app/"]')).some((a) => {
+            if (a.closest('main')) return false;
+            const r = a.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0 || r.left >= 360) return false;
+            try { return pathRe.test(new URL(a.href, location.origin).pathname); } catch { return false; }
+          });
+        }, targetId).catch(() => false);
+        if (!stillPresent) {
+          disappeared = true;
+          break;
+        }
+        await page.waitForTimeout(250);
+      }
+      if (!disappeared) {
+        return { ok: false, deleted: false, reason: 'delete_unconfirmed', chatId: targetId, convId: targetId, accountId };
+      }
+    } else {
+      const confirmBtn = page.getByRole('button', { name: /(delete|confirm|删除|确认)/i }).last();
+      await confirmBtn.waitFor({ state: 'visible', timeout: 5000 });
+      await confirmBtn.click({ timeout: 3000 });
+    }
 
     return { ok: true, deleted: true, chatId: targetId, convId: targetId, accountId };
   } catch (err) {

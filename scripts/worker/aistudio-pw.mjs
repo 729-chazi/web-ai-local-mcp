@@ -12,6 +12,8 @@ import { validateSafeAttachments, validateTargetUrl } from './gemini-pw.mjs';
 
 const AISTUDIO_URL = 'https://aistudio.google.com/prompts/new_chat';
 const LOGIN_HOST_RE = /accounts\.google\.com/i;
+const MEDIA_TERMS_RE = /(terms of service|media terms|additional terms|generative ai|服务条款|使用条款|条款和条件)/i;
+const API_MONITOR_URL_RE = /(GenerateAccessToken|GenerateContent|StreamGenerateContent|alkalimakersuite|generativelanguage)/i;
 const QUOTA_RE = /(quota|rate limit|resource exhausted|limit exceeded|too many requests|超出配额|额度已用完|今日额度|请求过于频繁|每日限额|配额|请求过多|\b429\b)/i;
 const PERMISSION_RE = /(permission denied|not authorized|access denied|login required|权限遭拒|没有权限)/i;
 const INTERNAL_ERROR_RE = /^(?:an internal error has occurred|internal server error|发生内部错误|内部错误)(?:[.!。！]|$)/i;
@@ -190,13 +192,16 @@ export class AiStudioSessionManager {
     }, MODEL_PICKER_SEL).catch(() => '');
   }
 
-  async _selectModel(page, model) {
+  async _selectModel(page, model, { failClosedIfMissing = false } = {}) {
     const target = String(model || '').trim();
     if (!target || target.toLowerCase() === 'auto' || target.toLowerCase() === 'default') {
       return { ok: true, skipped: true, observed: await this._readModelLabel(page) };
     }
     const picker = page.locator(MODEL_PICKER_SEL).first();
     if (!(await picker.isVisible().catch(() => false))) {
+      if (failClosedIfMissing) {
+        return { ok: false, reason: 'model_not_set', observed: '' };
+      }
       return { ok: true, skipped: true, observed: '' };
     }
     const before = await this._readModelLabel(page);
@@ -249,11 +254,14 @@ export class AiStudioSessionManager {
     return { ok: false, reason: 'model_not_set', observed: finalLabel };
   }
 
-  async _selectThinking(page, thinking) {
+  async _selectThinking(page, thinking, { failClosedIfMissing = false } = {}) {
     const aliases = _thinkingAliases(thinking);
     if (aliases.length === 0) return { ok: true, skipped: true };
     const trigger = page.locator(THINKING_SELECT_SEL).first();
     if (!(await trigger.isVisible().catch(() => false))) {
+      if (failClosedIfMissing) {
+        return { ok: false, reason: 'thinking_not_set', observed: '' };
+      }
       return { ok: true, skipped: true };
     }
     const readVal = async () => (
@@ -645,13 +653,23 @@ export class AiStudioSessionManager {
   }
 
   async _dismissOverlays(page) {
+    const ackMediaTerms = _envBool('MCP_AISTUDIO_ACK_MEDIA_TERMS', false);
     const backdrop = page.locator('.cdk-overlay-backdrop-showing');
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const hasBackdrop = await backdrop.first().isVisible().catch(() => false);
       const dialog = page.locator('mat-dialog-container, [role="dialog"]').first();
       const hasDialog = await dialog.isVisible().catch(() => false);
-      if (!hasBackdrop && !hasDialog) return;
+      if (!hasBackdrop && !hasDialog) return { ok: true };
       if (hasDialog) {
+        const dlgText = ((await dialog.innerText().catch(() => '')) || '').trim();
+        if (MEDIA_TERMS_RE.test(dlgText) && !ackMediaTerms) {
+          return {
+            ok: false,
+            reason: 'media_terms_required',
+            needs_human: true,
+            error: 'AI Studio requires accepting Terms of Service / Media Terms (set MCP_AISTUDIO_ACK_MEDIA_TERMS=1 or accept manually)',
+          };
+        }
         const dismissBtn = dialog.locator('button').filter({
           hasText: /^(got it|dismiss|close|continue|accept|agree|ok|not now|skip|知道了|关闭|继续|同意|跳过|以后再说)$/i,
         }).first();
@@ -670,74 +688,121 @@ export class AiStudioSessionManager {
       }
       await page.waitForTimeout(350);
     }
+    return { ok: true };
   }
 
   async _sendPromptOnPage(page, promptText, attachments = [], timeoutMs = 180_000) {
-    const safeFiles = validateSafeAttachments(attachments);
-    if (safeFiles.length > 0) {
-      const fileInput = page.locator('input[type="file"]').first();
-      if ((await fileInput.count().catch(() => 0)) > 0) {
-        await fileInput.setInputFiles(safeFiles);
-      }
-    }
-
-    const preSnap = await this._readLatestModelTurn(page, -1);
-    const preCount = preSnap.count;
-
-    const textbox = await this._findComposer(page, 15_000);
-    await this._dismissOverlays(page);
-    await textbox.click({ timeout: 4000 });
-
-    const tagName = await textbox.evaluate((el) => el.tagName.toLowerCase()).catch(() => 'textarea');
-    if (tagName === 'textarea' || tagName === 'input') {
-      // Fast native setter avoids Playwright locator.fill() 30s timeout on 200KB+ review bundles in Angular cdkTextareaAutosize
-      await textbox.evaluate((el, val) => {
-        const proto = el.tagName.toLowerCase() === 'textarea'
-          ? window.HTMLTextAreaElement.prototype
-          : window.HTMLInputElement.prototype;
-        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-        if (setter) {
-          setter.call(el, val);
-        } else {
-          el.value = val;
+    const httpErrors = [];
+    const onResponse = (resp) => {
+      try {
+        const status = resp.status();
+        const rUrl = resp.url();
+        if ((status === 401 || status === 403 || status === 429) && API_MONITOR_URL_RE.test(rUrl)) {
+          httpErrors.push({ status, url: rUrl, at: Date.now() });
         }
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-        el.dispatchEvent(new Event('change', { bubbles: true }));
-      }, promptText);
-    } else if (promptText.length > 4000) {
-      await textbox.evaluate((el, val) => {
-        el.focus();
-        el.textContent = val;
-        el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: val }));
-      }, promptText);
-    } else {
-      const selectAllKey = process.platform === 'darwin' ? 'Meta+A' : 'Control+A';
-      await page.keyboard.press(selectAllKey).catch(() => {});
-      await page.keyboard.press('Backspace').catch(() => {});
-      await page.keyboard.insertText(promptText);
-    }
-
-    // Small settle so Angular enables the Run button after input event
-    await page.waitForTimeout(200);
-
-    let clicked = false;
-    const primaryRun = page.locator(RUN_BTN_SEL).first();
-    if (await primaryRun.isVisible().catch(() => false) && !(await primaryRun.isDisabled({ timeout: 1000 }).catch(() => true))) {
-      await primaryRun.click({ timeout: 4000 });
-      clicked = true;
-    } else {
-      const roleRun = page.getByRole('button', { name: RUN_BTN_RE }).first();
-      if (await roleRun.isVisible().catch(() => false) && !(await roleRun.isDisabled({ timeout: 1000 }).catch(() => true))) {
-        await roleRun.click({ timeout: 4000 });
-        clicked = true;
+      } catch {}
+    };
+    page.on('response', onResponse);
+    try {
+      const safeFiles = validateSafeAttachments(attachments);
+      if (safeFiles.length > 0) {
+        const fileInput = page.locator('input[type="file"]').first();
+        if ((await fileInput.count().catch(() => 0)) > 0) {
+          await fileInput.setInputFiles(safeFiles);
+        }
       }
-    }
-    if (!clicked) {
-      await page.keyboard.press(process.platform === 'darwin' ? 'Meta+Enter' : 'Control+Enter');
-    }
 
-    const res = await this._waitForTurnReply(page, preCount, timeoutMs);
-    return { ...res, attachedCount: safeFiles.length, url: page.url() };
+      const preSnap = await this._readLatestModelTurn(page, -1);
+      const preCount = preSnap.count;
+
+      const textbox = await this._findComposer(page, 15_000);
+      const overlayRes = await this._dismissOverlays(page);
+      if (!overlayRes.ok) {
+        return {
+          ...overlayRes,
+          reply: '',
+          text: '',
+          submission_state: 'not_sent',
+          failure_stage: 'auth',
+          attachedCount: safeFiles.length,
+          url: page.url(),
+        };
+      }
+      await textbox.click({ timeout: 4000 });
+
+      const tagName = await textbox.evaluate((el) => el.tagName.toLowerCase()).catch(() => 'textarea');
+      if (tagName === 'textarea' || tagName === 'input') {
+        // Fast native setter avoids Playwright locator.fill() 30s timeout on 200KB+ review bundles in Angular cdkTextareaAutosize
+        await textbox.evaluate((el, val) => {
+          const proto = el.tagName.toLowerCase() === 'textarea'
+            ? window.HTMLTextAreaElement.prototype
+            : window.HTMLInputElement.prototype;
+          const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+          if (setter) {
+            setter.call(el, val);
+          } else {
+            el.value = val;
+          }
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+        }, promptText);
+      } else if (promptText.length > 4000) {
+        await textbox.evaluate((el, val) => {
+          el.focus();
+          el.textContent = val;
+          el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: val }));
+        }, promptText);
+      } else {
+        const selectAllKey = process.platform === 'darwin' ? 'Meta+A' : 'Control+A';
+        await page.keyboard.press(selectAllKey).catch(() => {});
+        await page.keyboard.press('Backspace').catch(() => {});
+        await page.keyboard.insertText(promptText);
+      }
+
+      // Small settle so Angular enables the Run button after input event
+      await page.waitForTimeout(200);
+
+      let clicked = false;
+      const primaryRun = page.locator(RUN_BTN_SEL).first();
+      if (await primaryRun.isVisible().catch(() => false) && !(await primaryRun.isDisabled({ timeout: 1000 }).catch(() => true))) {
+        await primaryRun.click({ timeout: 4000 });
+        clicked = true;
+      } else {
+        const roleRun = page.getByRole('button', { name: RUN_BTN_RE }).first();
+        if (await roleRun.isVisible().catch(() => false) && !(await roleRun.isDisabled({ timeout: 1000 }).catch(() => true))) {
+          await roleRun.click({ timeout: 4000 });
+          clicked = true;
+        }
+      }
+      if (!clicked) {
+        await page.keyboard.press(process.platform === 'darwin' ? 'Meta+Enter' : 'Control+Enter');
+      }
+
+      let res = await this._waitForTurnReply(page, preCount, timeoutMs);
+      if (!res.ok && httpErrors.length > 0 && !res.partial_reply) {
+        const lastHttp = httpErrors[httpErrors.length - 1];
+        if (lastHttp.status === 429 && res.reason !== 'quota_exceeded') {
+          res = {
+            ...res,
+            reason: 'quota_exceeded',
+            error: `AI Studio HTTP 429 quota/rate limit (${lastHttp.url})`,
+            submission_state: 'rejected',
+            http_status: 429,
+          };
+        } else if ((lastHttp.status === 401 || lastHttp.status === 403) && res.reason !== 'permission_denied') {
+          res = {
+            ...res,
+            reason: 'permission_denied',
+            error: `AI Studio HTTP ${lastHttp.status} permission denied (${lastHttp.url})`,
+            submission_state: 'rejected',
+            http_status: lastHttp.status,
+          };
+        }
+      }
+      return { ...res, attachedCount: safeFiles.length, url: page.url() };
+    } finally {
+      page.off('response', onResponse);
+    }
   }
 
   async runWeb(pool, {
@@ -749,15 +814,25 @@ export class AiStudioSessionManager {
     timeoutMs = 180_000,
     keepSession = false,
     baseUrl = AISTUDIO_URL,
+    _retriedPermission = false,
   } = {}) {
     const checked = validateTargetUrl(baseUrl, ['aistudio.google.com']);
     if (!checked.ok) {
-      return { ok: false, reason: checked.reason, submission_state: 'not_sent', failure_stage: 'navigation', accountId };
+      return { ok: false, reason: checked.reason, submission_state: 'not_sent', failure_stage: 'navigation', accountId, account_id: accountId };
     }
+    const isRealAiStudio = /aistudio\.google\.com/i.test(checked.url);
     const { page, entry } = await pool.openIsolatedPage(accountId);
     let keptSid = '';
+    let shouldRestartRetry = false;
     try {
       await page.goto(checked.url, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+      // 8s auth_required redirect debounce: allow Google SSO cookie auto-redirect to settle
+      if (LOGIN_HOST_RE.test(page.url())) {
+        const authDeadline = Date.now() + 8000;
+        while (Date.now() < authDeadline && LOGIN_HOST_RE.test(page.url())) {
+          await page.waitForTimeout(500);
+        }
+      }
       if (LOGIN_HOST_RE.test(page.url())) {
         return {
           ok: false,
@@ -768,16 +843,27 @@ export class AiStudioSessionManager {
           failure_stage: 'auth',
           url: page.url(),
           accountId,
+          account_id: accountId,
         };
       }
-      if (/aistudio\.google\.com/i.test(checked.url)) {
+      if (isRealAiStudio) {
         // Wait briefly for AI Studio's Angular shell + GenerateAccessToken OAuth init to settle
         await page.locator('ms-model-selector, button.model-selector-card').first().waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
         await page.waitForTimeout(1500);
       }
-      await this._dismissOverlays(page);
+      const overlayRes = await this._dismissOverlays(page);
+      if (!overlayRes.ok) {
+        return {
+          ...overlayRes,
+          submission_state: 'not_sent',
+          failure_stage: 'auth',
+          url: page.url(),
+          accountId,
+          account_id: accountId,
+        };
+      }
 
-      const modelRes = await this._selectModel(page, model);
+      const modelRes = await this._selectModel(page, model, { failClosedIfMissing: isRealAiStudio });
       if (!modelRes.ok) {
         return {
           ok: false,
@@ -790,10 +876,11 @@ export class AiStudioSessionManager {
           model_verified: false,
           url: page.url(),
           accountId,
+          account_id: accountId,
         };
       }
 
-      const thinkRes = await this._selectThinking(page, thinking);
+      const thinkRes = await this._selectThinking(page, thinking, { failClosedIfMissing: isRealAiStudio });
       if (!thinkRes.ok) {
         return {
           ok: false,
@@ -806,6 +893,7 @@ export class AiStudioSessionManager {
           observed_model: modelRes.observed || '',
           url: page.url(),
           accountId,
+          account_id: accountId,
         };
       }
 
@@ -821,59 +909,89 @@ export class AiStudioSessionManager {
           observed_model: modelRes.observed || '',
           url: page.url(),
           accountId,
+          account_id: accountId,
         };
       }
 
       let result = await this._sendPromptOnPage(page, String(promptText || ''), attachments, timeoutMs);
 
-      // Post-run silent-downgrade verification
-      const observedAfter = await this._readModelLabel(page);
-      const observedModel = observedAfter || modelRes.observed || '';
-      const modelVerified = observedModel ? _labelMatchesModel(observedModel, model) : null;
-      if (result.ok && modelVerified === false) {
-        result = {
-          ...result,
-          ok: false,
-          reason: 'model_downgraded',
-          error: `AI Studio 发生静默降级（期望 ${model}，实际 ${observedModel}）`,
-          submission_state: 'confirmed',
-          failure_stage: 'generation',
-        };
+      // Restart account browser once on 401/403 permission_denied when not_sent/rejected
+      if (
+        !result.ok
+        && !_retriedPermission
+        && result.reason === 'permission_denied'
+        && (result.submission_state === 'not_sent' || result.submission_state === 'rejected')
+      ) {
+        shouldRestartRetry = true;
       }
 
-      const resumableError = Boolean(
-        !result.ok
-        && keepSession
-        && result.can_resume_session
-        && result.partial_reply
-        && ['timeout', 'generation_internal_error', 'generation_service_unavailable'].includes(result.reason)
-      );
-      if (keepSession && (result.ok || resumableError)) {
-        keptSid = `ais_${crypto.randomBytes(6).toString('hex')}`;
-        this.sessions.set(keptSid, {
-          page,
+      if (!shouldRestartRetry) {
+        // Post-run silent-downgrade verification
+        const observedAfter = await this._readModelLabel(page);
+        const observedModel = observedAfter || modelRes.observed || '';
+        const modelVerified = observedModel ? _labelMatchesModel(observedModel, model) : null;
+        if (result.ok && modelVerified === false) {
+          result = {
+            ...result,
+            ok: false,
+            reason: 'model_downgraded',
+            error: `AI Studio 发生静默降级（期望 ${model}，实际 ${observedModel}）`,
+            submission_state: 'confirmed',
+            failure_stage: 'generation',
+          };
+        }
+
+        const resumableError = Boolean(
+          !result.ok
+          && keepSession
+          && result.can_resume_session
+          && result.partial_reply
+          && ['timeout', 'generation_internal_error', 'generation_service_unavailable'].includes(result.reason)
+        );
+        if (keepSession && (result.ok || resumableError)) {
+          keptSid = `ais_${crypto.randomBytes(6).toString('hex')}`;
+          this.sessions.set(keptSid, {
+            page,
+            accountId,
+            model,
+            createdAt: Date.now(),
+            lastUsedAt: Date.now(),
+          });
+        }
+        return {
+          ...result,
           accountId,
+          account_id: accountId,
           model,
-          createdAt: Date.now(),
-          lastUsedAt: Date.now(),
-        });
+          thinking,
+          requestedModel: model,
+          requestedThinking: thinking,
+          observed_model: observedModel,
+          model_verified: modelVerified,
+          ...(keptSid ? { session_id: keptSid, keep_session: true, resumable: resumableError } : {}),
+        };
       }
-      return {
-        ...result,
-        accountId,
-        model,
-        thinking,
-        requestedModel: model,
-        requestedThinking: thinking,
-        observed_model: observedModel,
-        model_verified: modelVerified,
-        ...(keptSid ? { session_id: keptSid, keep_session: true, resumable: resumableError } : {}),
-      };
     } finally {
       if (!keptSid && !page.isClosed()) {
         await page.close().catch(() => {});
       }
       pool.releaseWork(entry);
+    }
+
+    if (shouldRestartRetry) {
+      await this.closeAccountSessions(accountId);
+      await pool.closeAccount(accountId);
+      return await this.runWeb(pool, {
+        promptText,
+        attachments,
+        accountId,
+        model,
+        thinking,
+        timeoutMs,
+        keepSession,
+        baseUrl,
+        _retriedPermission: true,
+      });
     }
   }
 
@@ -901,13 +1019,36 @@ export class AiStudioSessionManager {
         && result.partial_reply
         && ['timeout', 'generation_internal_error', 'generation_service_unavailable'].includes(result.reason)
       );
+      const fatalSessionError = Boolean(
+        !result.ok
+        && ['auth_required', 'permission_denied', 'media_terms_required', 'session_gone'].includes(result.reason)
+      );
+      if (fatalSessionError) {
+        this.sessions.delete(sid);
+        if (!sess.page.isClosed()) await sess.page.close().catch(() => {});
+      }
       return {
         ...result,
         accountId: sess.accountId,
+        account_id: sess.accountId,
         model: sess.model || 'Pro',
         session_id: sid,
-        keep_session: true,
+        keep_session: !fatalSessionError,
         ...(resumableError ? { resumable: true } : {}),
+      };
+    } catch (err) {
+      this.sessions.delete(sid);
+      if (!sess.page.isClosed()) await sess.page.close().catch(() => {});
+      return {
+        ok: false,
+        reason: 'followup_error',
+        error: String(err?.message || err),
+        submission_state: 'ambiguous',
+        failure_stage: 'generation',
+        accountId: sess.accountId,
+        account_id: sess.accountId,
+        session_id: sid,
+        keep_session: false,
       };
     } finally {
       pool.releaseWork(entry);

@@ -41,7 +41,71 @@ _GEMINI_RESUME_HTML = """<!doctype html><html><body>
   <main>
     <div id="submitted"></div>
     <div role="textbox" contenteditable="true" id="composer"></div>
-    <button type="button" aria-label="Send" onclick="document.getElementById('submitted').textContent=document.getElementById('composer').textContent">Send</button>
+    <button type="button" aria-label="Send" onclick="
+      const c = document.getElementById('composer');
+      document.getElementById('submitted').textContent = c.textContent;
+      c.textContent = '';
+    ">Send</button>
+  </main>
+</body></html>"""
+
+_GEMINI_SENTINEL_HTML = """<!doctype html><html><body>
+  <main>
+    <model-response>Work paused.\n[NEED_MCP_RESUME]</model-response>
+    <div id="submitted"></div>
+    <div role="textbox" contenteditable="true" id="composer"></div>
+    <button type="button" aria-label="Send" onclick="
+      const c = document.getElementById('composer');
+      document.getElementById('submitted').textContent = c.textContent;
+      c.textContent = '';
+    ">Send</button>
+  </main>
+</body></html>"""
+
+_GEMINI_DRAFT_HTML = """<!doctype html><html><body>
+  <main>
+    <model-response>Work paused.\n[NEED_MCP_RESUME]</model-response>
+    <div role="textbox" contenteditable="true" id="composer">unsent user draft</div>
+    <button type="button" aria-label="Send">Send</button>
+  </main>
+</body></html>"""
+
+_GEMINI_STUCK_SUBMIT_HTML = """<!doctype html><html><body>
+  <main>
+    <user-query>Initial request</user-query>
+    <model-response>Work paused.\n[NEED_MCP_RESUME]</model-response>
+    <div role="textbox" contenteditable="true" id="composer"></div>
+    <button type="button" aria-label="Send">Send</button>
+  </main>
+</body></html>"""
+
+_GEMINI_OBSERVED_HTML = """<!doctype html><html><body>
+  <main>
+    <user-query>Initial request</user-query>
+    <user-query>Resumed turn</user-query>
+    <model-response>New progress observed after pending submit.</model-response>
+    <div role="textbox" contenteditable="true" id="composer"></div>
+    <button type="button" aria-label="Send">Send</button>
+  </main>
+</body></html>"""
+
+_GEMINI_DELETE_HTML = """<!doctype html><html><body>
+  <nav style="position:fixed;left:0;top:0;width:240px;height:400px;">
+    <div id="row" style="display:flex;align-items:center;">
+      <a href="/app/delete_case" style="display:inline-block;width:140px;height:24px;">Delete target</a>
+      <button type="button" aria-label="More options" onclick="document.getElementById('menu').style.display='block'">...</button>
+    </div>
+    <div id="menu" role="menu" style="display:none;">
+      <button type="button" role="menuitem" onclick="document.getElementById('dlg').style.display='block'">Delete</button>
+    </div>
+  </nav>
+  <div id="dlg" role="dialog" aria-modal="true" style="display:none;position:fixed;left:280px;top:60px;z-index:10;">
+    <p>Delete chat?</p>
+    <button type="button" onclick="document.getElementById('row').remove(); document.getElementById('dlg').style.display='none';">Delete</button>
+    <button type="button">Cancel</button>
+  </div>
+  <main style="margin-left:420px;">
+    <a href="/app/delete_case" style="position:fixed;left:500px;top:20px;width:120px;height:24px;">Decoy main link</a>
   </main>
 </body></html>"""
 
@@ -76,6 +140,11 @@ class _MockHandler(http.server.BaseHTTPRequestHandler):
         routes = {
             "/app/approve_case": _GEMINI_APPROVE_HTML,
             "/app/resume_case": _GEMINI_RESUME_HTML,
+            "/app/sentinel_case": _GEMINI_SENTINEL_HTML,
+            "/app/draft_case": _GEMINI_DRAFT_HTML,
+            "/app/stuck_submit_case": _GEMINI_STUCK_SUBMIT_HTML,
+            "/app/observed_case": _GEMINI_OBSERVED_HTML,
+            "/app/delete_case": _GEMINI_DELETE_HTML,
             "/app": _GEMINI_DISPATCH_HTML,
             "/prompts/new_chat": _AISTUDIO_HTML,
         }
@@ -233,6 +302,7 @@ class TestV3PlaywrightWorker(unittest.TestCase):
                 self.assertTrue(r5.get("ok"), r5)
                 self.assertEqual(r5.get("reply"), "ECHO:turn-2")
                 self.assertEqual(r5.get("text"), "ECHO:turn-2")
+                self.assertEqual(r5.get("account_id"), "test-acct")
 
                 r5_close = rpc({"id": "r5c", "cmd": "aistudio_close", "session_id": sid})
                 self.assertTrue(r5_close.get("ok"))
@@ -241,6 +311,130 @@ class TestV3PlaywrightWorker(unittest.TestCase):
                 r5_gone = rpc({"id": "r5g", "cmd": "aistudio_followup", "session_id": sid, "prompt_text": "after-close"})
                 self.assertFalse(r5_gone.get("ok"))
                 self.assertEqual(r5_gone.get("reason"), "session_gone")
+
+                # 4b. Batch 2 resume guards: no_sentinel, draft_present, sentinel resume + already_resumed dedup, observe_pending
+                r_no_sent = rpc({
+                    "id": "r_no_sent",
+                    "cmd": "resume",
+                    "account_id": "test-acct",
+                    "url": f"http://127.0.0.1:{port}/app/resume_case",
+                })
+                self.assertFalse(r_no_sent.get("ok"))
+                self.assertEqual(r_no_sent.get("reason"), "no_sentinel")
+                pm = r_no_sent.get("progress_meter")
+                self.assertIsInstance(pm, dict)
+                self.assertIsInstance(pm.get("user_turns"), int)
+                self.assertIsInstance(pm.get("model_turns"), int)
+                self.assertIsInstance(pm.get("visible_chars"), int)
+                self.assertIsInstance(pm.get("fingerprint_hash"), str)
+
+                r_draft = rpc({
+                    "id": "r_draft",
+                    "cmd": "resume",
+                    "account_id": "test-acct",
+                    "url": f"http://127.0.0.1:{port}/app/draft_case",
+                })
+                self.assertFalse(r_draft.get("ok"))
+                self.assertEqual(r_draft.get("reason"), "draft_present")
+
+                r_sent = rpc({
+                    "id": "r_sent",
+                    "cmd": "resume",
+                    "account_id": "test-acct",
+                    "url": f"http://127.0.0.1:{port}/app/sentinel_case",
+                })
+                self.assertTrue(r_sent.get("ok"), r_sent)
+                self.assertEqual(r_sent.get("reason"), "resumed")
+                fp_hash = r_sent.get("fingerprint_hash")
+                self.assertTrue(fp_hash)
+
+                r_dup = rpc({
+                    "id": "r_dup",
+                    "cmd": "resume",
+                    "account_id": "test-acct",
+                    "url": f"http://127.0.0.1:{port}/app/sentinel_case",
+                    "last_fingerprint_hash": fp_hash,
+                })
+                self.assertTrue(r_dup.get("ok"), r_dup)
+                self.assertEqual(r_dup.get("reason"), "already_resumed")
+
+                r_obs = rpc({
+                    "id": "r_obs",
+                    "cmd": "resume",
+                    "account_id": "test-acct",
+                    "url": f"http://127.0.0.1:{port}/app/sentinel_case",
+                    "observe_pending": True,
+                    "last_fingerprint_hash": fp_hash,
+                })
+                self.assertFalse(r_obs.get("ok"))
+                self.assertEqual(r_obs.get("reason"), "submit_observation_pending")
+
+                # 4b-2. submit_unconfirmed echoes resume_attempt for _safe_resume_ack,
+                # and observe_pending dict round-trips into resume_observed + _safe_resume_ack
+                r_stuck = rpc({
+                    "id": "r_stuck",
+                    "cmd": "resume",
+                    "account_id": "test-acct",
+                    "url": f"http://127.0.0.1:{port}/app/stuck_submit_case",
+                    "resume_attempt_id": "a1b2c3d4e3",
+                })
+                self.assertFalse(r_stuck.get("ok"))
+                self.assertEqual(r_stuck.get("reason"), "submit_unconfirmed")
+                pending_attempt = r_stuck.get("resume_attempt")
+                self.assertIsInstance(pending_attempt, dict)
+                self.assertEqual(pending_attempt.get("id"), "a1b2c3d4e3")
+                self.assertEqual(pending_attempt.get("kind"), "sentinel")
+                self.assertTrue(headless_resume._safe_resume_ack(r_stuck, {}, {"id": "a1b2c3d4e3", "kind": "sentinel"}, False))
+
+                r_obs_ok = rpc({
+                    "id": "r_obs_ok",
+                    "cmd": "resume",
+                    "account_id": "test-acct",
+                    "url": f"http://127.0.0.1:{port}/app/observed_case",
+                    "observe_pending": pending_attempt,
+                    "last_fingerprint_hash": pending_attempt.get("fingerprint_hash"),
+                })
+                self.assertTrue(r_obs_ok.get("ok"), r_obs_ok)
+                self.assertEqual(r_obs_ok.get("reason"), "resume_observed")
+                self.assertEqual(r_obs_ok.get("resume_attempt"), pending_attempt)
+                self.assertTrue(headless_resume._safe_resume_ack(r_obs_ok, pending_attempt, pending_attempt, False))
+
+                # 4b-3. delete_chat post-delete check ignores decoy link outside sidebar (left >= 360)
+                r_del = rpc({
+                    "id": "r_del",
+                    "cmd": "delete_chat",
+                    "account_id": "test-acct",
+                    "url": f"http://127.0.0.1:{port}/app/delete_case",
+                })
+                self.assertTrue(r_del.get("ok"), r_del)
+                self.assertTrue(r_del.get("deleted"), r_del)
+
+                # 4c. Batch 2 dispatch fail-closed on missing attachment inside allowed root,
+                # while out-of-root missing paths are silently skipped (no existence oracle)
+                r_miss = rpc({
+                    "id": "r_miss",
+                    "cmd": "dispatch",
+                    "task_id": "task-miss-1",
+                    "account_id": "test-acct",
+                    "prompt_text": "missing file check",
+                    "attachments": [str(Path(td) / "does_not_exist.txt")],
+                    "base_url": f"http://127.0.0.1:{port}/app",
+                })
+                self.assertFalse(r_miss.get("ok"))
+                self.assertEqual(r_miss.get("reason"), "attachment_missing")
+                self.assertEqual(r_miss.get("submission_state"), "not_sent")
+
+                r_out_root = rpc({
+                    "id": "r_out_root",
+                    "cmd": "dispatch",
+                    "task_id": "",
+                    "account_id": "test-acct",
+                    "prompt_text": "out of root check",
+                    "attachments": ["/nonexistent_outside_allowed_root_xyz/secret.txt"],
+                    "base_url": f"http://127.0.0.1:{port}/app",
+                })
+                self.assertTrue(r_out_root.get("ok"), r_out_root)
+                self.assertEqual(r_out_root.get("attachmentsCount"), 0)
 
                 # 5. Security: disallowed external/file URLs and sensitive/symlink attachments are blocked
                 r_ssrf = rpc({
@@ -288,6 +482,57 @@ class TestV3PlaywrightWorker(unittest.TestCase):
                     proc.wait(timeout=5)
                 httpd.shutdown()
                 httpd.server_close()
+
+    def test_browser_pool_profile_lock_detection_and_tab_cap(self) -> None:
+        if not (REPO_ROOT / "node_modules" / "playwright-core").is_dir():
+            self.skipTest("playwright-core not installed")
+        pool_uri = (REPO_ROOT / "scripts" / "worker" / "browser-pool.mjs").resolve().as_uri()
+        with tempfile.TemporaryDirectory() as td:
+            script = f"""
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {{ checkProfileLockState, MAX_DELEGATE_TABS_PER_ACCOUNT }} from {json.dumps(pool_uri)};
+
+assert.equal(MAX_DELEGATE_TABS_PER_ACCOUNT, 3);
+
+// 1. LOGIN_IN_PROGRESS throws login_in_progress
+const d1 = path.join({json.dumps(td)}, 'p1');
+fs.mkdirSync(d1, {{ recursive: true }});
+fs.writeFileSync(path.join(d1, 'LOGIN_IN_PROGRESS'), '1');
+assert.throws(() => checkProfileLockState(d1), (e) => e.code === 'login_in_progress');
+
+// 2. Stale SingletonLock (dead PID) is cleaned automatically
+const d2 = path.join({json.dumps(td)}, 'p2');
+fs.mkdirSync(d2, {{ recursive: true }});
+fs.symlinkSync('host-9999999', path.join(d2, 'SingletonLock'));
+checkProfileLockState(d2);
+assert.equal(fs.existsSync(path.join(d2, 'SingletonLock')), false);
+
+// 3. Active SingletonLock (current PID) throws profile_locked
+const d3 = path.join({json.dumps(td)}, 'p3');
+fs.mkdirSync(d3, {{ recursive: true }});
+fs.symlinkSync(`host-${{process.pid}}`, path.join(d3, 'SingletonLock'));
+assert.throws(() => checkProfileLockState(d3), (e) => e.code === 'profile_locked');
+
+console.log('POOL_LOCKS_OK');
+"""
+            pool_src = (REPO_ROOT / "scripts" / "worker" / "browser-pool.mjs").read_text(encoding="utf-8")
+            self.assertIn(r"(?:/|\\s|$)", pool_src)
+            import re
+            root_arg_re = re.compile(r"--user-data-dir=" + re.escape("/tmp/mcp-profiles") + r"(?:/|\s|$)")
+            self.assertIsNotNone(root_arg_re.search("Chrome --user-data-dir=/tmp/mcp-profiles/acct-1"))
+            self.assertIsNotNone(root_arg_re.search("Chrome --user-data-dir=/tmp/mcp-profiles --headless"))
+            self.assertIsNone(root_arg_re.search("Chrome --user-data-dir=/tmp/mcp-profiles2/acct-1"))
+            res = subprocess.run(
+                ["node", "--input-type=module", "-e", script],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("POOL_LOCKS_OK", res.stdout)
 
 
 if __name__ == "__main__":

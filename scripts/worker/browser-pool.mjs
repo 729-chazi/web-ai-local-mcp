@@ -21,6 +21,75 @@ const IDLE_TTL_MS = Math.max(
   60_000,
   Number.parseInt(process.env.MCP_WATCHER_IDLE_TTL_MS || String(15 * 60_000), 10) || 15 * 60_000
 );
+export const MAX_DELEGATE_TABS_PER_ACCOUNT = Math.max(
+  1,
+  Number.parseInt(process.env.MCP_MAX_DELEGATE_TABS_PER_ACCOUNT || '3', 10) || 3
+);
+
+function _isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+export function checkProfileLockState(userDataDir) {
+  const loginMarker = path.join(userDataDir, 'LOGIN_IN_PROGRESS');
+  if (fs.existsSync(loginMarker)) {
+    const err = new Error(`Profile login in progress: ${userDataDir}`);
+    err.code = 'login_in_progress';
+    throw err;
+  }
+  const lockPath = path.join(userDataDir, 'SingletonLock');
+  try {
+    const target = fs.readlinkSync(lockPath);
+    const m = String(target || '').match(/-(\d+)$/);
+    const pid = m ? Number.parseInt(m[1], 10) : 0;
+    if (pid > 1 && _isPidAlive(pid)) {
+      const err = new Error(`Profile locked by active process ${pid}: ${userDataDir}`);
+      err.code = 'profile_locked';
+      throw err;
+    }
+    // Stale SingletonLock from a dead process — clean up lock files safely
+    for (const name of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
+      try { fs.unlinkSync(path.join(userDataDir, name)); } catch {}
+    }
+  } catch (err) {
+    if (err?.code === 'login_in_progress' || err?.code === 'profile_locked') throw err;
+    // ENOENT or not a symlink — no active lock
+  }
+}
+
+export function cleanupOrphanHeadlessChrome(profileRoot) {
+  if (process.platform === 'win32' || !profileRoot) return 0;
+  let cleaned = 0;
+  try {
+    const out = execFileSync('ps', ['-eo', 'pid=,ppid=,command='], { encoding: 'utf8', timeout: 3000 });
+    const cleanRoot = String(profileRoot).replace(/\/+$/, '');
+    const escRoot = cleanRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const dirArgRe = new RegExp(`--user-data-dir=${escRoot}(?:/|\\s|$)`);
+    for (const rawLine of out.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || !dirArgRe.test(line) || !line.includes('--headless')) continue;
+      const m = line.match(/^(\d+)\s+(\d+)\s+/);
+      if (!m) continue;
+      const pid = Number.parseInt(m[1], 10);
+      const ppid = Number.parseInt(m[2], 10);
+      if (ppid === 1 && pid > 1 && pid !== process.pid) {
+        try {
+          process.kill(pid, 'SIGTERM');
+          cleaned += 1;
+        } catch {}
+      }
+    }
+  } catch {
+    // Best-effort cleanup only
+  }
+  return cleaned;
+}
 
 const CHROME_CANDIDATES = [
   process.env.MCP_HEADLESS_CHROME_BIN || '',
@@ -151,11 +220,13 @@ export class BrowserPool {
     this._launching = new Map();
     /** @type {Map<string, Promise<any>>} */
     this._queues = new Map();
-    /** @type {Map<string, { page: import('playwright-core').Page, accountId: string, url: string }>} */
+    /** @type {Map<string, { page: import('playwright-core').Page, accountId: string, url: string, lastUsedAt?: number }>} */
     this.delegateTabs = new Map();
     /** @type {Map<string, string>} */
     this._taskAccounts = new Map();
     this._closing = false;
+
+    cleanupOrphanHeadlessChrome(this._profileRoot);
 
     this._sweeper = setInterval(() => {
       this._evictIdle().catch(() => {});
@@ -229,6 +300,7 @@ export class BrowserPool {
     const launchPromise = (async () => {
       const executablePath = this._resolveExecutable();
       const userDataDir = this._profileDirFor(key);
+      checkProfileLockState(userDataDir);
       const ua = buildHumanUserAgent(executablePath);
       const context = await chromium.launchPersistentContext(userDataDir, {
         executablePath,
@@ -314,8 +386,32 @@ export class BrowserPool {
     if (prev && prev.page !== info.page && !prev.page.isClosed()) {
       await prev.page.close().catch(() => {});
     }
-    this.delegateTabs.set(cleanTask, info);
-    this._taskAccounts.set(cleanTask, info.accountId);
+    const stamped = { ...info, lastUsedAt: Date.now() };
+    this.delegateTabs.set(cleanTask, stamped);
+    this._taskAccounts.set(cleanTask, stamped.accountId);
+
+    // Enforce MAX_DELEGATE_TABS_PER_ACCOUNT by evicting the oldest live tab for this account
+    const acctTabs = [];
+    for (const [k, v] of this.delegateTabs.entries()) {
+      if (v.accountId === stamped.accountId) {
+        if (v.page.isClosed()) {
+          this.delegateTabs.delete(k);
+        } else {
+          acctTabs.push([k, v]);
+        }
+      }
+    }
+    if (acctTabs.length > MAX_DELEGATE_TABS_PER_ACCOUNT) {
+      acctTabs.sort((a, b) => Number(a[1].lastUsedAt || 0) - Number(b[1].lastUsedAt || 0));
+      const excess = acctTabs.length - MAX_DELEGATE_TABS_PER_ACCOUNT;
+      for (let i = 0; i < excess; i += 1) {
+        const [evictKey, evictInfo] = acctTabs[i];
+        if (evictKey === cleanTask) continue;
+        this.delegateTabs.delete(evictKey);
+        this._taskAccounts.delete(evictKey);
+        await evictInfo.page.close().catch(() => {});
+      }
+    }
   }
 
   resolveDelegateTabAccount(taskId = '', url = '', fallback = 'acct-1') {
