@@ -2,6 +2,7 @@ import { DEFAULT_SETTINGS, normalizeSettings } from './logic.js';
 
 const elEnabled = document.getElementById('enabled');
 const elAutoApprove = document.getElementById('autoApprove');
+const elAutoMention = document.getElementById('autoMention');
 const elAutoResume = document.getElementById('autoResume');
 const elCooldownSec = document.getElementById('cooldownSec');
 const elScanBtn = document.getElementById('scanBtn');
@@ -31,6 +32,7 @@ async function loadUI() {
   const cfg = normalizeSettings(settings || DEFAULT_SETTINGS);
   elEnabled.checked = cfg.enabled;
   elAutoApprove.checked = cfg.autoApprove;
+  elAutoMention.checked = cfg.autoMention;
   elAutoResume.checked = cfg.autoResume;
   elCooldownSec.value = String(cfg.cooldownSec);
 
@@ -45,6 +47,7 @@ async function persistUI() {
     ...(settings || DEFAULT_SETTINGS),
     enabled: elEnabled.checked,
     autoApprove: elAutoApprove.checked,
+    autoMention: elAutoMention.checked,
     autoResume: elAutoResume.checked,
     cooldownSec: Number(elCooldownSec.value),
   });
@@ -52,7 +55,7 @@ async function persistUI() {
   elStatus.textContent = 'Settings saved.';
 }
 
-for (const input of [elEnabled, elAutoApprove, elAutoResume, elCooldownSec]) {
+for (const input of [elEnabled, elAutoApprove, elAutoMention, elAutoResume, elCooldownSec]) {
   input.addEventListener('change', () => {
     persistUI().catch(() => {});
   });

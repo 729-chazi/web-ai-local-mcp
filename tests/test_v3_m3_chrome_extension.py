@@ -193,6 +193,13 @@ try {{
   assert.equal(sent, true);
   events = await page.evaluate(() => window.__events);
   assert.deepEqual(events, ['dlg-approved', 'sent:@Web AI Local MCP 继续']);
+
+  // 6. Auto-attach @Web AI Local MCP appends mention and sends
+  await page.evaluate(() => {{ document.getElementById('composer').textContent = 'hello world'; }});
+  const attached = await page.evaluate(() => window.__MCP_MV3_DOM__.autoAttachMentionAndSend(document.getElementById('composer'), 'Web AI Local MCP'));
+  assert.equal(attached, true);
+  events = await page.evaluate(() => window.__events);
+  assert.equal(events[events.length - 1], 'sent:hello world @Web AI Local MCP');
   console.log('E2E_OK');
 }} finally {{
   await browser.close();

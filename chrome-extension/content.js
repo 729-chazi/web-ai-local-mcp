@@ -29,10 +29,12 @@
     enabled: false,
     autoApprove: false,
     autoResume: false,
+    autoMention: false,
     mentionName: 'Web AI Local MCP',
     resumeText: '继续',
   };
   let lastAutoApproveAt = 0;
+  let isAutoMentionSending = false;
 
   const RUNNING_IN_EXTENSION = typeof chrome !== 'undefined' && Boolean(chrome.runtime && chrome.runtime.id);
 
@@ -188,12 +190,151 @@
     return null;
   }
 
+  function getComposerText(composer) {
+    if (!composer) return '';
+    if ('value' in composer && typeof composer.value === 'string') {
+      return composer.value.trim();
+    }
+    return (composer.innerText || composer.textContent || '').trim();
+  }
+
+  function findMentionOption(appName) {
+    const target = String(appName || '').trim().toLowerCase();
+    if (!target) return null;
+    const selectors = [
+      '[role="listbox"] [role="option"]',
+      '[role="menu"] [role="menuitem"]',
+      '.mat-mdc-option',
+      '.cdk-overlay-container [role="option"]',
+      '.cdk-overlay-container [role="menuitem"]',
+    ];
+    for (const sel of selectors) {
+      for (const el of document.querySelectorAll(sel)) {
+        if (!isVisible(el)) continue;
+        const txt = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim().toLowerCase();
+        if (txt.includes(target)) return el;
+      }
+    }
+    return null;
+  }
+
+  function isMentionMenuOpen(appName) {
+    if (findMentionOption(appName)) return true;
+    const composer = findVisibleComposer();
+    if (!composer) return false;
+    const text = getComposerText(composer);
+    if (!/(?:^|\s)@[^\s]*$/.test(text)) return false;
+    for (const n of document.querySelectorAll('.cdk-overlay-container [role="listbox"], .cdk-overlay-container [role="option"], .cdk-overlay-container .mat-mdc-option')) {
+      if (isVisible(n)) return true;
+    }
+    return false;
+  }
+
+  function hasMentionChip(composer, appName) {
+    const target = String(appName || '').trim().toLowerCase();
+    if (!composer || !target) return false;
+    const chipSelectors = [
+      '[data-mention]',
+      '[data-extension]',
+      '.mention',
+      'span[contenteditable="false"]',
+      'button[aria-label]',
+    ];
+    for (const sel of chipSelectors) {
+      for (const n of composer.querySelectorAll(sel)) {
+        const txt = (n.innerText || n.textContent || n.getAttribute('aria-label') || '').trim().toLowerCase();
+        if (txt.includes(target)) return true;
+      }
+    }
+    // Also skip if user already typed `@Web AI Local MCP` explicitly
+    return getComposerText(composer).toLowerCase().includes(`@${target}`);
+  }
+
+  function moveCaretToEnd(composer) {
+    composer.focus();
+    const tag = composer.tagName.toLowerCase();
+    if (tag === 'textarea' || tag === 'input') {
+      const len = (composer.value || '').length;
+      composer.setSelectionRange(len, len);
+      return;
+    }
+    const sel = window.getSelection();
+    if (!sel) return;
+    const target = composer.querySelector('p:last-of-type') || composer;
+    const range = document.createRange();
+    range.selectNodeContents(target);
+    range.collapse(false);
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+
+  function insertTextAtCaret(composer, text) {
+    composer.focus();
+    const tag = composer.tagName.toLowerCase();
+    if (tag === 'textarea' || tag === 'input') {
+      const start = composer.selectionStart ?? composer.value.length;
+      const end = composer.selectionEnd ?? composer.value.length;
+      composer.value = composer.value.slice(0, start) + text + composer.value.slice(end);
+      composer.dispatchEvent(new Event('input', { bubbles: true }));
+      return;
+    }
+    const inserted = typeof document.execCommand === 'function'
+      ? document.execCommand('insertText', false, text)
+      : false;
+    if (!inserted) {
+      composer.textContent = (composer.textContent || '') + text;
+      composer.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+    }
+  }
+
+  async function pickMentionFromMenu(appName, timeoutMs = 1800) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const opt = findMentionOption(appName);
+      if (opt) {
+        opt.click();
+        return true;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    return false;
+  }
+
+  async function autoAttachMentionAndSend(composer, mentionName = cachedSettings.mentionName) {
+    const cleanMention = String(mentionName || '').trim();
+    if (!composer || !cleanMention || isAutoMentionSending) return false;
+    isAutoMentionSending = true;
+    try {
+      moveCaretToEnd(composer);
+      const curText = getComposerText(composer);
+      const prefix = curText && !/\s$/.test(curText) ? ' ' : '';
+      insertTextAtCaret(composer, `${prefix}@${cleanMention}`);
+
+      const picked = await pickMentionFromMenu(cleanMention, document.hidden ? 3500 : 1800);
+      await new Promise((r) => setTimeout(r, picked ? 200 : 120));
+
+      const sendBtn = await waitForEnabledSendButton(1000);
+      if (sendBtn) {
+        sendBtn.click();
+        return true;
+      }
+      composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true }));
+      return true;
+    } finally {
+      isAutoMentionSending = false;
+    }
+  }
+
   async function submitResumePrompt(promptText) {
     const composer = findVisibleComposer();
     if (!composer) return false;
 
     composer.focus();
     const tag = composer.tagName.toLowerCase();
+    const mentionName = String(cachedSettings.mentionName || 'Web AI Local MCP').trim();
+    const mentionPrefix = mentionName ? `@${mentionName}` : '';
+    const hasMentionPrefix = Boolean(mentionPrefix && promptText.startsWith(mentionPrefix));
+
     if (tag === 'textarea' || tag === 'input') {
       composer.value = promptText;
       composer.dispatchEvent(new Event('input', { bubbles: true }));
@@ -205,12 +346,20 @@
         sel.removeAllRanges();
         sel.addRange(range);
       }
-      const inserted = typeof document.execCommand === 'function'
-        ? document.execCommand('insertText', false, promptText)
-        : false;
-      if (!inserted) {
-        composer.textContent = promptText;
-        composer.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: promptText }));
+      if (hasMentionPrefix) {
+        insertTextAtCaret(composer, mentionPrefix);
+        const picked = await pickMentionFromMenu(mentionName, document.hidden ? 3500 : 1200);
+        await new Promise((r) => setTimeout(r, picked ? 180 : 80));
+        const rest = promptText.slice(mentionPrefix.length);
+        if (rest) insertTextAtCaret(composer, rest);
+      } else {
+        const inserted = typeof document.execCommand === 'function'
+          ? document.execCommand('insertText', false, promptText)
+          : false;
+        if (!inserted) {
+          composer.textContent = promptText;
+          composer.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: promptText }));
+        }
       }
     }
 
@@ -232,7 +381,69 @@
     tryClickApproveButton,
     inspectPage,
     submitResumePrompt,
+    autoAttachMentionAndSend,
+    hasMentionChip,
   };
+
+  // Auto-attach @Web AI Local MCP on manual Enter or Send button click
+  document.addEventListener(
+    'keydown',
+    (ev) => {
+      if (!ev.isTrusted || !settingsLoaded || !cachedSettings.enabled || !cachedSettings.autoMention) return;
+      if (ev.key !== 'Enter' || ev.shiftKey || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+      if (ev.isComposing || ev.keyCode === 229) return;
+      const composer = findVisibleComposer();
+      if (!composer || !composer.contains(ev.target)) return;
+      if (isAutoMentionSending) {
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        return;
+      }
+      const mention = String(cachedSettings.mentionName || '').trim();
+      if (!mention || isMentionMenuOpen(mention)) return;
+      if (findVisibleButtons(document).some((b) => STOP_BTN_RE.test(getAccessibleLabel(b)))) return;
+      if (getComposerText(composer).length === 0) return;
+      if (hasMentionChip(composer, mention)) return;
+
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      autoAttachMentionAndSend(composer, mention).catch((err) => {
+        console.warn('[MCP MV3] autoAttachMentionAndSend failed:', err);
+      });
+    },
+    true
+  );
+
+  document.addEventListener(
+    'click',
+    (ev) => {
+      if (!ev.isTrusted || !settingsLoaded || !cachedSettings.enabled || !cachedSettings.autoMention) return;
+      const btn = ev.target && ev.target.closest
+        ? ev.target.closest('button, [role="button"]')
+        : null;
+      if (!btn || !isVisible(btn) || isDisabled(btn)) return;
+      if (!SEND_BTN_RE.test(getAccessibleLabel(btn))) return;
+      const composer = findVisibleComposer();
+      if (!composer) return;
+      if (isAutoMentionSending) {
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        return;
+      }
+      const mention = String(cachedSettings.mentionName || '').trim();
+      if (!mention) return;
+      if (findVisibleButtons(document).some((b) => STOP_BTN_RE.test(getAccessibleLabel(b)))) return;
+      if (getComposerText(composer).length === 0) return;
+      if (hasMentionChip(composer, mention)) return;
+
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      autoAttachMentionAndSend(composer, mention).catch((err) => {
+        console.warn('[MCP MV3] autoAttachMentionAndSend failed:', err);
+      });
+    },
+    true
+  );
 
   let observerTimer = null;
   const observer = new MutationObserver(() => {
@@ -257,9 +468,9 @@
   if (typeof chrome !== 'undefined' && chrome.storage?.local) {
     chrome.storage.local.get('settings').then(({ settings }) => {
       if (settings && typeof settings === 'object') {
-        cachedSettings = { ...cachedSettings, ...settings };
+        cachedSettings = { ...cachedSettings, autoMention: true, ...settings };
       } else {
-        cachedSettings = { ...cachedSettings, enabled: true, autoApprove: true, autoResume: true };
+        cachedSettings = { ...cachedSettings, enabled: true, autoApprove: true, autoResume: true, autoMention: true };
       }
       settingsLoaded = true;
     }).catch((err) => {
