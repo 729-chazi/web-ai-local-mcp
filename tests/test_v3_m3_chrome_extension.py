@@ -19,7 +19,10 @@ class TestV3M3ChromeExtension(unittest.TestCase):
             sorted(data.get("permissions", [])),
             ["alarms", "scripting", "storage", "tabs"],
         )
-        self.assertEqual(data.get("host_permissions"), ["https://gemini.google.com/*"])
+        self.assertEqual(
+            data.get("host_permissions"),
+            ["https://gemini.google.com/*", "http://127.0.0.1:8765/*"],
+        )
         self.assertEqual(data.get("background", {}).get("service_worker"), "background.js")
         self.assertEqual(data.get("background", {}).get("type"), "module")
         self.assertEqual(data.get("action", {}).get("default_popup"), "popup.html")
@@ -38,11 +41,16 @@ class TestV3M3ChromeExtension(unittest.TestCase):
 import assert from 'node:assert/strict';
 import {{
   DEFAULT_SETTINGS,
+  buildNewChatUrl,
   buildResumePrompt,
+  classifyApproveLabel,
   decideTabResume,
   extractConversationId,
+  hasStandaloneSentinel,
   isGeminiConversationUrl,
+  isRejectSiblingLabel,
   normalizeSettings,
+  parseModelTarget,
 }} from {(EXT_DIR / 'logic.js').as_uri()!r};
 
 // 1. Strict URL validation
@@ -97,6 +105,27 @@ const rNewTurn = decideTabResume({{ ...baseState, lastTurnHash: 'turn_hash_2' }}
 assert.equal(rNewTurn.resume, true);
 assert.equal(rNewTurn.nextRecord.attemptsOnTurn, 1);
 
+// 4. Bridge coordination guards (delegateManaged & headlessPhase)
+assert.equal(decideTabResume({{ ...baseState, delegateManaged: true }}, {{}}, DEFAULT_SETTINGS, now).reason, 'delegate_managed');
+assert.equal(decideTabResume({{ ...baseState, headlessPhase: 'running' }}, {{}}, DEFAULT_SETTINGS, now).reason, 'headless_running');
+
+// 5. Model target parsing, tiered approval classification, sentinel & URL helpers
+assert.deepEqual(parseModelTarget('Neon 高'), {{ full: 'Neon 高', baseModel: 'Neon', thinkingLevel: '高', levelAliases: ['高', 'high'] }});
+assert.deepEqual(parseModelTarget('Pro'), {{ full: 'Pro', baseModel: 'Pro', thinkingLevel: '', levelAliases: [] }});
+assert.equal(classifyApproveLabel('始终允许'), 1);
+assert.equal(classifyApproveLabel('Allow always'), 1);
+assert.equal(classifyApproveLabel('允许一次'), 2);
+assert.equal(classifyApproveLabel('Allow'), 3);
+assert.equal(classifyApproveLabel('Delete'), 0);
+assert.equal(isRejectSiblingLabel('拒绝'), true);
+assert.equal(isRejectSiblingLabel('Deny'), true);
+assert.equal(isRejectSiblingLabel('Allow'), false);
+assert.equal(hasStandaloneSentinel('进度如下\\n**[NEED_MCP_RESUME]**'), true);
+assert.equal(hasStandaloneSentinel('当前会话未挂载本地工具，请重新挂载'), true);
+assert.equal(hasStandaloneSentinel('讨论 `[NEED_MCP_RESUME]` 的实现细节'), false);
+assert.equal(buildNewChatUrl('https://gemini.google.com/u/2/app/abc123'), 'https://gemini.google.com/u/2/app');
+assert.equal(buildNewChatUrl('https://gemini.google.com/app/abc123'), 'https://gemini.google.com/app');
+
 console.log('LOGIC_OK');
 """
         res = subprocess.run(
@@ -137,7 +166,9 @@ try {{
       </div>
       <div role="dialog" id="mcp-dlg">
         <p>Allow Web AI Local MCP to run tool?</p>
-        <button id="dlg-allow" type="button">Allow</button>
+        <button id="dlg-deny" type="button">Deny</button>
+        <button id="dlg-once" type="button">Allow once</button>
+        <button id="dlg-always" type="button">Always allow</button>
       </div>
       <div data-testid="model-response" id="resp">
         <p>Discussing <code>[NEED_MCP_RESUME]</code> in docs.</p>
@@ -148,8 +179,11 @@ try {{
         window.__events = [];
         document.getElementById('stray-allow').addEventListener('click', () => window.__events.push('stray'));
         document.getElementById('delete-confirm').addEventListener('click', () => window.__events.push('delete-clicked'));
-        document.getElementById('dlg-allow').addEventListener('click', () => {{
-          window.__events.push('dlg-approved');
+        document.getElementById('dlg-once').addEventListener('click', () => {{
+          window.__events.push('dlg-once');
+        }});
+        document.getElementById('dlg-always').addEventListener('click', () => {{
+          window.__events.push('dlg-always-approved');
           document.getElementById('mcp-dlg').style.display = 'none';
         }});
         document.getElementById('send-btn').addEventListener('click', () => {{
@@ -160,11 +194,11 @@ try {{
 
   await page.addScriptTag({{ content: {json.dumps(content_js)} }});
 
-  // 1. Dialog-scoped approve clicks verified MCP dialog, NEVER delete-confirmation or stray button
+  // 1. Dialog-scoped tiered approve prefers Always allow > Allow once, NEVER delete-confirmation or stray button
   const approved = await page.evaluate(() => window.__MCP_MV3_DOM__.tryClickApproveButton('Web AI Local MCP'));
   assert.equal(approved, true);
   let events = await page.evaluate(() => window.__events);
-  assert.deepEqual(events, ['dlg-approved']);
+  assert.deepEqual(events, ['dlg-always-approved']);
 
   // 2. Sentinel inside <code> must NOT trigger hasSentinel
   let snap = await page.evaluate(() => window.__MCP_MV3_DOM__.inspectPage());
@@ -192,7 +226,7 @@ try {{
   const sent = await page.evaluate(() => window.__MCP_MV3_DOM__.submitResumePrompt('@Web AI Local MCP 继续'));
   assert.equal(sent, true);
   events = await page.evaluate(() => window.__events);
-  assert.deepEqual(events, ['dlg-approved', 'sent:@Web AI Local MCP 继续']);
+  assert.deepEqual(events, ['dlg-always-approved', 'sent:@Web AI Local MCP 继续']);
 
   // 6. Auto-attach @Web AI Local MCP appends mention and sends
   await page.evaluate(() => {{ document.getElementById('composer').textContent = 'hello world'; }});
@@ -200,6 +234,14 @@ try {{
   assert.equal(attached, true);
   events = await page.evaluate(() => window.__events);
   assert.equal(events[events.length - 1], 'sent:hello world @Web AI Local MCP');
+
+  // 7. Shadow DOM floating bar renders cleanly without raw HTML injection
+  const barRendered = await page.evaluate(() => {{
+    window.__MCP_MV3_DOM__.renderFloatingBar();
+    const host = document.getElementById('web-ai-local-mcp-floating-host');
+    return Boolean(host && host.shadowRoot && host.shadowRoot.querySelector('.bar'));
+  }});
+  assert.equal(barRendered, true);
   console.log('E2E_OK');
 }} finally {{
   await browser.close();

@@ -6,7 +6,7 @@
   <style>
     body {
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      width: 300px;
+      width: 320px;
       margin: 0;
       padding: 14px;
       color: #1f2937;
@@ -40,17 +40,29 @@
       padding: 2px 6px;
       font-size: 12px;
     }
-    button {
+    .row input[type="text"] {
+      width: 110px;
+      padding: 2px 6px;
+      font-size: 12px;
+    }
+    .btn-row {
+      display: flex;
+      gap: 8px;
       margin-top: 10px;
-      width: 100%;
+    }
+    button {
+      flex: 1;
       padding: 8px;
       border: none;
       border-radius: 6px;
       background: #111827;
       color: #ffffff;
-      font-size: 13px;
+      font-size: 12px;
       font-weight: 500;
       cursor: pointer;
+    }
+    button.secondary {
+      background: #0284c7;
     }
     button:disabled {
       opacity: 0.6;
@@ -111,11 +123,29 @@
     <input id="autoResume" type="checkbox" />
   </label>
   <label class="row">
+    <span>Headless Auto-Resume Fallback</span>
+    <input id="headlessFallback" type="checkbox" />
+  </label>
+  <label class="row">
+    <span>Lock Model</span>
+    <span>
+      <input id="modelLockTarget" type="text" placeholder="Pro 高 / Neon 高" />
+      <input id="modelLockEnabled" type="checkbox" />
+    </span>
+  </label>
+  <label class="row">
+    <span>Show Floating Bar</span>
+    <input id="showFloatingBar" type="checkbox" />
+  </label>
+  <label class="row">
     <span>Resume Cooldown (sec)</span>
     <input id="cooldownSec" type="number" min="10" max="300" step="5" />
   </label>
 
-  <button id="scanBtn" type="button">Scan Gemini Tabs Now</button>
+  <div class="btn-row">
+    <button id="scanBtn" type="button">Scan Tabs</button>
+    <button id="handoffBtn" class="secondary" type="button">换新窗 Handoff</button>
+  </div>
   <div id="status" class="status"></div>
 
   <div class="log-title">Recent Activity</div>

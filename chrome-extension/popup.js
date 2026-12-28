@@ -4,8 +4,13 @@ const elEnabled = document.getElementById('enabled');
 const elAutoApprove = document.getElementById('autoApprove');
 const elAutoMention = document.getElementById('autoMention');
 const elAutoResume = document.getElementById('autoResume');
+const elHeadlessFallback = document.getElementById('headlessFallback');
+const elModelLockEnabled = document.getElementById('modelLockEnabled');
+const elModelLockTarget = document.getElementById('modelLockTarget');
+const elShowFloatingBar = document.getElementById('showFloatingBar');
 const elCooldownSec = document.getElementById('cooldownSec');
 const elScanBtn = document.getElementById('scanBtn');
+const elHandoffBtn = document.getElementById('handoffBtn');
 const elStatus = document.getElementById('status');
 const elLogList = document.getElementById('logList');
 
@@ -34,6 +39,10 @@ async function loadUI() {
   elAutoApprove.checked = cfg.autoApprove;
   elAutoMention.checked = cfg.autoMention;
   elAutoResume.checked = cfg.autoResume;
+  elHeadlessFallback.checked = cfg.headlessFallback;
+  elModelLockEnabled.checked = cfg.modelLockEnabled;
+  elModelLockTarget.value = cfg.modelLockTarget;
+  elShowFloatingBar.checked = cfg.showFloatingBar;
   elCooldownSec.value = String(cfg.cooldownSec);
 
   const store = chrome.storage.session || chrome.storage.local;
@@ -41,25 +50,44 @@ async function loadUI() {
   renderLog(activityLog);
 }
 
-async function persistUI() {
+async function persistUI(markCustomModel = false) {
   const { settings } = await chrome.storage.local.get('settings');
+  const prev = settings || DEFAULT_SETTINGS;
   const next = normalizeSettings({
-    ...(settings || DEFAULT_SETTINGS),
+    ...prev,
     enabled: elEnabled.checked,
     autoApprove: elAutoApprove.checked,
     autoMention: elAutoMention.checked,
     autoResume: elAutoResume.checked,
+    headlessFallback: elHeadlessFallback.checked,
+    modelLockEnabled: elModelLockEnabled.checked,
+    modelLockTarget: elModelLockTarget.value.trim() || prev.modelLockTarget,
+    modelLockUserCustomized: markCustomModel ? true : Boolean(prev.modelLockUserCustomized),
+    showFloatingBar: elShowFloatingBar.checked,
     cooldownSec: Number(elCooldownSec.value),
   });
   await chrome.storage.local.set({ settings: next });
   elStatus.textContent = 'Settings saved.';
 }
 
-for (const input of [elEnabled, elAutoApprove, elAutoMention, elAutoResume, elCooldownSec]) {
+for (const input of [
+  elEnabled,
+  elAutoApprove,
+  elAutoMention,
+  elAutoResume,
+  elHeadlessFallback,
+  elModelLockEnabled,
+  elShowFloatingBar,
+  elCooldownSec,
+]) {
   input.addEventListener('change', () => {
-    persistUI().catch(() => {});
+    persistUI(false).catch(() => {});
   });
 }
+
+elModelLockTarget.addEventListener('change', () => {
+  persistUI(true).catch(() => {});
+});
 
 elScanBtn.addEventListener('click', async () => {
   elScanBtn.disabled = true;
@@ -76,6 +104,19 @@ elScanBtn.addEventListener('click', async () => {
     elStatus.textContent = `Error: ${String(err?.message || err)}`;
   } finally {
     elScanBtn.disabled = false;
+  }
+});
+
+elHandoffBtn.addEventListener('click', async () => {
+  elHandoffBtn.disabled = true;
+  elStatus.textContent = 'Preparing new-window handoff...';
+  try {
+    const res = await chrome.runtime.sendMessage({ type: 'MCP_HANDOFF_NEW_WINDOW' });
+    elStatus.textContent = res?.ok ? 'Opened new Gemini window.' : `Handoff failed: ${res?.error || 'unknown'}`;
+  } catch (err) {
+    elStatus.textContent = `Error: ${String(err?.message || err)}`;
+  } finally {
+    elHandoffBtn.disabled = false;
   }
 });
 

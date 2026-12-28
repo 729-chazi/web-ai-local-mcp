@@ -1,15 +1,25 @@
 /**
  * Manifest V3 Service Worker for Web AI Local MCP — Gemini Helper.
  *
- * Uses `chrome.alarms` + `chrome.tabs` + `chrome.scripting` so ordinary Gemini
- * conversations continue auto-approving and auto-resuming inside your real Chrome
- * window even when tabs are backgrounded or occluded — eliminating the need to
- * launch a second competing headless Chrome for ordinary chats.
+ * Full v3.0 capabilities:
+ * - Alarm-driven tab inspection, tiered auto-approve, and auto-resume.
+ * - Full local MCP bridge (`http://127.0.0.1:8765`) coordination:
+ *   - `/activity/watcher/defaults`: inherits server default lock model.
+ *   - `/activity/watcher/register`: registers active Gemini sessions & receives
+ *     `delegate_managed`, `headless_phase`, and `handoff_recommended` status.
+ *   - `/activity/watcher/lease`: coordinates foreground lease so MV3 & headless
+ *     never double-send on the same turn.
+ *   - `/activity/watcher/trigger`: hands off background/frozen tabs to local
+ *     Playwright headless auto-resume seamlessly.
+ *   - `/activity/watcher/handoff_prepare`: one-click new-window handoff with
+ *     per-tab `chrome.storage.local` prefill (zero `localStorage` race).
  */
 
 import {
   ALARM_NAME,
   DEFAULT_SETTINGS,
+  LOCAL_BRIDGE_ORIGIN,
+  buildNewChatUrl,
   buildResumePrompt,
   decideTabResume,
   extractConversationId,
@@ -18,6 +28,9 @@ import {
 } from './logic.js';
 
 const MAX_LOG_ENTRIES = 12;
+const BRIDGE_TIMEOUT_MS = 3500;
+const HANDOFF_TTL_MS = 120_000;
+const DEFAULT_HANDOFF_PROMPT = '读取接力快照并继续当前任务';
 
 let inFlightScan = null;
 let storageQueue = Promise.resolve();
@@ -28,23 +41,67 @@ function serializeStorage(fn) {
   return run;
 }
 
+async function bridgePost(endpoint, payload = {}) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), BRIDGE_TIMEOUT_MS);
+  try {
+    const resp = await fetch(`${LOCAL_BRIDGE_ORIGIN}${endpoint}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: ctrl.signal,
+    });
+    if (!resp.ok) return null;
+    return await resp.json().catch(() => null);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function loadSettings() {
   const { settings } = await chrome.storage.local.get('settings');
   return normalizeSettings(settings || DEFAULT_SETTINGS);
 }
 
-async function loadSessionState() {
-  const store = chrome.storage.session || chrome.storage.local;
-  const { tabRecords = {}, activityLog = [] } = await store.get(['tabRecords', 'activityLog']);
-  return { tabRecords, activityLog };
+async function maybeApplyServerDefaultLockModel(defaultModel) {
+  const clean = String(defaultModel || '').trim();
+  if (!clean) return;
+  const settings = await loadSettings();
+  if (settings.modelLockUserCustomized) return;
+  if (settings.modelLockTarget === clean) return;
+  await chrome.storage.local.set({
+    settings: normalizeSettings({ ...settings, modelLockTarget: clean }),
+  });
 }
 
-async function saveSessionState(tabRecords, activityLog) {
+async function syncBridgeDefaults() {
+  const data = await bridgePost('/activity/watcher/defaults', {});
+  if (data && data.default_lock_model) {
+    await maybeApplyServerDefaultLockModel(data.default_lock_model);
+  }
+  return data;
+}
+
+async function loadSessionState() {
   const store = chrome.storage.session || chrome.storage.local;
-  await store.set({
+  const { tabRecords = {}, activityLog = [], bridgeStates = {} } = await store.get([
+    'tabRecords',
+    'activityLog',
+    'bridgeStates',
+  ]);
+  return { tabRecords, activityLog, bridgeStates };
+}
+
+async function saveSessionState(tabRecords, activityLog, bridgeStates = undefined) {
+  const store = chrome.storage.session || chrome.storage.local;
+  const payload = {
     tabRecords,
     activityLog: activityLog.slice(0, MAX_LOG_ENTRIES),
-  });
+  };
+  if (bridgeStates !== undefined) payload.bridgeStates = bridgeStates;
+  await store.set(payload);
 }
 
 function appendLog(activityLog, entry) {
@@ -70,7 +127,6 @@ async function sendTabMessageWithInject(tabId, payload) {
   try {
     return await chrome.tabs.sendMessage(tabId, payload);
   } catch {
-    // Tab was likely opened before extension install/reload — inject content.js once and retry
     try {
       await chrome.scripting.executeScript({
         target: { tabId },
@@ -84,6 +140,17 @@ async function sendTabMessageWithInject(tabId, payload) {
   }
 }
 
+async function triggerHeadlessFallback(tab, settings) {
+  if (!settings.headlessFallback || !isGeminiConversationUrl(tab.url)) return null;
+  const lockModel = settings.modelLockEnabled ? settings.modelLockTarget : 'off';
+  return await bridgePost('/activity/watcher/trigger', {
+    url: tab.url,
+    title: tab.title || '',
+    lock_model: lockModel,
+    source: 'chrome_mv3_extension',
+  });
+}
+
 async function runScanOnce() {
   const settings = await loadSettings();
   if (!settings.enabled) {
@@ -92,9 +159,10 @@ async function runScanOnce() {
 
   const tabs = await chrome.tabs.query({ url: 'https://gemini.google.com/*' });
   const liveTabIds = new Set(tabs.map((t) => String(t.id || '')));
-  const { tabRecords: initialRecords } = await serializeStorage(() => loadSessionState());
+  const { tabRecords: initialRecords, bridgeStates: initialBridgeStates } = await serializeStorage(() => loadSessionState());
 
   const updates = new Map();
+  const bridgeUpdates = new Map();
   const newLogs = [];
   let scanned = 0;
   let actions = 0;
@@ -104,47 +172,124 @@ async function runScanOnce() {
     scanned += 1;
     const tabKey = String(tab.id);
     const convId = extractConversationId(tab.url);
+    const lockModel = settings.modelLockEnabled ? settings.modelLockTarget : 'off';
 
+    let inspectRes = null;
     try {
-      const inspectRes = await sendTabMessageWithInject(tab.id, {
-        type: 'MCP_INSPECT',
-        autoApprove: settings.autoApprove,
-        mentionName: settings.mentionName,
-      });
-      if (!inspectRes?.ok) continue;
+      if (!tab.discarded) {
+        inspectRes = await sendTabMessageWithInject(tab.id, {
+          type: 'MCP_INSPECT',
+          autoApprove: settings.autoApprove,
+          mentionName: settings.mentionName,
+        });
+      }
+    } catch {
+      inspectRes = null;
+    }
 
-      if (inspectRes.approved) {
+    // Register with local bridge for headless auto-resume & handoff status
+    const reg = await bridgePost('/activity/watcher/register', {
+      url: tab.url,
+      title: tab.title || '',
+      visible: Boolean(tab.active && !tab.discarded),
+      generating: Boolean(inspectRes?.state?.generating),
+      lock_model: lockModel,
+      source: 'chrome_mv3_extension',
+    });
+
+    if (reg) {
+      if (reg.default_lock_model) {
+        await maybeApplyServerDefaultLockModel(reg.default_lock_model);
+      }
+      const bState = {
+        delegateManaged: Boolean(reg.delegate_managed),
+        headlessPhase: String(reg.headless_phase || ''),
+        handoffRecommended: Boolean(reg.handoff_recommended),
+        handoffSessionKb: Number(reg.handoff_session_kb || 0),
+        updatedAt: Date.now(),
+      };
+      bridgeUpdates.set(tabKey, bState);
+      if (!tab.discarded) {
+        chrome.tabs.sendMessage(tab.id, { type: 'MCP_BRIDGE_STATE', bridgeState: bState }).catch(() => {});
+      }
+    }
+
+    const activeBridge = bridgeUpdates.get(tabKey) || initialBridgeStates[tabKey] || {};
+
+    // If tab is discarded/unresponsive and headless fallback is enabled, delegate directly to headless daemon
+    if (!inspectRes?.ok) {
+      if (!activeBridge.delegateManaged && activeBridge.headlessPhase !== 'running' && settings.headlessFallback && settings.autoResume) {
+        const trig = await triggerHeadlessFallback(tab, settings);
+        if (trig?.ok) {
+          actions += 1;
+          newLogs.push({
+            convId,
+            action: 'headless',
+            detail: 'Triggered local headless auto-resume (tab frozen/discarded)',
+          });
+        }
+      }
+      continue;
+    }
+
+    if (inspectRes.approved) {
+      actions += 1;
+      newLogs.push({
+        convId,
+        action: 'approved',
+        detail: 'Auto-approved MCP tool confirmation',
+      });
+      continue;
+    }
+
+    const mergedState = {
+      ...inspectRes.state,
+      delegateManaged: Boolean(activeBridge.delegateManaged),
+      headlessPhase: String(activeBridge.headlessPhase || ''),
+    };
+    const prevRec = initialRecords[tabKey] || {};
+    const decision = decideTabResume(mergedState, prevRec, settings, Date.now());
+
+    if (!decision.resume) {
+      if (decision.nextRecord !== prevRec) {
+        updates.set(tabKey, decision.nextRecord);
+      }
+      continue;
+    }
+
+    // Backgrounded tab + headless fallback enabled -> hand off cleanly to headless Chrome worker
+    if (!tab.active && settings.headlessFallback) {
+      const trig = await triggerHeadlessFallback(tab, settings);
+      if (trig?.ok) {
+        updates.set(tabKey, decision.nextRecord);
         actions += 1;
         newLogs.push({
           convId,
-          action: 'approved',
-          detail: 'Auto-approved MCP tool confirmation',
+          action: 'headless',
+          detail: 'Handed off background tab to headless auto-resume',
         });
         continue;
       }
+    }
 
-      const prevRec = initialRecords[tabKey] || {};
-      const decision = decideTabResume(
-        inspectRes.state,
-        prevRec,
-        settings,
-        Date.now()
-      );
+    // Acquire foreground lease from bridge before submitting (if bridge is online)
+    const lease = await bridgePost('/activity/watcher/lease', {
+      url: tab.url,
+      action: 'acquire',
+      source: 'chrome_mv3_extension',
+    });
+    if (lease && lease.granted === false) {
+      continue;
+    }
 
-      if (!decision.resume) {
-        if (decision.nextRecord !== prevRec) {
-          updates.set(tabKey, decision.nextRecord);
-        }
-        continue;
-      }
-
-      const promptText = buildResumePrompt(settings);
+    const promptText = buildResumePrompt(settings);
+    try {
       const submitRes = await sendTabMessageWithInject(tab.id, {
         type: 'MCP_SUBMIT_RESUME',
         promptText,
         expectedTurnHash: String(inspectRes.state?.lastTurnHash || ''),
+        lockModel: settings.modelLockEnabled ? settings.modelLockTarget : '',
       });
-      // Only commit cooldown/attempt increment when submit actually succeeded
       if (submitRes?.ok) {
         updates.set(tabKey, decision.nextRecord);
         actions += 1;
@@ -155,25 +300,25 @@ async function runScanOnce() {
         });
       }
     } catch (err) {
-      console.warn('[MCP MV3] Skipping tab due to transient error:', tabKey, err);
+      console.warn('[MCP MV3] Submit failed for tab:', tabKey, err);
     }
   }
 
-  // Merge updates atomically on top of latest storage so tabs removed mid-scan are never resurrected
   await serializeStorage(async () => {
-    const { tabRecords, activityLog } = await loadSessionState();
+    const { tabRecords, activityLog, bridgeStates } = await loadSessionState();
     const stillOpenTabs = await chrome.tabs.query({ url: 'https://gemini.google.com/*' });
     const openNow = new Set(stillOpenTabs.map((t) => String(t.id || '')));
     for (const [k, rec] of updates.entries()) {
-      if (openNow.has(k) && liveTabIds.has(k)) {
-        tabRecords[k] = rec;
-      }
+      if (openNow.has(k) && liveTabIds.has(k)) tabRecords[k] = rec;
+    }
+    for (const [k, bs] of bridgeUpdates.entries()) {
+      if (openNow.has(k) && liveTabIds.has(k)) bridgeStates[k] = bs;
     }
     let mergedLog = activityLog;
     for (const entry of newLogs) {
       mergedLog = appendLog(mergedLog, entry);
     }
-    await saveSessionState(tabRecords, mergedLog);
+    await saveSessionState(tabRecords, mergedLog, bridgeStates);
   });
 
   return { ok: true, scanned, actions };
@@ -187,15 +332,49 @@ function scanGeminiTabs() {
   return inFlightScan;
 }
 
+async function handleOneClickHandoff({ currentUrl = '', title = '', inPlace = false, senderTabId = null } = {}) {
+  const prep = await bridgePost('/activity/watcher/handoff_prepare', { title: String(title || '') });
+  if (prep && prep.default_lock_model) {
+    await maybeApplyServerDefaultLockModel(prep.default_lock_model);
+  }
+  const targetUrl = buildNewChatUrl(currentUrl);
+  const payload = { ts: Date.now(), prompt: DEFAULT_HANDOFF_PROMPT };
+
+  if (inPlace && senderTabId) {
+    await chrome.storage.local.set({ [`pendingHandoffTab_${senderTabId}`]: payload });
+    await chrome.tabs.update(senderTabId, { url: targetUrl });
+    return { ok: true, tabId: senderTabId, url: targetUrl, bridgePrepared: Boolean(prep) };
+  }
+
+  const created = await chrome.tabs.create({ url: targetUrl, active: true });
+  if (created?.id) {
+    await chrome.storage.local.set({ [`pendingHandoffTab_${created.id}`]: payload });
+  }
+  return { ok: true, tabId: created?.id || null, url: targetUrl, bridgePrepared: Boolean(prep) };
+}
+
+async function consumePendingHandoff(tabId) {
+  if (!tabId) return null;
+  const key = `pendingHandoffTab_${tabId}`;
+  const data = await chrome.storage.local.get(key);
+  const rec = data?.[key];
+  if (!rec) return null;
+  await chrome.storage.local.remove(key);
+  if (!rec.ts || Date.now() - Number(rec.ts) > HANDOFF_TTL_MS) return null;
+  return rec;
+}
+
 chrome.runtime.onInstalled.addListener(async () => {
   const settings = await loadSettings();
   await chrome.storage.local.set({ settings });
   await ensureAlarm(settings);
+  await syncBridgeDefaults();
 });
 
 chrome.runtime.onStartup.addListener(async () => {
   const settings = await loadSettings();
   await ensureAlarm(settings);
+  await syncBridgeDefaults();
 });
 
 chrome.storage.onChanged.addListener(async (changes, area) => {
@@ -213,12 +392,21 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  const key = String(tabId);
+  chrome.storage.local.remove(`pendingHandoffTab_${tabId}`).catch(() => {});
   serializeStorage(async () => {
-    const { tabRecords, activityLog } = await loadSessionState();
-    const key = String(tabId);
+    const { tabRecords, activityLog, bridgeStates } = await loadSessionState();
+    let changed = false;
     if (key in tabRecords) {
       delete tabRecords[key];
-      await saveSessionState(tabRecords, activityLog);
+      changed = true;
+    }
+    if (key in bridgeStates) {
+      delete bridgeStates[key];
+      changed = true;
+    }
+    if (changed) {
+      await saveSessionState(tabRecords, activityLog, bridgeStates);
     }
   }).catch((err) => {
     console.warn('[MCP MV3] Tab cleanup failed:', err);
@@ -229,12 +417,64 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (sender && sender.id && sender.id !== chrome.runtime.id) {
     return false;
   }
-  // Only allow extension UI pages (popup), never content scripts in web tabs
+  if (!msg || typeof msg !== 'object') return false;
+
+  // Content-script safe bridge actions (only from verified Gemini tabs)
   if (sender && sender.tab) {
+    const tabUrl = String(sender.tab.url || '');
+    if (!tabUrl.startsWith('https://gemini.google.com/')) {
+      return false;
+    }
+    if (msg.type === 'MCP_HANDOFF_NEW_WINDOW') {
+      handleOneClickHandoff({
+        currentUrl: tabUrl,
+        title: msg.title || sender.tab.title || '',
+        inPlace: Boolean(msg.inPlace),
+        senderTabId: sender.tab.id,
+      })
+        .then((res) => sendResponse(res))
+        .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+      return true;
+    }
+    if (msg.type === 'MCP_CONSUME_HANDOFF') {
+      consumePendingHandoff(sender.tab.id)
+        .then((rec) => sendResponse({ ok: true, pending: rec }))
+        .catch(() => sendResponse({ ok: false, pending: null }));
+      return true;
+    }
+    if (msg.type === 'MCP_TRIGGER_HEADLESS') {
+      loadSettings()
+        .then((settings) => triggerHeadlessFallback(sender.tab, settings))
+        .then((res) => sendResponse({ ok: Boolean(res?.ok), data: res }))
+        .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+      return true;
+    }
+    if (msg.type === 'MCP_GET_BRIDGE_STATE') {
+      loadSessionState()
+        .then(({ bridgeStates }) => sendResponse({ ok: true, bridgeState: bridgeStates[String(sender.tab.id)] || null }))
+        .catch(() => sendResponse({ ok: false, bridgeState: null }));
+      return true;
+    }
     return false;
   }
-  if (msg?.type === 'MCP_SCAN_NOW') {
+
+  // Extension UI pages (popup)
+  if (msg.type === 'MCP_SCAN_NOW') {
     scanGeminiTabs()
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+    return true;
+  }
+  if (msg.type === 'MCP_HANDOFF_NEW_WINDOW') {
+    chrome.tabs.query({ active: true, currentWindow: true }).then((tabs) => {
+      const cur = tabs[0];
+      return handleOneClickHandoff({
+        currentUrl: cur?.url || 'https://gemini.google.com/app',
+        title: cur?.title || '',
+        inPlace: Boolean(msg.inPlace),
+        senderTabId: cur?.id || null,
+      });
+    })
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
     return true;
