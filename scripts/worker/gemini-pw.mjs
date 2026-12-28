@@ -194,7 +194,12 @@ export async function inspectGeminiPage(page) {
     composerText = (await composer.innerText().catch(() => '')).trim();
   }
 
-  const needsLogin = !composer && (await page.getByRole('link', { name: /sign in|登录/i }).first().isVisible().catch(() => false));
+  const signInControl = page
+    .getByRole('link', { name: /^(sign in|登录)$/i })
+    .or(page.getByRole('button', { name: /^(sign in|登录)$/i }))
+    .first();
+  // Gemini guest mode still renders a textbox alongside a top-right Sign in button
+  const needsLogin = await signInControl.isVisible().catch(() => false);
 
   return {
     url,
@@ -368,6 +373,61 @@ export async function performResume(pool, {
   }
 }
 
+async function insertMentionAndPrompt(page, composer, mention, promptText) {
+  const cleanMention = String(mention || '').trim();
+  const cleanPrompt = String(promptText || '').trim();
+  if (!cleanMention) {
+    await submitComposerText(page, composer, cleanPrompt);
+    return;
+  }
+
+  await composer.click({ timeout: 4000 });
+  const tagName = await composer.evaluate((el) => el.tagName.toLowerCase()).catch(() => 'div');
+  if (tagName === 'textarea' || tagName === 'input') {
+    await submitComposerText(page, composer, `@${cleanMention} ${cleanPrompt}`.trim());
+    return;
+  }
+
+  const selectAllKey = process.platform === 'darwin' ? 'Meta+A' : 'Control+A';
+  await page.keyboard.press(selectAllKey).catch(() => {});
+  await page.keyboard.press('Backspace').catch(() => {});
+
+  // Type "@" + first word so Gemini Web opens its extension mention autocomplete menu
+  const words = cleanMention.split(/\s+/).filter(Boolean);
+  const firstWord = words[0] || cleanMention;
+  await page.keyboard.type(`@${firstWord}`, { delay: 25 });
+
+  const targetRe = new RegExp(cleanMention.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+  const mentionOption = page
+    .locator('[role="listbox"] [role="option"], .mat-mdc-option, .cdk-overlay-container [role="option"]')
+    .filter({ hasText: targetRe })
+    .first();
+
+  let picked = false;
+  try {
+    await mentionOption.waitFor({ state: 'visible', timeout: 2500 });
+    await mentionOption.click({ timeout: 2500 });
+    picked = true;
+  } catch {
+    // Fallback: complete the mention text manually if no autocomplete menu appeared
+    const rest = words.slice(1).join(' ');
+    if (rest) {
+      await page.keyboard.insertText(` ${rest}`);
+    }
+  }
+
+  if (cleanPrompt) {
+    await page.keyboard.insertText(picked ? ` ${cleanPrompt}` : ` ${cleanPrompt}`);
+  }
+
+  const sendBtn = page.getByRole('button', { name: SEND_BUTTON_RE }).first();
+  if (await sendBtn.isVisible().catch(() => false) && !(await sendBtn.isDisabled().catch(() => true))) {
+    await sendBtn.click({ timeout: 4000 });
+    return;
+  }
+  await composer.press('Enter');
+}
+
 /**
  * Dispatch a new delegated task in an isolated Gemini tab with optional attachments.
  */
@@ -411,11 +471,20 @@ export async function dispatchDelegateTask(pool, {
       return { ok: false, reason: 'composer_not_found', url: page.url(), accountId };
     }
 
-    const fullPrompt = mention ? `@${mention} ${promptText}`.trim() : String(promptText || '').trim();
-    await submitComposerText(page, composer, fullPrompt);
+    await insertMentionAndPrompt(page, composer, mention, promptText);
 
-    await page.waitForURL(/\/app\/[A-Za-z0-9_-]+/, { timeout: 12_000 }).catch(() => {});
+    await page.waitForURL(/\/app\/[A-Za-z0-9_-]+/, { timeout: 15_000 }).catch(() => {});
     const finalUrl = page.url();
+    const convId = extractGeminiConvId(finalUrl);
+    if (!convId) {
+      return {
+        ok: false,
+        reason: 'no_conv_url',
+        url: finalUrl,
+        accountId,
+        attachmentsCount: safeFiles.length,
+      };
+    }
     if (taskId) {
       await pool.setDelegateTab(String(taskId), { page, accountId, url: finalUrl });
       keepTab = true;
@@ -423,7 +492,7 @@ export async function dispatchDelegateTask(pool, {
     return {
       ok: true,
       url: finalUrl,
-      convId: extractGeminiConvId(finalUrl),
+      convId,
       accountId,
       attachmentsCount: safeFiles.length,
     };

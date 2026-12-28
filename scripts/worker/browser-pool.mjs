@@ -7,6 +7,7 @@
  * `chromium.launchPersistentContext()` + per-account serial task queues.
  */
 
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -61,10 +62,70 @@ export function sanitizeAccountId(accountId) {
   return clean;
 }
 
-export async function enableFocusEmulation(page) {
+const MAC_PLATFORM_VERSION = (() => {
+  if (process.platform !== 'darwin') return '';
+  try {
+    return execFileSync('sw_vers', ['-productVersion'], { encoding: 'utf8', timeout: 3000 }).trim() || '15.0.0';
+  } catch {
+    return '15.0.0';
+  }
+})();
+
+const _chromeMajorCache = new Map();
+function chromeMajorVersion(binaryPath) {
+  const key = String(binaryPath || '');
+  if (_chromeMajorCache.has(key)) return _chromeMajorCache.get(key);
+  let major = '140';
+  try {
+    if (key) {
+      const out = execFileSync(key, ['--version'], { encoding: 'utf8', timeout: 3000 });
+      const m = out.match(/(\d+)\.\d+\.\d+\.\d+/);
+      if (m) major = m[1];
+    }
+  } catch {
+    // fallback to default major
+  }
+  _chromeMajorCache.set(key, major);
+  return major;
+}
+
+/**
+ * Strip `HeadlessChrome` from User-Agent and Sec-CH-UA client hints.
+ * Google AI Studio's GenerateAccessToken rejects HeadlessChrome UAs with 401/403
+ * ("The caller does not have permission" / "权限遭拒").
+ */
+export function buildHumanUserAgent(binaryPath) {
+  const major = chromeMajorVersion(binaryPath);
+  const isMac = process.platform === 'darwin';
+  return {
+    userAgent: isMac
+      ? `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`
+      : `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`,
+    userAgentMetadata: {
+      brands: [
+        { brand: 'Google Chrome', version: major },
+        { brand: 'Chromium', version: major },
+        { brand: 'Not)A;Brand', version: '24' },
+      ],
+      fullVersion: `${major}.0.0.0`,
+      platform: isMac ? 'macOS' : 'Linux',
+      platformVersion: isMac ? (MAC_PLATFORM_VERSION || '15.0.0') : '6.0.0',
+      architecture: process.arch === 'arm64' ? 'arm' : 'x86',
+      model: '',
+      mobile: false,
+    },
+  };
+}
+
+export async function enableFocusEmulation(page, binaryPath = '') {
   try {
     const cdp = await page.context().newCDPSession(page);
     await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true });
+    const ua = buildHumanUserAgent(binaryPath || findChromeBinary());
+    await cdp.send('Network.setUserAgentOverride', {
+      ...ua,
+      acceptLanguage: 'zh-CN,zh;q=0.9,en;q=0.8',
+    }).catch(() => {});
     page.once('close', () => {
       cdp.detach().catch(() => {});
     });
@@ -168,14 +229,29 @@ export class BrowserPool {
     const launchPromise = (async () => {
       const executablePath = this._resolveExecutable();
       const userDataDir = this._profileDirFor(key);
+      const ua = buildHumanUserAgent(executablePath);
       const context = await chromium.launchPersistentContext(userDataDir, {
         executablePath,
         headless: this._headless,
+        userAgent: ua.userAgent,
         viewport: { width: 1366, height: 900 },
+        // CRITICAL: use ignoreDefaultArgs: true with explicit clean Chrome args.
+        // Playwright's default flags (--use-mock-keychain, --password-store=basic,
+        // --enable-automation, --enable-features=...SkipListAccountsWithoutGaiaCookies,
+        // --disable-features=ThirdPartyStoragePartitioning,...) both wipe macOS Keychain
+        // cookies AND cause Google AI Studio GenerateAccessToken to return 403 permission_denied.
+        ignoreDefaultArgs: true,
         args: [
+          ...(this._headless ? ['--headless=new'] : []),
+          '--remote-debugging-pipe',
+          `--user-data-dir=${userDataDir}`,
+          `--user-agent=${ua.userAgent}`,
+          '--profile-directory=Default',
           '--disable-blink-features=AutomationControlled',
           '--no-first-run',
           '--no-default-browser-check',
+          '--window-size=1366,900',
+          '--mute-audio',
           '--disable-background-timer-throttling',
           '--disable-backgrounding-occluded-windows',
           '--disable-renderer-backgrounding',
@@ -211,7 +287,7 @@ export class BrowserPool {
     entry.lastUsedAt = Date.now();
     try {
       const page = await entry.context.newPage();
-      await enableFocusEmulation(page);
+      await enableFocusEmulation(page, this._resolveExecutable());
       return { page, entry };
     } catch (err) {
       entry.activeWork = Math.max(0, entry.activeWork - 1);

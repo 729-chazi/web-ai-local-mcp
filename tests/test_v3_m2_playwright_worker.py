@@ -83,6 +83,13 @@ class _MockHandler(http.server.BaseHTTPRequestHandler):
 
 
 class TestV3PlaywrightWorker(unittest.TestCase):
+    def test_browser_pool_preserves_macos_real_keychain(self) -> None:
+        src = (REPO_ROOT / "scripts" / "worker" / "browser-pool.mjs").read_text(encoding="utf-8")
+        self.assertIn("ignoreDefaultArgs", src)
+        self.assertIn("--use-mock-keychain", src)
+        self.assertIn("--password-store=basic", src)
+        self.assertIn("--profile-directory=Default", src)
+
     def test_resolve_worker_script_selects_playwright_by_default(self) -> None:
         old = os.environ.get("MCP_WORKER_ENGINE")
         try:
