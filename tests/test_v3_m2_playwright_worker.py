@@ -153,12 +153,13 @@ class TestV3PlaywrightWorker(unittest.TestCase):
                     "cmd": "resume",
                     "account_id": "test-acct",
                     "url": f"http://127.0.0.1:{port}/app/approve_case",
-                    "resume_attempt_id": "att-1",
+                    "resume_attempt_id": "a1b2c3d4e1",
                 })
                 self.assertTrue(r1.get("ok"), r1)
                 self.assertEqual(r1.get("action"), "approved")
                 self.assertEqual(r1.get("reason"), "approved_permission")
-                self.assertEqual(r1.get("resume_attempt"), {"id": "att-1", "kind": "approve"})
+                self.assertNotIn("resume_attempt", r1)
+                self.assertTrue(headless_resume._safe_resume_ack(r1, {}, {"id": "a1b2c3d4e1", "kind": "sentinel"}, False))
 
                 # 2. Resume composer submission (must echo reason + resume_attempt for _safe_resume_ack)
                 r2 = rpc({
@@ -167,12 +168,14 @@ class TestV3PlaywrightWorker(unittest.TestCase):
                     "account_id": "test-acct",
                     "url": f"http://127.0.0.1:{port}/app/resume_case",
                     "delegate_prompt": "@Web AI Local MCP 继续",
-                    "resume_attempt_id": "att-2",
+                    "resume_attempt_id": "a1b2c3d4e2",
                 })
                 self.assertTrue(r2.get("ok"), r2)
                 self.assertEqual(r2.get("action"), "resumed")
                 self.assertEqual(r2.get("reason"), "delegate_nudged")
-                self.assertEqual(r2.get("resume_attempt"), {"id": "att-2", "kind": "delegate_nudge"})
+                self.assertEqual(r2.get("resume_attempt", {}).get("id"), "a1b2c3d4e2")
+                self.assertEqual(r2.get("resume_attempt", {}).get("kind"), "nudge")
+                self.assertTrue(headless_resume._safe_resume_ack(r2, {}, {"id": "a1b2c3d4e2", "kind": "nudge"}, True))
 
                 # 3. Dispatch with real attachment + URL transition + chatUrl/attachedCount contract + close_delegate_tab
                 r3 = rpc({

@@ -298,7 +298,7 @@ export class AiStudioSessionManager {
       code_execution: _envBool('MCP_AISTUDIO_CODE_EXECUTION', true),
       url_context: _envBool('MCP_AISTUDIO_URL_CONTEXT', false),
     };
-    const res = await page.evaluate((want) => {
+    const res = await page.evaluate(async (want) => {
       const visible = (el) => {
         if (!el) return false;
         const st = window.getComputedStyle(el);
@@ -348,9 +348,14 @@ export class AiStudioSessionManager {
         const lbl = readSwitchLabel(sw);
         for (const [key, re] of Object.entries(patterns)) {
           if (!re.test(lbl)) continue;
+          const targetOn = Boolean(want[key]);
           const isOn = sw.getAttribute('aria-checked') === 'true';
-          if (isOn !== Boolean(want[key])) {
+          if (isOn !== targetOn) {
             sw.click();
+            const deadline = Date.now() + 300;
+            while (Date.now() < deadline && (sw.getAttribute('aria-checked') === 'true') !== targetOn) {
+              await new Promise((r) => setTimeout(r, 20));
+            }
           }
           states[key] = sw.getAttribute('aria-checked') === 'true';
         }

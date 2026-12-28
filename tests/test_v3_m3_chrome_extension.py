@@ -36,6 +36,45 @@ class TestV3M3ChromeExtension(unittest.TestCase):
             self.assertNotIn("innerHTML", src, f"innerHTML forbidden in {js_name}")
             self.assertNotIn("eval(", src, f"eval() forbidden in {js_name}")
 
+        # Ensure shared safety regexes stay in sync between logic.js and content.js
+        logic_src = (EXT_DIR / "logic.js").read_text(encoding="utf-8")
+        content_src = (EXT_DIR / "content.js").read_text(encoding="utf-8")
+        for const_name in (
+            "APPROVE_ALWAYS_RE",
+            "APPROVE_ONCE_RE",
+            "APPROVE_PLAIN_RE",
+            "APPROVE_NEGATIVE_RE",
+            "REJECT_SIBLING_RE",
+            "BLOCKER_PROMPT_RE",
+            "EXPLICIT_RESUME_PROMPT_RE",
+            "UNMOUNTED_MCP_RE",
+        ):
+            logic_line = next((l.strip() for l in logic_src.splitlines() if f"const {const_name} =" in l), None)
+            content_line = next((l.strip() for l in content_src.splitlines() if f"const {const_name} =" in l), None)
+            self.assertIsNotNone(logic_line, f"Missing {const_name} in logic.js")
+            self.assertEqual(logic_line, content_line, f"Regex drift for {const_name}")
+
+    def test_bridge_allows_chrome_extension_origin_on_loopback(self):
+        import server
+
+        class _FakeClient:
+            host = "127.0.0.1"
+
+        class _FakeReq:
+            client = _FakeClient()
+
+            def __init__(self, origin: str):
+                self.headers = {
+                    "content-type": "application/json",
+                    "origin": origin,
+                    "host": "127.0.0.1:8765",
+                }
+
+        valid_id = "a" * 32
+        self.assertTrue(server._is_allowed_watcher_bridge_request(_FakeReq(f"chrome-extension://{valid_id}")))
+        self.assertFalse(server._is_allowed_watcher_bridge_request(_FakeReq("chrome-extension://not-valid-id")))
+        self.assertFalse(server._is_allowed_watcher_bridge_request(_FakeReq("https://evil.example.com")))
+
     def test_logic_unit_tests_via_node(self):
         script = f"""
 import assert from 'node:assert/strict';

@@ -201,6 +201,7 @@
 
     const cleanMention = String(mentionName || '').trim().toLowerCase();
     const candidates = [];
+    const containerButtonsCache = new Map();
 
     for (const btn of collectVisibleButtons(document, { allowHiddenDoc: true })) {
       if (isDisabled(btn)) continue;
@@ -225,7 +226,11 @@
 
       if (BROWSER_PERM_RE.test(ctxText) && !hasStrongMcp) continue;
 
-      const siblings = collectVisibleButtons(container, { allowHiddenDoc: true });
+      let siblings = containerButtonsCache.get(container);
+      if (!siblings) {
+        siblings = collectVisibleButtons(container, { allowHiddenDoc: true });
+        containerButtonsCache.set(container, siblings);
+      }
       const hasRejectSibling = siblings.some((b) => b !== btn && REJECT_SIBLING_RE.test(getCleanButtonText(b)));
 
       if (tier === 1) {
@@ -656,7 +661,9 @@
   function saveSettingPatch(patch) {
     cachedSettings = { ...cachedSettings, ...patch };
     updateFloatingBarUI();
-    if (RUNNING_IN_EXTENSION && chrome.storage?.local) {
+    if (RUNNING_IN_EXTENSION && chrome.runtime?.sendMessage) {
+      chrome.runtime.sendMessage({ type: 'MCP_PATCH_SETTINGS', patch }).catch(() => {});
+    } else if (RUNNING_IN_EXTENSION && chrome.storage?.local) {
       chrome.storage.local.set({ settings: cachedSettings }).catch(() => {});
     }
   }

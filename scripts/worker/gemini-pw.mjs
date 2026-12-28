@@ -10,6 +10,7 @@
  * - Complete RPC contract alignment (`chatUrl`, `attachedCount`, `reason`, `resume_attempt`, `chatId`).
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -538,7 +539,6 @@ export async function performResume(pool, {
         url: page.url(),
         accountId,
         resumeAttemptId,
-        ...(resumeAttemptId ? { resume_attempt: { id: resumeAttemptId, kind: 'approve' } } : {}),
       };
     }
 
@@ -577,9 +577,23 @@ export async function performResume(pool, {
 
     const isDelegateNudge = Boolean(delegatePrompt);
     const promptToSend = String(delegatePrompt || `@${APP_MENTION_NAME} 继续`).trim();
-    await submitComposerText(page, composer, promptToSend);
+    const mentionPrefix = `@${APP_MENTION_NAME}`;
+    if (promptToSend.toLowerCase().startsWith(mentionPrefix.toLowerCase())) {
+      const rest = promptToSend.slice(mentionPrefix.length).trim() || '继续';
+      await insertMentionAndPrompt(page, composer, APP_MENTION_NAME, rest);
+    } else {
+      await submitComposerText(page, composer, promptToSend);
+    }
     await pinIfDelegate();
-    const attemptKind = isDelegateNudge ? 'delegate_nudge' : 'resume';
+    const attemptKind = isDelegateNudge ? 'nudge' : 'sentinel';
+    const userTurnCount = await page.evaluate(() => {
+      const nodes = document.querySelectorAll('user-query, [data-turn-role="user"], [data-testid="user-query"], .user-query-text');
+      return nodes.length;
+    }).catch(() => 0);
+    const fingerprintHash = crypto
+      .createHash('sha256')
+      .update(`${attemptKind}:${promptToSend.replace(/\s+/g, ' ').trim()}`)
+      .digest('hex');
     return {
       ok: true,
       reason: isDelegateNudge ? 'delegate_nudged' : 'resumed',
@@ -588,7 +602,17 @@ export async function performResume(pool, {
       convId: extractGeminiConvId(page.url()),
       accountId,
       resumeAttemptId,
-      resume_attempt: { id: resumeAttemptId || '', kind: attemptKind },
+      ...(resumeAttemptId
+        ? {
+          resume_attempt: {
+            id: resumeAttemptId,
+            kind: attemptKind,
+            user_turns: Math.max(1, Number(userTurnCount) || 1),
+            fingerprint_hash: fingerprintHash,
+            created_at: Math.floor(Date.now() / 1000),
+          },
+        }
+        : {}),
     };
   } finally {
     if (ownedPage && page && !page.isClosed()) {

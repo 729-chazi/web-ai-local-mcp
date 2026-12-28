@@ -51,7 +51,10 @@ async function bridgePost(endpoint, payload = {}) {
       body: JSON.stringify(payload),
       signal: ctrl.signal,
     });
-    if (!resp.ok) return null;
+    if (!resp.ok) {
+      console.warn('[MCP MV3] Bridge POST non-OK:', endpoint, resp.status);
+      return null;
+    }
     return await resp.json().catch(() => null);
   } catch {
     return null;
@@ -68,11 +71,23 @@ async function loadSettings() {
 async function maybeApplyServerDefaultLockModel(defaultModel) {
   const clean = String(defaultModel || '').trim();
   if (!clean) return;
-  const settings = await loadSettings();
-  if (settings.modelLockUserCustomized) return;
-  if (settings.modelLockTarget === clean) return;
-  await chrome.storage.local.set({
-    settings: normalizeSettings({ ...settings, modelLockTarget: clean }),
+  await serializeStorage(async () => {
+    const settings = await loadSettings();
+    if (settings.modelLockUserCustomized) return;
+    if (settings.modelLockTarget === clean) return;
+    await chrome.storage.local.set({
+      settings: normalizeSettings({ ...settings, modelLockTarget: clean }),
+    });
+  });
+}
+
+async function patchSettingsAtomically(patch) {
+  if (!patch || typeof patch !== 'object') return loadSettings();
+  return await serializeStorage(async () => {
+    const current = await loadSettings();
+    const next = normalizeSettings({ ...current, ...patch });
+    await chrome.storage.local.set({ settings: next });
+    return next;
   });
 }
 
@@ -191,21 +206,21 @@ async function runScanOnce() {
     const reg = await bridgePost('/activity/watcher/register', {
       url: tab.url,
       title: tab.title || '',
-      visible: Boolean(tab.active && !tab.discarded),
-      generating: Boolean(inspectRes?.state?.generating),
+      foreground_visible: Boolean(tab.active && !tab.discarded),
+      auto_resume_enabled: Boolean(settings.autoResume),
       lock_model: lockModel,
-      source: 'chrome_mv3_extension',
     });
 
     if (reg) {
       if (reg.default_lock_model) {
         await maybeApplyServerDefaultLockModel(reg.default_lock_model);
       }
+      const sessInfo = (reg.session && typeof reg.session === 'object') ? reg.session : {};
       const bState = {
-        delegateManaged: Boolean(reg.delegate_managed),
-        headlessPhase: String(reg.headless_phase || ''),
+        delegateManaged: Boolean(sessInfo.delegate_managed ?? reg.delegate_managed),
+        headlessPhase: String(sessInfo.headless_phase ?? reg.headless_phase ?? ''),
         handoffRecommended: Boolean(reg.handoff_recommended),
-        handoffSessionKb: Number(reg.handoff_session_kb || 0),
+        handoffSessionKb: Number(reg.session_kb ?? reg.handoff_session_kb ?? 0),
         updatedAt: Date.now(),
       };
       bridgeUpdates.set(tabKey, bState);
@@ -215,12 +230,23 @@ async function runScanOnce() {
     }
 
     const activeBridge = bridgeUpdates.get(tabKey) || initialBridgeStates[tabKey] || {};
+    const prevRec = initialRecords[tabKey] || {};
 
-    // If tab is discarded/unresponsive and headless fallback is enabled, delegate directly to headless daemon
+    // If tab is discarded/unresponsive and headless fallback is enabled, delegate to headless daemon (cooldown-gated)
     if (!inspectRes?.ok) {
-      if (!activeBridge.delegateManaged && activeBridge.headlessPhase !== 'running' && settings.headlessFallback && settings.autoResume) {
+      const nowMs = Date.now();
+      const cooldownMs = Math.max(10_000, Number(settings.cooldownSec || 25) * 1000);
+      const lastFallbackAt = Number(prevRec.lastFallbackAt || 0);
+      if (
+        !activeBridge.delegateManaged
+        && activeBridge.headlessPhase !== 'running'
+        && settings.headlessFallback
+        && settings.autoResume
+        && (nowMs - lastFallbackAt >= cooldownMs)
+      ) {
         const trig = await triggerHeadlessFallback(tab, settings);
         if (trig?.ok) {
+          updates.set(tabKey, { ...prevRec, lastFallbackAt: nowMs });
           actions += 1;
           newLogs.push({
             convId,
@@ -247,7 +273,6 @@ async function runScanOnce() {
       delegateManaged: Boolean(activeBridge.delegateManaged),
       headlessPhase: String(activeBridge.headlessPhase || ''),
     };
-    const prevRec = initialRecords[tabKey] || {};
     const decision = decideTabResume(mergedState, prevRec, settings, Date.now());
 
     if (!decision.resume) {
@@ -278,9 +303,11 @@ async function runScanOnce() {
       action: 'acquire',
       source: 'chrome_mv3_extension',
     });
-    if (lease && lease.granted === false) {
+    if (lease && lease.ok === false) {
       continue;
     }
+    const leaseId = String(lease?.lease_id || '');
+    let sent = false;
 
     const promptText = buildResumePrompt(settings);
     try {
@@ -291,6 +318,7 @@ async function runScanOnce() {
         lockModel: settings.modelLockEnabled ? settings.modelLockTarget : '',
       });
       if (submitRes?.ok) {
+        sent = true;
         updates.set(tabKey, decision.nextRecord);
         actions += 1;
         newLogs.push({
@@ -301,6 +329,15 @@ async function runScanOnce() {
       }
     } catch (err) {
       console.warn('[MCP MV3] Submit failed for tab:', tabKey, err);
+    } finally {
+      if (leaseId) {
+        await bridgePost('/activity/watcher/lease', {
+          url: tab.url,
+          action: 'release',
+          lease_id: leaseId,
+          sent,
+        });
+      }
     }
   }
 
@@ -424,6 +461,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const tabUrl = String(sender.tab.url || '');
     if (!tabUrl.startsWith('https://gemini.google.com/')) {
       return false;
+    }
+    if (msg.type === 'MCP_PATCH_SETTINGS' && msg.patch && typeof msg.patch === 'object') {
+      patchSettingsAtomically(msg.patch)
+        .then((settings) => sendResponse({ ok: true, settings }))
+        .catch(() => sendResponse({ ok: false }));
+      return true;
     }
     if (msg.type === 'MCP_HANDOFF_NEW_WINDOW') {
       handleOneClickHandoff({
