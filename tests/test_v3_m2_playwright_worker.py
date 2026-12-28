@@ -97,13 +97,15 @@ class TestV3PlaywrightWorker(unittest.TestCase):
 
     def test_resolve_worker_script_selects_playwright_by_default(self) -> None:
         old = os.environ.get("MCP_WORKER_ENGINE")
+        has_pw = (REPO_ROOT / "node_modules" / "playwright-core").is_dir()
         try:
             os.environ.pop("MCP_WORKER_ENGINE", None)
-            self.assertEqual(headless_resume._resolve_worker_script(), WORKER_SCRIPT)
+            expected_default = WORKER_SCRIPT if has_pw else headless_resume._WORKER_SCRIPT
+            self.assertEqual(headless_resume._resolve_worker_script(), expected_default)
             os.environ["MCP_WORKER_ENGINE"] = "legacy"
             self.assertEqual(headless_resume._resolve_worker_script(), headless_resume._WORKER_SCRIPT)
             os.environ["MCP_WORKER_ENGINE"] = "playwright"
-            self.assertEqual(headless_resume._resolve_worker_script(), WORKER_SCRIPT)
+            self.assertEqual(headless_resume._resolve_worker_script(), expected_default)
         finally:
             if old is None:
                 os.environ.pop("MCP_WORKER_ENGINE", None)

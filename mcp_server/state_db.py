@@ -128,16 +128,20 @@ class StateDB:
             try:
                 conn.execute("PRAGMA busy_timeout=5000")
                 conn.execute("PRAGMA synchronous=NORMAL")
+                try:
+                    db_size = self.db_path.stat().st_size
+                except OSError:
+                    db_size = 0
                 if os.name == "posix":
-                    needs_init = (ino is None) or (self._initialized_ino != ino)
+                    needs_init = (ino is None) or (self._initialized_ino != ino) or (db_size == 0)
                 else:
-                    needs_init = (not self._initialized_nonposix) or (not self.db_path.exists())
+                    needs_init = (not self._initialized_nonposix) or (db_size == 0)
                 if needs_init:
                     conn.execute(f"PRAGMA journal_mode={self._journal_mode}")
                     conn.executescript(_SCHEMA_SQL)
-                    if os.name == "posix" and ino is not None:
-                        self._initialized_ino = ino
-                    elif os.name != "posix":
+                    if os.name == "posix":
+                        self._initialized_ino = self.current_inode()
+                    else:
                         self._initialized_nonposix = True
                 if write:
                     conn.execute("BEGIN IMMEDIATE")
