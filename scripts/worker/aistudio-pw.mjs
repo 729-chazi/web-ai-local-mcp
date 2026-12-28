@@ -311,7 +311,26 @@ export class AiStudioSessionManager {
 
     const tagName = await textbox.evaluate((el) => el.tagName.toLowerCase()).catch(() => 'textarea');
     if (tagName === 'textarea' || tagName === 'input') {
-      await textbox.fill(promptText);
+      // Fast native setter avoids Playwright locator.fill() 30s timeout on 200KB+ review bundles in Angular cdkTextareaAutosize
+      await textbox.evaluate((el, val) => {
+        const proto = el.tagName.toLowerCase() === 'textarea'
+          ? window.HTMLTextAreaElement.prototype
+          : window.HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+        if (setter) {
+          setter.call(el, val);
+        } else {
+          el.value = val;
+        }
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      }, promptText);
+    } else if (promptText.length > 4000) {
+      await textbox.evaluate((el, val) => {
+        el.focus();
+        el.textContent = val;
+        el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: val }));
+      }, promptText);
     } else {
       const selectAllKey = process.platform === 'darwin' ? 'Meta+A' : 'Control+A';
       await page.keyboard.press(selectAllKey).catch(() => {});
