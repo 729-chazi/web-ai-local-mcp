@@ -184,8 +184,12 @@ export class AiStudioSessionManager {
       for (const el of document.querySelectorAll(sel)) {
         if (!visible(el)) continue;
         const clone = el.cloneNode(true);
-        clone.querySelectorAll('mat-icon, svg, .material-symbols-outlined, .material-icons').forEach((n) => n.remove());
-        const txt = (clone.innerText || clone.textContent || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+        clone.querySelectorAll('mat-icon, svg, .material-symbols-outlined, .material-icons, .material-symbols-rounded, .google-symbols').forEach((n) => n.remove());
+        clone.querySelectorAll('br').forEach((br) => br.replaceWith(' '));
+        clone.querySelectorAll('div, p, span, li, section, header, h1, h2, h3, h4, h5, h6').forEach((b) => {
+          b.append(' ');
+        });
+        const txt = (clone.textContent || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
         if (txt) return txt;
       }
       return '';
@@ -429,7 +433,12 @@ export class AiStudioSessionManager {
           'mat-icon, .material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons, .google-symbols, svg'
         )
         .forEach((n) => n.remove());
-      const text = (clone.innerText || clone.textContent || '')
+      clone.querySelectorAll('br').forEach((br) => br.replaceWith('\n'));
+      clone.querySelectorAll('p, div, li, tr, h1, h2, h3, h4, h5, h6, pre, blockquote').forEach((b) => {
+        b.append('\n');
+      });
+      const text = (clone.textContent || '')
+        .replace(/\n{3,}/g, '\n\n')
         .replace(/\s*\d{1,2}:\d{2}\s*(?:AM|PM)\s*[·•]\s*[\d.]+\s*s\s*$/i, '')
         .trim();
       return { count: turns.length, text };

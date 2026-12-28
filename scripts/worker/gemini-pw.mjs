@@ -332,6 +332,10 @@ export async function inspectGeminiPage(page) {
       const clone = last.cloneNode(true);
       if (clone instanceof Element) {
         clone.querySelectorAll('pre, code').forEach((n) => n.remove());
+        clone.querySelectorAll('br').forEach((br) => br.replaceWith('\n'));
+        clone.querySelectorAll('p, div, li, tr, h1, h2, h3, h4, h5, h6, blockquote').forEach((b) => {
+          b.append('\n');
+        });
       }
       nonCode = (clone.textContent || '').trim();
     }

@@ -51,7 +51,7 @@ _GEMINI_RESUME_HTML = """<!doctype html><html><body>
 
 _GEMINI_SENTINEL_HTML = """<!doctype html><html><body>
   <main>
-    <model-response>Work paused.\n[NEED_MCP_RESUME]</model-response>
+    <model-response><p>Work paused.</p><p>[NEED_MCP_RESUME]</p></model-response>
     <div id="submitted"></div>
     <div role="textbox" contenteditable="true" id="composer"></div>
     <button type="button" aria-label="Send" onclick="
@@ -118,6 +118,9 @@ _GEMINI_DISPATCH_HTML = """<!doctype html><html><body>
 </body></html>"""
 
 _AISTUDIO_HTML = """<!doctype html><html><body>
+  <aside>
+    <button type="button" class="model-selector-card"><div>Gemini Pro</div><div>gemini-2.5-pro</div><div>Frontier intelligence</div></button>
+  </aside>
   <main>
     <div id="turns"></div>
     <textarea aria-label="Prompt" id="prompt"></textarea>
