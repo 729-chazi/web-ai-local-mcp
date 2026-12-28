@@ -213,6 +213,9 @@ export function decideTabResume(pageState, tabRecord = {}, settings = DEFAULT_SE
   if (pageState?.needsLogin) {
     return { resume: false, reason: 'needs_login', nextRecord: prev };
   }
+  if (pageState?.pageReady === false) {
+    return { resume: false, reason: String(pageState.pageNotReadyReason || 'page_not_ready'), nextRecord: prev };
+  }
   if (pageState?.generating) {
     return { resume: false, reason: 'generating', nextRecord: prev };
   }
@@ -228,6 +231,12 @@ export function decideTabResume(pageState, tabRecord = {}, settings = DEFAULT_SE
       reason: 'no_sentinel',
       nextRecord: { ...prev, lastSeenTurnHash: turnHash },
     };
+  }
+  if (pageState?.initialSentinelSuppressed) {
+    return { resume: false, reason: 'initial_sentinel_suppressed', nextRecord: prev };
+  }
+  if (pageState?.sentinelStable === false) {
+    return { resume: false, reason: 'sentinel_settling', nextRecord: prev };
   }
   if (sameTurn && prevAttempts >= cfg.maxConsecutiveAttempts) {
     return { resume: false, reason: 'max_attempts_reached', nextRecord: prev };

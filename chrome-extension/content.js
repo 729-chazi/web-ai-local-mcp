@@ -25,14 +25,14 @@
   const REJECT_SIBLING_RE = /^(cancel|deny|decline|reject|don't\s+allow|do\s+not\s+allow|no|close|取消|拒绝|不允许|暂不|关闭)$/i;
   const STOP_BTN_RE = /(stop|cancel|停止|中止)/i;
   const SEND_BTN_RE = /(send|submit|发送|提交)/i;
-  const STRONG_MCP_CONTEXT_RE = /(web\s*ai\s*local\s*mcp|local\s*mcp|mcp\s*server|扩展程序|本地工具)/i;
-  const TOOL_APPROVAL_CONTEXT_RE = /(web ai local mcp|\bmcp\b|tool call|run tool|allow .* to access|允许.*工具|调用.*工具|外部工具|扩展程序)/i;
+  const STRONG_MCP_CONTEXT_RE = /(web\s*ai\s*local\s*mcp|local\s*mcp|mcp\s*server|扩展程序|本地工具|search_files|list_files|run_command|mcp\s*handoff|关联应用|connected\s*app)/i;
+  const TOOL_APPROVAL_CONTEXT_RE = /(web ai local mcp|\bmcp\b|tool call|run tool|allow .* to access|允许.*工具|调用.*工具|外部工具|扩展程序|关联应用|connected\s*app)/i;
   const DANGEROUS_DIALOG_RE = /(delete chat|delete conversation|permanently delete|delete gem|sign out|log out|disconnect|删除对话|删除会话|永久删除|注销|退出登录|取消订阅|delete account)/i;
   const BROWSER_PERM_RE = /(cookie|notification|clipboard|camera|microphone|geolocation|usb|midi|screen\s*share|通知|剪贴板|摄像头|麦克风|位置信息)/i;
   const BLOCKER_PROMPT_RE = /(请先确认|需要你(?:亲自|手动)|人工介入|需要人工|请手动登录|验证码|captcha|2fa|two-factor|please confirm before|need your confirmation|cannot proceed without your)/i;
   const EXPLICIT_RESUME_PROMPT_RE = /(请回复[「"'“]?继续[」"'”]?|回复[「"'“]?继续[」"'”]?以继续|reply\s+["']?continue["']?\s+to\s+resume|please\s+send\s+["']?continue["']?)/i;
   const UNMOUNTED_MCP_RE = /(未挂载|没有挂载|无法调用|需要重新挂载|自动唤醒回合).{0,24}(本地工具|本地\s*mcp|web\s*ai\s*local\s*mcp)|(本地工具|本地\s*mcp|web\s*ai\s*local\s*mcp).{0,24}(未挂载|没有挂载|未连接|无法调用)/i;
-  const DIALOG_SEL = '[data-testid="tool-approval"], [role="dialog"], mat-dialog-container, [aria-modal="true"]';
+  const DIALOG_SEL = '[data-testid="tool-approval"], [role="dialog"], [role="alertdialog"], dialog, mat-dialog-container, [aria-modal="true"], .cdk-overlay-pane, [class*="confirmation" i], [class*="permission" i]';
   const MODEL_TURN_SEL = 'model-response, [data-turn-role="model"], [data-testid="model-response"], .model-response-text';
   const MODEL_PICKER_SEL = [
     '[data-test-id="bard-mode-menu-button"]',
@@ -41,8 +41,14 @@
     '[data-test-id*="mode-switcher" i] button',
     'button.input-area-switch',
   ].join(', ');
-  const MODEL_PICKER_FORBIDDEN_RE = /(send|submit|upload|attach|mic|voice|record|settings|menu|help|account|发送|提交|上传|附件|语音|设置|菜单)/i;
+  const MODEL_PICKER_FORBIDDEN_RE = /(send|stop|submit|upload|attach|mic|voice|record|settings|sign\s*out|delete|share|new\s*chat|rename|pin|menu|help|feedback|upgrade|subscribe|account|profile|conversation|more\s*options|发送|停止|提交|上传|附件|语音|设置|退出|删除|分享|新对话|重命名|菜单|帮助|反馈|升级|订阅|账号|账户|更多|选项)/i;
   const MODEL_UPGRADE_RE = /(upgrade|subscribe|gemini\s+advanced|升级|订阅)/i;
+  const MODEL_QUOTA_HINT_RE = /(?:用量限额|限额重置|额度已满|已达上限|usage\s*limit|limit\s*resets|quota\s*(?:exceeded|reached)|resets\s*(?:at|in))/i;
+  const ICON_CLASS_RE = /(?:^|\s)(?:material-icons|material-symbols|google-symbols|mat-icon)(?:[^\s]*)/i;
+  const BLOCK_LINE_TAGS = new Set(['DIV', 'P', 'LI', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER']);
+  const EMAIL_IN_TEXT_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
+  const PAGE_LOAD_SETTLE_MS = 3500;
+  const FOREGROUND_POLL_MS = 1500;
 
   let settingsLoaded = false;
   let cachedSettings = {
@@ -60,7 +66,11 @@
   };
   let bridgeState = {
     delegateManaged: false,
+    delegateRetired: false,
     headlessPhase: '',
+    headlessResumeCount: 0,
+    headlessLastResumedAt: 0,
+    watcherEnabled: true,
     handoffRecommended: false,
     handoffSessionKb: 0,
   };
@@ -71,6 +81,153 @@
   let inFlightModelLock = null;
   let floatingBarHost = null;
   let floatingButtons = null;
+  let approveFlashNote = '';
+  let approveFlashTimer = null;
+  let lockFlashNote = '';
+  let lockFlashTimer = null;
+  let resumeFlashNote = '';
+  let resumeFlashTimer = null;
+
+  // Route & page-load settle / initial-sentinel suppression / stability state
+  let pageLoadCompleteAt = document.readyState === 'complete' ? Date.now() : 0;
+  let lastRoutePath = window.location.pathname;
+  let routeBaselineCaptured = false;
+  let initialSuppressedTurnHash = '';
+  let wasGeneratingOnRoute = false;
+  let lastSentinelSeenHash = '';
+  let lastSentinelSeenCount = 0;
+  let lastSentinelSeenAt = 0;
+
+  // Passive model-lock backoff state
+  let passiveNotFoundKey = '';
+  let passiveNotFoundCount = 0;
+  let lastPassiveLockAt = 0;
+  let blurSyncTimer = null;
+  let lastForegroundTickSentAt = 0;
+
+  if (!pageLoadCompleteAt) {
+    window.addEventListener('load', () => {
+      if (!pageLoadCompleteAt) pageLoadCompleteAt = Date.now();
+    }, { once: true });
+  }
+
+  function resetPassiveModelLockBackoff() {
+    passiveNotFoundKey = '';
+    passiveNotFoundCount = 0;
+  }
+
+  function syncRouteState() {
+    const curPath = window.location.pathname;
+    if (curPath !== lastRoutePath) {
+      const wasBareNewChat = /^\/(?:u\/\d+\/)?app\/?$/.test(lastRoutePath);
+      const isConvRoute = /^\/(?:u\/\d+\/)?app\/[A-Za-z0-9_-]{4,128}(?:\/|$)/.test(curPath);
+      const preserveGeneration = wasBareNewChat && isConvRoute && wasGeneratingOnRoute;
+      lastRoutePath = curPath;
+      if (!preserveGeneration) {
+        pageLoadCompleteAt = Date.now();
+      }
+      routeBaselineCaptured = preserveGeneration;
+      initialSuppressedTurnHash = '';
+      wasGeneratingOnRoute = preserveGeneration;
+      lastSentinelSeenHash = '';
+      lastSentinelSeenCount = 0;
+      lastSentinelSeenAt = 0;
+      inferredTaskModeRoute = '';
+      resetPassiveModelLockBackoff();
+    }
+  }
+
+  function flashApproveButton(note, ms = 2500) {
+    approveFlashNote = String(note || '');
+    if (approveFlashTimer) clearTimeout(approveFlashTimer);
+    updateFloatingBarUI();
+    if (approveFlashNote) {
+      approveFlashTimer = setTimeout(() => {
+        approveFlashTimer = null;
+        approveFlashNote = '';
+        updateFloatingBarUI();
+      }, ms);
+    }
+  }
+
+  function flashLockButton(note, ms = 4500) {
+    lockFlashNote = String(note || '');
+    if (lockFlashTimer) clearTimeout(lockFlashTimer);
+    updateFloatingBarUI();
+    if (lockFlashNote) {
+      lockFlashTimer = setTimeout(() => {
+        lockFlashTimer = null;
+        lockFlashNote = '';
+        updateFloatingBarUI();
+      }, ms);
+    }
+  }
+
+  function flashResumeButton(note, ms = 2200) {
+    resumeFlashNote = String(note || '');
+    if (resumeFlashTimer) clearTimeout(resumeFlashTimer);
+    updateFloatingBarUI();
+    if (resumeFlashNote) {
+      resumeFlashTimer = setTimeout(() => {
+        resumeFlashTimer = null;
+        resumeFlashNote = '';
+        updateFloatingBarUI();
+      }, ms);
+    }
+  }
+
+  function detectCurrentGoogleEmail() {
+    const selectors = [
+      'a[href*="accounts.google.com/SignOutOptions"]',
+      'a[href*="accounts.google.com"][aria-label*="@"]',
+      'header a[aria-label*="Google"][aria-label*="@"]',
+      '#gb a[aria-label*="Google"][aria-label*="@"]',
+      '[role="banner"] a[aria-label*="Google"][aria-label*="@"]',
+      'header button[aria-label*="Google"][aria-label*="@"]',
+      '#gb button[aria-label*="Google"][aria-label*="@"]',
+      '[role="banner"] button[aria-label*="Google"][aria-label*="@"]',
+    ];
+    for (const sel of selectors) {
+      for (const n of document.querySelectorAll(sel)) {
+        if (n.closest && n.closest('main, [role="main"], chat-window, model-response, user-query')) {
+          continue;
+        }
+        const label = String(n.getAttribute('aria-label') || n.getAttribute('title') || '');
+        const m = label.match(EMAIL_IN_TEXT_RE);
+        if (m) return m[0].toLowerCase();
+      }
+    }
+    return '';
+  }
+
+  function sendPageSyncToBackground({ foregroundVisible = null, resetBackoff = false } = {}) {
+    if (!RUNNING_IN_EXTENSION || !isExtensionAlive() || !chrome.runtime?.sendMessage) return;
+    const composer = findVisibleComposer();
+    const hasDraft = Boolean(composer && getComposerText(composer).length > 0);
+    chrome.runtime.sendMessage({
+      type: 'MCP_PAGE_SYNC',
+      accountEmail: detectCurrentGoogleEmail(),
+      hasDraft,
+      foregroundVisible: foregroundVisible !== null ? foregroundVisible : !document.hidden,
+      resetBackoff,
+    }).then((res) => {
+      if (res?.bridgeState) {
+        bridgeState = { ...bridgeState, ...res.bridgeState };
+        updateFloatingBarUI();
+      }
+    }).catch(() => {});
+  }
+
+  function notifyResetBackoff() {
+    if (!RUNNING_IN_EXTENSION || !isExtensionAlive() || !chrome.runtime?.sendMessage) return;
+    const composer = findVisibleComposer();
+    const hasDraft = Boolean(composer && getComposerText(composer).length > 0);
+    chrome.runtime.sendMessage({
+      type: 'MCP_RESET_BACKOFF',
+      accountEmail: detectCurrentGoogleEmail(),
+      hasDraft,
+    }).catch(() => {});
+  }
 
   const RUNNING_IN_EXTENSION = typeof chrome !== 'undefined' && Boolean(chrome.runtime && chrome.runtime.id);
 
@@ -83,19 +240,27 @@
     }
   }
 
-  function isVisible(el, { allowHiddenDoc = false } = {}) {
+  function isVisible(el, { allowHiddenDoc = false, allowZeroOpacity = false } = {}) {
     if (!el || !(el instanceof Element)) return false;
+    if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
     const style = window.getComputedStyle(el);
-    if (!style || style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) {
+    if (!style || style.display === 'none' || style.visibility === 'hidden') {
       return false;
     }
-    if (allowHiddenDoc && document.hidden) {
-      let cur = el.parentElement;
-      while (cur) {
+    const inModal = Boolean(el.closest && el.closest('[role="dialog"], [role="alertdialog"], dialog, mat-dialog-container, [aria-modal="true"], [data-testid="tool-approval"]'));
+    if (Number(style.opacity) === 0 && !(allowZeroOpacity || (allowHiddenDoc && document.hidden) || inModal)) {
+      return false;
+    }
+    let cur = parentOrShadowHost(el);
+    while (cur && cur !== document.documentElement) {
+      if (cur instanceof Element) {
+        if (cur.hidden || cur.getAttribute('aria-hidden') === 'true') return false;
         const ps = window.getComputedStyle(cur);
         if (ps && (ps.display === 'none' || ps.visibility === 'hidden')) return false;
-        cur = cur.parentElement;
       }
+      cur = parentOrShadowHost(cur);
+    }
+    if (allowHiddenDoc && document.hidden) {
       return true;
     }
     const rect = el.getBoundingClientRect();
@@ -186,9 +351,30 @@
   }
 
   function clickPointerElement(el) {
-    for (const evType of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
-      el.dispatchEvent(new MouseEvent(evType, { bubbles: true, cancelable: true, view: window }));
+    if (!el) return;
+    try {
+      if (typeof el.focus === 'function') {
+        el.focus({ preventScroll: true });
+      }
+    } catch {}
+    const PointerCtor = typeof PointerEvent === 'function' ? PointerEvent : MouseEvent;
+    for (const evType of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
+      const isPtr = evType.startsWith('pointer');
+      const Ctor = isPtr ? PointerCtor : MouseEvent;
+      const init = isPtr
+        ? { bubbles: true, cancelable: true, view: window, isPrimary: true, button: 0, buttons: evType.endsWith('down') ? 1 : 0 }
+        : { bubbles: true, cancelable: true, view: window, button: 0, buttons: evType.endsWith('down') ? 1 : 0 };
+      try {
+        el.dispatchEvent(new Ctor(evType, init));
+      } catch {}
     }
+    try {
+      if (typeof el.click === 'function') {
+        el.click();
+        return;
+      }
+    } catch {}
+    el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
   }
 
   function tryClickApproveButton(mentionName = cachedSettings.mentionName) {
@@ -237,7 +423,7 @@
         if (!hasStrongMcp && !(hasPositive && hasRejectSibling)) continue;
       } else {
         if (!hasStrongMcp && !(hasPositive && hasRejectSibling)) continue;
-        if (!isExplicitTestDlg && !hasRejectSibling && !hasStrongMcp) continue;
+        if (!isExplicitTestDlg && !hasRejectSibling) continue;
       }
 
       const inDialog = Boolean(container.matches && container.matches(DIALOG_SEL));
@@ -251,7 +437,8 @@
     lastAutoApproveAt = now;
     buttonCooldowns.set(winner.btn, now);
     autoApproveCount += 1;
-    updateFloatingBarUI(`已点 ${winner.label}`);
+    flashApproveButton(`已点 ${winner.label}`);
+    notifyResetBackoff();
     return true;
   }
 
@@ -289,7 +476,35 @@
     return EXPLICIT_RESUME_PROMPT_RE.test(joined) || UNMOUNTED_MCP_RE.test(joined);
   }
 
-  function inspectPage() {
+  function hasPageLoadingIndicator() {
+    const sels = 'mat-progress-bar, mat-spinner, mat-progress-spinner, [role="progressbar"]';
+    for (const el of document.querySelectorAll(sels)) {
+      if (!el || (floatingBarHost && floatingBarHost.contains(el))) continue;
+      if (el.closest('model-response, user-query, nav, aside, mat-sidenav, [role="navigation"], mat-dialog-container, [role="dialog"]')) {
+        continue;
+      }
+      if (isVisible(el)) return true;
+    }
+    return false;
+  }
+
+  function isPageReadyForAutoResume() {
+    if (document.readyState !== 'complete') return { ok: false, reason: 'page_loading' };
+    if (!pageLoadCompleteAt) pageLoadCompleteAt = Date.now();
+    if (Date.now() - pageLoadCompleteAt < PAGE_LOAD_SETTLE_MS) {
+      return { ok: false, reason: 'page_settling' };
+    }
+    if (hasPageLoadingIndicator()) return { ok: false, reason: 'page_loading' };
+    if (!findVisibleComposer()) return { ok: false, reason: 'no_composer' };
+    if (cachedSettings.modelLockEnabled && cachedSettings.modelLockTarget && !getCurrentModelPickerLabel()) {
+      return { ok: false, reason: 'picker_loading' };
+    }
+    return { ok: true, reason: 'ready' };
+  }
+
+  function inspectPage({ advanceStability = true } = {}) {
+    syncRouteState();
+    const now = Date.now();
     const url = window.location.href;
     const needsLogin = /accounts\.google\.com/i.test(url);
     const buttons = collectVisibleButtons(document);
@@ -309,6 +524,45 @@
     const hasSentinel = hasStandaloneSentinel(nonCodeText);
     const lastTurnHash = rawTurnText ? simpleHash(`${turns.length}:${rawTurnText.slice(-300)}`) : '';
 
+    if (generating) {
+      wasGeneratingOnRoute = true;
+      initialSuppressedTurnHash = '';
+      lastSentinelSeenHash = '';
+      lastSentinelSeenCount = 0;
+      lastSentinelSeenAt = 0;
+    } else if (!routeBaselineCaptured && lastTurnHash) {
+      routeBaselineCaptured = true;
+      if (hasSentinel && !wasGeneratingOnRoute) {
+        initialSuppressedTurnHash = lastTurnHash;
+      }
+    } else if (initialSuppressedTurnHash && lastTurnHash && lastTurnHash !== initialSuppressedTurnHash) {
+      initialSuppressedTurnHash = '';
+    }
+
+    const initialSentinelSuppressed = Boolean(
+      hasSentinel && initialSuppressedTurnHash && lastTurnHash === initialSuppressedTurnHash
+    );
+
+    if (advanceStability) {
+      if (hasSentinel && lastTurnHash && !generating && !initialSentinelSuppressed) {
+        if (lastTurnHash === lastSentinelSeenHash) {
+          if (now - lastSentinelSeenAt >= 1000) {
+            lastSentinelSeenCount += 1;
+            lastSentinelSeenAt = now;
+          }
+        } else {
+          lastSentinelSeenHash = lastTurnHash;
+          lastSentinelSeenCount = 1;
+          lastSentinelSeenAt = now;
+        }
+      } else {
+        lastSentinelSeenHash = '';
+        lastSentinelSeenCount = 0;
+        lastSentinelSeenAt = 0;
+      }
+    }
+
+    const readiness = isPageReadyForAutoResume();
     return {
       url,
       needsLogin,
@@ -317,6 +571,12 @@
       hasDraft: composerText.length > 0,
       hasSentinel,
       lastTurnHash,
+      pageReady: readiness.ok,
+      pageNotReadyReason: readiness.ok ? '' : readiness.reason,
+      initialSentinelSuppressed,
+      sentinelStable: lastSentinelSeenCount >= 2,
+      foregroundVisible: !document.hidden,
+      accountEmail: detectCurrentGoogleEmail(),
     };
   }
 
@@ -439,17 +699,279 @@
     return parsed.full;
   }
 
+  function escapeRegex(s) {
+    return String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  function matchesModelToken(text, token) {
+    const cleanTok = String(token || '').trim();
+    if (!cleanTok) return false;
+    const escaped = escapeRegex(cleanTok);
+    const startsAscii = /^[A-Za-z0-9]/.test(cleanTok);
+    const endsAscii = /[A-Za-z0-9]$/.test(cleanTok);
+    const left = startsAscii ? '(?:^|[^A-Za-z0-9])' : '';
+    const right = endsAscii ? '(?:$|[^A-Za-z0-9])' : '';
+    return new RegExp(`${left}${escaped}${right}`, 'i').test(String(text || ''));
+  }
+
+  function matchesModelName(text, target) {
+    const cleanText = String(text || '').replace(/\s+/g, ' ').trim();
+    const cleanTarget = String(target || '').replace(/\s+/g, ' ').trim();
+    if (!cleanText || !cleanTarget) return false;
+    const parsed = parseModelTarget(cleanTarget);
+    if (!parsed.full) return false;
+    if (!matchesModelToken(cleanText, parsed.baseModel)) return false;
+    if (parsed.levelAliases.length > 0) {
+      return parsed.levelAliases.some((alias) => matchesModelToken(cleanText, alias));
+    }
+    return true;
+  }
+
+  function getCleanMenuLines(root) {
+    if (!root) return [];
+    const chunks = [];
+    const walk = (node) => {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        chunks.push(node.nodeValue || '');
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      const el = node;
+      const tag = (el.tagName || '').toUpperCase();
+      if (tag === 'BR') {
+        chunks.push('\n');
+        return;
+      }
+      const cls = typeof el.className === 'string' ? el.className : '';
+      if (
+        el.hidden
+        || el.getAttribute('aria-hidden') === 'true'
+        || el.getAttribute('role') === 'img'
+        || tag === 'MAT-ICON'
+        || tag === 'SVG'
+        || tag === 'STYLE'
+        || tag === 'SCRIPT'
+        || (cls && ICON_CLASS_RE.test(cls))
+      ) {
+        return;
+      }
+      let isBlock = BLOCK_LINE_TAGS.has(tag);
+      try {
+        const st = window.getComputedStyle(el);
+        if (st && (st.display === 'none' || st.visibility === 'hidden')) return;
+        const disp = String((st && st.display) || '').toLowerCase();
+        if (/^(?:block|flex|grid|list-item|table|table-row|flow-root)$/.test(disp)) {
+          isBlock = true;
+        }
+      } catch {}
+      if (isBlock) chunks.push('\n');
+      for (const child of el.childNodes || []) walk(child);
+      if (isBlock) chunks.push('\n');
+    };
+    walk(root);
+    return chunks
+      .join('')
+      .split(/\r?\n/)
+      .map((ln) => ln.replace(/\s+/g, ' ').trim())
+      .filter((ln) => ln.length > 0);
+  }
+
+  function findModelMenuOption(target) {
+    const needles = (Array.isArray(target) ? target : [target])
+      .map((item) => String(item || '').replace(/\s+/g, ' ').trim())
+      .filter(Boolean);
+    if (needles.length === 0) return null;
+    const matchesNeedles = (txt) => needles.some((n) => matchesModelName(txt, n));
+    const exactNeedles = (txt) => {
+      const lo = String(txt || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      return Boolean(lo) && needles.some((n) => lo === n.toLowerCase());
+    };
+    const descFirstLineRe = /(?:^|[^a-z0-9])(?:fast|thinking|pro|flash|ultra|2\.5|3\.0|3\.1|4\.0)(?:$|[^a-z0-9])|(?:快速|思考|推理)/i;
+    const selectors = [
+      'gem-menu gem-menu-item',
+      'gem-menu [role="menuitemradio"]',
+      'gem-menu [role="menuitem"]',
+      '.cdk-overlay-container [role="menuitemradio"]',
+      '.cdk-overlay-container [role="menuitem"]',
+      '.cdk-overlay-container [role="option"]',
+      '.cdk-overlay-container .mat-mdc-menu-item',
+      '.cdk-overlay-container button',
+      '[role="menu"] [role="menuitem"]',
+      '[role="menu"] [role="menuitemradio"]',
+      '[role="listbox"] [role="option"]',
+    ];
+    const matches = [];
+    const seen = new Set();
+    for (const sel of selectors) {
+      for (const item of document.querySelectorAll(sel)) {
+        if (!item || seen.has(item)) continue;
+        seen.add(item);
+        if (!isVisible(item) || isDisabled(item)) continue;
+        const dtid = String(item.getAttribute('data-test-id') || '').toLowerCase();
+        const modeId = String(item.getAttribute('data-mode-id') || '').toLowerCase();
+        if (dtid.includes('upsell') || modeId.includes('upsell')) continue;
+
+        const lines = getCleanMenuLines(item);
+        const firstLine = lines[0] || '';
+        const sublabelEl = item.querySelector && item.querySelector('.sublabel');
+        const subLine = sublabelEl ? getCleanMenuLines(sublabelEl).join(' ').trim() : (lines[1] || '');
+        const txt = lines.length > 0 ? lines.join(' ') : getCleanButtonText(item);
+        const aria = String(item.getAttribute('aria-label') || '').trim();
+        const combined = `${txt} ${aria}`.trim();
+        if (!combined || MODEL_UPGRADE_RE.test(combined)) continue;
+
+        const isShortModelSublabel = Boolean(subLine)
+          && subLine.length <= 28
+          && !/[。！？!?]|\.(?:\s|$)/.test(subLine)
+          && !descFirstLineRe.test(firstLine);
+
+        let tier = 99;
+        let matchLen = firstLine.length || combined.length;
+        if (firstLine && exactNeedles(firstLine)) {
+          tier = 1;
+          matchLen = firstLine.length;
+        } else if (firstLine && matchesNeedles(firstLine)) {
+          tier = 2;
+          matchLen = firstLine.length;
+        } else if (isShortModelSublabel && exactNeedles(subLine)) {
+          tier = 3;
+          matchLen = subLine.length;
+        } else if (isShortModelSublabel && matchesNeedles(subLine)) {
+          tier = 4;
+          matchLen = subLine.length;
+        } else if (!firstLine && matchesNeedles(combined)) {
+          tier = 5;
+          matchLen = combined.length;
+        } else {
+          continue;
+        }
+        matches.push({ item, tier, titleLen: matchLen, len: combined.length });
+      }
+    }
+    if (matches.length === 0) return null;
+    matches.sort((a, b) => a.tier - b.tier || a.titleLen - b.titleLen || a.len - b.len);
+    return matches[0].item;
+  }
+
+  function inspectOpenModelMenuForTaskFallback(baseModel) {
+    const selectors = [
+      'gem-menu gem-menu-item',
+      'gem-menu [role="menuitemradio"]',
+      'gem-menu [role="menuitem"]',
+      '.cdk-overlay-container [role="menuitemradio"]',
+      '.cdk-overlay-container [role="menuitem"]',
+    ];
+    const seen = new Set();
+    let visibleModelCount = 0;
+    let hasThinkingSubmenu = false;
+    let hasQuotaHint = false;
+    for (const sel of selectors) {
+      for (const item of document.querySelectorAll(sel)) {
+        if (!item || seen.has(item)) continue;
+        seen.add(item);
+        if (!isVisible(item)) continue;
+        const val = String(item.getAttribute('value') || '').trim().toLowerCase();
+        const txt = getCleanMenuLines(item).join(' ') || getCleanButtonText(item) || String(item.getAttribute('aria-label') || '');
+        if (val === 'thinking_level' || /(?:思考等级|thinking\s*level)/i.test(txt)) {
+          hasThinkingSubmenu = true;
+          continue;
+        }
+        const disabled = isDisabled(item);
+        if (disabled && MODEL_QUOTA_HINT_RE.test(txt)) {
+          hasQuotaHint = true;
+          continue;
+        }
+        const dtid = String(item.getAttribute('data-test-id') || '').toLowerCase();
+        const modeId = String(item.getAttribute('data-mode-id') || '').toLowerCase();
+        if (dtid.includes('upsell') || modeId.includes('upsell') || MODEL_UPGRADE_RE.test(txt)) continue;
+        if (!disabled) visibleModelCount += 1;
+      }
+    }
+    const baseItem = findModelMenuOption(baseModel);
+    const baseSelected = Boolean(
+      baseItem
+      && (baseItem.getAttribute('aria-checked') === 'true'
+        || baseItem.getAttribute('aria-selected') === 'true'
+        || baseItem.classList.contains('selected'))
+    );
+    return { visibleModelCount, hasThinkingSubmenu, hasQuotaHint, baseSelected };
+  }
+
+  async function closeOpenOverlaysEscape(picker = null) {
+    const targets = [];
+    for (const sel of ['gem-menu', '[role="menu"]', '.cdk-overlay-pane']) {
+      for (const el of document.querySelectorAll(sel)) {
+        if (isVisible(el)) targets.push(el);
+      }
+    }
+    const active = document.activeElement && document.activeElement !== document.body
+      ? document.activeElement
+      : (document.body || document);
+    targets.push(active);
+    for (const targetEl of targets) {
+      for (const type of ['keydown', 'keyup']) {
+        try {
+          targetEl.dispatchEvent(new KeyboardEvent(type, {
+            key: 'Escape',
+            code: 'Escape',
+            keyCode: 27,
+            which: 27,
+            bubbles: true,
+            cancelable: true,
+          }));
+        } catch {}
+      }
+    }
+    for (const bd of document.querySelectorAll('.cdk-overlay-backdrop')) {
+      if (isVisible(bd)) {
+        try {
+          bd.click();
+        } catch {}
+      }
+    }
+    await new Promise((r) => setTimeout(r, 120));
+    const stillOpen = Array.from(document.querySelectorAll('gem-menu, [role="menu"]')).some((el) => isVisible(el));
+    if (stillOpen && picker && isVisible(picker)) {
+      try {
+        picker.click();
+      } catch {}
+    }
+  }
+
   function findModelPickerButton() {
     for (const el of document.querySelectorAll(MODEL_PICKER_SEL)) {
+      if (floatingBarHost && floatingBarHost.contains(el)) continue;
+      if (el.closest && el.closest('model-response, user-query, nav, aside, mat-dialog-container, [role="dialog"]')) continue;
       if (isVisible(el) && !isDisabled(el)) return el;
     }
     for (const btn of collectVisibleButtons(document)) {
       if (isDisabled(btn)) continue;
+      if (btn.closest && btn.closest('model-response, user-query, nav, aside, mat-dialog-container, [role="dialog"]')) continue;
       const lbl = getCleanButtonText(btn);
-      if (!lbl || lbl.length > 40 || MODEL_PICKER_FORBIDDEN_RE.test(lbl)) continue;
+      if (!lbl || lbl.length > 48 || MODEL_PICKER_FORBIDDEN_RE.test(lbl)) continue;
       if (/(gemini|pro|flash|thinking|思考|模型)/i.test(lbl)) return btn;
     }
     return null;
+  }
+
+  function getCurrentModelPickerLabel() {
+    const picker = findModelPickerButton();
+    if (!picker) return '';
+    return `${getCleanButtonText(picker)} ${picker.getAttribute('aria-label') || ''}`.trim();
+  }
+
+  function isCurrentModelLocked(rawTarget = cachedSettings.modelLockTarget) {
+    if (!cachedSettings.modelLockEnabled || !rawTarget) return true;
+    const effectiveTarget = getEffectiveModelLockTarget(rawTarget);
+    if (!effectiveTarget) return true;
+    const label = getCurrentModelPickerLabel();
+    return Boolean(label && matchesModelName(label, effectiveTarget));
+  }
+
+  function isModelHydratingGrace(status) {
+    if (status === 'no_picker') return !pageLoadCompleteAt || (Date.now() - pageLoadCompleteAt < 20_000);
+    return status === 'option_not_found' && (!pageLoadCompleteAt || (Date.now() - pageLoadCompleteAt < 20_000));
   }
 
   async function ensureLockedModel(targetRaw = cachedSettings.modelLockTarget) {
@@ -463,47 +985,48 @@
       const levelAliases = inTask ? [] : parsed.levelAliases;
 
       const picker = findModelPickerButton();
-      if (!picker) return { ok: true, status: 'no_picker' };
+      if (!picker) return { ok: false, status: 'no_picker', target: effectiveFull };
 
-      const fullRe = new RegExp(effectiveFull.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-      const baseRe = new RegExp(parsed.baseModel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-      const curLabel = getCleanButtonText(picker);
-      if (fullRe.test(curLabel)) return { ok: true, status: 'already_selected', label: curLabel };
+      const curLabel = getCurrentModelPickerLabel();
+      if (matchesModelName(curLabel, effectiveFull)) {
+        return { ok: true, status: 'already_selected', label: curLabel };
+      }
 
       clickPointerElement(picker);
       await new Promise((r) => setTimeout(r, 300));
 
-      const findOverlayOpt = (re) => {
-        const items = document.querySelectorAll('.cdk-overlay-container [role="menuitem"], .cdk-overlay-container [role="option"], .cdk-overlay-container button, gem-menu-item');
-        for (const el of items) {
-          if (!isVisible(el)) continue;
-          const txt = getCleanButtonText(el);
-          if (!txt || MODEL_UPGRADE_RE.test(txt)) continue;
-          if (re.test(txt)) return el;
-        }
-        return null;
-      };
-
-      const direct = findOverlayOpt(fullRe);
+      const direct = findModelMenuOption(effectiveFull);
       if (direct) {
         clickPointerElement(direct);
         await new Promise((r) => setTimeout(r, 250));
-        return { ok: true, status: 'selected', label: getCleanButtonText(picker) };
+        await closeOpenOverlaysEscape(picker);
+        const afterDirect = getCurrentModelPickerLabel();
+        if (matchesModelName(afterDirect, effectiveFull)) {
+          return { ok: true, status: 'selected', label: afterDirect };
+        }
+        return { ok: false, status: 'switch_unconfirmed', label: afterDirect, target: effectiveFull };
       }
 
-      const baseOpt = findOverlayOpt(baseRe);
+      const baseOpt = findModelMenuOption(parsed.baseModel);
       if (!baseOpt) {
-        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        await closeOpenOverlaysEscape(picker);
         return { ok: false, status: 'option_not_found', target: effectiveFull };
       }
       clickPointerElement(baseOpt);
       await new Promise((r) => setTimeout(r, 320));
 
       if (levelAliases.length === 0) {
-        return { ok: true, status: 'selected', label: getCleanButtonText(picker) };
+        await closeOpenOverlaysEscape(picker);
+        const afterBase = getCurrentModelPickerLabel();
+        if (matchesModelName(afterBase, parsed.baseModel)) {
+          return { ok: true, status: 'selected', label: afterBase };
+        }
+        return { ok: false, status: 'switch_unconfirmed', label: afterBase, target: effectiveFull };
       }
 
-      const stillOpen = Boolean(document.querySelector('.cdk-overlay-container [role="menuitem"], gem-menu-item'));
+      const stillOpen = Array.from(
+        document.querySelectorAll('.cdk-overlay-container [role="menuitem"], .cdk-overlay-container [role="menuitemradio"], gem-menu-item')
+      ).some((el) => isVisible(el));
       if (!stillOpen) {
         clickPointerElement(picker);
         await new Promise((r) => setTimeout(r, 280));
@@ -511,40 +1034,84 @@
 
       let trigger = document.querySelector('gem-menu-item[value="thinking_level"]');
       if (!trigger || !isVisible(trigger)) {
-        trigger = findOverlayOpt(/(思考等级|thinking\s*level)/i);
+        trigger = findModelMenuOption(['思考等级', 'Thinking level']);
       }
       if (!trigger) {
-        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-        const after = getCleanButtonText(picker);
-        if (baseRe.test(after)) {
-          if (detectGeminiPageMode() !== 'chat') {
-            inferredTaskModeRoute = window.location.pathname;
-            updateFloatingBarUI();
-          }
+        const menuInfo = inspectOpenModelMenuForTaskFallback(parsed.baseModel);
+        await closeOpenOverlaysEscape(picker);
+        const after = getCurrentModelPickerLabel();
+        const pageMode = detectGeminiPageMode();
+        if (
+          matchesModelName(after, parsed.baseModel)
+          && !menuInfo.hasQuotaHint
+          && !menuInfo.hasThinkingSubmenu
+          && pageMode !== 'chat'
+        ) {
+          inferredTaskModeRoute = window.location.pathname;
+          updateFloatingBarUI();
           return { ok: true, status: 'base_fallback', label: after };
         }
-        return { ok: false, status: 'thinking_submenu_not_found', target: effectiveFull };
+        return {
+          ok: false,
+          status: menuInfo.hasQuotaHint ? 'quota_limited' : 'thinking_submenu_not_found',
+          label: after,
+          target: effectiveFull,
+        };
       }
 
       trigger.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
       clickPointerElement(trigger);
       await new Promise((r) => setTimeout(r, 240));
 
-      const lvlRe = new RegExp(`(?:^|\\b|\\s)(?:${levelAliases.map((a) => a.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})(?:$|\\b|\\s)`, 'i');
-      const lvlOpt = findOverlayOpt(lvlRe);
+      const lvlOpt = findModelMenuOption(levelAliases);
       if (lvlOpt) {
         clickPointerElement(lvlOpt);
         await new Promise((r) => setTimeout(r, 220));
-        return { ok: true, status: 'selected', label: getCleanButtonText(picker) };
+        await closeOpenOverlaysEscape(picker);
+        const afterLvl = getCurrentModelPickerLabel();
+        if (matchesModelName(afterLvl, effectiveFull)) {
+          return { ok: true, status: 'selected', label: afterLvl };
+        }
+        return { ok: false, status: 'switch_unconfirmed', label: afterLvl, target: effectiveFull };
       }
 
-      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      await closeOpenOverlaysEscape(picker);
       return { ok: false, status: 'thinking_level_not_found', target: effectiveFull };
     })().finally(() => {
       inFlightModelLock = null;
     });
 
     return inFlightModelLock;
+  }
+
+  async function maybePassiveModelLock() {
+    if (!settingsLoaded || !cachedSettings.enabled || !cachedSettings.modelLockEnabled) return;
+    if (!cachedSettings.modelLockTarget || document.hidden || inFlightModelLock || isAutoMentionSending) return;
+    const now = Date.now();
+    if (now - lastPassiveLockAt < 4000) return;
+    if (collectVisibleButtons(document).some((b) => STOP_BTN_RE.test(getAccessibleLabel(b)))) return;
+    const composer = findVisibleComposer();
+    if (composer && document.activeElement && (document.activeElement === composer || composer.contains(document.activeElement))) {
+      return;
+    }
+    if (isCurrentModelLocked(cachedSettings.modelLockTarget)) {
+      resetPassiveModelLockBackoff();
+      return;
+    }
+    const key = `${window.location.pathname}|${getEffectiveModelLockTarget(cachedSettings.modelLockTarget)}`;
+    if (passiveNotFoundKey === key && passiveNotFoundCount >= 3) return;
+    lastPassiveLockAt = now;
+    const res = await ensureLockedModel(cachedSettings.modelLockTarget);
+    if (res.ok) {
+      resetPassiveModelLockBackoff();
+    } else if (!isModelHydratingGrace(res.status)) {
+      if (passiveNotFoundKey !== key) {
+        passiveNotFoundKey = key;
+        passiveNotFoundCount = 1;
+      } else {
+        passiveNotFoundCount += 1;
+      }
+    }
   }
 
   async function waitForEnabledSendButton(timeoutMs = 600) {
@@ -644,7 +1211,28 @@
       ? document.execCommand('insertText', false, text)
       : false;
     if (!inserted) {
-      composer.textContent = (composer.textContent || '') + text;
+      // Chip-safe fallback: never overwrite composer.textContent (which destroys existing mention chips)
+      const textNode = document.createTextNode(text);
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount > 0 && composer.contains(sel.getRangeAt(0).commonAncestorContainer)) {
+        const range = sel.getRangeAt(0);
+        range.deleteContents();
+        range.insertNode(textNode);
+        range.setStartAfter(textNode);
+        range.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      } else {
+        const target = composer.querySelector('p:last-of-type') || composer;
+        target.appendChild(textNode);
+        if (sel) {
+          const range = document.createRange();
+          range.setStartAfter(textNode);
+          range.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+      }
       composer.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
     }
   }
@@ -662,32 +1250,45 @@
     return false;
   }
 
-  async function autoAttachMentionAndSend(composer, mentionName = cachedSettings.mentionName) {
+  async function autoAttachMentionAndSend(composer, mentionName = cachedSettings.mentionName, { attachMention = true } = {}) {
     const cleanMention = String(mentionName || '').trim();
-    if (!composer || !cleanMention || isAutoMentionSending) return false;
+    if (!composer || isAutoMentionSending) return false;
+    if (attachMention && !cleanMention) return false;
     isAutoMentionSending = true;
     try {
       if (cachedSettings.modelLockEnabled && cachedSettings.modelLockTarget) {
         const ml = await ensureLockedModel(cachedSettings.modelLockTarget);
-        if (!ml.ok && ml.status !== 'no_picker') {
-          updateFloatingBarUI(`锁模型失败(${ml.status})`);
+        if (!ml.ok && !isModelHydratingGrace(ml.status)) {
+          flashLockButton(`锁模型失败(${ml.status})`);
           return false;
         }
       }
-      moveCaretToEnd(composer);
-      const curText = getComposerText(composer);
-      const prefix = curText && !/\s$/.test(curText) ? ' ' : '';
-      insertTextAtCaret(composer, `${prefix}@${cleanMention}`);
+      if (attachMention) {
+        moveCaretToEnd(composer);
+        const curText = getComposerText(composer);
+        const prefix = curText && !/\s$/.test(curText) ? ' ' : '';
+        insertTextAtCaret(composer, `${prefix}@${cleanMention}`);
 
-      const picked = await pickMentionFromMenu(cleanMention, document.hidden ? 3500 : 1800);
-      await new Promise((r) => setTimeout(r, picked ? 200 : 120));
+        const picked = await pickMentionFromMenu(cleanMention, document.hidden ? 3500 : 1800);
+        await new Promise((r) => setTimeout(r, picked ? 200 : 120));
+      }
+
+      if (cachedSettings.modelLockEnabled && cachedSettings.modelLockTarget && !isCurrentModelLocked(cachedSettings.modelLockTarget)) {
+        const recheck = await ensureLockedModel(cachedSettings.modelLockTarget);
+        if (!recheck.ok && !isModelHydratingGrace(recheck.status)) {
+          flashLockButton('锁模型漂移已拦截');
+          return false;
+        }
+      }
 
       const sendBtn = await waitForEnabledSendButton(1000);
       if (sendBtn) {
         sendBtn.click();
+        notifyResetBackoff();
         return true;
       }
       composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true }));
+      notifyResetBackoff();
       return true;
     } finally {
       isAutoMentionSending = false;
@@ -700,7 +1301,10 @@
 
     if (lockModel) {
       const ml = await ensureLockedModel(lockModel);
-      if (!ml.ok && ml.status !== 'no_picker') return false;
+      if (!ml.ok && !isModelHydratingGrace(ml.status)) {
+        flashLockButton(`续接锁模型失败(${ml.status})`);
+        return false;
+      }
     }
 
     composer.focus();
@@ -737,6 +1341,14 @@
       }
     }
 
+    if (lockModel && !isCurrentModelLocked(lockModel)) {
+      const recheck = await ensureLockedModel(lockModel);
+      if (!recheck.ok && !isModelHydratingGrace(recheck.status)) {
+        flashLockButton('续接前模型漂移已拦截');
+        return false;
+      }
+    }
+
     const sendBtn = await waitForEnabledSendButton(600);
     if (sendBtn) {
       sendBtn.click();
@@ -745,7 +1357,7 @@
 
     composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true }));
     await new Promise((r) => setTimeout(r, 150));
-    const after = inspectPage();
+    const after = inspectPage({ advanceStability: false });
     return !after.hasDraft || after.generating;
   }
 
@@ -823,13 +1435,23 @@
       }
       saveSettingPatch({ modelLockEnabled: !cachedSettings.modelLockEnabled });
     });
-    const btnApprove = mkBtn('自动允许', () => {
+    const btnApprove = mkBtn('自动允许', (e) => {
+      if (e.shiftKey) {
+        autoApproveCount = 0;
+        flashApproveButton('允许计数已清零', 1800);
+        return;
+      }
       saveSettingPatch({ autoApprove: !cachedSettings.autoApprove });
     });
     const btnMention = mkBtn('自动@', () => {
       saveSettingPatch({ autoMention: !cachedSettings.autoMention });
     });
-    const btnResume = mkBtn('续接', () => {
+    const btnResume = mkBtn('续接', (e) => {
+      if (e.shiftKey) {
+        notifyResetBackoff();
+        flashResumeButton('续接退避已重置', 1800);
+        return;
+      }
       if (bridgeState.headlessPhase === 'completed') {
         window.location.reload();
         return;
@@ -859,37 +1481,49 @@
     const effectiveLockTarget = getEffectiveModelLockTarget(rawLockTarget) || rawLockTarget;
     const inTaskMode = isTaskModeActive();
     const taskModeTag = inTaskMode && effectiveLockTarget !== rawLockTarget ? '·任务' : '';
-    btnLock.textContent = cachedSettings.modelLockEnabled
-      ? `锁:${effectiveLockTarget}${taskModeTag}`
-      : '锁模型:关';
-    btnLock.className = cachedSettings.modelLockEnabled ? 'on' : '';
+    if (lockFlashNote) {
+      btnLock.textContent = lockFlashNote;
+      btnLock.className = 'warn';
+    } else {
+      btnLock.textContent = cachedSettings.modelLockEnabled
+        ? `锁:${effectiveLockTarget}${taskModeTag}`
+        : '锁模型:关';
+      btnLock.className = cachedSettings.modelLockEnabled ? 'on' : '';
+    }
     btnLock.title = inTaskMode
       ? `任务模式自动降级为 ${effectiveLockTarget}（对话模式将锁 ${rawLockTarget}）；点击开关，Shift+点击自定义`
       : '点击开关模型锁定，Shift+点击自定义目标模型';
 
-    btnApprove.textContent = flashNote
-      ? flashNote
+    const effectiveApproveFlash = flashNote || approveFlashNote;
+    btnApprove.textContent = effectiveApproveFlash
+      ? effectiveApproveFlash
       : `允许${autoApproveCount > 0 ? `(${autoApproveCount})` : ''}`;
     btnApprove.className = cachedSettings.autoApprove ? 'on' : '';
+    btnApprove.title = '点击开关自动允许，Shift+点击重置计数';
 
     btnMention.textContent = '自动@';
     btnMention.className = cachedSettings.autoMention ? 'on' : '';
 
-    if (bridgeState.headlessPhase === 'running') {
+    const headlessCountTag = bridgeState.headlessResumeCount > 0 ? `(${bridgeState.headlessResumeCount})` : '';
+    if (resumeFlashNote) {
+      btnResume.textContent = resumeFlashNote;
+      btnResume.className = 'ok';
+    } else if (bridgeState.headlessPhase === 'running') {
       btnResume.textContent = '无头处理中 · 勿手发';
       btnResume.className = 'warn';
     } else if (bridgeState.headlessPhase === 'completed') {
-      btnResume.textContent = '无头已完成 · 点此刷新';
+      btnResume.textContent = `无头已完成${headlessCountTag} · 点此刷新`;
       btnResume.className = 'ok';
     } else if (bridgeState.delegateManaged) {
       btnResume.textContent = '委派托管中';
       btnResume.className = 'on';
     } else {
       btnResume.textContent = cachedSettings.autoResume
-        ? (cachedSettings.headlessFallback ? '续接+无头' : '续接')
+        ? (cachedSettings.headlessFallback ? `续接+无头${headlessCountTag}` : '续接')
         : '续接:关';
       btnResume.className = cachedSettings.autoResume ? 'on' : '';
     }
+    btnResume.title = '点击开关自动续接，Shift+点击重置退避计数';
   }
 
   async function tryConsumePendingHandoff() {
@@ -917,21 +1551,48 @@
     inspectPage,
     submitResumePrompt,
     autoAttachMentionAndSend,
+    insertTextAtCaret,
     hasMentionChip,
     hasStandaloneSentinel,
     detectGeminiPageMode,
     isTaskModeActive,
     getEffectiveModelLockTarget,
+    matchesModelName,
+    getCleanMenuLines,
+    findModelMenuOption,
+    inspectOpenModelMenuForTaskFallback,
+    detectCurrentGoogleEmail,
+    isCurrentModelLocked,
+    hasPageLoadingIndicator,
+    isPageReadyForAutoResume,
     ensureLockedModel,
     renderFloatingBar,
     updateFloatingBarUI,
+    flashLockButton,
+    flashResumeButton,
   };
 
-  // Auto-attach @Web AI Local MCP + Model Lock on manual Enter or Send button click
+  function shouldInterceptManualSend(composer) {
+    const mention = String(cachedSettings.mentionName || '').trim();
+    const needsMention = Boolean(
+      cachedSettings.autoMention
+      && mention
+      && !isMentionMenuOpen(mention)
+      && !hasMentionChip(composer, mention)
+    );
+    const needsModelLock = Boolean(
+      cachedSettings.modelLockEnabled
+      && cachedSettings.modelLockTarget
+      && !isCurrentModelLocked(cachedSettings.modelLockTarget)
+    );
+    return { needsMention, needsModelLock, mention };
+  }
+
+  // Auto-attach @Web AI Local MCP + Model Lock on manual Enter or Send button click (decoupled)
   document.addEventListener(
     'keydown',
     (ev) => {
-      if (!ev.isTrusted || !settingsLoaded || !cachedSettings.enabled || !cachedSettings.autoMention) return;
+      if (!ev.isTrusted || !settingsLoaded || !cachedSettings.enabled) return;
       if (ev.key !== 'Enter' || ev.shiftKey || ev.ctrlKey || ev.metaKey || ev.altKey) return;
       if (ev.isComposing || ev.keyCode === 229) return;
       const composer = findVisibleComposer();
@@ -941,15 +1602,18 @@
         ev.stopImmediatePropagation();
         return;
       }
-      const mention = String(cachedSettings.mentionName || '').trim();
-      if (!mention || isMentionMenuOpen(mention)) return;
       if (collectVisibleButtons(document).some((b) => STOP_BTN_RE.test(getAccessibleLabel(b)))) return;
       if (getComposerText(composer).length === 0) return;
-      if (hasMentionChip(composer, mention)) return;
+
+      const { needsMention, needsModelLock, mention } = shouldInterceptManualSend(composer);
+      if (!needsMention && !needsModelLock) {
+        notifyResetBackoff();
+        return;
+      }
 
       ev.preventDefault();
       ev.stopImmediatePropagation();
-      autoAttachMentionAndSend(composer, mention).catch((err) => {
+      autoAttachMentionAndSend(composer, mention, { attachMention: needsMention }).catch((err) => {
         console.warn('[MCP MV3] autoAttachMentionAndSend failed:', err);
       });
     },
@@ -959,7 +1623,7 @@
   document.addEventListener(
     'click',
     (ev) => {
-      if (!ev.isTrusted || !settingsLoaded || !cachedSettings.enabled || !cachedSettings.autoMention) return;
+      if (!ev.isTrusted || !settingsLoaded || !cachedSettings.enabled) return;
       const btn = ev.target && ev.target.closest ? ev.target.closest('button, [role="button"]') : null;
       if (!btn || !isVisible(btn) || isDisabled(btn)) return;
       if (!SEND_BTN_RE.test(getAccessibleLabel(btn))) return;
@@ -970,20 +1634,82 @@
         ev.stopImmediatePropagation();
         return;
       }
-      const mention = String(cachedSettings.mentionName || '').trim();
-      if (!mention || isMentionMenuOpen(mention)) return;
       if (collectVisibleButtons(document).some((b) => STOP_BTN_RE.test(getAccessibleLabel(b)))) return;
       if (getComposerText(composer).length === 0) return;
-      if (hasMentionChip(composer, mention)) return;
+
+      const { needsMention, needsModelLock, mention } = shouldInterceptManualSend(composer);
+      if (!needsMention && !needsModelLock) {
+        notifyResetBackoff();
+        return;
+      }
 
       ev.preventDefault();
       ev.stopImmediatePropagation();
-      autoAttachMentionAndSend(composer, mention).catch((err) => {
+      autoAttachMentionAndSend(composer, mention, { attachMention: needsMention }).catch((err) => {
         console.warn('[MCP MV3] autoAttachMentionAndSend failed:', err);
       });
     },
     true
   );
+
+  // Sync tab visibility / pagehide / blur (2.5s debounce) with local bridge
+  document.addEventListener('visibilitychange', () => {
+    if (blurSyncTimer) {
+      clearTimeout(blurSyncTimer);
+      blurSyncTimer = null;
+    }
+    sendPageSyncToBackground({ foregroundVisible: !document.hidden });
+  });
+  window.addEventListener('pagehide', () => {
+    sendPageSyncToBackground({ foregroundVisible: false });
+  });
+  window.addEventListener('blur', () => {
+    if (blurSyncTimer) clearTimeout(blurSyncTimer);
+    blurSyncTimer = setTimeout(() => {
+      blurSyncTimer = null;
+      if (document.hidden) {
+        sendPageSyncToBackground({ foregroundVisible: false });
+      }
+    }, 2500);
+  });
+
+  // Fast 1.5s foreground polling loop (supplements 30s chrome.alarms)
+  const foregroundPollId = setInterval(() => {
+    if (!isExtensionAlive()) {
+      clearInterval(foregroundPollId);
+      return;
+    }
+    if (!settingsLoaded || !cachedSettings.enabled || document.hidden) return;
+    syncRouteState();
+    const observedMode = `${detectGeminiPageMode()}:${window.location.pathname}`;
+    if (observedMode !== lastObservedPageMode) {
+      lastObservedPageMode = observedMode;
+      updateFloatingBarUI();
+    }
+    if (cachedSettings.autoApprove) {
+      tryClickApproveButton(cachedSettings.mentionName);
+    }
+    if (cachedSettings.modelLockEnabled) {
+      maybePassiveModelLock().catch(() => {});
+    }
+    if (RUNNING_IN_EXTENSION && cachedSettings.autoResume) {
+      const snap = inspectPage();
+      const now = Date.now();
+      if (
+        snap.pageReady
+        && snap.hasSentinel
+        && !snap.initialSentinelSuppressed
+        && snap.sentinelStable
+        && !snap.generating
+        && !snap.hasDraft
+        && !snap.needsLogin
+        && now - lastForegroundTickSentAt >= 3000
+      ) {
+        lastForegroundTickSentAt = now;
+        chrome.runtime.sendMessage({ type: 'MCP_FOREGROUND_TICK' }).catch(() => {});
+      }
+    }
+  }, FOREGROUND_POLL_MS);
 
   let observerTimer = null;
   const observer = new MutationObserver(() => {
@@ -1087,13 +1813,16 @@
           sendResponse({ ok: false, reason: 'empty_prompt' });
           return false;
         }
-        const snap = inspectPage();
+        const snap = inspectPage({ advanceStability: false });
         if (
           snap.hasDraft
           || snap.generating
           || snap.needsLogin
           || !snap.composerFound
           || !snap.hasSentinel
+          || !snap.pageReady
+          || snap.initialSentinelSuppressed
+          || !snap.sentinelStable
           || (expectedTurnHash && snap.lastTurnHash !== expectedTurnHash)
         ) {
           sendResponse({ ok: false, reason: 'precondition_changed', state: snap });

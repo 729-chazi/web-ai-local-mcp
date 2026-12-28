@@ -29,6 +29,7 @@ import {
 
 const MAX_LOG_ENTRIES = 12;
 const BRIDGE_TIMEOUT_MS = 3500;
+const TRIGGER_TIMEOUT_MS = 50_000;
 const HANDOFF_TTL_MS = 120_000;
 const DEFAULT_HANDOFF_PROMPT = '读取接力快照并继续当前任务';
 
@@ -41,9 +42,33 @@ function serializeStorage(fn) {
   return run;
 }
 
-async function bridgePost(endpoint, payload = {}) {
+function resolveBridgeLockModel(settings) {
+  if (!settings?.modelLockEnabled) return 'off';
+  if (settings.modelLockUserCustomized && settings.modelLockTarget) {
+    return settings.modelLockTarget;
+  }
+  return 'inherit';
+}
+
+function buildBridgeStateFromReg(reg, prevState = {}) {
+  const sessInfo = (reg?.session && typeof reg.session === 'object') ? reg.session : {};
+  return {
+    ...prevState,
+    delegateManaged: Boolean(sessInfo.delegate_managed ?? reg?.delegate_managed),
+    delegateRetired: Boolean(sessInfo.delegate_retired ?? reg?.delegate_retired),
+    headlessPhase: String(sessInfo.headless_phase ?? reg?.headless_phase ?? ''),
+    headlessResumeCount: Number(sessInfo.headless_resume_count ?? reg?.headless_resume_count ?? 0),
+    headlessLastResumedAt: Number(sessInfo.headless_last_resumed_at ?? reg?.headless_last_resumed_at ?? 0),
+    watcherEnabled: reg?.watcher_enabled !== false,
+    handoffRecommended: Boolean(reg?.handoff_recommended),
+    handoffSessionKb: Number(reg?.session_kb ?? reg?.handoff_session_kb ?? 0),
+    updatedAt: Date.now(),
+  };
+}
+
+async function bridgePost(endpoint, payload = {}, timeoutMs = BRIDGE_TIMEOUT_MS) {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), BRIDGE_TIMEOUT_MS);
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     const resp = await fetch(`${LOCAL_BRIDGE_ORIGIN}${endpoint}`, {
       method: 'POST',
@@ -155,15 +180,54 @@ async function sendTabMessageWithInject(tabId, payload) {
   }
 }
 
-async function triggerHeadlessFallback(tab, settings) {
+async function triggerHeadlessFallback(tab, settings, accountEmail = '') {
   if (!settings.headlessFallback || !isGeminiConversationUrl(tab.url)) return null;
-  const lockModel = settings.modelLockEnabled ? settings.modelLockTarget : 'off';
-  return await bridgePost('/activity/watcher/trigger', {
+  const payload = {
     url: tab.url,
     title: tab.title || '',
-    lock_model: lockModel,
+    lock_model: resolveBridgeLockModel(settings),
     source: 'chrome_mv3_extension',
-  });
+  };
+  if (accountEmail) payload.account_email = String(accountEmail).trim().toLowerCase();
+  return await bridgePost('/activity/watcher/trigger', payload, TRIGGER_TIMEOUT_MS);
+}
+
+function describeTriggerOutcome(trig) {
+  if (!trig || typeof trig !== 'object') return { ok: false, reason: 'bridge_unreachable', detail: 'Headless bridge unreachable' };
+  const reason = String(trig.reason || trig.status || '').trim();
+  if (trig.ok) {
+    return { ok: true, reason: reason || 'triggered', detail: 'Triggered local headless auto-resume' };
+  }
+  const knownMap = {
+    already_resumed: 'Headless already resumed this turn',
+    model_lock_blocked: 'Headless blocked by model lock mismatch',
+    in_progress: 'Headless resume already in progress',
+    timeout: 'Headless trigger timed out',
+    cooldown: 'Headless trigger in cooldown',
+    watcher_disabled: 'Local watcher is disabled',
+  };
+  return {
+    ok: false,
+    reason: reason || 'trigger_rejected',
+    detail: knownMap[reason] || `Headless trigger skipped (${reason || 'unknown'})`,
+  };
+}
+
+async function registerTabWithBridge(tab, settings, { accountEmail = '', hasDraft = false, foregroundVisible = null, resetBackoff = false } = {}) {
+  if (!tab?.url || !isGeminiConversationUrl(tab.url)) return null;
+  const fgVisible = foregroundVisible !== null
+    ? Boolean(foregroundVisible || hasDraft)
+    : Boolean((tab.active && !tab.discarded) || hasDraft);
+  const payload = {
+    url: tab.url,
+    title: tab.title || '',
+    foreground_visible: fgVisible,
+    auto_resume_enabled: Boolean(settings.autoResume),
+    lock_model: resolveBridgeLockModel(settings),
+  };
+  if (accountEmail) payload.account_email = String(accountEmail).trim().toLowerCase();
+  if (resetBackoff) payload.reset_backoff = true;
+  return await bridgePost('/activity/watcher/register', payload);
 }
 
 async function runScanOnce() {
@@ -187,7 +251,6 @@ async function runScanOnce() {
     scanned += 1;
     const tabKey = String(tab.id);
     const convId = extractConversationId(tab.url);
-    const lockModel = settings.modelLockEnabled ? settings.modelLockTarget : 'off';
 
     let inspectRes = null;
     try {
@@ -202,27 +265,25 @@ async function runScanOnce() {
       inspectRes = null;
     }
 
+    const accountEmail = String(inspectRes?.state?.accountEmail || '').trim().toLowerCase();
+    const hasDraft = Boolean(inspectRes?.state?.hasDraft);
+    const foregroundVisible = typeof inspectRes?.state?.foregroundVisible === 'boolean'
+      ? inspectRes.state.foregroundVisible
+      : null;
+
     // Register with local bridge for headless auto-resume & handoff status
-    const reg = await bridgePost('/activity/watcher/register', {
-      url: tab.url,
-      title: tab.title || '',
-      foreground_visible: Boolean(tab.active && !tab.discarded),
-      auto_resume_enabled: Boolean(settings.autoResume),
-      lock_model: lockModel,
+    const reg = await registerTabWithBridge(tab, settings, {
+      accountEmail,
+      hasDraft,
+      foregroundVisible,
+      resetBackoff: Boolean(inspectRes?.approved),
     });
 
     if (reg) {
       if (reg.default_lock_model) {
         await maybeApplyServerDefaultLockModel(reg.default_lock_model);
       }
-      const sessInfo = (reg.session && typeof reg.session === 'object') ? reg.session : {};
-      const bState = {
-        delegateManaged: Boolean(sessInfo.delegate_managed ?? reg.delegate_managed),
-        headlessPhase: String(sessInfo.headless_phase ?? reg.headless_phase ?? ''),
-        handoffRecommended: Boolean(reg.handoff_recommended),
-        handoffSessionKb: Number(reg.session_kb ?? reg.handoff_session_kb ?? 0),
-        updatedAt: Date.now(),
-      };
+      const bState = buildBridgeStateFromReg(reg, initialBridgeStates[tabKey] || {});
       bridgeUpdates.set(tabKey, bState);
       if (!tab.discarded) {
         chrome.tabs.sendMessage(tab.id, { type: 'MCP_BRIDGE_STATE', bridgeState: bState }).catch(() => {});
@@ -240,19 +301,25 @@ async function runScanOnce() {
       if (
         !activeBridge.delegateManaged
         && activeBridge.headlessPhase !== 'running'
+        && activeBridge.watcherEnabled !== false
         && settings.headlessFallback
         && settings.autoResume
         && (nowMs - lastFallbackAt >= cooldownMs)
       ) {
-        const trig = await triggerHeadlessFallback(tab, settings);
-        if (trig?.ok) {
+        const trig = await triggerHeadlessFallback(tab, settings, accountEmail);
+        const outcome = describeTriggerOutcome(trig);
+        if (outcome.ok) {
           updates.set(tabKey, { ...prevRec, lastFallbackAt: nowMs });
           actions += 1;
           newLogs.push({
             convId,
             action: 'headless',
-            detail: 'Triggered local headless auto-resume (tab frozen/discarded)',
+            detail: `${outcome.detail} (tab frozen/discarded)`,
           });
+        } else if (outcome.reason === 'already_resumed' || outcome.reason === 'in_progress' || outcome.reason === 'cooldown') {
+          updates.set(tabKey, { ...prevRec, lastFallbackAt: nowMs });
+        } else if (outcome.reason === 'model_lock_blocked') {
+          newLogs.push({ convId, action: 'blocked', detail: outcome.detail });
         }
       }
       continue;
@@ -283,26 +350,34 @@ async function runScanOnce() {
     }
 
     // Backgrounded tab + headless fallback enabled -> hand off cleanly to headless Chrome worker
-    if (!tab.active && settings.headlessFallback) {
-      const trig = await triggerHeadlessFallback(tab, settings);
-      if (trig?.ok) {
+    if (!tab.active && settings.headlessFallback && activeBridge.watcherEnabled !== false) {
+      const trig = await triggerHeadlessFallback(tab, settings, accountEmail);
+      const outcome = describeTriggerOutcome(trig);
+      if (outcome.ok || outcome.reason === 'already_resumed' || outcome.reason === 'in_progress') {
         updates.set(tabKey, decision.nextRecord);
-        actions += 1;
+        if (outcome.ok) actions += 1;
         newLogs.push({
           convId,
-          action: 'headless',
-          detail: 'Handed off background tab to headless auto-resume',
+          action: outcome.ok ? 'headless' : 'skipped',
+          detail: outcome.detail,
         });
+        continue;
+      }
+      if (outcome.reason === 'model_lock_blocked') {
+        newLogs.push({ convId, action: 'blocked', detail: outcome.detail });
         continue;
       }
     }
 
     // Acquire foreground lease from bridge before submitting (if bridge is online)
-    const lease = await bridgePost('/activity/watcher/lease', {
+    const leasePayload = {
       url: tab.url,
       action: 'acquire',
       source: 'chrome_mv3_extension',
-    });
+      lock_model: resolveBridgeLockModel(settings),
+    };
+    if (accountEmail) leasePayload.account_email = accountEmail;
+    const lease = await bridgePost('/activity/watcher/lease', leasePayload);
     if (lease && lease.ok === false) {
       continue;
     }
@@ -487,8 +562,63 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     if (msg.type === 'MCP_TRIGGER_HEADLESS') {
       loadSettings()
-        .then((settings) => triggerHeadlessFallback(sender.tab, settings))
-        .then((res) => sendResponse({ ok: Boolean(res?.ok), data: res }))
+        .then((settings) => triggerHeadlessFallback(sender.tab, settings, String(msg.accountEmail || '')))
+        .then((res) => sendResponse({ ok: Boolean(res?.ok), data: res, outcome: describeTriggerOutcome(res) }))
+        .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+      return true;
+    }
+    if (msg.type === 'MCP_PAGE_SYNC') {
+      loadSettings()
+        .then((settings) => registerTabWithBridge(sender.tab, settings, {
+          accountEmail: String(msg.accountEmail || ''),
+          hasDraft: Boolean(msg.hasDraft),
+          foregroundVisible: typeof msg.foregroundVisible === 'boolean' ? msg.foregroundVisible : null,
+          resetBackoff: Boolean(msg.resetBackoff),
+        }))
+        .then(async (reg) => {
+          if (reg) {
+            if (reg.default_lock_model) {
+              await maybeApplyServerDefaultLockModel(reg.default_lock_model);
+            }
+            const tabKey = String(sender.tab.id);
+            let mergedBridgeState = null;
+            await serializeStorage(async () => {
+              const { tabRecords, activityLog, bridgeStates } = await loadSessionState();
+              mergedBridgeState = buildBridgeStateFromReg(reg, bridgeStates[tabKey] || {});
+              bridgeStates[tabKey] = mergedBridgeState;
+              await saveSessionState(tabRecords, activityLog, bridgeStates);
+            });
+            sendResponse({ ok: true, bridgeState: mergedBridgeState });
+            return;
+          }
+          sendResponse({ ok: false, bridgeState: null });
+        })
+        .catch(() => sendResponse({ ok: false, bridgeState: null }));
+      return true;
+    }
+    if (msg.type === 'MCP_RESET_BACKOFF') {
+      const tabKey = String(sender.tab.id);
+      Promise.all([
+        serializeStorage(async () => {
+          const { tabRecords, activityLog, bridgeStates } = await loadSessionState();
+          if (tabKey in tabRecords) {
+            tabRecords[tabKey] = { ...tabRecords[tabKey], attemptsOnTurn: 0, lastActionAt: 0, lastFallbackAt: 0 };
+            await saveSessionState(tabRecords, activityLog, bridgeStates);
+          }
+        }),
+        loadSettings().then((settings) => registerTabWithBridge(sender.tab, settings, {
+          accountEmail: String(msg.accountEmail || ''),
+          hasDraft: Boolean(msg.hasDraft),
+          resetBackoff: true,
+        })),
+      ])
+        .then(() => sendResponse({ ok: true }))
+        .catch(() => sendResponse({ ok: false }));
+      return true;
+    }
+    if (msg.type === 'MCP_FOREGROUND_TICK') {
+      scanGeminiTabs()
+        .then((res) => sendResponse(res))
         .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
       return true;
     }

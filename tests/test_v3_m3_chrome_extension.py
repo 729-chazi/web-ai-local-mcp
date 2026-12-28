@@ -314,6 +314,97 @@ try {{
   assert.equal(modeResult.taskTarget, 'Pro');
   assert.ok(modeResult.taskBtn.includes('·任务'), `Expected task indicator, got: ${{modeResult.taskBtn}}`);
   assert.ok(!modeResult.chatBtn.includes('·任务'), `Unexpected task indicator in chat mode: ${{modeResult.chatBtn}}`);
+
+  // 8. Batch 1 parity checks: token-boundary matchesModelName, chip-safe insertTextAtCaret,
+  //    flashLockButton target separation, loading indicator, email detection, quota hint guard
+  const parityRes = await page.evaluate(() => {{
+    // Token boundary
+    const proMatchesPro = window.__MCP_MV3_DOM__.matchesModelName('Pro 高', 'Pro 高');
+    const proDoesNotMatchPrompt = window.__MCP_MV3_DOM__.matchesModelName('Prompt Builder', 'Pro');
+
+    // Chip-safe insertTextAtCaret (mock execCommand returning false)
+    const origExec = document.execCommand;
+    document.execCommand = () => false;
+    const comp = document.getElementById('composer');
+    comp.textContent = '';
+    const chip = document.createElement('span');
+    chip.setAttribute('contenteditable', 'false');
+    chip.className = 'mention';
+    chip.textContent = '@Web AI Local MCP';
+    comp.appendChild(chip);
+    window.__MCP_MV3_DOM__.insertTextAtCaret(comp, ' 继续');
+    document.execCommand = origExec;
+    const chipPreserved = Boolean(comp.querySelector('span.mention')) && comp.textContent.includes('继续');
+
+    // flashLockButton targets btnLock and NOT btnApprove
+    const host = document.getElementById('web-ai-local-mcp-floating-host');
+    const btns = host.shadowRoot.querySelectorAll('.bar button');
+    const beforeApprove = btns[2].textContent;
+    window.__MCP_MV3_DOM__.flashLockButton('锁模型失败(test)', 5000);
+    const lockAfter = btns[1].textContent;
+    const approveAfter = btns[2].textContent;
+
+    // Loading indicator
+    const spinner = document.createElement('div');
+    spinner.setAttribute('role', 'progressbar');
+    spinner.style.cssText = 'width:20px;height:20px;';
+    document.body.appendChild(spinner);
+    const hasLoading = window.__MCP_MV3_DOM__.hasPageLoadingIndicator();
+    spinner.remove();
+
+    // Google account email detection (header only, ignores model-response)
+    const header = document.createElement('header');
+    const acct = document.createElement('a');
+    acct.href = 'https://accounts.google.com/SignOutOptions';
+    acct.setAttribute('aria-label', 'Google Account: Test User (alice@example.org)');
+    header.appendChild(acct);
+    document.body.appendChild(header);
+    const detectedEmail = window.__MCP_MV3_DOM__.detectCurrentGoogleEmail();
+    header.remove();
+
+    // flashResumeButton targets btnResume and NOT btnApprove
+    window.__MCP_MV3_DOM__.flashResumeButton('续接退避已重置', 5000);
+    const resumeAfter = btns[4].textContent;
+    const approveAfterResumeFlash = btns[2].textContent;
+
+    // Time-gated two-tick sentinel stability check (immediate back-to-back must NOT jump to stable)
+    const pNew = document.createElement('p');
+    pNew.textContent = '\\nTurn 2\\n[NEED_MCP_RESUME]';
+    document.getElementById('resp').appendChild(pNew);
+    const s1 = window.__MCP_MV3_DOM__.inspectPage();
+    const sImmediate = window.__MCP_MV3_DOM__.inspectPage();
+
+    return {{
+      proMatchesPro,
+      proDoesNotMatchPrompt,
+      chipPreserved,
+      lockAfter,
+      approveUnchanged: beforeApprove === approveAfter && beforeApprove === approveAfterResumeFlash,
+      resumeAfter,
+      hasLoading,
+      detectedEmail,
+      s1Stable: s1.sentinelStable,
+      sImmediateStable: sImmediate.sentinelStable,
+      hasForegroundVisible: typeof s1.foregroundVisible === 'boolean',
+    }};
+  }});
+  assert.equal(parityRes.proMatchesPro, true);
+  assert.equal(parityRes.proDoesNotMatchPrompt, false);
+  assert.equal(parityRes.chipPreserved, true);
+  assert.equal(parityRes.lockAfter, '锁模型失败(test)');
+  assert.equal(parityRes.resumeAfter, '续接退避已重置');
+  assert.equal(parityRes.approveUnchanged, true);
+  assert.equal(parityRes.hasLoading, true);
+  assert.equal(parityRes.detectedEmail, 'alice@example.org');
+  assert.equal(parityRes.s1Stable, false);
+  assert.equal(parityRes.sImmediateStable, false);
+  assert.equal(parityRes.hasForegroundVisible, true);
+
+  // Wait > 1000ms and re-inspect -> now time-gated 2nd tick becomes stable
+  await new Promise((r) => setTimeout(r, 1050));
+  const s2 = await page.evaluate(() => window.__MCP_MV3_DOM__.inspectPage());
+  assert.equal(s2.sentinelStable, true);
+
   console.log('E2E_OK');
 }} finally {{
   await browser.close();
@@ -328,6 +419,67 @@ try {{
         )
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("E2E_OK", res.stdout)
+
+    def test_batch1_decide_guards_and_background_contracts(self) -> None:
+        logic_path = (EXT_DIR / "logic.js").resolve().as_uri()
+        node_script = f"""
+import assert from 'node:assert/strict';
+import {{ decideTabResume, DEFAULT_SETTINGS }} from {json.dumps(logic_path)};
+
+const base = {{
+  generating: false,
+  needsLogin: false,
+  composerFound: true,
+  hasDraft: false,
+  hasSentinel: true,
+  lastTurnHash: 'h_abc',
+}};
+
+// pageReady=false blocks resume
+let d = decideTabResume({{ ...base, pageReady: false, pageNotReadyReason: 'page_settling' }}, {{}}, DEFAULT_SETTINGS, 10000);
+assert.equal(d.resume, false);
+assert.equal(d.reason, 'page_settling');
+
+// initialSentinelSuppressed=true blocks resume
+d = decideTabResume({{ ...base, pageReady: true, initialSentinelSuppressed: true, sentinelStable: true }}, {{}}, DEFAULT_SETTINGS, 10000);
+assert.equal(d.resume, false);
+assert.equal(d.reason, 'initial_sentinel_suppressed');
+
+// sentinelStable=false blocks resume until 2nd tick
+d = decideTabResume({{ ...base, pageReady: true, initialSentinelSuppressed: false, sentinelStable: false }}, {{}}, DEFAULT_SETTINGS, 10000);
+assert.equal(d.resume, false);
+assert.equal(d.reason, 'sentinel_settling');
+
+// All ready + stable -> resumes
+d = decideTabResume({{ ...base, pageReady: true, initialSentinelSuppressed: false, sentinelStable: true }}, {{}}, DEFAULT_SETTINGS, 10000);
+assert.equal(d.resume, true);
+console.log('BATCH1_LOGIC_OK');
+"""
+        res = subprocess.run(
+            ["node", "--input-type=module", "-e", node_script],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("BATCH1_LOGIC_OK", res.stdout)
+
+        bg_src = (EXT_DIR / "background.js").read_text(encoding="utf-8")
+        self.assertIn("TRIGGER_TIMEOUT_MS = 50_000", bg_src)
+        self.assertIn("return 'inherit';", bg_src)
+        self.assertIn("account_email", bg_src)
+        self.assertIn("MCP_PAGE_SYNC", bg_src)
+        self.assertIn("MCP_RESET_BACKOFF", bg_src)
+        self.assertIn("MCP_FOREGROUND_TICK", bg_src)
+        self.assertIn("buildBridgeStateFromReg(reg, bridgeStates[tabKey] || {})", bg_src)
+        self.assertIn("lock_model: resolveBridgeLockModel(settings)", bg_src)
+
+        content_src = (EXT_DIR / "content.js").read_text(encoding="utf-8")
+        self.assertIn("preserveGeneration", content_src)
+        self.assertIn("!snap.pageReady", content_src)
+        self.assertIn("snap.initialSentinelSuppressed", content_src)
+        self.assertIn("!snap.sentinelStable", content_src)
 
 
 if __name__ == "__main__":
