@@ -26,8 +26,13 @@ WORKER_SCRIPT = REPO_ROOT / "scripts" / "worker" / "playwright-worker.mjs"
 
 _GEMINI_APPROVE_HTML = """<!doctype html><html><body>
   <main>
-    <div id="status">waiting</div>
-    <button type="button" onclick="document.getElementById('status').textContent='approved'">Allow</button>
+    <div role="dialog" aria-modal="true">
+      <p>Allow Web AI Local MCP to run tool?</p>
+      <div id="status">waiting</div>
+      <button type="button" onclick="document.getElementById('status').textContent='once'">Allow once</button>
+      <button type="button" onclick="document.getElementById('status').textContent='always'">Always allow</button>
+      <button type="button">Cancel</button>
+    </div>
     <div role="textbox" contenteditable="true" id="composer"></div>
   </main>
 </body></html>"""
@@ -142,28 +147,34 @@ class TestV3PlaywrightWorker(unittest.TestCase):
                 return json.loads(line)
 
             try:
-                # 1. Auto-approve button click
+                # 1. Auto-approve button click (must return legacy reason + action)
                 r1 = rpc({
                     "id": "r1",
                     "cmd": "resume",
                     "account_id": "test-acct",
                     "url": f"http://127.0.0.1:{port}/app/approve_case",
+                    "resume_attempt_id": "att-1",
                 })
                 self.assertTrue(r1.get("ok"), r1)
                 self.assertEqual(r1.get("action"), "approved")
+                self.assertEqual(r1.get("reason"), "approved_permission")
+                self.assertEqual(r1.get("resume_attempt"), {"id": "att-1", "kind": "approve"})
 
-                # 2. Resume composer submission
+                # 2. Resume composer submission (must echo reason + resume_attempt for _safe_resume_ack)
                 r2 = rpc({
                     "id": "r2",
                     "cmd": "resume",
                     "account_id": "test-acct",
                     "url": f"http://127.0.0.1:{port}/app/resume_case",
                     "delegate_prompt": "@Web AI Local MCP 继续",
+                    "resume_attempt_id": "att-2",
                 })
                 self.assertTrue(r2.get("ok"), r2)
                 self.assertEqual(r2.get("action"), "resumed")
+                self.assertEqual(r2.get("reason"), "delegate_nudged")
+                self.assertEqual(r2.get("resume_attempt"), {"id": "att-2", "kind": "delegate_nudge"})
 
-                # 3. Dispatch with real attachment + URL transition + close_delegate_tab
+                # 3. Dispatch with real attachment + URL transition + chatUrl/attachedCount contract + close_delegate_tab
                 r3 = rpc({
                     "id": "r3",
                     "cmd": "dispatch",
@@ -175,13 +186,16 @@ class TestV3PlaywrightWorker(unittest.TestCase):
                 })
                 self.assertTrue(r3.get("ok"), r3)
                 self.assertEqual(r3.get("convId"), "conv_pw_123")
+                self.assertTrue(str(r3.get("chatUrl") or "").endswith("/app/conv_pw_123"))
+                self.assertEqual(r3.get("attachedCount"), 1)
                 self.assertEqual(r3.get("attachmentsCount"), 1)
+                self.assertTrue(r3.get("liveDelegateTab"))
 
                 r3_close = rpc({"id": "r3c", "cmd": "close_delegate_tab", "task_id": "task-pw-1"})
                 self.assertTrue(r3_close.get("ok"))
                 self.assertTrue(r3_close.get("closed"))
 
-                # 4. AI Studio web + kept session followup + close
+                # 4. AI Studio web + kept session followup + close (must return both text & reply + submission_state)
                 r4 = rpc({
                     "id": "r4",
                     "cmd": "aistudio_web",
@@ -193,6 +207,10 @@ class TestV3PlaywrightWorker(unittest.TestCase):
                 })
                 self.assertTrue(r4.get("ok"), r4)
                 self.assertEqual(r4.get("reply"), "ECHO:turn-1")
+                self.assertEqual(r4.get("text"), "ECHO:turn-1")
+                self.assertEqual(r4.get("reason"), "completed")
+                self.assertEqual(r4.get("submission_state"), "confirmed")
+                self.assertTrue(r4.get("keep_session"))
                 sid = r4.get("session_id")
                 self.assertTrue(sid)
 
@@ -205,10 +223,15 @@ class TestV3PlaywrightWorker(unittest.TestCase):
                 })
                 self.assertTrue(r5.get("ok"), r5)
                 self.assertEqual(r5.get("reply"), "ECHO:turn-2")
+                self.assertEqual(r5.get("text"), "ECHO:turn-2")
 
                 r5_close = rpc({"id": "r5c", "cmd": "aistudio_close", "session_id": sid})
                 self.assertTrue(r5_close.get("ok"))
                 self.assertTrue(r5_close.get("closed"))
+
+                r5_gone = rpc({"id": "r5g", "cmd": "aistudio_followup", "session_id": sid, "prompt_text": "after-close"})
+                self.assertFalse(r5_gone.get("ok"))
+                self.assertEqual(r5_gone.get("reason"), "session_gone")
 
                 # 5. Security: disallowed external/file URLs and sensitive/symlink attachments are blocked
                 r_ssrf = rpc({

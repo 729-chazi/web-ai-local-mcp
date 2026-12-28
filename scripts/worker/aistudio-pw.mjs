@@ -1,8 +1,10 @@
 /**
  * Playwright-native AI Studio Web automation for web-ai-local-mcp v3.0.
  *
- * Replaces ~2,173 lines of raw CDP DOM polling with semantic Playwright locators,
- * native `setInputFiles`, and clean session management for multi-turn followups.
+ * Full parity with legacy CDP worker: real model & thinking selection,
+ * post-run silent-downgrade verification, Tools toggles (Grounding / Code
+ * Execution / URL Context), partial-reply salvage on timeout/transient errors,
+ * and complete RPC response contract alignment with `headless_resume.py`.
  */
 
 import crypto from 'node:crypto';
@@ -10,9 +12,32 @@ import { validateSafeAttachments, validateTargetUrl } from './gemini-pw.mjs';
 
 const AISTUDIO_URL = 'https://aistudio.google.com/prompts/new_chat';
 const LOGIN_HOST_RE = /accounts\.google\.com/i;
-const QUOTA_RE = /(quota|rate limit|resource exhausted|limit exceeded|too many requests|配额|请求过多|\b429\b)/i;
+const QUOTA_RE = /(quota|rate limit|resource exhausted|limit exceeded|too many requests|超出配额|额度已用完|今日额度|请求过于频繁|每日限额|配额|请求过多|\b429\b)/i;
 const PERMISSION_RE = /(permission denied|not authorized|access denied|login required|权限遭拒|没有权限)/i;
+const INTERNAL_ERROR_RE = /^(?:an internal error has occurred|internal server error|发生内部错误|内部错误)(?:[.!。！]|$)/i;
+const SERVICE_UNAVAILABLE_RE = /^(?:service(?:\s+is)?\s+unavailable|the service is temporarily unavailable|temporarily unavailable|backend error|model\s+(?:(?:isn['’]t|is\s+not)\s+available|is\s+(?:currently\s+)?unavailable)(?:\s+right\s+now)?|服务暂不可用|模型当前不可用)(?:[.!。！,，:：]|$)/i;
+const GEN_FAILED_RE = /(failed to generate content|生成内容失败)/i;
 const ERROR_BANNER_SEL = '[role="alert"], .mat-mdc-snack-bar-label, .error-message, ms-error-banner, mat-snack-bar-container, [data-testid="error-banner"]';
+const MODEL_PICKER_SEL = [
+  'ms-model-selector button',
+  'ms-model-selector-v3 button',
+  '[data-test-id*="model-selector" i] button',
+  'button.model-selector-card',
+  'aside button[aria-haspopup]',
+].join(', ');
+const MODEL_OPTION_SEL = [
+  '.cdk-overlay-container [role="option"]',
+  '.cdk-overlay-container [role="menuitem"]',
+  '.cdk-overlay-container button',
+  'ms-model-carousel-row',
+  'mat-dialog-container button',
+].join(', ');
+const THINKING_SELECT_SEL = [
+  'ms-thinking-level mat-select',
+  '[data-test-id*="thinking" i] mat-select',
+  'mat-select[aria-label*="Thinking" i]',
+  'mat-select[aria-label*="思考"]',
+].join(', ');
 const SESSION_IDLE_TTL_MS = Math.max(
   60_000,
   Number.parseInt(process.env.MCP_AISTUDIO_SESSION_TTL_MS || String(30 * 60_000), 10) || 30 * 60_000
@@ -50,9 +75,53 @@ const STOP_BTN_SEL = [
   'button[aria-label*="停止"]',
 ].join(', ');
 
+function _envBool(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  return !['0', 'false', 'no', 'off'].includes(String(raw).trim().toLowerCase());
+}
+
+function _buildModelTokens(model) {
+  const raw = String(model || '').trim();
+  if (!raw) return [];
+  const low = raw.toLowerCase();
+  const normalized = low.replace(/[-_]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const tokens = [low];
+  if (normalized && !tokens.includes(normalized)) tokens.push(normalized);
+  const m = normalized.match(/^gemini\s+[\d.]+\s+(.+)$/);
+  if (m && m[1]) {
+    const suffix = m[1].trim();
+    const generic = new Set(['gemini', 'pro', 'flash', 'ultra', 'preview', 'exp', 'latest', 'thinking', 'fast']);
+    if (suffix && !generic.has(suffix) && !tokens.includes(suffix)) {
+      tokens.push(suffix);
+    }
+  }
+  return tokens;
+}
+
+function _labelMatchesModel(label, model) {
+  const cleanLabel = String(label || '').toLowerCase().replace(/[-_]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleanLabel) return false;
+  const tokens = _buildModelTokens(model);
+  if (tokens.length === 0) return true;
+  return tokens.some((tok) => {
+    const esc = tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(?:^|[^a-z0-9])${esc}(?:$|[^a-z0-9])`, 'i').test(cleanLabel);
+  });
+}
+
+function _thinkingAliases(thinking) {
+  const t = String(thinking || 'high').trim().toLowerCase();
+  if (t === 'off' || t === 'none' || t === 'default') return [];
+  if (t === 'low' || t === '低') return ['low', '低'];
+  if (t === 'medium' || t === 'med' || t === '中') return ['medium', '中'];
+  if (t === 'xhigh' || t === 'max' || t === '极高') return ['xhigh', 'max', '极高'];
+  return ['high', '高'];
+}
+
 export class AiStudioSessionManager {
   constructor() {
-    /** @type {Map<string, { page: import('playwright-core').Page, accountId: string, createdAt: number, lastUsedAt: number }>} */
+    /** @type {Map<string, { page: import('playwright-core').Page, accountId: string, model: string, createdAt: number, lastUsedAt: number }>} */
     this.sessions = new Map();
   }
 
@@ -99,6 +168,200 @@ export class AiStudioSessionManager {
     const all = Array.from(this.sessions.values());
     this.sessions.clear();
     await Promise.allSettled(all.map((s) => s.page.close().catch(() => {})));
+  }
+
+  async _readModelLabel(page) {
+    return await page.evaluate((sel) => {
+      const visible = (el) => {
+        if (!el) return false;
+        const st = window.getComputedStyle(el);
+        if (!st || st.display === 'none' || st.visibility === 'hidden') return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      for (const el of document.querySelectorAll(sel)) {
+        if (!visible(el)) continue;
+        const clone = el.cloneNode(true);
+        clone.querySelectorAll('mat-icon, svg, .material-symbols-outlined, .material-icons').forEach((n) => n.remove());
+        const txt = (clone.innerText || clone.textContent || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+        if (txt) return txt;
+      }
+      return '';
+    }, MODEL_PICKER_SEL).catch(() => '');
+  }
+
+  async _selectModel(page, model) {
+    const target = String(model || '').trim();
+    if (!target || target.toLowerCase() === 'auto' || target.toLowerCase() === 'default') {
+      return { ok: true, skipped: true, observed: await this._readModelLabel(page) };
+    }
+    const picker = page.locator(MODEL_PICKER_SEL).first();
+    if (!(await picker.isVisible().catch(() => false))) {
+      return { ok: true, skipped: true, observed: '' };
+    }
+    const before = await this._readModelLabel(page);
+    if (_labelMatchesModel(before, target)) {
+      return { ok: true, alreadySelected: true, observed: before };
+    }
+
+    await picker.click({ timeout: 3500 }).catch(() => {});
+    await page.waitForTimeout(350);
+
+    const tokens = _buildModelTokens(target);
+    const clicked = await page.evaluate(({ optSel, toks }) => {
+      const forbidden = /(?:upgrade|subscribe|billing|api\s*key|升级|订阅)/i;
+      const visible = (el) => {
+        const st = window.getComputedStyle(el);
+        if (!st || st.display === 'none' || st.visibility === 'hidden') return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const items = Array.from(document.querySelectorAll(optSel)).filter(visible);
+      for (const item of items) {
+        const txt = (item.innerText || item.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!txt || forbidden.test(txt)) continue;
+        const low = txt.toLowerCase().replace(/[-_]+/g, ' ');
+        if (toks.some((t) => {
+          const esc = t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          return new RegExp(`(?:^|[^a-z0-9])${esc}(?:$|[^a-z0-9])`, 'i').test(low);
+        })) {
+          item.click();
+          return true;
+        }
+      }
+      return false;
+    }, { optSel: MODEL_OPTION_SEL, toks: tokens }).catch(() => false);
+
+    if (!clicked) {
+      await page.keyboard.press('Escape').catch(() => {});
+      return { ok: false, reason: 'model_not_set', observed: before };
+    }
+
+    for (let i = 0; i < 10; i += 1) {
+      await page.waitForTimeout(250);
+      const after = await this._readModelLabel(page);
+      if (_labelMatchesModel(after, target)) {
+        return { ok: true, observed: after };
+      }
+    }
+    const finalLabel = await this._readModelLabel(page);
+    await page.keyboard.press('Escape').catch(() => {});
+    return { ok: false, reason: 'model_not_set', observed: finalLabel };
+  }
+
+  async _selectThinking(page, thinking) {
+    const aliases = _thinkingAliases(thinking);
+    if (aliases.length === 0) return { ok: true, skipped: true };
+    const trigger = page.locator(THINKING_SELECT_SEL).first();
+    if (!(await trigger.isVisible().catch(() => false))) {
+      return { ok: true, skipped: true };
+    }
+    const readVal = async () => (
+      (await trigger.innerText().catch(() => '')) || ''
+    ).replace(/\s+/g, ' ').trim().toLowerCase();
+
+    const matchesAlias = (txt) => aliases.some((a) => txt.includes(a.toLowerCase()));
+    const before = await readVal();
+    if (matchesAlias(before)) return { ok: true, alreadySelected: true, observed: before };
+
+    await trigger.click({ timeout: 3000 }).catch(() => {});
+    await page.waitForTimeout(250);
+
+    const picked = await page.evaluate((als) => {
+      const opts = Array.from(document.querySelectorAll('.cdk-overlay-container [role="option"], mat-option'));
+      for (const opt of opts) {
+        const st = window.getComputedStyle(opt);
+        if (!st || st.display === 'none' || st.visibility === 'hidden') continue;
+        const txt = (opt.innerText || opt.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        if (als.some((a) => txt.includes(a.toLowerCase()))) {
+          opt.click();
+          return true;
+        }
+      }
+      return false;
+    }, aliases).catch(() => false);
+
+    if (!picked) {
+      await page.keyboard.press('Escape').catch(() => {});
+      return { ok: false, reason: 'thinking_not_set', observed: before };
+    }
+    await page.waitForTimeout(250);
+    const after = await readVal();
+    if (matchesAlias(after)) return { ok: true, observed: after };
+    await page.keyboard.press('Escape').catch(() => {});
+    return { ok: false, reason: 'thinking_not_set', observed: after };
+  }
+
+  async _applyToolToggles(page) {
+    const desired = {
+      grounding: _envBool('MCP_AISTUDIO_GROUNDING', true),
+      code_execution: _envBool('MCP_AISTUDIO_CODE_EXECUTION', true),
+      url_context: _envBool('MCP_AISTUDIO_URL_CONTEXT', false),
+    };
+    const res = await page.evaluate((want) => {
+      const visible = (el) => {
+        if (!el) return false;
+        const st = window.getComputedStyle(el);
+        if (!st || st.display === 'none' || st.visibility === 'hidden') return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      // Expand collapsed Tools accordion if present
+      for (const el of document.querySelectorAll('[aria-expanded="false"]')) {
+        if (!visible(el)) continue;
+        const label = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+        if (/^(?:tools|工具)(?:\s|\d|\(|$)/i.test(label)) {
+          el.click();
+        }
+      }
+      const patterns = {
+        grounding: /grounding with google search|google\s*搜索/i,
+        code_execution: /code execution|代码执行/i,
+        url_context: /url context|url\s*上下文|网址上下文/i,
+      };
+      const readSwitchLabel = (sw) => {
+        const aria = (sw.getAttribute('aria-label') || '').trim();
+        if (aria) return aria;
+        const labelledBy = (sw.getAttribute('aria-labelledby') || '').trim();
+        if (labelledBy) {
+          const joined = labelledBy
+            .split(/\s+/)
+            .map((id) => document.getElementById(id)?.textContent || '')
+            .join(' ')
+            .trim();
+          if (joined) return joined;
+        }
+        let cur = sw.parentElement;
+        for (let depth = 0; depth < 6 && cur; depth += 1) {
+          if (cur.querySelectorAll('[role="switch"]').length === 1) {
+            const t = (cur.innerText || cur.textContent || '').replace(/\s+/g, ' ').trim();
+            if (t) return t;
+          }
+          cur = cur.parentElement;
+        }
+        return '';
+      };
+
+      const switches = Array.from(document.querySelectorAll('[role="switch"]')).filter(visible);
+      const states = {};
+      for (const sw of switches) {
+        const lbl = readSwitchLabel(sw);
+        for (const [key, re] of Object.entries(patterns)) {
+          if (!re.test(lbl)) continue;
+          const isOn = sw.getAttribute('aria-checked') === 'true';
+          if (isOn !== Boolean(want[key])) {
+            sw.click();
+          }
+          states[key] = sw.getAttribute('aria-checked') === 'true';
+        }
+      }
+      return states;
+    }, desired).catch(() => ({}));
+
+    if (desired.grounding === false && res.grounding === true) {
+      return { ok: false, reason: 'tools_not_set', states: res };
+    }
+    return { ok: true, states: res };
   }
 
   async _isGenerating(page) {
@@ -160,8 +423,88 @@ export class AiStudioSessionManager {
     }, { sel: MODEL_TURN_SEL, prev: preCount }).catch(() => ({ count: 0, text: '' }));
   }
 
+  _classifyErrorText(txt, { partialText = '', startedAt = Date.now(), turnCount = 0 } = {}) {
+    const clean = String(txt || '').trim();
+    const elapsed = Math.max(0, Date.now() - startedAt);
+    const hasPartial = Boolean(partialText);
+    const partialFields = hasPartial
+      ? { partial_reply: partialText, partial_reply_chars: partialText.length, can_resume_session: true }
+      : { partial_reply: '', partial_reply_chars: 0, can_resume_session: false };
+
+    if (QUOTA_RE.test(clean)) {
+      return {
+        ok: false,
+        reason: 'quota_exceeded',
+        error: `AI Studio 网页端配额受限：${clean.slice(0, 200)}`,
+        reply: '',
+        text: '',
+        submission_state: 'rejected',
+        failure_stage: 'generation',
+        failure_observed_after_ms: elapsed,
+        turnCount,
+      };
+    }
+    if (INTERNAL_ERROR_RE.test(clean)) {
+      return {
+        ok: false,
+        reason: 'generation_internal_error',
+        error: clean.slice(0, 200),
+        reply: partialText,
+        text: partialText,
+        submission_state: hasPartial ? 'confirmed' : 'rejected',
+        failure_stage: 'generation',
+        failure_observed_after_ms: elapsed,
+        turnCount,
+        ...partialFields,
+      };
+    }
+    if (SERVICE_UNAVAILABLE_RE.test(clean)) {
+      return {
+        ok: false,
+        reason: 'generation_service_unavailable',
+        error: clean.slice(0, 200),
+        reply: partialText,
+        text: partialText,
+        submission_state: hasPartial ? 'confirmed' : 'rejected',
+        failure_stage: 'generation',
+        failure_observed_after_ms: elapsed,
+        turnCount,
+        ...partialFields,
+      };
+    }
+    if (PERMISSION_RE.test(clean)) {
+      return {
+        ok: false,
+        reason: 'permission_denied',
+        error: clean.slice(0, 200),
+        reply: '',
+        text: '',
+        submission_state: 'rejected',
+        failure_stage: 'generation',
+        failure_observed_after_ms: elapsed,
+        turnCount,
+      };
+    }
+    if (GEN_FAILED_RE.test(clean)) {
+      return {
+        ok: false,
+        reason: 'generation_failed',
+        error: clean.slice(0, 200),
+        reply: partialText,
+        text: partialText,
+        submission_state: hasPartial ? 'confirmed' : 'rejected',
+        failure_stage: 'generation',
+        failure_observed_after_ms: elapsed,
+        turnCount,
+        ...partialFields,
+      };
+    }
+    return null;
+  }
+
   async _waitForTurnReply(page, preCount, timeoutMs) {
-    const deadline = Date.now() + Math.max(5000, Number(timeoutMs || 180_000));
+    const startedAt = Date.now();
+    const deadline = startedAt + Math.max(5000, Number(timeoutMs || 180_000));
 
     let sawGenerating = false;
     let stableText = '';
@@ -169,7 +512,17 @@ export class AiStudioSessionManager {
 
     while (Date.now() < deadline) {
       if (LOGIN_HOST_RE.test(page.url())) {
-        return { ok: false, reason: 'needs_login', reply: '' };
+        return {
+          ok: false,
+          reason: 'auth_required',
+          needs_human: true,
+          error: 'AI Studio requires Google login',
+          reply: '',
+          text: '',
+          submission_state: 'not_sent',
+          failure_stage: 'auth',
+          failure_observed_after_ms: Date.now() - startedAt,
+        };
       }
 
       // Scan only explicit alert/error banners outside chat turns so prompts mentioning "429"/"quota" never false-trigger
@@ -183,12 +536,8 @@ export class AiStudioSessionManager {
 
       const snap = await this._readLatestModelTurn(page, preCount);
       if (alertText && snap.count <= preCount) {
-        if (QUOTA_RE.test(alertText)) {
-          return { ok: false, reason: 'quota_exceeded', error: 'AI Studio quota or rate limit hit', reply: '' };
-        }
-        if (PERMISSION_RE.test(alertText)) {
-          return { ok: false, reason: 'permission_denied', error: 'AI Studio permission denied', reply: '' };
-        }
+        const classified = this._classifyErrorText(alertText, { startedAt, turnCount: snap.count });
+        if (classified) return classified;
       }
 
       const stopVisible = await this._isGenerating(page);
@@ -199,24 +548,30 @@ export class AiStudioSessionManager {
 
       if (snap.count > preCount && !stopVisible) {
         if (snap.text) {
-          const checkInlineError = (txt) => {
-            if (txt.length <= 240) {
-              if (QUOTA_RE.test(txt)) {
-                return { ok: false, reason: 'quota_exceeded', error: txt, reply: '', turnCount: snap.count };
-              }
-              if (PERMISSION_RE.test(txt)) {
-                return { ok: false, reason: 'permission_denied', error: txt, reply: '', turnCount: snap.count };
-              }
-            }
-            return null;
-          };
+          const inlineErr = snap.text.length <= 260
+            ? this._classifyErrorText(snap.text, { startedAt, turnCount: snap.count })
+            : null;
           if (sawGenerating) {
-            return checkInlineError(snap.text) || { ok: true, reply: snap.text, turnCount: snap.count };
+            return inlineErr || {
+              ok: true,
+              reason: 'completed',
+              reply: snap.text,
+              text: snap.text,
+              submission_state: 'confirmed',
+              turnCount: snap.count,
+            };
           }
           if (snap.text === stableText) {
             stableHits += 1;
             if (stableHits >= 2) {
-              return checkInlineError(snap.text) || { ok: true, reply: snap.text, turnCount: snap.count };
+              return inlineErr || {
+                ok: true,
+                reason: 'completed',
+                reply: snap.text,
+                text: snap.text,
+                submission_state: 'confirmed',
+                turnCount: snap.count,
+              };
             }
           } else {
             stableText = snap.text;
@@ -225,7 +580,17 @@ export class AiStudioSessionManager {
         } else if (sawGenerating) {
           stableHits += 1;
           if (stableHits >= 4) {
-            return { ok: false, reason: 'empty_reply', error: 'AI Studio finished generating with empty reply', reply: '', turnCount: snap.count };
+            return {
+              ok: false,
+              reason: 'empty_reply',
+              error: 'AI Studio finished generating with empty reply',
+              reply: '',
+              text: '',
+              submission_state: 'confirmed',
+              failure_stage: 'generation',
+              failure_observed_after_ms: Date.now() - startedAt,
+              turnCount: snap.count,
+            };
           }
         }
       }
@@ -233,14 +598,23 @@ export class AiStudioSessionManager {
       await page.waitForTimeout(400);
     }
 
-    // Timeout: return partial reply if available
+    // Timeout: salvage partial reply if available
     const snap = await this._readLatestModelTurn(page, preCount);
+    const hasPartial = Boolean(snap.text);
     return {
       ok: false,
       reason: 'timeout',
       error: `AI Studio response timed out after ${timeoutMs}ms`,
       reply: snap.text,
-      partial: Boolean(snap.text),
+      text: snap.text,
+      partial: hasPartial,
+      partial_reply: snap.text,
+      partial_reply_chars: snap.text.length,
+      can_resume_session: hasPartial,
+      submission_state: sawGenerating || hasPartial ? 'confirmed' : 'ambiguous',
+      failure_stage: 'timeout',
+      failure_observed_after_ms: Date.now() - startedAt,
+      turnCount: snap.count,
     };
   }
 
@@ -357,7 +731,8 @@ export class AiStudioSessionManager {
       await page.keyboard.press(process.platform === 'darwin' ? 'Meta+Enter' : 'Control+Enter');
     }
 
-    return await this._waitForTurnReply(page, preCount, timeoutMs);
+    const res = await this._waitForTurnReply(page, preCount, timeoutMs);
+    return { ...res, attachedCount: safeFiles.length, url: page.url() };
   }
 
   async runWeb(pool, {
@@ -372,27 +747,108 @@ export class AiStudioSessionManager {
   } = {}) {
     const checked = validateTargetUrl(baseUrl, ['aistudio.google.com']);
     if (!checked.ok) {
-      return { ok: false, reason: checked.reason, accountId };
+      return { ok: false, reason: checked.reason, submission_state: 'not_sent', failure_stage: 'navigation', accountId };
     }
     const { page, entry } = await pool.openIsolatedPage(accountId);
     let keptSid = '';
     try {
       await page.goto(checked.url, { waitUntil: 'domcontentloaded', timeout: 25_000 });
       if (LOGIN_HOST_RE.test(page.url())) {
-        return { ok: false, reason: 'needs_login', accountId };
+        return {
+          ok: false,
+          reason: 'auth_required',
+          needs_human: true,
+          error: 'AI Studio requires Google login',
+          submission_state: 'not_sent',
+          failure_stage: 'auth',
+          url: page.url(),
+          accountId,
+        };
       }
       if (/aistudio\.google\.com/i.test(checked.url)) {
         // Wait briefly for AI Studio's Angular shell + GenerateAccessToken OAuth init to settle
         await page.locator('ms-model-selector, button.model-selector-card').first().waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
         await page.waitForTimeout(1500);
       }
+      await this._dismissOverlays(page);
 
-      const result = await this._sendPromptOnPage(page, String(promptText || ''), attachments, timeoutMs);
-      if (keepSession && result.ok) {
+      const modelRes = await this._selectModel(page, model);
+      if (!modelRes.ok) {
+        return {
+          ok: false,
+          reason: 'model_not_set',
+          error: `AI Studio 模型切换失败（期望 ${model}，当前 ${modelRes.observed || 'unknown'}）`,
+          submission_state: 'not_sent',
+          failure_stage: 'model_settings',
+          model,
+          observed_model: modelRes.observed || '',
+          model_verified: false,
+          url: page.url(),
+          accountId,
+        };
+      }
+
+      const thinkRes = await this._selectThinking(page, thinking);
+      if (!thinkRes.ok) {
+        return {
+          ok: false,
+          reason: 'thinking_not_set',
+          error: `AI Studio 思考等级切换失败（期望 ${thinking}，当前 ${thinkRes.observed || 'unknown'}）`,
+          submission_state: 'not_sent',
+          failure_stage: 'model_settings',
+          model,
+          thinking,
+          observed_model: modelRes.observed || '',
+          url: page.url(),
+          accountId,
+        };
+      }
+
+      const toolsRes = await this._applyToolToggles(page);
+      if (!toolsRes.ok) {
+        return {
+          ok: false,
+          reason: 'tools_not_set',
+          error: 'AI Studio 工具开关未能按配置设置（Grounding 仍开启）',
+          submission_state: 'not_sent',
+          failure_stage: 'model_settings',
+          model,
+          observed_model: modelRes.observed || '',
+          url: page.url(),
+          accountId,
+        };
+      }
+
+      let result = await this._sendPromptOnPage(page, String(promptText || ''), attachments, timeoutMs);
+
+      // Post-run silent-downgrade verification
+      const observedAfter = await this._readModelLabel(page);
+      const observedModel = observedAfter || modelRes.observed || '';
+      const modelVerified = observedModel ? _labelMatchesModel(observedModel, model) : null;
+      if (result.ok && modelVerified === false) {
+        result = {
+          ...result,
+          ok: false,
+          reason: 'model_downgraded',
+          error: `AI Studio 发生静默降级（期望 ${model}，实际 ${observedModel}）`,
+          submission_state: 'confirmed',
+          failure_stage: 'generation',
+        };
+      }
+
+      const resumableError = Boolean(
+        !result.ok
+        && keepSession
+        && result.can_resume_session
+        && result.partial_reply
+        && ['timeout', 'generation_internal_error', 'generation_service_unavailable'].includes(result.reason)
+      );
+      if (keepSession && (result.ok || resumableError)) {
         keptSid = `ais_${crypto.randomBytes(6).toString('hex')}`;
         this.sessions.set(keptSid, {
           page,
           accountId,
+          model,
           createdAt: Date.now(),
           lastUsedAt: Date.now(),
         });
@@ -400,9 +856,13 @@ export class AiStudioSessionManager {
       return {
         ...result,
         accountId,
+        model,
+        thinking,
         requestedModel: model,
         requestedThinking: thinking,
-        ...(keptSid ? { session_id: keptSid } : {}),
+        observed_model: observedModel,
+        model_verified: modelVerified,
+        ...(keptSid ? { session_id: keptSid, keep_session: true, resumable: resumableError } : {}),
       };
     } finally {
       if (!keptSid && !page.isClosed()) {
@@ -417,14 +877,33 @@ export class AiStudioSessionManager {
     const sess = this.sessions.get(sid);
     if (!sess || sess.page.isClosed()) {
       this.sessions.delete(sid);
-      return { ok: false, reason: 'session_not_found', session_id: sid };
+      return {
+        ok: false,
+        reason: 'session_gone',
+        submission_state: 'not_sent',
+        failure_stage: 'navigation',
+        session_id: sid,
+      };
     }
     const entry = await pool.getContext(sess.accountId);
     entry.activeWork += 1;
     try {
       sess.lastUsedAt = Date.now();
       const result = await this._sendPromptOnPage(sess.page, String(promptText || ''), attachments, timeoutMs);
-      return { ...result, accountId: sess.accountId, session_id: sid };
+      const resumableError = Boolean(
+        !result.ok
+        && result.can_resume_session
+        && result.partial_reply
+        && ['timeout', 'generation_internal_error', 'generation_service_unavailable'].includes(result.reason)
+      );
+      return {
+        ...result,
+        accountId: sess.accountId,
+        model: sess.model || 'Pro',
+        session_id: sid,
+        keep_session: true,
+        ...(resumableError ? { resumable: true } : {}),
+      };
     } finally {
       pool.releaseWork(entry);
     }
