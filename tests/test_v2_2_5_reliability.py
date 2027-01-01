@@ -865,6 +865,40 @@ console.log('OK');
                 hr._AISTUDIO_BUSY.clear()
                 hr._AISTUDIO_BUSY.update(orig_as_busy)
 
+    def test_aistudio_repeated_model_not_set_triggers_soft_cooldown_demotion(self):
+        import headless_resume as hr
+
+        with hr._LOCK:
+            orig_soft = dict(hr._SOFT_COOLDOWN)
+            hr._SOFT_COOLDOWN.clear()
+        calls = []
+
+        def fake_single(*, acct, **_kwargs):
+            calls.append(acct)
+            if acct == "acct-1":
+                return {"ok": False, "reason": "model_not_set", "submission_state": "not_sent", "failure_stage": "model_settings"}
+            return {"ok": True, "reply": "OK", "reason": "completed"}
+
+        try:
+            with mock.patch.object(hr, "_resolve_aistudio_account_order", return_value=["acct-1", "acct-2"]), \
+                 mock.patch.object(hr, "_run_aistudio_web_single", side_effect=fake_single), \
+                 mock.patch.object(hr, "_wait_for_idle_account"), \
+                 mock.patch.object(hr, "_emit_activity"), \
+                 mock.patch.object(hr, "_record_event"):
+                # Call 1 & 2: acct-1 tried first, fails model_not_set, rotates to acct-2
+                r1 = hr._run_aistudio_web_rotation(prompt_text="hi", model="Pro", thinking="high")
+                r2 = hr._run_aistudio_web_rotation(prompt_text="hi", model="Pro", thinking="high")
+                self.assertTrue(r1["ok"] and r2["ok"])
+                # Call 3: acct-1 is now soft-cooled-down, so acct-2 is tried FIRST (no wasted acct-1 attempt)
+                calls.clear()
+                r3 = hr._run_aistudio_web_rotation(prompt_text="hi", model="Pro", thinking="high")
+                self.assertTrue(r3["ok"])
+                self.assertEqual(calls, ["acct-2"])
+        finally:
+            with hr._LOCK:
+                hr._SOFT_COOLDOWN.clear()
+                hr._SOFT_COOLDOWN.update(orig_soft)
+
     def test_aistudio_partial_reply_redaction_and_resumable_session_keeps_busy_balanced(self):
         import headless_resume as hr
 

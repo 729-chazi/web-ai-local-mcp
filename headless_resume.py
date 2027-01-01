@@ -4424,6 +4424,9 @@ def _run_aistudio_web_rotation(
         if reason == "permission_denied":
             with _LOCK:
                 _record_soft_failure_locked("aistudio-web", acct, threshold=1)
+        elif reason in ("model_not_set", "auth_required", "media_terms_required"):
+            with _LOCK:
+                _record_soft_failure_locked("aistudio-web", acct, threshold=2)
         failure_meta = _aistudio_failure_meta(res)
         res.update(failure_meta)
         observed = res.get("failure_observed_after_ms")
