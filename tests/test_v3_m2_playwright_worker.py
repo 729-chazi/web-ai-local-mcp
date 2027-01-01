@@ -586,6 +586,17 @@ const waitRes = await mgr._waitForTurnReply(fakePage, 0, 10000);
 assert.equal(waitRes.ok, true);
 assert.equal(waitRes.text, '{{"status": "passed", "summary": "done"}}');
 
+// 4. _checkErrorRoute fast-fails AI Studio /520 and /503 error pages as generation_service_unavailable
+const err520 = mgr._checkErrorRoute('https://aistudio.google.com/520', 'acct-1');
+assert.ok(err520, '/520 should be detected as an error route');
+assert.equal(err520.ok, false);
+assert.equal(err520.reason, 'generation_service_unavailable');
+assert.equal(err520.submission_state, 'not_sent');
+assert.equal(err520.failure_stage, 'navigation');
+assert.equal(err520.http_status, 520);
+assert.equal(err520.account_id, 'acct-1');
+assert.equal(mgr._checkErrorRoute('https://aistudio.google.com/prompts/new_chat', 'acct-1'), null);
+
 console.log('AISTUDIO_REGRESSIONS_OK');
 """
         res = subprocess.run(

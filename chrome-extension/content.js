@@ -23,7 +23,16 @@
   const APPROVE_PLAIN_RE = /^(允许|同意|allow|approve)$/i;
   const APPROVE_NEGATIVE_RE = /(deny|don't\s+allow|do\s+not\s+allow|decline|reject|cancel|block|disallow|不允许|拒绝|取消|暂不|阻止)/i;
   const REJECT_SIBLING_RE = /^(cancel|deny|decline|reject|don't\s+allow|do\s+not\s+allow|no|close|取消|拒绝|不允许|暂不|关闭)$/i;
-  const STOP_BTN_RE = /(stop|cancel|停止|中止)/i;
+  const STOP_EXPLICIT_SEL = [
+    'button[aria-label*="Stop" i]',
+    'button[aria-label*="停止"]',
+    'button[mattooltip*="Stop" i]',
+    'button[mattooltip*="停止"]',
+    '.stop-icon',
+  ].join(', ');
+  const STOP_INPUT_RE = /^(?:stop(?:\s+(?:generating|response|responding))?|停止(?:生成|回复|回答)?|中止(?:生成|回复)?)$/i;
+  const STOP_EXCLUDE_ANCESTOR_SEL = 'conversations-list, nav, aside, header, mat-sidenav, [role="navigation"], mat-dialog-container, [role="dialog"]';
+  const INPUT_AREA_SEL = 'input-container, input-area-v2, .input-area-container, [data-testid="input-area"]';
   const SEND_BTN_RE = /(send|submit|发送|提交)/i;
   const STRONG_MCP_CONTEXT_RE = /(web\s*ai\s*local\s*mcp|local\s*mcp|mcp\s*server|扩展程序|本地工具|search_files|list_files|run_command|mcp\s*handoff|关联应用|connected\s*app)/i;
   const TOOL_APPROVAL_CONTEXT_RE = /(web ai local mcp|\bmcp\b|tool call|run tool|allow .* to access|允许.*工具|调用.*工具|外部工具|扩展程序|关联应用|connected\s*app)/i;
@@ -315,15 +324,44 @@
     return out;
   }
 
+  function isPageGenerating() {
+    for (const el of document.querySelectorAll(STOP_EXPLICIT_SEL)) {
+      if (!isVisible(el)) continue;
+      if (el.closest(STOP_EXCLUDE_ANCESTOR_SEL)) continue;
+      return true;
+    }
+    for (const area of document.querySelectorAll(INPUT_AREA_SEL)) {
+      if (!isVisible(area)) continue;
+      const btns = collectVisibleButtons(area);
+      if (btns.some((b) => STOP_INPUT_RE.test(getAccessibleLabel(b)))) return true;
+    }
+    return false;
+  }
+
+  function isSendButton(btn) {
+    if (!btn || btn.nodeType !== 1) return false;
+    if (btn.classList && btn.classList.contains('send-button')) return true;
+    const tooltip = btn.getAttribute ? (btn.getAttribute('mattooltip') || '') : '';
+    if (tooltip && SEND_BTN_RE.test(tooltip)) return true;
+    return SEND_BTN_RE.test(getAccessibleLabel(btn));
+  }
+
   function findVisibleComposer() {
     const selectors = [
+      'rich-textarea div.ql-editor[contenteditable="true"]',
+      'input-container div.ql-editor[contenteditable="true"]',
+      'main div.ql-editor[contenteditable="true"]',
+      'main [role="textbox"][contenteditable="true"]',
+      'main textarea[aria-label]',
       '[contenteditable="true"][role="textbox"]',
       'rich-textarea [contenteditable="true"]',
       'textarea',
     ];
     for (const sel of selectors) {
       for (const el of document.querySelectorAll(sel)) {
-        if (isVisible(el)) return el;
+        if (!isVisible(el)) continue;
+        if (el.closest('mat-dialog-container, [role="dialog"], nav, aside')) continue;
+        return el;
       }
     }
     return null;
@@ -513,8 +551,7 @@
     const now = Date.now();
     const url = window.location.href;
     const needsLogin = /accounts\.google\.com/i.test(url);
-    const buttons = collectVisibleButtons(document);
-    const generating = buttons.some((b) => STOP_BTN_RE.test(getAccessibleLabel(b)));
+    const generating = isPageGenerating();
     const composer = findVisibleComposer();
     const composerText = composer
       ? ('value' in composer && typeof composer.value === 'string'
@@ -1146,7 +1183,7 @@
     if (!cachedSettings.modelLockTarget || document.hidden || inFlightModelLock || isAutoMentionSending) return;
     const now = Date.now();
     if (now - lastPassiveLockAt < 4000) return;
-    if (collectVisibleButtons(document).some((b) => STOP_BTN_RE.test(getAccessibleLabel(b)))) return;
+    if (isPageGenerating()) return;
     const composer = findVisibleComposer();
     if (composer && document.activeElement && (document.activeElement === composer || composer.contains(document.activeElement))) {
       return;
@@ -1175,7 +1212,7 @@
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       const sendBtn = collectVisibleButtons(document).find(
-        (b) => !isDisabled(b) && SEND_BTN_RE.test(getAccessibleLabel(b))
+        (b) => !isDisabled(b) && isSendButton(b)
       );
       if (sendBtn) return sendBtn;
       await new Promise((r) => setTimeout(r, 60));
@@ -1627,6 +1664,9 @@
     updateFloatingBarUI,
     flashLockButton,
     flashResumeButton,
+    isPageGenerating,
+    findVisibleComposer,
+    isSendButton,
   };
 
   function shouldInterceptManualSend(composer) {
@@ -1660,7 +1700,7 @@
         ev.stopImmediatePropagation();
         return;
       }
-      if (collectVisibleButtons(document).some((b) => STOP_BTN_RE.test(getAccessibleLabel(b)))) return;
+      if (isPageGenerating()) return;
       if (getComposerText(composer).length === 0) return;
 
       const { needsMention, needsModelLock, mention } = shouldInterceptManualSend(composer);
@@ -1688,7 +1728,7 @@
         btn = ev.target.closest('button, [role="button"]');
       }
       if (!btn || !isVisible(btn) || isDisabled(btn)) return;
-      if (!SEND_BTN_RE.test(getAccessibleLabel(btn))) return;
+      if (!isSendButton(btn)) return;
       const composer = findVisibleComposer();
       if (!composer) return;
       if (isAutoMentionSending) {
@@ -1696,7 +1736,7 @@
         ev.stopImmediatePropagation();
         return;
       }
-      if (collectVisibleButtons(document).some((b) => STOP_BTN_RE.test(getAccessibleLabel(b)))) return;
+      if (isPageGenerating()) return;
       if (getComposerText(composer).length === 0) return;
 
       const { needsMention, needsModelLock, mention } = shouldInterceptManualSend(composer);

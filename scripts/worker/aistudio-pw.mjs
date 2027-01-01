@@ -12,6 +12,7 @@ import { validateSafeAttachments, validateTargetUrl } from './gemini-pw.mjs';
 
 const AISTUDIO_URL = 'https://aistudio.google.com/prompts/new_chat';
 const LOGIN_HOST_RE = /accounts\.google\.com/i;
+const AISTUDIO_ERROR_ROUTE_RE = /^https:\/\/aistudio\.google\.com\/(?:4\d{2}|5\d{2})(?:[/?#]|$)/i;
 const MEDIA_TERMS_RE = /(terms of service|media terms|additional terms|generative ai|服务条款|使用条款|条款和条件)/i;
 const API_MONITOR_URL_RE = /(GenerateAccessToken|GenerateContent|StreamGenerateContent|alkalimakersuite|generativelanguage)/i;
 const QUOTA_RE = /(quota|rate limit|resource exhausted|limit exceeded|too many requests|超出配额|额度已用完|今日额度|请求过于频繁|每日限额|配额|请求过多|\b429\b)/i;
@@ -472,6 +473,24 @@ export class AiStudioSessionManager {
     }, { sel: MODEL_TURN_SEL, prev: preCount }).catch(() => ({ count: 0, text: '' }));
   }
 
+  _checkErrorRoute(url, accountId = '') {
+    const raw = String(url || '');
+    if (!AISTUDIO_ERROR_ROUTE_RE.test(raw)) return null;
+    const m = raw.match(/\/(\d{3})(?:[/?#]|$)/);
+    const code = m ? m[1] : 'error';
+    return {
+      ok: false,
+      reason: 'generation_service_unavailable',
+      error: `AI Studio redirected to error page /${code} (${raw})`,
+      submission_state: 'not_sent',
+      failure_stage: 'navigation',
+      http_status: Number.parseInt(code, 10) || undefined,
+      url: raw,
+      accountId,
+      account_id: accountId,
+    };
+  }
+
   _classifyErrorText(txt, { partialText = '', startedAt = Date.now(), turnCount = 0 } = {}) {
     const clean = String(txt || '').trim();
     const elapsed = Math.max(0, Date.now() - startedAt);
@@ -874,11 +893,13 @@ export class AiStudioSessionManager {
           account_id: accountId,
         };
       }
+      const navErr = this._checkErrorRoute(page.url(), accountId);
+      if (navErr) return navErr;
       if (isRealAiStudio) {
         // Race AI Studio Angular shell + model picker hydration against delayed client-side OAuth redirect
         const hydrateDeadline = Date.now() + 12_000;
         while (Date.now() < hydrateDeadline) {
-          if (LOGIN_HOST_RE.test(page.url())) break;
+          if (LOGIN_HOST_RE.test(page.url()) || AISTUDIO_ERROR_ROUTE_RE.test(page.url())) break;
           const visiblePicker = await this._findVisibleModelPicker(page);
           if (visiblePicker) {
             const lbl = await this._readModelLabel(page);
@@ -906,6 +927,8 @@ export class AiStudioSessionManager {
             account_id: accountId,
           };
         }
+        const hydrateErr = this._checkErrorRoute(page.url(), accountId);
+        if (hydrateErr) return hydrateErr;
         await page.waitForTimeout(800);
       }
       const overlayRes = await this._dismissOverlays(page);
@@ -935,6 +958,8 @@ export class AiStudioSessionManager {
             account_id: accountId,
           };
         }
+        const modelRouteErr = this._checkErrorRoute(page.url(), accountId);
+        if (modelRouteErr) return modelRouteErr;
         return {
           ok: false,
           reason: 'model_not_set',

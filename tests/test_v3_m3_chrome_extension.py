@@ -445,6 +445,45 @@ try {{
   assert.equal(lockRegression.sentCountDelta, 0);
   assert.equal(lockRegression.lockedRight, true);
 
+  // 10. Regression: sidebar stop/cancel buttons must NOT trigger isPageGenerating() or block auto-@
+  const stopScopeRegression = await page.evaluate(() => {{
+    const nav = document.createElement('nav');
+    const b1 = document.createElement('button');
+    b1.textContent = '停止测试对话';
+    b1.style.cssText = 'width:100px;height:30px;';
+    const b2 = document.createElement('button');
+    b2.textContent = 'Cancel';
+    b2.style.cssText = 'width:80px;height:30px;';
+    const sideTa = document.createElement('textarea');
+    sideTa.style.cssText = 'width:100px;height:30px;';
+    nav.append(b1, b2, sideTa);
+    document.body.appendChild(nav);
+
+    const genWithSidebar = window.__MCP_MV3_DOM__.isPageGenerating();
+    const foundComposer = window.__MCP_MV3_DOM__.findVisibleComposer();
+    const composerIsMain = Boolean(foundComposer && foundComposer.id === 'composer');
+
+    const area = document.createElement('input-area-v2');
+    const realStop = document.createElement('button');
+    realStop.textContent = '停止生成';
+    realStop.style.cssText = 'width:80px;height:30px;';
+    area.appendChild(realStop);
+    document.body.appendChild(area);
+    const genWithInputStop = window.__MCP_MV3_DOM__.isPageGenerating();
+
+    const sendBtnCls = document.createElement('button');
+    sendBtnCls.className = 'send-button';
+    const sendBtnMatched = window.__MCP_MV3_DOM__.isSendButton(sendBtnCls);
+
+    area.remove();
+    nav.remove();
+    return {{ genWithSidebar, composerIsMain, genWithInputStop, sendBtnMatched }};
+  }});
+  assert.equal(stopScopeRegression.genWithSidebar, false);
+  assert.equal(stopScopeRegression.composerIsMain, true);
+  assert.equal(stopScopeRegression.genWithInputStop, true);
+  assert.equal(stopScopeRegression.sendBtnMatched, true);
+
   console.log('E2E_OK');
 }} finally {{
   await browser.close();
