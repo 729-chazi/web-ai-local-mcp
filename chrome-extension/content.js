@@ -31,9 +31,10 @@
     '.stop-icon',
   ].join(', ');
   const STOP_INPUT_RE = /^(?:stop(?:\s+(?:generating|response|responding))?|停止(?:生成|回复|回答)?|中止(?:生成|回复)?)$/i;
-  const STOP_EXCLUDE_ANCESTOR_SEL = 'conversations-list, nav, aside, header, mat-sidenav, [role="navigation"], mat-dialog-container, [role="dialog"]';
+  const STOP_EXCLUDE_ANCESTOR_SEL = 'conversations-list, model-response, user-query, nav, aside, header, mat-sidenav, [role="navigation"], mat-dialog-container, [role="dialog"]';
   const INPUT_AREA_SEL = 'input-container, input-area-v2, .input-area-container, [data-testid="input-area"]';
   const SEND_BTN_RE = /(send|submit|发送|提交)/i;
+  const SEND_BTN_FORBIDDEN_RE = /(feedback|report|help|反馈|举报|帮助)/i;
   const STRONG_MCP_CONTEXT_RE = /(web\s*ai\s*local\s*mcp|local\s*mcp|mcp\s*server|扩展程序|本地工具|search_files|list_files|run_command|mcp\s*handoff|关联应用|connected\s*app)/i;
   const TOOL_APPROVAL_CONTEXT_RE = /(web ai local mcp|\bmcp\b|tool call|run tool|allow .* to access|允许.*工具|调用.*工具|外部工具|扩展程序|关联应用|connected\s*app)/i;
   const DANGEROUS_DIALOG_RE = /(delete chat|delete conversation|permanently delete|delete gem|sign out|log out|disconnect|删除对话|删除会话|永久删除|注销|退出登录|取消订阅|delete account)/i;
@@ -50,7 +51,7 @@
     '[data-test-id*="mode-switcher" i] button',
     'button.input-area-switch',
   ].join(', ');
-  const MODEL_PICKER_FORBIDDEN_RE = /(send|stop|submit|upload|attach|mic|voice|record|settings|sign\s*out|delete|share|new\s*chat|rename|pin|menu|help|feedback|upgrade|subscribe|account|profile|conversation|more\s*options|发送|停止|提交|上传|附件|语音|设置|退出|删除|分享|新对话|重命名|菜单|帮助|反馈|升级|订阅|账号|账户|更多|选项)/i;
+  const MODEL_PICKER_FORBIDDEN_RE = /(send|stop|submit|upload|attach|mic|voice|record|settings|sign\s*out|delete|share|new\s*chat|rename|pin|menu|help|feedback|upgrade|subscribe|account|profile|conversation|more\s*options|tools|extension|research|canvas|create|发送|停止|提交|上传|附件|语音|设置|退出|删除|分享|新对话|重命名|菜单|帮助|反馈|升级|订阅|账号|账户|更多|选项|工具|扩展|研究|画布)/i;
   const MODEL_UPGRADE_RE = /(upgrade|subscribe|gemini\s+advanced|升级|订阅)/i;
   const MODEL_QUOTA_HINT_RE = /(?:用量限额|限额重置|额度已满|已达上限|usage\s*limit|limit\s*resets|quota\s*(?:exceeded|reached)|resets\s*(?:at|in))/i;
   const ICON_CLASS_RE = /(?:^|\s)(?:material-icons|material-symbols|google-symbols|mat-icon)(?:[^\s]*)/i;
@@ -326,24 +327,31 @@
 
   function isPageGenerating() {
     for (const el of document.querySelectorAll(STOP_EXPLICIT_SEL)) {
-      if (!isVisible(el)) continue;
+      if (!isVisible(el) || isDisabled(el)) continue;
       if (el.closest(STOP_EXCLUDE_ANCESTOR_SEL)) continue;
       return true;
     }
     for (const area of document.querySelectorAll(INPUT_AREA_SEL)) {
       if (!isVisible(area)) continue;
       const btns = collectVisibleButtons(area);
-      if (btns.some((b) => STOP_INPUT_RE.test(getAccessibleLabel(b)))) return true;
+      if (btns.some((b) => !isDisabled(b) && STOP_INPUT_RE.test(getAccessibleLabel(b)))) return true;
     }
     return false;
   }
 
   function isSendButton(btn) {
     if (!btn || btn.nodeType !== 1) return false;
-    if (btn.classList && btn.classList.contains('send-button')) return true;
+    if (btn.closest && btn.closest('nav, aside, header, model-response, user-query, mat-dialog-container, [role="dialog"]')) {
+      return false;
+    }
+    const label = getAccessibleLabel(btn);
     const tooltip = btn.getAttribute ? (btn.getAttribute('mattooltip') || '') : '';
+    if (SEND_BTN_FORBIDDEN_RE.test(label) || (tooltip && SEND_BTN_FORBIDDEN_RE.test(tooltip))) {
+      return false;
+    }
+    if (btn.classList && btn.classList.contains('send-button')) return true;
     if (tooltip && SEND_BTN_RE.test(tooltip)) return true;
-    return SEND_BTN_RE.test(getAccessibleLabel(btn));
+    return SEND_BTN_RE.test(label);
   }
 
   function findVisibleComposer() {
@@ -985,10 +993,14 @@
   function unwrapPickerButton(el) {
     if (!el) return null;
     if ((el.tagName || '').toUpperCase() === 'BUTTON') return el;
-    const inner = el.querySelector && el.querySelector('button');
-    if (inner) {
-      if (isVisible(inner) && !isDisabled(inner)) return inner;
-      return null;
+    if (el.querySelectorAll) {
+      const innerBtns = el.querySelectorAll('button');
+      if (innerBtns.length > 0) {
+        for (const inner of innerBtns) {
+          if (isVisible(inner) && !isDisabled(inner)) return inner;
+        }
+        return null;
+      }
     }
     return el;
   }

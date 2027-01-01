@@ -470,19 +470,34 @@ try {{
     area.appendChild(realStop);
     document.body.appendChild(area);
     const genWithInputStop = window.__MCP_MV3_DOM__.isPageGenerating();
+    area.remove();
 
     const sendBtnCls = document.createElement('button');
     sendBtnCls.className = 'send-button';
     const sendBtnMatched = window.__MCP_MV3_DOM__.isSendButton(sendBtnCls);
 
-    area.remove();
+    const feedbackBtn = document.createElement('button');
+    feedbackBtn.setAttribute('aria-label', 'Send feedback');
+    const feedbackBlocked = window.__MCP_MV3_DOM__.isSendButton(feedbackBtn);
+
+    const modelResp = document.createElement('model-response');
+    const modelStop = document.createElement('button');
+    modelStop.setAttribute('aria-label', 'Stop');
+    modelStop.style.cssText = 'width:50px;height:24px;';
+    modelResp.appendChild(modelStop);
+    document.body.appendChild(modelResp);
+    const genWithModelTurnStop = window.__MCP_MV3_DOM__.isPageGenerating();
+
+    modelResp.remove();
     nav.remove();
-    return {{ genWithSidebar, composerIsMain, genWithInputStop, sendBtnMatched }};
+    return {{ genWithSidebar, composerIsMain, genWithInputStop, sendBtnMatched, feedbackBlocked, genWithModelTurnStop }};
   }});
   assert.equal(stopScopeRegression.genWithSidebar, false);
   assert.equal(stopScopeRegression.composerIsMain, true);
   assert.equal(stopScopeRegression.genWithInputStop, true);
   assert.equal(stopScopeRegression.sendBtnMatched, true);
+  assert.equal(stopScopeRegression.feedbackBlocked, false);
+  assert.equal(stopScopeRegression.genWithModelTurnStop, false);
 
   console.log('E2E_OK');
 }} finally {{

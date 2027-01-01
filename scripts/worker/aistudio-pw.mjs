@@ -19,7 +19,7 @@ const QUOTA_RE = /(quota|rate limit|resource exhausted|limit exceeded|too many r
 const PERMISSION_RE = /(permission denied|not authorized|access denied|login required|权限遭拒|没有权限)/i;
 const INTERNAL_ERROR_RE = /^(?:an internal error has occurred|internal server error|发生内部错误|内部错误)(?:[.!。！]|$)/i;
 const SERVICE_UNAVAILABLE_RE = /^(?:service(?:\s+is)?\s+unavailable|the service is temporarily unavailable|temporarily unavailable|backend error|model\s+(?:(?:isn['’]t|is\s+not)\s+available|is\s+(?:currently\s+)?unavailable)(?:\s+right\s+now)?|服务暂不可用|模型当前不可用)(?:[.!。！,，:：]|$)/i;
-const GEN_FAILED_RE = /(failed to generate content|生成内容失败|request contains an invalid argument)/i;
+const GEN_FAILED_RE = /^(?:failed to generate content|生成内容失败|request contains an invalid argument)(?:[.!。！,，:：]|$)/i;
 const ERROR_BANNER_SEL = '[role="alert"], .mat-mdc-snack-bar-label, .error-message, ms-error-banner, mat-snack-bar-container, [data-testid="error-banner"]';
 const MODEL_PICKER_SEL = [
   'ms-model-selector button',
@@ -204,7 +204,7 @@ export class AiStudioSessionManager {
       const cand = loc.nth(i);
       const vis = await cand.isVisible().catch(() => false);
       if (!vis) continue;
-      const disabled = await cand.isDisabled().catch(() => false);
+      const disabled = await cand.isDisabled().catch(() => true);
       if (!disabled) return cand;
     }
     return null;
@@ -478,13 +478,15 @@ export class AiStudioSessionManager {
     if (!AISTUDIO_ERROR_ROUTE_RE.test(raw)) return null;
     const m = raw.match(/\/(\d{3})(?:[/?#]|$)/);
     const code = m ? m[1] : 'error';
+    const httpStatus = Number.parseInt(code, 10) || undefined;
+    const isAuthErr = httpStatus === 401 || httpStatus === 403;
     return {
       ok: false,
-      reason: 'generation_service_unavailable',
+      reason: isAuthErr ? 'permission_denied' : 'generation_service_unavailable',
       error: `AI Studio redirected to error page /${code} (${raw})`,
       submission_state: 'not_sent',
-      failure_stage: 'navigation',
-      http_status: Number.parseInt(code, 10) || undefined,
+      failure_stage: isAuthErr ? 'authentication' : 'navigation',
+      http_status: httpStatus,
       url: raw,
       accountId,
       account_id: accountId,
@@ -588,7 +590,17 @@ export class AiStudioSessionManager {
           reply: '',
           text: '',
           submission_state: 'not_sent',
-          failure_stage: 'auth',
+          failure_stage: 'authentication',
+          failure_observed_after_ms: Date.now() - startedAt,
+        };
+      }
+      const routeErr = this._checkErrorRoute(page.url());
+      if (routeErr) {
+        return {
+          ...routeErr,
+          reply: '',
+          text: '',
+          submission_state: sawGenerating ? 'confirmed' : 'ambiguous',
           failure_observed_after_ms: Date.now() - startedAt,
         };
       }
@@ -872,7 +884,20 @@ export class AiStudioSessionManager {
     let keptSid = '';
     let shouldRestartRetry = false;
     try {
-      await page.goto(checked.url, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+      try {
+        await page.goto(checked.url, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+      } catch (err) {
+        return {
+          ok: false,
+          reason: 'navigate_error',
+          error: err?.message || String(err),
+          submission_state: 'not_sent',
+          failure_stage: 'navigation',
+          url: page.url() || checked.url,
+          accountId,
+          account_id: accountId,
+        };
+      }
       // 8s auth_required redirect debounce: allow Google SSO cookie auto-redirect to settle
       if (LOGIN_HOST_RE.test(page.url())) {
         const authDeadline = Date.now() + 8000;

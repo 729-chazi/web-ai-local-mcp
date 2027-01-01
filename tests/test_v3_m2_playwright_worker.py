@@ -586,7 +586,7 @@ const waitRes = await mgr._waitForTurnReply(fakePage, 0, 10000);
 assert.equal(waitRes.ok, true);
 assert.equal(waitRes.text, '{{"status": "passed", "summary": "done"}}');
 
-// 4. _checkErrorRoute fast-fails AI Studio /520 and /503 error pages as generation_service_unavailable
+// 4. _checkErrorRoute fast-fails AI Studio /520 as generation_service_unavailable and /403 as permission_denied
 const err520 = mgr._checkErrorRoute('https://aistudio.google.com/520', 'acct-1');
 assert.ok(err520, '/520 should be detected as an error route');
 assert.equal(err520.ok, false);
@@ -595,7 +595,32 @@ assert.equal(err520.submission_state, 'not_sent');
 assert.equal(err520.failure_stage, 'navigation');
 assert.equal(err520.http_status, 520);
 assert.equal(err520.account_id, 'acct-1');
+const err403 = mgr._checkErrorRoute('https://aistudio.google.com/403', 'acct-1');
+assert.equal(err403.reason, 'permission_denied');
+assert.equal(err403.failure_stage, 'authentication');
 assert.equal(mgr._checkErrorRoute('https://aistudio.google.com/prompts/new_chat', 'acct-1'), null);
+
+// 5. Anchored GEN_FAILED_RE must NOT false-fail a normal reply quoting the error message
+assert.equal(mgr._classifyErrorText('That error means the request contains an invalid argument.'), null);
+
+// 6. runWeb catches page.goto network errors as not_sent navigation failure (rotatable)
+const fakePool = {{
+  openIsolatedPage: async () => ({{
+    page: {{
+      goto: async () => {{ throw new Error('page.goto: net::ERR_CONNECTION_REFUSED'); }},
+      url: () => 'about:blank',
+      isClosed: () => false,
+      close: async () => {{}},
+    }},
+    entry: {{}},
+  }}),
+  releaseWork: () => {{}},
+}};
+const navFailRes = await mgr.runWeb(fakePool, {{ promptText: 'hi', accountId: 'acct-1' }});
+assert.equal(navFailRes.ok, false);
+assert.equal(navFailRes.reason, 'navigate_error');
+assert.equal(navFailRes.submission_state, 'not_sent');
+assert.equal(navFailRes.failure_stage, 'navigation');
 
 console.log('AISTUDIO_REGRESSIONS_OK');
 """
