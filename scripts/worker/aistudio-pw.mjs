@@ -18,7 +18,7 @@ const API_MONITOR_URL_RE = /(GenerateAccessToken|GenerateContent|StreamGenerateC
 const QUOTA_RE = /(quota|rate limit|resource exhausted|limit exceeded|too many requests|超出配额|额度已用完|今日额度|请求过于频繁|每日限额|配额|请求过多|\b429\b)/i;
 const PERMISSION_RE = /(permission denied|not authorized|access denied|login required|权限遭拒|没有权限)/i;
 const INTERNAL_ERROR_RE = /^(?:an internal error has occurred|internal server error|发生内部错误|内部错误)(?:[.!。！]|$)/i;
-const SERVICE_UNAVAILABLE_RE = /^(?:service(?:\s+is)?\s+unavailable|the service is temporarily unavailable|temporarily unavailable|backend error|model\s+(?:(?:isn['’]t|is\s+not)\s+available|is\s+(?:currently\s+)?unavailable)(?:\s+right\s+now)?|服务暂不可用|模型当前不可用)(?:[.!。！,，:：]|$)/i;
+const SERVICE_UNAVAILABLE_RE = /^(?:service(?:\s+is)?\s+unavailable|the service is temporarily unavailable|temporarily unavailable|backend error|connection\s+interrupted|model\s+(?:(?:isn['’]t|is\s+not)\s+available|is\s+(?:currently\s+)?unavailable)(?:\s+right\s+now)?|服务暂不可用|模型当前不可用)(?:[.!。！,，:：]|$)/i;
 const GEN_FAILED_RE = /^(?:failed to generate content|生成内容失败|request contains an invalid argument)(?:[.!。！,，:：]|$)/i;
 const ERROR_BANNER_SEL = '[role="alert"], .mat-mdc-snack-bar-label, .error-message, ms-error-banner, mat-snack-bar-container, [data-testid="error-banner"]';
 const MODEL_PICKER_SEL = [

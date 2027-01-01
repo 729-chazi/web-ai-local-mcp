@@ -639,6 +639,12 @@ const clickFallbackOk = await mgr._clickRunButton({{
 assert.equal(clickFallbackOk, true);
 assert.equal(domClicked, true);
 
+// 8. _classifyErrorText catches AI Studio 'Connection interrupted.' as generation_service_unavailable without false-failing normal prose
+const connErr = mgr._classifyErrorText('Connection interrupted. Keep this app open while waiting for a response, then try again.');
+assert.ok(connErr, 'Connection interrupted should be classified as an error');
+assert.equal(connErr.reason, 'generation_service_unavailable');
+assert.equal(mgr._classifyErrorText('If your connection interrupted earlier, just retry.'), null);
+
 console.log('AISTUDIO_REGRESSIONS_OK');
 """
         res = subprocess.run(
