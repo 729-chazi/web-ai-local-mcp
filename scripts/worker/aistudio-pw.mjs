@@ -750,6 +750,28 @@ export class AiStudioSessionManager {
     return { ok: true };
   }
 
+  async _clickRunButton(page) {
+    const tryClick = async (loc) => {
+      if (!loc || !(await loc.isVisible().catch(() => false))) return false;
+      if (await loc.isDisabled({ timeout: 1000 }).catch(() => true)) return false;
+      try {
+        await loc.click({ timeout: 2500 });
+        return true;
+      } catch {
+        // Floating bottom banners (e.g. .glue-cookie-notification-bar) can intercept pointer events;
+        // dispatch native DOM click on the enabled Run button directly without interacting with the banner.
+        return await loc.evaluate((el) => {
+          if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+          el.click();
+          return true;
+        }).catch(() => false);
+      }
+    };
+    if (await tryClick(page.locator(RUN_BTN_SEL).first())) return true;
+    if (await tryClick(page.getByRole('button', { name: RUN_BTN_RE }).first())) return true;
+    return false;
+  }
+
   async _sendPromptOnPage(page, promptText, attachments = [], timeoutMs = 180_000) {
     const httpErrors = [];
     const onResponse = (resp) => {
@@ -821,18 +843,7 @@ export class AiStudioSessionManager {
       // Small settle so Angular enables the Run button after input event
       await page.waitForTimeout(200);
 
-      let clicked = false;
-      const primaryRun = page.locator(RUN_BTN_SEL).first();
-      if (await primaryRun.isVisible().catch(() => false) && !(await primaryRun.isDisabled({ timeout: 1000 }).catch(() => true))) {
-        await primaryRun.click({ timeout: 4000 });
-        clicked = true;
-      } else {
-        const roleRun = page.getByRole('button', { name: RUN_BTN_RE }).first();
-        if (await roleRun.isVisible().catch(() => false) && !(await roleRun.isDisabled({ timeout: 1000 }).catch(() => true))) {
-          await roleRun.click({ timeout: 4000 });
-          clicked = true;
-        }
-      }
+      const clicked = await this._clickRunButton(page);
       if (!clicked) {
         await page.keyboard.press(process.platform === 'darwin' ? 'Meta+Enter' : 'Control+Enter');
       }

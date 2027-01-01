@@ -622,6 +622,23 @@ assert.equal(navFailRes.reason, 'navigate_error');
 assert.equal(navFailRes.submission_state, 'not_sent');
 assert.equal(navFailRes.failure_stage, 'navigation');
 
+// 7. _clickRunButton falls back to native DOM click when a floating banner intercepts pointer events
+let domClicked = false;
+const interceptedLoc = {{
+  first: () => ({{
+    isVisible: async () => true,
+    isDisabled: async () => false,
+    click: async () => {{ throw new Error('locator.click: Timeout 2500ms exceeded. intercepts pointer events'); }},
+    evaluate: async (fn) => fn({{ disabled: false, getAttribute: () => 'false', click: () => {{ domClicked = true; }} }}),
+  }}),
+}};
+const clickFallbackOk = await mgr._clickRunButton({{
+  locator: () => interceptedLoc,
+  getByRole: () => interceptedLoc,
+}});
+assert.equal(clickFallbackOk, true);
+assert.equal(domClicked, true);
+
 console.log('AISTUDIO_REGRESSIONS_OK');
 """
         res = subprocess.run(
