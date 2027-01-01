@@ -115,7 +115,7 @@ console.log('AXTREE_UNIT_OK');
 </body>
 </html>"""
 
-        with tempfile.TemporaryDirectory(prefix="axtree-cdp-test-") as user_data_dir:
+        with tempfile.TemporaryDirectory(prefix="axtree-cdp-test-", ignore_cleanup_errors=True) as user_data_dir:
             proc = subprocess.Popen(
                 [
                     chrome_bin,
