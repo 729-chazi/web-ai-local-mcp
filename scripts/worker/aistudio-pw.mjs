@@ -31,8 +31,9 @@ const MODEL_PICKER_SEL = [
 const MODEL_OPTION_SEL = [
   '.cdk-overlay-container [role="option"]',
   '.cdk-overlay-container [role="menuitem"]',
+  'ms-model-carousel-row button.content-button',
+  'ms-model-carousel-row .model-title',
   '.cdk-overlay-container button',
-  'ms-model-carousel-row',
   'mat-dialog-container button',
 ].join(', ');
 const THINKING_SELECT_SEL = [
@@ -233,7 +234,13 @@ export class AiStudioSessionManager {
       return { ok: true, alreadySelected: true, observed: before };
     }
 
-    await picker.click({ timeout: 3500 }).catch(() => {});
+    try {
+      await picker.click({ timeout: 3500 });
+    } catch {
+      await picker.evaluate((el) => {
+        if (!el.disabled && el.getAttribute('aria-disabled') !== 'true') el.click();
+      }).catch(() => {});
+    }
 
     const tokens = _buildModelTokens(target);
     let clicked = false;

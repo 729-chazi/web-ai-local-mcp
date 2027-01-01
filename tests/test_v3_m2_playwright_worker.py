@@ -645,6 +645,36 @@ assert.ok(connErr, 'Connection interrupted should be classified as an error');
 assert.equal(connErr.reason, 'generation_service_unavailable');
 assert.equal(mgr._classifyErrorText('If your connection interrupted earlier, just retry.'), null);
 
+// 9. _selectModel targets interactive ms-model-carousel-row button.content-button (not bare wrapper) and falls back to DOM click on picker
+let pickerDomClicked = false;
+let capturedOptSel = '';
+const pickerFallbackPage = {{
+  url: () => 'https://aistudio.google.com/prompts/new_chat',
+  locator: () => ({{
+    count: async () => 1,
+    nth: () => ({{
+      isVisible: async () => true,
+      isDisabled: async () => false,
+      click: async () => {{ throw new Error('intercepts pointer events'); }},
+      evaluate: async (fn) => fn({{ disabled: false, getAttribute: () => 'false', click: () => {{ pickerDomClicked = true; }} }}),
+    }}),
+  }}),
+  evaluate: async (_fn, arg) => {{
+    if (arg && typeof arg === 'object' && arg.optSel) {{
+      capturedOptSel = arg.optSel;
+      return true;
+    }}
+    return pickerDomClicked ? 'Gemini 2.5 Pro' : 'Gemini 2.5 Flash';
+  }},
+  waitForTimeout: async () => {{}},
+  keyboard: {{ press: async () => {{}} }},
+}};
+const selRes = await mgr._selectModel(pickerFallbackPage, 'Pro', {{ failClosedIfMissing: true }});
+assert.equal(pickerDomClicked, true);
+assert.equal(selRes.ok, true);
+assert.ok(capturedOptSel.includes('ms-model-carousel-row button.content-button'));
+assert.ok(!capturedOptSel.split(',').map((s) => s.trim()).includes('ms-model-carousel-row'));
+
 console.log('AISTUDIO_REGRESSIONS_OK');
 """
         res = subprocess.run(
