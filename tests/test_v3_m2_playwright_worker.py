@@ -537,6 +537,67 @@ console.log('POOL_LOCKS_OK');
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("POOL_LOCKS_OK", res.stdout)
 
+    def test_aistudio_pw_auth_redirect_picker_stability_and_invalid_arg(self) -> None:
+        if not (REPO_ROOT / "node_modules" / "playwright-core").is_dir():
+            self.skipTest("playwright-core not installed")
+        aistudio_uri = (REPO_ROOT / "scripts" / "worker" / "aistudio-pw.mjs").resolve().as_uri()
+        script = f"""
+import assert from 'node:assert/strict';
+import {{ AiStudioSessionManager }} from {json.dumps(aistudio_uri)};
+
+const mgr = new AiStudioSessionManager();
+
+// 1. _classifyErrorText classifies 'Request contains an invalid argument.' as generation_failed
+const inv = mgr._classifyErrorText('Request contains an invalid argument.', {{ startedAt: Date.now(), turnCount: 1 }});
+assert.ok(inv, 'invalid argument should be classified as an error');
+assert.equal(inv.ok, false);
+assert.equal(inv.reason, 'generation_failed');
+
+// 2. _selectModel returns auth_required when delayed redirect moved page to accounts.google.com
+const authPage = {{
+  url: () => 'https://accounts.google.com/v3/signin/identifier?continue=https://aistudio.google.com/prompts/new_chat',
+}};
+const authRes = await mgr._selectModel(authPage, 'Pro', {{ failClosedIfMissing: true }});
+assert.equal(authRes.ok, false);
+assert.equal(authRes.reason, 'auth_required');
+
+// 3. _waitForTurnReply does NOT truncate on first !stopVisible poll when sawGenerating=true
+let poll = 0;
+const snaps = [
+  {{ count: 1, text: '{{"requests": [' }},
+  {{ count: 1, text: '{{"requests": [{{"tool": "read"}}' }},
+  {{ count: 1, text: '{{"status": "passed", "summary": "done"}}' }},
+  {{ count: 1, text: '{{"status": "passed", "summary": "done"}}' }},
+  {{ count: 1, text: '{{"status": "passed", "summary": "done"}}' }},
+];
+const stopStates = [true, false, false, false, false];
+mgr._readLatestModelTurn = async () => snaps[Math.min(poll, snaps.length - 1)];
+mgr._isGenerating = async () => {{
+  const v = stopStates[Math.min(poll, stopStates.length - 1)];
+  poll += 1;
+  return v;
+}};
+const fakePage = {{
+  url: () => 'https://aistudio.google.com/prompts/new_chat',
+  evaluate: async () => '',
+  waitForTimeout: async () => {{}},
+}};
+const waitRes = await mgr._waitForTurnReply(fakePage, 0, 10000);
+assert.equal(waitRes.ok, true);
+assert.equal(waitRes.text, '{{"status": "passed", "summary": "done"}}');
+
+console.log('AISTUDIO_REGRESSIONS_OK');
+"""
+        res = subprocess.run(
+            ["node", "--input-type=module", "-e", script],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("AISTUDIO_REGRESSIONS_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

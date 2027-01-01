@@ -18,7 +18,7 @@ const QUOTA_RE = /(quota|rate limit|resource exhausted|limit exceeded|too many r
 const PERMISSION_RE = /(permission denied|not authorized|access denied|login required|权限遭拒|没有权限)/i;
 const INTERNAL_ERROR_RE = /^(?:an internal error has occurred|internal server error|发生内部错误|内部错误)(?:[.!。！]|$)/i;
 const SERVICE_UNAVAILABLE_RE = /^(?:service(?:\s+is)?\s+unavailable|the service is temporarily unavailable|temporarily unavailable|backend error|model\s+(?:(?:isn['’]t|is\s+not)\s+available|is\s+(?:currently\s+)?unavailable)(?:\s+right\s+now)?|服务暂不可用|模型当前不可用)(?:[.!。！,，:：]|$)/i;
-const GEN_FAILED_RE = /(failed to generate content|生成内容失败)/i;
+const GEN_FAILED_RE = /(failed to generate content|生成内容失败|request contains an invalid argument)/i;
 const ERROR_BANNER_SEL = '[role="alert"], .mat-mdc-snack-bar-label, .error-message, ms-error-banner, mat-snack-bar-container, [data-testid="error-banner"]';
 const MODEL_PICKER_SEL = [
   'ms-model-selector button',
@@ -196,13 +196,32 @@ export class AiStudioSessionManager {
     }, MODEL_PICKER_SEL).catch(() => '');
   }
 
+  async _findVisibleModelPicker(page) {
+    const loc = page.locator(MODEL_PICKER_SEL);
+    const count = await loc.count().catch(() => 0);
+    for (let i = 0; i < count; i += 1) {
+      const cand = loc.nth(i);
+      const vis = await cand.isVisible().catch(() => false);
+      if (!vis) continue;
+      const disabled = await cand.isDisabled().catch(() => false);
+      if (!disabled) return cand;
+    }
+    return null;
+  }
+
   async _selectModel(page, model, { failClosedIfMissing = false } = {}) {
     const target = String(model || '').trim();
     if (!target || target.toLowerCase() === 'auto' || target.toLowerCase() === 'default') {
       return { ok: true, skipped: true, observed: await this._readModelLabel(page) };
     }
-    const picker = page.locator(MODEL_PICKER_SEL).first();
-    if (!(await picker.isVisible().catch(() => false))) {
+    if (LOGIN_HOST_RE.test(page.url())) {
+      return { ok: false, reason: 'auth_required', observed: '' };
+    }
+    const picker = await this._findVisibleModelPicker(page);
+    if (!picker) {
+      if (LOGIN_HOST_RE.test(page.url())) {
+        return { ok: false, reason: 'auth_required', observed: '' };
+      }
       if (failClosedIfMissing) {
         return { ok: false, reason: 'model_not_set', observed: '' };
       }
@@ -214,35 +233,43 @@ export class AiStudioSessionManager {
     }
 
     await picker.click({ timeout: 3500 }).catch(() => {});
-    await page.waitForTimeout(350);
 
     const tokens = _buildModelTokens(target);
-    const clicked = await page.evaluate(({ optSel, toks }) => {
-      const forbidden = /(?:upgrade|subscribe|billing|api\s*key|升级|订阅)/i;
-      const visible = (el) => {
-        const st = window.getComputedStyle(el);
-        if (!st || st.display === 'none' || st.visibility === 'hidden') return false;
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0;
-      };
-      const items = Array.from(document.querySelectorAll(optSel)).filter(visible);
-      for (const item of items) {
-        const txt = (item.innerText || item.textContent || '').replace(/\s+/g, ' ').trim();
-        if (!txt || forbidden.test(txt)) continue;
-        const low = txt.toLowerCase().replace(/[-_]+/g, ' ');
-        if (toks.some((t) => {
-          const esc = t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          return new RegExp(`(?:^|[^a-z0-9])${esc}(?:$|[^a-z0-9])`, 'i').test(low);
-        })) {
-          item.click();
-          return true;
+    let clicked = false;
+    const pickDeadline = Date.now() + 2500;
+    while (Date.now() < pickDeadline) {
+      await page.waitForTimeout(150);
+      clicked = await page.evaluate(({ optSel, toks }) => {
+        const forbidden = /(?:upgrade|subscribe|billing|api\s*key|升级|订阅)/i;
+        const visible = (el) => {
+          const st = window.getComputedStyle(el);
+          if (!st || st.display === 'none' || st.visibility === 'hidden') return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+        const items = Array.from(document.querySelectorAll(optSel)).filter(visible);
+        for (const item of items) {
+          const txt = (item.innerText || item.textContent || '').replace(/\s+/g, ' ').trim();
+          if (!txt || forbidden.test(txt)) continue;
+          const low = txt.toLowerCase().replace(/[-_]+/g, ' ');
+          if (toks.some((t) => {
+            const esc = t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            return new RegExp(`(?:^|[^a-z0-9])${esc}(?:$|[^a-z0-9])`, 'i').test(low);
+          })) {
+            item.click();
+            return true;
+          }
         }
-      }
-      return false;
-    }, { optSel: MODEL_OPTION_SEL, toks: tokens }).catch(() => false);
+        return false;
+      }, { optSel: MODEL_OPTION_SEL, toks: tokens }).catch(() => false);
+      if (clicked) break;
+    }
 
     if (!clicked) {
       await page.keyboard.press('Escape').catch(() => {});
+      if (LOGIN_HOST_RE.test(page.url())) {
+        return { ok: false, reason: 'auth_required', observed: before };
+      }
       return { ok: false, reason: 'model_not_set', observed: before };
     }
 
@@ -566,6 +593,7 @@ export class AiStudioSessionManager {
       if (stopVisible) {
         sawGenerating = true;
         stableHits = 0;
+        stableText = '';
       }
 
       if (snap.count > preCount && !stopVisible) {
@@ -573,19 +601,10 @@ export class AiStudioSessionManager {
           const inlineErr = snap.text.length <= 260
             ? this._classifyErrorText(snap.text, { startedAt, turnCount: snap.count })
             : null;
-          if (sawGenerating) {
-            return inlineErr || {
-              ok: true,
-              reason: 'completed',
-              reply: snap.text,
-              text: snap.text,
-              submission_state: 'confirmed',
-              turnCount: snap.count,
-            };
-          }
           if (snap.text === stableText) {
             stableHits += 1;
-            if (stableHits >= 2) {
+            const requiredHits = inlineErr ? 2 : 3;
+            if (stableHits >= requiredHits) {
               return inlineErr || {
                 ok: true,
                 reason: 'completed',
@@ -617,7 +636,7 @@ export class AiStudioSessionManager {
         }
       }
 
-      await page.waitForTimeout(400);
+      await page.waitForTimeout(600);
     }
 
     // Timeout: salvage partial reply if available
@@ -856,9 +875,38 @@ export class AiStudioSessionManager {
         };
       }
       if (isRealAiStudio) {
-        // Wait briefly for AI Studio's Angular shell + GenerateAccessToken OAuth init to settle
-        await page.locator('ms-model-selector, button.model-selector-card').first().waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
-        await page.waitForTimeout(1500);
+        // Race AI Studio Angular shell + model picker hydration against delayed client-side OAuth redirect
+        const hydrateDeadline = Date.now() + 12_000;
+        while (Date.now() < hydrateDeadline) {
+          if (LOGIN_HOST_RE.test(page.url())) break;
+          const visiblePicker = await this._findVisibleModelPicker(page);
+          if (visiblePicker) {
+            const lbl = await this._readModelLabel(page);
+            if (lbl) break;
+          }
+          await page.waitForTimeout(400);
+        }
+        if (LOGIN_HOST_RE.test(page.url())) {
+          // Allow brief SSO auto-bounce if still on accounts.google.com
+          const authBounceDeadline = Date.now() + 4000;
+          while (Date.now() < authBounceDeadline && LOGIN_HOST_RE.test(page.url())) {
+            await page.waitForTimeout(400);
+          }
+        }
+        if (LOGIN_HOST_RE.test(page.url())) {
+          return {
+            ok: false,
+            reason: 'auth_required',
+            needs_human: true,
+            error: 'AI Studio requires Google login',
+            submission_state: 'not_sent',
+            failure_stage: 'auth',
+            url: page.url(),
+            accountId,
+            account_id: accountId,
+          };
+        }
+        await page.waitForTimeout(800);
       }
       const overlayRes = await this._dismissOverlays(page);
       if (!overlayRes.ok) {
@@ -874,6 +922,19 @@ export class AiStudioSessionManager {
 
       const modelRes = await this._selectModel(page, model, { failClosedIfMissing: isRealAiStudio });
       if (!modelRes.ok) {
+        if (modelRes.reason === 'auth_required' || LOGIN_HOST_RE.test(page.url())) {
+          return {
+            ok: false,
+            reason: 'auth_required',
+            needs_human: true,
+            error: 'AI Studio requires Google login',
+            submission_state: 'not_sent',
+            failure_stage: 'auth',
+            url: page.url(),
+            accountId,
+            account_id: accountId,
+          };
+        }
         return {
           ok: false,
           reason: 'model_not_set',
