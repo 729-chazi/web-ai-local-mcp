@@ -1406,6 +1406,7 @@ def _is_allowed_watcher_bridge_request(request: Request) -> bool:
         allowed = (
             (scheme == "http" and host in ("127.0.0.1", "localhost"))
             or (scheme == "https" and host == "gemini.google.com" and parsed.port in (None, 443))
+            or (scheme == "chrome-extension" and parsed.port is None and bool(re.fullmatch(r"[a-p]{32}", host)))
         )
         if not allowed:
             return False

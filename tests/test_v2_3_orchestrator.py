@@ -652,9 +652,14 @@ class TestV23OrchestratorGuard(unittest.TestCase):
         )
         self.assertNotIn("proj_alpha", batch_res)
 
+        (proj_a / "test_ok.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n",
+            encoding="utf-8",
+        )
+
         async def _bg_flow():
             bg_start = await server.start_background_command(
-                command="python3 -m unittest -c",
+                command="python3 -m unittest test_ok",
                 cwd=str(proj_a),
             )
             self.assertIn("已启动后台任务", bg_start)
@@ -761,7 +766,11 @@ class TestV23OrchestratorGuard(unittest.TestCase):
         git_c_blk = _run(server.run_command(command=f'git -C "{proj_a}" commit -m test', cwd=str(proj_b)))
         self.assertIn("提交门禁拦截", git_c_blk)
 
-        cd_test_res = _run(server.run_command(command=f'echo hi && cd "{proj_a}" && python3 -m unittest -c', cwd=str(proj_b)))
+        (proj_a / "test_ok.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n",
+            encoding="utf-8",
+        )
+        cd_test_res = _run(server.run_command(command=f'echo hi && cd "{proj_a}" && python3 -m unittest test_ok', cwd=str(proj_b)))
         self.assertIn("退出码：0", cd_test_res)
         self.assertEqual(orch_guard.get_session_snapshot(scope_a_sid)["tests_status"], "passed")
         self.assertEqual(orch_guard.get_session_snapshot(scope_b_sid)["tests_status"], "not_run")
@@ -826,7 +835,7 @@ class TestV23OrchestratorGuard(unittest.TestCase):
         batch_test_res = _run(
             server.run_command(
                 commands=[
-                    {"command": "python3 -m unittest -c", "cwd": str(proj_a)},
+                    {"command": "python3 -m unittest test_ok", "cwd": str(proj_a)},
                     {"command": "echo ok", "cwd": str(proj_b)},
                 ]
             )

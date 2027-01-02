@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Web AI Local MCP — Gemini Helper</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      width: 320px;
+      margin: 0;
+      padding: 14px;
+      color: #1f2937;
+      background: #ffffff;
+    }
+    h1 {
+      font-size: 14px;
+      margin: 0 0 10px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .badge {
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: #e0f2fe;
+      color: #0369a1;
+      font-weight: 600;
+    }
+    .row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 6px 0;
+      border-bottom: 1px solid #f3f4f6;
+      font-size: 13px;
+    }
+    .row input[type="number"] {
+      width: 64px;
+      padding: 2px 6px;
+      font-size: 12px;
+    }
+    .row input[type="text"] {
+      width: 110px;
+      padding: 2px 6px;
+      font-size: 12px;
+    }
+    .btn-row {
+      display: flex;
+      gap: 8px;
+      margin-top: 10px;
+    }
+    button {
+      flex: 1;
+      padding: 8px;
+      border: none;
+      border-radius: 6px;
+      background: #111827;
+      color: #ffffff;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    button.secondary {
+      background: #0284c7;
+    }
+    button:disabled {
+      opacity: 0.6;
+      cursor: default;
+    }
+    .status {
+      margin-top: 8px;
+      font-size: 12px;
+      color: #4b5563;
+      min-height: 16px;
+    }
+    .log-title {
+      margin: 12px 0 6px;
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      color: #6b7280;
+    }
+    ul {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      max-height: 130px;
+      overflow-y: auto;
+      font-size: 12px;
+    }
+    li {
+      padding: 4px 0;
+      border-bottom: 1px solid #f9fafb;
+      color: #374151;
+    }
+    .empty {
+      color: #9ca3af;
+      font-style: italic;
+    }
+  </style>
+</head>
+<body>
+  <h1>
+    <span>Gemini MCP Helper</span>
+    <span class="badge">MV3 v3.0</span>
+  </h1>
+
+  <label class="row">
+    <span>Enable Helper</span>
+    <input id="enabled" type="checkbox" />
+  </label>
+  <label class="row">
+    <span>Auto-Approve MCP Tools</span>
+    <input id="autoApprove" type="checkbox" />
+  </label>
+  <label class="row">
+    <span>Auto-Attach @Web AI Local MCP</span>
+    <input id="autoMention" type="checkbox" />
+  </label>
+  <label class="row">
+    <span>Auto-Resume [NEED_MCP_RESUME]</span>
+    <input id="autoResume" type="checkbox" />
+  </label>
+  <label class="row">
+    <span>Headless Auto-Resume Fallback</span>
+    <input id="headlessFallback" type="checkbox" />
+  </label>
+  <label class="row">
+    <span>Lock Model</span>
+    <span>
+      <input id="modelLockTarget" type="text" placeholder="Pro 高 / Flash / Auto" />
+      <input id="modelLockEnabled" type="checkbox" />
+    </span>
+  </label>
+  <label class="row">
+    <span>Show Floating Bar</span>
+    <input id="showFloatingBar" type="checkbox" />
+  </label>
+  <label class="row">
+    <span>Resume Cooldown (sec)</span>
+    <input id="cooldownSec" type="number" min="10" max="300" step="5" />
+  </label>
+
+  <div class="btn-row">
+    <button id="scanBtn" type="button">Scan Tabs</button>
+    <button id="handoffBtn" class="secondary" type="button">换新窗 Handoff</button>
+  </div>
+  <div id="status" class="status"></div>
+
+  <div class="log-title">Recent Activity</div>
+  <ul id="logList"></ul>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

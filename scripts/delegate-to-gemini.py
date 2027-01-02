@@ -3906,8 +3906,15 @@ def _run_aistudio_web(
                                 later = _normalize_ai_studio_report(recovered,has_test_cmd=False,local_tests_passed=None,
                                     test_cmd="",extra_secrets=extra_secrets,fit=False)
                                 merged = dict(later)
+                                _STALE_PRIOR_PARSE_UNCHECKED = frozenset({
+                                    "Reviewer supplied an invalid verdict.",
+                                    "Reviewer did not supply a usable final summary.",
+                                })
                                 for key in REPORT_FIELDS:
-                                    merged[key] = list(dict.fromkeys((prior.get(key) or []) + (later.get(key) or [])))
+                                    prior_items = list(prior.get(key) or [])
+                                    if recovered_valid and key == "unchecked":
+                                        prior_items = [x for x in prior_items if x not in _STALE_PRIOR_PARSE_UNCHECKED]
+                                    merged[key] = list(dict.fromkeys(prior_items + (later.get(key) or [])))
                                 old_summary = parsed_report.get("summary")
                                 if isinstance(old_summary, str) and old_summary.strip() and old_summary.strip() != merged["summary"]:
                                     merged["summary"] = "Original partial summary: " + _redact_text(old_summary, extra_secrets) + "\nFormatted result: " + merged["summary"]

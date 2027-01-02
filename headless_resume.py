@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import signal
 import subprocess
 import sys
@@ -45,6 +46,25 @@ _CHROME_CANDIDATES = (
     "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
 )
 _WORKER_SCRIPT = Path(__file__).resolve().parent / "scripts" / "headless-resume-worker.mjs"
+_PLAYWRIGHT_WORKER_SCRIPT = Path(__file__).resolve().parent / "scripts" / "worker" / "playwright-worker.mjs"
+
+
+def _resolve_worker_script() -> Path:
+    """Resolve active headless worker engine (`MCP_WORKER_ENGINE=playwright|legacy|auto`)."""
+    engine = str(os.environ.get("MCP_WORKER_ENGINE", "auto") or "auto").strip().lower()
+    if engine == "legacy":
+        return _WORKER_SCRIPT
+    pw_ready = (
+        _PLAYWRIGHT_WORKER_SCRIPT.is_file()
+        and (Path(__file__).resolve().parent / "node_modules" / "playwright-core").is_dir()
+    )
+    if engine == "playwright":
+        if not pw_ready:
+            raise RuntimeError(
+                "MCP_WORKER_ENGINE=playwright 已指定，但缺少 scripts/worker/playwright-worker.mjs 或 node_modules/playwright-core"
+            )
+        return _PLAYWRIGHT_WORKER_SCRIPT
+    return _PLAYWRIGHT_WORKER_SCRIPT if pw_ready else _WORKER_SCRIPT
 _MAX_WATCHED_SESSIONS = 20
 _MAX_RECENT_EVENTS = 30
 _COOLDOWN_SECONDS = 15.0
@@ -636,13 +656,21 @@ def _save_persisted_aistudio_quota_locked(today_pt: str) -> None:
             and (now_ts < _aistudio_quota_expiry(entry) or _aistudio_valid_provider_resets(entry, now_ts))
         }
         quota_path = _aistudio_quota_file()
-        tmp_path = quota_path.with_suffix(".tmp")
-        tmp_path.write_text(json.dumps(prune, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp_path = quota_path.with_name(f"{quota_path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(tmp_path, flags, 0o600)
         try:
-            os.chmod(tmp_path, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp_path, quota_path)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(json.dumps(prune, ensure_ascii=False, indent=2))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, quota_path)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
     except Exception:
         pass
 
@@ -965,10 +993,11 @@ def _ensure_worker_locked() -> subprocess.Popen[str]:
     global _WORKER_PROC
     if _WORKER_PROC is not None and _WORKER_PROC.poll() is None:
         return _WORKER_PROC
-    if not _WORKER_SCRIPT.is_file():
-        raise RuntimeError(f"未找到无头续接工作脚本：{_WORKER_SCRIPT}")
+    script = _resolve_worker_script()
+    if not script.is_file():
+        raise RuntimeError(f"未找到无头续接工作脚本：{script}")
     _WORKER_PROC = subprocess.Popen(
-        ["node", str(_WORKER_SCRIPT)],
+        ["node", str(script)],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
@@ -1538,8 +1567,11 @@ def _save_watcher_config_locked() -> bool:
             },
             ensure_ascii=False,
         )
-        tmp_path = _WATCHER_CONFIG_FILE.with_suffix(".json.tmp")
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        tmp_path = _WATCHER_CONFIG_FILE.with_name(
+            f"{_WATCHER_CONFIG_FILE.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+        )
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(tmp_path, flags, 0o600)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(payload)
@@ -4404,6 +4436,9 @@ def _run_aistudio_web_rotation(
         if reason == "permission_denied":
             with _LOCK:
                 _record_soft_failure_locked("aistudio-web", acct, threshold=1)
+        elif reason in ("model_not_set", "auth_required", "media_terms_required"):
+            with _LOCK:
+                _record_soft_failure_locked("aistudio-web", acct, threshold=2)
         failure_meta = _aistudio_failure_meta(res)
         res.update(failure_meta)
         observed = res.get("failure_observed_after_ms")

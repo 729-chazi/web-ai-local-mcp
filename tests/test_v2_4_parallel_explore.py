@@ -104,9 +104,15 @@ class TestWorkerRpcMultiplexing(unittest.TestCase):
 
 
 class TestBusyAccountsAndRetry(unittest.TestCase):
+    def setUp(self):
+        headless_resume._AISTUDIO_BUSY.clear()
+        headless_resume._AISTUDIO_SESSIONS.clear()
+        headless_resume._SOFT_COOLDOWN.clear()
+
     def tearDown(self):
         headless_resume._AISTUDIO_BUSY.clear()
         headless_resume._AISTUDIO_SESSIONS.clear()
+        headless_resume._SOFT_COOLDOWN.clear()
 
     def test_idle_accounts_go_first(self):
         headless_resume._AISTUDIO_BUSY["acct-3"] = 1

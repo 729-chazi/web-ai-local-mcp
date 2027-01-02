@@ -41,7 +41,9 @@ TOOLSET_GROUPS: dict[str, frozenset[str]] = {
     "admin": frozenset({"run_admin_command"}),
 }
 
-OPTIONAL_TOOLS: frozenset[str] = frozenset({"worktree_manage", "swarm"})
+OPTIONAL_TOOLS: frozenset[str] = frozenset(
+    {"worktree_manage", "swarm", "get_pending_task", "report_task_done", "run_admin_command"}
+)
 ALL_KNOWN_TOOLS: frozenset[str] = frozenset().union(*TOOLSET_GROUPS.values())
 
 
