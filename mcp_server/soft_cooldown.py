@@ -25,7 +25,10 @@ def _read_bytes_nofollow(path: Path, max_bytes: int) -> bytes | None:
     if not parent.is_dir() or parent.is_symlink():
         return None
     if os.name == "posix":
-        dir_fd = os.open(str(parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        dir_fd = os.open(
+            str(parent),
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
         try:
             flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
             fd = os.open(path.name, flags, dir_fd=dir_fd)
@@ -120,10 +123,14 @@ class SoftCooldownStore:
         if not backend or not acct:
             return
         try:
+            import math
             count = int(item.get("count", 0))
-            ttl_s = max(1.0, float(item.get("ttl_s", self.default_ttl_s)))
+            ttl_s = float(item.get("ttl_s", self.default_ttl_s))
             last_at_epoch = float(item.get("last_at_epoch", 0.0))
             until_epoch = float(item.get("until_epoch", 0.0))
+            if not (math.isfinite(ttl_s) and math.isfinite(last_at_epoch) and math.isfinite(until_epoch)):
+                return
+            ttl_s = max(1.0, ttl_s)
         except (TypeError, ValueError):
             return
         age = max(0.0, wall_now - last_at_epoch)
@@ -262,7 +269,46 @@ class SoftCooldownStore:
         items = self._serialize_entries(mono_now, wall_now)
         try:
             self._db.replace_namespace(_NAMESPACE, items, now=wall_now)
-        except (OSError, sqlite3.Error):
+        except (OSError, ValueError, sqlite3.Error):
+            pass
+
+    def _persist_single_entry(self, backend: str, acct: str) -> None:
+        if self._db is None:
+            return
+        if self._state_path is not None and self._state_path.is_symlink():
+            return
+        rec = self.entries.get((backend, acct))
+        if not rec:
+            self._delete_single_entry(backend, acct)
+            return
+        mono_now = self._clock()
+        wall_now = self._wall_clock()
+        rec_ttl = float(rec.get("ttl_s", self.default_ttl_s))
+        until_mono = float(rec.get("until", 0.0))
+        last_mono = float(rec.get("last_at", 0.0))
+        remaining_until = until_mono - mono_now
+        age = max(0.0, mono_now - last_mono)
+        payload = {
+            "backend": backend,
+            "account": acct,
+            "count": int(rec.get("count", 1)),
+            "ttl_s": rec_ttl,
+            "last_at_epoch": wall_now - age,
+            "until_epoch": (wall_now + remaining_until) if remaining_until > 0.0 else 0.0,
+        }
+        try:
+            self._db.set(_NAMESPACE, f"{backend}:{acct}", payload, now=wall_now)
+        except (OSError, ValueError, sqlite3.Error):
+            pass
+
+    def _delete_single_entry(self, backend: str, acct: str) -> None:
+        if self._db is None:
+            return
+        if self._state_path is not None and self._state_path.is_symlink():
+            return
+        try:
+            self._db.delete(_NAMESPACE, f"{backend}:{acct}")
+        except (OSError, ValueError, sqlite3.Error):
             pass
 
     def record_failure(
@@ -287,12 +333,12 @@ class SoftCooldownStore:
         )
         until = (now + eff_ttl) if count >= threshold else float(rec.get("until", 0.0) if rec else 0.0)
         self.entries[key] = {"count": count, "last_at": now, "until": until, "ttl_s": eff_ttl}
-        self._persist_to_disk()
+        self._persist_single_entry(backend, acct)
 
     def clear(self, backend: str, acct: str) -> None:
         removed = self.entries.pop((backend, acct), None)
         if removed is not None:
-            self._persist_to_disk()
+            self._delete_single_entry(backend, acct)
 
     def is_cooled_down(self, backend: str, acct: str) -> bool:
         rec = self.entries.get((backend, acct))

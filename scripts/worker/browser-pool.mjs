@@ -53,9 +53,11 @@ export function checkProfileLockState(userDataDir) {
       err.code = 'profile_locked';
       throw err;
     }
-    // Stale SingletonLock from a dead process — clean up lock files safely
-    for (const name of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
-      try { fs.unlinkSync(path.join(userDataDir, name)); } catch {}
+    // Stale SingletonLock from a dead process — only unlink when a valid PID was parsed
+    if (m && pid > 1) {
+      for (const name of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
+        try { fs.unlinkSync(path.join(userDataDir, name)); } catch {}
+      }
     }
   } catch (err) {
     if (err?.code === 'login_in_progress' || err?.code === 'profile_locked') throw err;
@@ -483,7 +485,13 @@ export class BrowserPool {
   async closeAll() {
     this._closing = true;
     clearInterval(this._sweeper);
-    await Promise.allSettled(Array.from(this._launching.values()));
+    const launching = Array.from(this._launching.values());
+    if (launching.length > 0) {
+      await Promise.race([
+        Promise.allSettled(launching),
+        new Promise((resolve) => setTimeout(resolve, 3500)),
+      ]);
+    }
     for (const info of this.delegateTabs.values()) {
       await info.page.close().catch(() => {});
     }

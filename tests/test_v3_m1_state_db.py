@@ -215,6 +215,53 @@ class TestStateDB(unittest.TestCase):
             self.assertTrue(store.is_cooled_down("aistudio-web", "existing-acct"))
             self.assertTrue(store.is_cooled_down("aistudio-web", "legacy-acct"))
 
+    def test_soft_cooldown_cross_process_no_clobber_and_nan_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            shared_db = StateDB(root / "state.db")
+            mono_now = 5000.0
+            wall_now = 1_750_000_000.0
+
+            store_a = SoftCooldownStore(
+                clock=lambda: mono_now,
+                wall_clock=lambda: wall_now,
+                db=shared_db,
+            )
+            store_b = SoftCooldownStore(
+                clock=lambda: mono_now,
+                wall_clock=lambda: wall_now,
+                db=shared_db,
+            )
+            store_a.record_failure("aistudio-web", "acct-1", threshold=1, ttl_s=600.0)
+            store_b.record_failure("aistudio-web", "acct-2", threshold=1, ttl_s=600.0)
+
+            reloaded = SoftCooldownStore(
+                clock=lambda: mono_now,
+                wall_clock=lambda: wall_now,
+                db=shared_db,
+            )
+            self.assertTrue(reloaded.is_cooled_down("aistudio-web", "acct-1"))
+            self.assertTrue(reloaded.is_cooled_down("aistudio-web", "acct-2"))
+
+            # NaN/Infinity in legacy JSON must never crash migrate_json_once or SoftCooldownStore
+            bad_json = root / "bad_legacy.json"
+            bad_json.write_text('{"k": NaN}', encoding="utf-8")
+            self.assertFalse(
+                shared_db.migrate_json_once(
+                    "bad_ns",
+                    bad_json,
+                    lambda p: {"k": (json.loads(p.read_text(encoding="utf-8")), None)},
+                )
+            )
+
+    def test_shell_parser_blocks_env_split_string_and_ansi_c_git_commit(self) -> None:
+        from orchestrator.shell_parser import _is_git_commit_command
+
+        self.assertTrue(_is_git_commit_command('env -S "git commit -m test"'))
+        self.assertTrue(_is_git_commit_command('env --split-string="git commit -m test"'))
+        self.assertTrue(_is_git_commit_command("git $'commit' -m test"))
+        self.assertTrue(_is_git_commit_command('git $"commit" -m test'))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -513,12 +513,13 @@ export class AiStudioSessionManager {
         ok: false,
         reason: 'quota_exceeded',
         error: `AI Studio 网页端配额受限：${clean.slice(0, 200)}`,
-        reply: '',
-        text: '',
-        submission_state: 'rejected',
+        reply: partialText,
+        text: partialText,
+        submission_state: hasPartial ? 'confirmed' : 'rejected',
         failure_stage: 'generation',
         failure_observed_after_ms: elapsed,
         turnCount,
+        ...partialFields,
       };
     }
     if (INTERNAL_ERROR_RE.test(clean)) {
@@ -554,12 +555,13 @@ export class AiStudioSessionManager {
         ok: false,
         reason: 'permission_denied',
         error: clean.slice(0, 200),
-        reply: '',
-        text: '',
-        submission_state: 'rejected',
+        reply: partialText,
+        text: partialText,
+        submission_state: hasPartial ? 'confirmed' : 'rejected',
         failure_stage: 'generation',
         failure_observed_after_ms: elapsed,
         turnCount,
+        ...partialFields,
       };
     }
     if (GEN_FAILED_RE.test(clean)) {
@@ -596,7 +598,7 @@ export class AiStudioSessionManager {
           error: 'AI Studio requires Google login',
           reply: '',
           text: '',
-          submission_state: 'not_sent',
+          submission_state: sawGenerating ? 'confirmed' : 'not_sent',
           failure_stage: 'authentication',
           failure_observed_after_ms: Date.now() - startedAt,
         };
@@ -795,8 +797,32 @@ export class AiStudioSessionManager {
       const safeFiles = validateSafeAttachments(attachments);
       if (safeFiles.length > 0) {
         const fileInput = page.locator('input[type="file"]').first();
-        if ((await fileInput.count().catch(() => 0)) > 0) {
-          await fileInput.setInputFiles(safeFiles);
+        if ((await fileInput.count().catch(() => 0)) === 0) {
+          return {
+            ok: false,
+            reason: 'attach_input_not_found',
+            error: 'AI Studio file upload input not found',
+            reply: '',
+            text: '',
+            submission_state: 'not_sent',
+            failure_stage: 'attachment',
+            attachedCount: 0,
+            url: page.url(),
+          };
+        }
+        await fileInput.setInputFiles(safeFiles);
+        const uploadDeadline = Date.now() + 15_000;
+        while (Date.now() < uploadDeadline) {
+          const uploading = await page.evaluate(() => {
+            const sels = 'ms-prompt-input-wrapper mat-progress-spinner, ms-prompt-input-wrapper [role="progressbar"], ms-autosize-textarea mat-progress-spinner';
+            return Array.from(document.querySelectorAll(sels)).some((el) => {
+              const st = window.getComputedStyle(el);
+              const r = el.getBoundingClientRect();
+              return st && st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+            });
+          }).catch(() => false);
+          if (!uploading) break;
+          await page.waitForTimeout(250);
         }
       }
 
@@ -850,14 +876,25 @@ export class AiStudioSessionManager {
       // Small settle so Angular enables the Run button after input event
       await page.waitForTimeout(200);
 
+      const submitStartedAt = Date.now();
       const clicked = await this._clickRunButton(page);
       if (!clicked) {
         await page.keyboard.press(process.platform === 'darwin' ? 'Meta+Enter' : 'Control+Enter');
       }
 
       let res = await this._waitForTurnReply(page, preCount, timeoutMs);
-      if (!res.ok && httpErrors.length > 0 && !res.partial_reply) {
-        const lastHttp = httpErrors[httpErrors.length - 1];
+      const postSubmitHttpErrors = httpErrors.filter((e) => e.at >= submitStartedAt);
+      const subState = String(res.submission_state || '');
+      const canOverrideHttp = (
+        !res.ok
+        && postSubmitHttpErrors.length > 0
+        && !res.partial_reply
+        && subState !== 'confirmed'
+        && subState !== 'ambiguous'
+        && subState !== 'unknown'
+      );
+      if (canOverrideHttp) {
+        const lastHttp = postSubmitHttpErrors[postSubmitHttpErrors.length - 1];
         if (lastHttp.status === 429 && res.reason !== 'quota_exceeded') {
           res = {
             ...res,

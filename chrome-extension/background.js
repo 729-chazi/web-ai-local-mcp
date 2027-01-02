@@ -421,7 +421,20 @@ async function runScanOnce() {
     const stillOpenTabs = await chrome.tabs.query({ url: 'https://gemini.google.com/*' });
     const openNow = new Set(stillOpenTabs.map((t) => String(t.id || '')));
     for (const [k, rec] of updates.entries()) {
-      if (openNow.has(k) && liveTabIds.has(k)) tabRecords[k] = rec;
+      if (openNow.has(k) && liveTabIds.has(k)) {
+        const cur = tabRecords[k];
+        if (cur && Number(cur.resetAt || 0) > Number(rec.resetAt || 0)) {
+          tabRecords[k] = {
+            ...rec,
+            attemptsOnTurn: cur.attemptsOnTurn,
+            lastActionAt: cur.lastActionAt,
+            lastFallbackAt: cur.lastFallbackAt,
+            resetAt: cur.resetAt,
+          };
+        } else {
+          tabRecords[k] = rec;
+        }
+      }
     }
     for (const [k, bs] of bridgeUpdates.entries()) {
       if (openNow.has(k) && liveTabIds.has(k)) bridgeStates[k] = bs;
@@ -477,21 +490,33 @@ async function consumePendingHandoff(tabId) {
 }
 
 chrome.runtime.onInstalled.addListener(async () => {
-  const settings = await loadSettings();
-  await chrome.storage.local.set({ settings });
-  await ensureAlarm(settings);
-  await syncBridgeDefaults();
+  try {
+    const settings = await loadSettings();
+    await chrome.storage.local.set({ settings });
+    await ensureAlarm(settings);
+    await syncBridgeDefaults();
+  } catch (err) {
+    console.warn('[MCP MV3] onInstalled init failed:', err);
+  }
 });
 
 chrome.runtime.onStartup.addListener(async () => {
-  const settings = await loadSettings();
-  await ensureAlarm(settings);
-  await syncBridgeDefaults();
+  try {
+    const settings = await loadSettings();
+    await ensureAlarm(settings);
+    await syncBridgeDefaults();
+  } catch (err) {
+    console.warn('[MCP MV3] onStartup init failed:', err);
+  }
 });
 
 chrome.storage.onChanged.addListener(async (changes, area) => {
-  if (area === 'local' && changes.settings?.newValue) {
-    await ensureAlarm(normalizeSettings(changes.settings.newValue));
+  try {
+    if (area === 'local' && changes.settings?.newValue) {
+      await ensureAlarm(normalizeSettings(changes.settings.newValue));
+    }
+  } catch (err) {
+    console.warn('[MCP MV3] storage.onChanged handler failed:', err);
   }
 });
 
@@ -602,7 +627,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         serializeStorage(async () => {
           const { tabRecords, activityLog, bridgeStates } = await loadSessionState();
           if (tabKey in tabRecords) {
-            tabRecords[tabKey] = { ...tabRecords[tabKey], attemptsOnTurn: 0, lastActionAt: 0, lastFallbackAt: 0 };
+            tabRecords[tabKey] = {
+              ...tabRecords[tabKey],
+              attemptsOnTurn: 0,
+              lastActionAt: 0,
+              lastFallbackAt: 0,
+              resetAt: Date.now(),
+            };
             await saveSessionState(tabRecords, activityLog, bridgeStates);
           }
         }),

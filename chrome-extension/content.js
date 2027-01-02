@@ -1402,69 +1402,75 @@
   }
 
   async function submitResumePrompt(promptText, lockModel = '') {
-    const composer = findVisibleComposer();
-    if (!composer) return false;
+    if (isAutoMentionSending) return false;
+    isAutoMentionSending = true;
+    try {
+      const composer = findVisibleComposer();
+      if (!composer) return false;
 
-    if (lockModel) {
-      const ml = await ensureLockedModel(lockModel);
-      if (!ml.ok) {
-        flashLockButton(`续接锁模型失败(${ml.status})`);
-        return false;
-      }
-    }
-
-    composer.focus();
-    const tag = composer.tagName.toLowerCase();
-    const mentionName = String(cachedSettings.mentionName || 'Web AI Local MCP').trim();
-    const mentionPrefix = mentionName ? `@${mentionName}` : '';
-    const hasMentionPrefix = Boolean(mentionPrefix && promptText.startsWith(mentionPrefix));
-
-    if (tag === 'textarea' || tag === 'input') {
-      composer.value = promptText;
-      composer.dispatchEvent(new Event('input', { bubbles: true }));
-    } else {
-      const sel = window.getSelection();
-      if (sel) {
-        const range = document.createRange();
-        range.selectNodeContents(composer);
-        sel.removeAllRanges();
-        sel.addRange(range);
-      }
-      if (hasMentionPrefix) {
-        insertTextAtCaret(composer, mentionPrefix);
-        const picked = await pickMentionFromMenu(mentionName, document.hidden ? 3500 : 1200);
-        await new Promise((r) => setTimeout(r, picked ? 180 : 80));
-        const rest = promptText.slice(mentionPrefix.length);
-        if (rest) insertTextAtCaret(composer, rest);
-      } else {
-        const inserted = typeof document.execCommand === 'function'
-          ? document.execCommand('insertText', false, promptText)
-          : false;
-        if (!inserted) {
-          composer.textContent = promptText;
-          composer.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: promptText }));
+      if (lockModel) {
+        const ml = await ensureLockedModel(lockModel);
+        if (!ml.ok) {
+          flashLockButton(`续接锁模型失败(${ml.status})`);
+          return false;
         }
       }
-    }
 
-    if (lockModel && !isCurrentModelLocked(lockModel)) {
-      const recheck = await ensureLockedModel(lockModel);
-      if (!recheck.ok) {
-        flashLockButton('续接前模型漂移已拦截');
-        return false;
+      composer.focus();
+      const tag = composer.tagName.toLowerCase();
+      const mentionName = String(cachedSettings.mentionName || 'Web AI Local MCP').trim();
+      const mentionPrefix = mentionName ? `@${mentionName}` : '';
+      const hasMentionPrefix = Boolean(mentionPrefix && promptText.startsWith(mentionPrefix));
+
+      if (tag === 'textarea' || tag === 'input') {
+        composer.value = promptText;
+        composer.dispatchEvent(new Event('input', { bubbles: true }));
+      } else {
+        const sel = window.getSelection();
+        if (sel) {
+          const range = document.createRange();
+          range.selectNodeContents(composer);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        if (hasMentionPrefix) {
+          insertTextAtCaret(composer, mentionPrefix);
+          const picked = await pickMentionFromMenu(mentionName, document.hidden ? 3500 : 1200);
+          await new Promise((r) => setTimeout(r, picked ? 180 : 80));
+          const rest = promptText.slice(mentionPrefix.length);
+          if (rest) insertTextAtCaret(composer, rest);
+        } else {
+          const inserted = typeof document.execCommand === 'function'
+            ? document.execCommand('insertText', false, promptText)
+            : false;
+          if (!inserted) {
+            composer.textContent = promptText;
+            composer.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: promptText }));
+          }
+        }
       }
-    }
 
-    const sendBtn = await waitForEnabledSendButton(600);
-    if (sendBtn) {
-      sendBtn.click();
-      return true;
-    }
+      if (lockModel && !isCurrentModelLocked(lockModel)) {
+        const recheck = await ensureLockedModel(lockModel);
+        if (!recheck.ok) {
+          flashLockButton('续接前模型漂移已拦截');
+          return false;
+        }
+      }
 
-    composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true }));
-    await new Promise((r) => setTimeout(r, 150));
-    const after = inspectPage({ advanceStability: false });
-    return !after.hasDraft || after.generating;
+      const sendBtn = await waitForEnabledSendButton(600);
+      if (sendBtn) {
+        sendBtn.click();
+        return true;
+      }
+
+      composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true }));
+      await new Promise((r) => setTimeout(r, 150));
+      const after = inspectPage({ advanceStability: false });
+      return !after.hasDraft || after.generating;
+    } finally {
+      isAutoMentionSending = false;
+    }
   }
 
   // --- Compact Shadow DOM Floating Control Bar (safe DOM nodes only) ---
@@ -1787,10 +1793,21 @@
     }, 2500);
   });
 
+  function teardownOrphaned() {
+    clearInterval(foregroundPollId);
+    if (observerTimer) {
+      clearTimeout(observerTimer);
+      observerTimer = null;
+    }
+    if (typeof observer !== 'undefined' && observer) {
+      try { observer.disconnect(); } catch {}
+    }
+  }
+
   // Fast 1.5s foreground polling loop (supplements 30s chrome.alarms)
   const foregroundPollId = setInterval(() => {
     if (!isExtensionAlive()) {
-      clearInterval(foregroundPollId);
+      teardownOrphaned();
       return;
     }
     if (!settingsLoaded || !cachedSettings.enabled || document.hidden) return;

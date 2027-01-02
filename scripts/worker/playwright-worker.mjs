@@ -29,8 +29,17 @@ const pool = new BrowserPool({
 let exiting = false;
 
 function respond(obj) {
-  process.stdout.write(JSON.stringify(obj) + '\n');
+  if (!process.stdout.writable) return;
+  try {
+    process.stdout.write(JSON.stringify(obj) + '\n');
+  } catch (err) {
+    if (err?.code === 'EPIPE') gracefulExit(0);
+  }
 }
+
+process.stdout.on('error', (err) => {
+  if (err?.code === 'EPIPE') gracefulExit(0);
+});
 
 async function gracefulExit(code = 0) {
   if (exiting) return;
@@ -200,7 +209,11 @@ rl.on('line', (line) => {
   }
   let acctKey = '';
   if (cmd === 'aistudio_followup' || cmd === 'aistudio_close') {
-    acctKey = aistudio.accountForSession(req.session_id) || 'acct-1';
+    acctKey = aistudio.accountForSession(req.session_id);
+    if (!acctKey) {
+      handleRequest(req);
+      return;
+    }
   } else if (cmd === 'close_delegate_tab') {
     try {
       acctKey = pool.resolveDelegateTabAccount(req.task_id, req.url, req.account_id);

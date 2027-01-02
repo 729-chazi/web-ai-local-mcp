@@ -686,6 +686,10 @@ def _lex_shell_tokens(
                 last_was_unquoted_redir = False
                 i = nxt_pos + 1
                 continue
+            if nxt_ch in {"'", '"'}:
+                # POSIX/bash ANSI-C ($'...') or locale ($"...") quoting: drop leading '$'
+                i = nxt_pos
+                continue
         if ch == "#" and not has_word:
             while i < n and raw[i] != "\n":
                 i += 1
@@ -921,19 +925,35 @@ def _unwrap_command_tokens(tokens: list[str]) -> list[str]:
         rest = toks[1:]
         if head == "env":
             i = 0
+            split_tokens: list[str] = []
             while i < len(rest):
                 t = rest[i]
                 if t == "--":
                     i += 1
                     break
-                if t in {"-u", "-C", "-S"}:
+                if t == "-S" and i + 1 < len(rest):
+                    split_tokens = [
+                        tok for tok, is_op, _s, _r, _n in _lex_shell_tokens(rest[i + 1])
+                        if not is_op and tok
+                    ]
+                    i += 2
+                    break
+                if t.startswith("--split-string="):
+                    payload = t[len("--split-string="):]
+                    split_tokens = [
+                        tok for tok, is_op, _s, _r, _n in _lex_shell_tokens(payload)
+                        if not is_op and tok
+                    ]
+                    i += 1
+                    break
+                if t in {"-u", "-C"}:
                     i += 2
                     continue
                 if t.startswith("-") or ("=" in t and not t.startswith("-")):
                     i += 1
                     continue
                 break
-            toks = rest[i:]
+            toks = split_tokens + rest[i:]
         elif head == "sudo":
             i = 0
             while i < len(rest):

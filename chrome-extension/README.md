@@ -16,7 +16,7 @@ Lightweight Manifest V3 Chrome extension for ordinary `gemini.google.com` chats.
 
 ## Safety Guarantees
 
-- **Least privilege**: only requests `alarms`, `scripting`, `storage`, `tabs` and is strictly scoped to `https://gemini.google.com/*`.
+- **Least privilege**: only requests `alarms`, `scripting`, `storage`, `tabs` and is strictly scoped to `https://gemini.google.com/*` plus the local loopback bridge (`http://127.0.0.1:8765/*`, default `MCP_PORT=8765`).
 - **Draft protection**: never sends a resume prompt if you have unsent text in the Gemini input box.
 - **Sentinel-gated**: only auto-resumes when the latest model response contains `[NEED_MCP_RESUME]`, with per-tab cooldown and max-attempt caps.
 - **Dialog-scoped approvals**: auto-approval only clicks visible, enabled confirmation buttons inside modal/tool-approval dialog containers.

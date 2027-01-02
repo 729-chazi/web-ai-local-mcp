@@ -333,16 +333,19 @@ class StateDB:
         except Exception:
             return False
         ts = time.time() if now is None else float(now)
-        rows = [
-            (
-                namespace,
-                str(key),
-                json.dumps(val, ensure_ascii=False, separators=(",", ":"), allow_nan=False),
-                ts,
-                (ts + float(ttl_s)) if ttl_s is not None else None,
-            )
-            for key, (val, ttl_s) in items.items()
-        ]
+        try:
+            rows = [
+                (
+                    namespace,
+                    str(key),
+                    json.dumps(val, ensure_ascii=False, separators=(",", ":"), allow_nan=False),
+                    ts,
+                    (ts + float(ttl_s)) if ttl_s is not None else None,
+                )
+                for key, (val, ttl_s) in items.items()
+            ]
+        except (TypeError, ValueError):
+            return False
         with self._connect(write=True) as conn:
             existing = conn.execute(
                 "SELECT 1 FROM kv_store WHERE namespace = '_meta' AND key = ?",

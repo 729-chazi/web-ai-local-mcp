@@ -27,3 +27,11 @@ group_names.json
 
 # Node dependencies (Playwright core)
 node_modules/
+
+# Local SQLite state & codegraph index artifacts
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+.codegraph/

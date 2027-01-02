@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import signal
 import subprocess
 import sys
@@ -655,13 +656,21 @@ def _save_persisted_aistudio_quota_locked(today_pt: str) -> None:
             and (now_ts < _aistudio_quota_expiry(entry) or _aistudio_valid_provider_resets(entry, now_ts))
         }
         quota_path = _aistudio_quota_file()
-        tmp_path = quota_path.with_suffix(".tmp")
-        tmp_path.write_text(json.dumps(prune, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp_path = quota_path.with_name(f"{quota_path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(tmp_path, flags, 0o600)
         try:
-            os.chmod(tmp_path, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp_path, quota_path)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(json.dumps(prune, ensure_ascii=False, indent=2))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, quota_path)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
     except Exception:
         pass
 
@@ -1558,8 +1567,11 @@ def _save_watcher_config_locked() -> bool:
             },
             ensure_ascii=False,
         )
-        tmp_path = _WATCHER_CONFIG_FILE.with_suffix(".json.tmp")
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        tmp_path = _WATCHER_CONFIG_FILE.with_name(
+            f"{_WATCHER_CONFIG_FILE.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+        )
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(tmp_path, flags, 0o600)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(payload)
