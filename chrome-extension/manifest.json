@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Web AI Local MCP — Gemini Helper",
-  "version": "3.0.1",
+  "version": "3.0.0",
   "description": "Full-featured MV3 helper for auto-approving MCP tools, locking Gemini models, auto-attaching @Web AI Local MCP, one-click new-window handoff, and automatic headless resume coordination.",
   "permissions": [
     "alarms",

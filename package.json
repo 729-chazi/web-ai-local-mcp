@@ -1,6 +1,6 @@
 {
   "name": "web-ai-local-mcp",
-  "version": "3.0.0-alpha.1",
+  "version": "3.0.0",
   "private": true,
   "type": "module",
   "description": "Playwright-core browser automation runtime for web-ai-local-mcp v3.0",

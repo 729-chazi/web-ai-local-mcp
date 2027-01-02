@@ -2,6 +2,19 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v3.0.0] - 2027-01-02
+
+### Added
+- **Playwright-core browser automation worker & persistent pool (`scripts/worker/playwright-worker.mjs`, `scripts/worker/browser-pool.mjs`, `scripts/worker/aistudio-pw.mjs`, `scripts/worker/gemini-pw.mjs`, `package.json`, `tests/test_v3_m2_playwright_worker.py`).** Replaced fragile raw-CDP page control with a structured Playwright-core NDJSON worker (`MCP_WORKER_ENGINE=playwright`, with legacy fallback), featuring per-account persistent Chrome profiles, bounded idle eviction, isolated delegate tabs, strict attachment validation, post-submit HTTP error isolation, and multi-turn AI Studio Web sessions.
+- **Chrome Manifest V3 extension (`chrome-extension/`, `tests/test_v3_m3_chrome_extension.py`).** Added a zero-dependency MV3 Chrome extension (`alarms`, `scripting`, `storage`, `tabs`) for background/minimized Gemini Web auto-resume, dialog-scoped MCP tool auto-approval, model locking, auto-`@` mention injection, and one-click new-window handoff without page-timer throttling.
+- **Unified SQLite WAL state store (`mcp_server/state_db.py`, `mcp_server/soft_cooldown.py`, `interactive_handoff.py`, `tests/test_v3_m1_state_db.py`).** Consolidated `soft_cooldown` and `interactive_handoff` persistence onto an atomic `0o600` SQLite WAL key-value store with idempotent legacy JSON migration, per-key atomic updates (preventing cross-process clobbering), and `NaN`/`Infinity` corruption protection.
+- **Modular POSIX shell parser (`orchestrator/shell_parser.py`, `orchestrator/guard.py`).** Extracted the shell tokenizer, redirection/heredoc/command-substitution parser, and commit/test-runner gate detectors out of `orchestrator/guard.py` into a dedicated module, adding coverage for `env -S` / `--split-string` and POSIX ANSI-C (`$'...'`) / locale (`$"..."`) quoting.
+
+### Fixed
+- **AI Studio model selection & transient error resilience (`scripts/worker/aistudio-pw.mjs`, `headless_resume.py`, `tests/test_v3_m2_playwright_worker.py`, `tests/test_v2_2_5_reliability.py`).** Fixed AI Studio model carousel option clicking (`ms-model-carousel-row button.content-button` / `.model-title` with DOM fallback), classified `connection interrupted` banners as transient `generation_service_unavailable`, added soft-cooldown demotion (`threshold=2`) for repeated `model_not_set`/`auth_required`/`media_terms_required` failures, and guarded against pre-submit HTTP errors or active generation states falsely triggering double-send retries.
+- **Worker lifecycle, process hygiene & MV3 race hardening (`scripts/worker/playwright-worker.mjs`, `scripts/worker/browser-pool.mjs`, `chrome-extension/content.js`, `chrome-extension/background.js`, `headless_resume.py`).** Added `stdout` `EPIPE` graceful shutdown, bounded `closeAll()` launch wait, strict PID check before removing stale `SingletonLock` files, per-PID `O_EXCL | O_NOFOLLOW` temp files for quota/watcher persistence, `submitResumePrompt` mutual exclusion with `isAutoMentionSending`, `MCP_RESET_BACKOFF` timestamp preservation across scans, and orphan `MutationObserver` cleanup on extension reload.
+- **Offline sandbox test coverage & environment docs (`tests/run-offline-tests.py`, `.env.example`, `.gitignore`).** Updated the sandboxed offline test whitelist to include all v2.9–v3.0 modules, DOM fixtures, and v3 test suites, documented new v3 environment variables in `.env.example`, and added SQLite/codegraph ignore patterns to `.gitignore`.
+
 ## [v2.11.0] - 2026-12-27
 
 ### Added
